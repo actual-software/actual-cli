@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- A hidden command, `actual __gate-delivered`, for the actual-cli plugin's mod to report how it handled a gate's denial, sent as an OpenTelemetry event, `actual.gate.delivered`: the gate, whether the override dialog showed or why not (`off`, `no_ui`, `cli_too_old` or `no_rules`), the user's answer (`revise`, `override`, `other` or `dismissed`), what reached the agent (`as_written`, `rewritten` or `let_through`), how many rules the dialog listed, and the `actual.action.id` of the check that denied, which joins it to that check's other events and to `actual.gate.resolved`. The words typed under "Other" are never sent. The command refuses to run, and records nothing, when its environment carries `CLAUDECODE`, `CODEX_THREAD_ID` or `CODEX_SESSION_ID`, as `check-override --claude-hook` does, so an agent can't report an answer from its own shell. `actual.event.schema_version` is now `14`. See `PRIVACY.md`
+
 ## [0.18.0] - 2026-11-29
 
 ### Added
