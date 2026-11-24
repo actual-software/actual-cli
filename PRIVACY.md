@@ -892,7 +892,7 @@ later events already carry.
 
 `ACTUAL_NO_UPDATE_CHECK=1`, or `update_check.enabled: false` in the config
 file, stops the daily and on-demand requests and `actual update --auto`, but
-not the supported-version check before a command. See [docs/UPDATE_CHECK.md](docs/UPDATE_CHECK.md).
+not the supported-version check before a command. See [the update notice](https://docs.actual.ai/install-cli#the-update-notice).
 
 ## Where data is sent
 
