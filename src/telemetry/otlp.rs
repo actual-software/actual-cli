@@ -65,7 +65,7 @@ use opentelemetry_proto::tonic::resource::v1 as resource;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
-use crate::cli::commands::hook_host::{CLAUDE_CODE_MARKERS, CODEX_SHELL_MARKERS, HOOK_HOST_ENV};
+use crate::cli::commands::hook_host::agent_host;
 use crate::config::types::{validate_otlp_file, validate_otlp_logs_endpoint, Config};
 use crate::rules::scope::FilterTally;
 use crate::telemetry::debug::{self, Entry, Stage, Stream};
@@ -173,8 +173,9 @@ const SIGNED_IN_ONLY: [&str; 9] = [
 /// widens what `actual.filter.dropped.excluded_path` counts to the rule files a
 /// diff's changed files fall outside the declared paths of; 15 adds
 /// `actual.plugin.version`, `actual.agent.host` and `actual.install.channel`
-/// to every record.
-const SCHEMA_VERSION: i64 = 15;
+/// to every record; 16 also removes email addresses and home directories
+/// from `actual.override.reason_text`.
+const SCHEMA_VERSION: i64 = 16;
 
 /// `deployment.environment.name`: release builds are the ones users run.
 const ENVIRONMENT: &str = if cfg!(debug_assertions) {
@@ -1095,28 +1096,6 @@ fn plugin_version(value: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
-/// `actual.agent.host`: the coding agent this run was started under, from the
-/// variables the agents set on what they start, checked in this order:
-/// `codex` for the plugin's Codex hooks (`ACTUAL_HOOK_HOST=codex`),
-/// `claude-code` for Claude Code's hooks and shell, `codex` for Codex's
-/// shell, `cursor` for Cursor's agent, and `other` for anything else: a
-/// terminal, CI, or an agent that sets none of them. A run nested in two
-/// agents reports the first one this order finds.
-fn agent_host(var: impl Fn(&str) -> Option<String>) -> &'static str {
-    let set = |names: &[&str]| names.iter().any(|name| var(name).is_some());
-    if var(HOOK_HOST_ENV).as_deref() == Some("codex") {
-        "codex"
-    } else if set(&CLAUDE_CODE_MARKERS) {
-        "claude-code"
-    } else if set(&CODEX_SHELL_MARKERS) {
-        "codex"
-    } else if set(&["CURSOR_AGENT"]) {
-        "cursor"
-    } else {
-        "other"
-    }
-}
-
 /// `actual.install.channel`: how the running binary was installed, in the
 /// words `actual version --json` uses for its `channel`.
 fn install_channel(channel: Channel) -> &'static str {
@@ -1584,6 +1563,9 @@ mod tests {
     // serializing tests that mutate process-global env vars so they never race.
     #![allow(clippy::await_holding_lock)]
     use super::*;
+    use crate::cli::commands::hook_host::{
+        CLAUDE_CODE_MARKERS, CODEX_SHELL_MARKERS, HOOK_HOST_ENV,
+    };
     use crate::config::types::TelemetryConfig;
     use crate::testutil::{EnvGuard, ENV_MUTEX};
     use serde_json::Value;
@@ -1916,7 +1898,7 @@ mod tests {
         assert_eq!(value("log.record.uid"), value("actual.event.id"));
         assert_eq!(
             value("actual.event.schema_version"),
-            serde_json::json!({"intValue": "15"})
+            serde_json::json!({"intValue": "16"})
         );
         assert_eq!(value("actual.action.id")["stringValue"], "action-1");
         assert_eq!(value("actual.session.id")["stringValue"], "session-1");
@@ -2585,7 +2567,7 @@ mod tests {
                 .value
                 .as_ref()
                 .and_then(|value| value.value.as_ref()),
-            Some(&common::any_value::Value::IntValue(15))
+            Some(&common::any_value::Value::IntValue(16))
         );
         assert_eq!(keys[4], "actual.session.id");
         assert_eq!(string(record.attributes[4].value.as_ref()), "session-1");
@@ -2804,7 +2786,7 @@ mod tests {
                 "4bf92f3577b34da6a3ce929d0e0e473",
             ),
             whole.replace("00f067aa0ba902b7", "00f067aa0ba902bz"),
-            whole.replace(r#"{"intValue":"15"}"#, r#"{"intValue":"fifteen"}"#),
+            whole.replace(r#"{"intValue":"16"}"#, r#"{"intValue":"sixteen"}"#),
         ];
         assert!(damaged[2..].iter().all(|line| line != whole), "{damaged:?}");
         assert!(records(&damaged).is_empty(), "{damaged:?}");

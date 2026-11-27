@@ -9,6 +9,7 @@ pub mod error;
 pub mod generation;
 pub mod model_cache;
 pub mod net;
+pub(crate) mod reason_text;
 pub mod release_verify;
 pub mod rules;
 pub mod runner;
@@ -42,6 +43,7 @@ pub fn run(cli: Cli) -> Result<(), ActualError> {
         Command::Login(args) => cli::commands::login::exec(args),
         Command::Logout => cli::commands::logout::exec(),
         Command::Whoami(args) => cli::commands::whoami::exec(args),
+        Command::ReportBug(args) => cli::commands::report_bug::exec(args),
         Command::Advisor(args) => cli::commands::advisor::exec(args),
         Command::MintToken(args) => cli::commands::mint_token::exec(args),
         Command::Config(args) => cli::commands::config::exec(args),

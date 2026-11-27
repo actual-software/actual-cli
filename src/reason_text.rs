@@ -1,13 +1,16 @@
-//! The typed reason an `other` override sends as
-//! `actual.override.reason_text`: secret-looking spans become `[redacted]`
-//! first, then the text is cut to [`MAX_CHARS`]. Stripping runs on the whole
-//! text so a cut can't leave a secret too short to recognise.
+//! Free text fit to leave this machine: the typed reason an `other` override
+//! sends as `actual.override.reason_text`, and a bug report's summary and
+//! error. Secret-looking spans and email addresses become `[redacted]` and a
+//! home directory becomes `~` first, then the text is cut. Stripping runs on
+//! the whole text so a cut can't leave a secret too short to recognise.
 
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
 /// The most characters `actual.override.reason_text` carries.
+// Only overrides use it, and they are telemetry.
+#[cfg_attr(not(feature = "telemetry"), allow(dead_code))]
 pub(crate) const MAX_CHARS: usize = 280;
 
 const REDACTED: &str = "[redacted]";
@@ -21,7 +24,7 @@ fn redacted(_: &Captures) -> String {
 
 /// Each pattern with what its matches become, applied in order.
 static PATTERNS: LazyLock<Vec<(Regex, Replace)>> = LazyLock::new(|| {
-    let patterns: [(&str, Replace); 7] = [
+    let patterns: [(&str, Replace); 9] = [
         // A PEM private key, to its END line or the end of the text.
         (
             r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
@@ -68,6 +71,17 @@ static PATTERNS: LazyLock<Vec<(Regex, Replace)>> = LazyLock::new(|| {
         ),
         // 32 or more hex digits.
         (r"\b[0-9A-Fa-f]{32,}\b", redacted),
+        // An email address.
+        (
+            r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}\b",
+            redacted,
+        ),
+        // A home directory, whose name is usually the person's: /home/<name>,
+        // /Users/<name> or C:\Users\<name>.
+        (
+            r"(?:/(?:home|Users)/[^/\s]+|\b[A-Za-z]:\\Users\\[^\\\s]+)",
+            |_| "~".to_string(),
+        ),
     ];
     patterns
         .into_iter()
@@ -87,8 +101,16 @@ fn is_credential_shaped(value: &str) -> bool {
 static BASE64: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/_\-]{32,}={0,2}").unwrap());
 
-/// `text` fit to send, or `None` when nothing is left once it is trimmed.
+/// `text` fit to send as an override reason, or `None` when nothing is left
+/// once it is trimmed.
+// Only overrides use it, and they are telemetry.
+#[cfg_attr(not(feature = "telemetry"), allow(dead_code))]
 pub(crate) fn shareable(text: &str) -> Option<String> {
+    shareable_within(text, MAX_CHARS)
+}
+
+/// `text` stripped as [`shareable`] strips it and cut to `max_chars`.
+pub(crate) fn shareable_within(text: &str, max_chars: usize) -> Option<String> {
     let mut stripped = text.trim().to_string();
     for (pattern, replace) in PATTERNS.iter() {
         stripped = pattern.replace_all(&stripped, *replace).into_owned();
@@ -104,7 +126,7 @@ pub(crate) fn shareable(text: &str) -> Option<String> {
             run.to_string()
         }
     });
-    let cut: String = stripped.chars().take(MAX_CHARS).collect();
+    let cut: String = stripped.chars().take(max_chars).collect();
     let cut = cut.trim_end();
     (!cut.is_empty()).then(|| cut.to_string())
 }
@@ -122,7 +144,7 @@ mod tests {
 
     #[test]
     fn test_every_pattern_compiles() {
-        assert_eq!(PATTERNS.len(), 7);
+        assert_eq!(PATTERNS.len(), 9);
         LazyLock::force(&BASE64);
     }
 
@@ -306,5 +328,24 @@ mod tests {
         let sent = shareable(&text).unwrap();
         assert!(!sent.contains("ghp_"), "{sent}");
         assert!(!sent.contains("xY7"), "{sent}");
+    }
+    #[test]
+    fn emails_and_home_directories_are_removed() {
+        let text = "ask jane.doe+ci@acme-corp.co.uk about /home/jane/src/app.rs, \
+                    /Users/jdoe/x and C:\\Users\\jdoe\\repo\\a.ts; keep /usr/lib and v1.2@beta";
+        assert_eq!(
+            shareable(text).unwrap(),
+            "ask [redacted] about ~/src/app.rs, ~/x and ~\\repo\\a.ts; keep /usr/lib and v1.2@beta"
+        );
+    }
+
+    #[test]
+    fn a_longer_limit_cuts_after_stripping() {
+        // The email straddles character 2,000: it is removed whole, never cut into a stub.
+        let text = format!("{} jane@acme.com tail", "x".repeat(1_995));
+        let out = shareable_within(&text, 2_000).unwrap();
+        assert!(!out.contains("jane") && !out.contains("acme"), "{out}");
+        assert_eq!(out.chars().count(), 2_000);
+        assert_eq!(shareable(&text).unwrap().chars().count(), MAX_CHARS);
     }
 }

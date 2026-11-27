@@ -435,6 +435,9 @@ pub enum Command {
     /// Show the signed-in Actual AI account and organization, or that you're
     /// signed out (exit 2)
     Whoami(WhoamiArgs),
+    /// Report a bug in actual to Actual: shows the report, and sends it
+    /// only with --send
+    ReportBug(ReportBugArgs),
     /// Write and check ADRs in this repository, and manage your decisions in
     /// Actual AI
     Adr(AdrArgs),
@@ -743,6 +746,65 @@ pub struct LoginArgs {
     /// is ignored in this mode (the org is selected on the approval page).
     #[arg(long, hide = true)]
     pub device: bool,
+}
+
+/// Arguments for the `report-bug` command
+///
+/// Without `--send` nothing leaves this machine: the command prints the exact
+/// report and its id. `--send <id>` sends it, and only when the report built
+/// from the same arguments still has that id. Nothing is read from disk.
+#[derive(Parser, Debug)]
+pub struct ReportBugArgs {
+    /// What went wrong, in your own words. Secrets, emails and home paths
+    /// are removed before it is shown or sent.
+    #[arg(long, value_parser = parse_non_empty_selection_value)]
+    pub summary: String,
+    /// The error actual printed, redacted the same way and cut to 2,000
+    /// characters
+    #[arg(long)]
+    pub error: Option<String>,
+    /// The actual command that failed, such as "plan-check --plan-file x.md";
+    /// only its subcommand and flag names are kept
+    #[arg(long)]
+    pub command: Option<String>,
+    /// A rule the bug involves, as <doc-slug>::<rule-id> (or the rules
+    /// brief's <doc-slug>/<rule-id>); repeatable, up to 20
+    #[arg(long = "rule", value_parser = parse_report_rule)]
+    pub rules: Vec<String>,
+    /// The failing command's exit code
+    #[arg(long, allow_hyphen_values = true, value_parser = clap::value_parser!(i32).range(-1..=255))]
+    pub exit_code: Option<i32>,
+    /// Send the report shown with this id
+    #[arg(long, value_name = "REPORT_ID")]
+    pub send: Option<String>,
+    /// Machine-readable output on stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// A rule key for `report-bug --rule`: `<doc-slug>::<rule-id>`, or the
+/// `<doc-slug>/<rule-id>` form the rules brief prints.
+fn parse_report_rule(s: &str) -> Result<String, String> {
+    let key = match s.split_once("::") {
+        Some(_) => s.to_string(),
+        None => s.replacen('/', "::", 1),
+    };
+    let valid = key.split_once("::").is_some_and(|(doc, rule)| {
+        (1..=120).contains(&doc.len())
+            && doc
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            && (1..=40).contains(&rule.len())
+            && rule.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    });
+    if valid {
+        Ok(key)
+    } else {
+        Err(format!(
+            "'{s}' is not a rule key: expected <doc-slug>::<rule-id>, as plan-check --json \
+             prints them (doc_slug and rule_id)"
+        ))
+    }
 }
 
 /// Arguments for the `whoami` command
@@ -2793,7 +2855,7 @@ mod parse_tests {
             .clone();
         let help = sub.render_long_help().to_string();
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        let limit = crate::telemetry::reason_text::MAX_CHARS;
+        let limit = crate::reason_text::MAX_CHARS;
         assert!(
             help.contains(
                 "For `other`, when you're signed in to Actual, it also sends the `--reason` text"

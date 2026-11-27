@@ -40,6 +40,28 @@ pub const CLAUDE_CODE_MARKERS: [&str; 2] = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOIN
 /// CLI 0.167.0). A Codex hook runs without them.
 pub const CODEX_SHELL_MARKERS: [&str; 2] = ["CODEX_THREAD_ID", "CODEX_SESSION_ID"];
 
+/// The coding agent this run was started under, from the
+/// variables the agents set on what they start, checked in this order:
+/// `codex` for the plugin's Codex hooks (`ACTUAL_HOOK_HOST=codex`),
+/// `claude-code` for Claude Code's hooks and shell, `codex` for Codex's
+/// shell, `cursor` for Cursor's agent, and `other` for anything else: a
+/// terminal, CI, or an agent that sets none of them. A run nested in two
+/// agents reports the first one this order finds.
+pub fn agent_host(var: impl Fn(&str) -> Option<String>) -> &'static str {
+    let set = |names: &[&str]| names.iter().any(|name| var(name).is_some());
+    if var(HOOK_HOST_ENV).as_deref() == Some("codex") {
+        "codex"
+    } else if set(&CLAUDE_CODE_MARKERS) {
+        "claude-code"
+    } else if set(&CODEX_SHELL_MARKERS) {
+        "codex"
+    } else if set(&["CURSOR_AGENT"]) {
+        "cursor"
+    } else {
+        "other"
+    }
+}
+
 /// The coding agent whose hook envelope a command is reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookHost {

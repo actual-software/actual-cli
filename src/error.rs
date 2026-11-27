@@ -138,6 +138,18 @@ pub enum ActualError {
     #[error("{message}")]
     OrgMismatch { message: String, hint: String },
 
+    /// `report-bug --send <id>` was given an id the report built from its
+    /// arguments no longer has: they changed since it was shown, or the
+    /// sign-in did. Nothing was sent.
+    #[error("The report changed since it was shown, so nothing was sent")]
+    BugReportChanged,
+
+    /// `report-bug --send` didn't send: a rate limit, an installation that
+    /// takes no reports, or a failure on the way. The message says what to
+    /// do, in the CLI's own words. Exit 3.
+    #[error("{0}")]
+    BugReportNotSent(String),
+
     /// The `--repo <value>` argument named a repository that could not be
     /// resolved to a connected repo — nothing matched, a short name was shared
     /// across owners, or the organization has no connected repositories. The
@@ -294,6 +306,7 @@ impl ActualError {
             | Self::NotLoggedIn
             | Self::NoRunnerAvailable { .. }
             | Self::OrgMismatch { .. }
+            | Self::BugReportChanged
             | Self::RepoNotFound(_)
             | Self::NotInteractive(_)
             | Self::SelfUpdateRefused { .. }
@@ -306,6 +319,7 @@ impl ActualError {
             Self::CreditBalanceTooLow { .. } => 3,
             Self::ApiError(_)
             | Self::ApiResponseError { .. }
+            | Self::BugReportNotSent(_)
             | Self::ServiceUnavailable
             | Self::AdrCreateUnconfirmed { .. }
             | Self::AdrPublishUnconfirmed(_)
@@ -366,6 +380,9 @@ impl ActualError {
             // target org), so it is carried on the variant rather than matched
             // to a static string like `NotLoggedIn`.
             Self::OrgMismatch { hint, .. } => Some(Cow::Owned(hint.clone())),
+            Self::BugReportChanged => Some(Cow::Borrowed(
+                "Run actual report-bug without --send to show the report again, then send that id",
+            )),
             Self::RepoNotFound(_) => Some(Cow::Borrowed(
                 "Pass a connected repository name to --repo, or omit --repo to query the whole organization",
             )),

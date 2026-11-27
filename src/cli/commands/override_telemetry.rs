@@ -47,8 +47,9 @@ use super::check_engine::override_keys;
 use super::governance_session::{
     self, GovernanceSession, LoopState, OverrideReasonCode, OverrideSource,
 };
+use crate::reason_text;
 use crate::rules::types::RuleDocument;
-use crate::telemetry::{otlp, reason_text};
+use crate::telemetry::otlp;
 
 /// Report the override of `keys` that `check-override` just recorded for
 /// `session_id`, issued via `source` with `reason_code` and the typed
