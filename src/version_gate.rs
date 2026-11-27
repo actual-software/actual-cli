@@ -257,6 +257,8 @@ fn role(command: &Command) -> Role {
         | Command::SessionEnded
         | Command::UpdateCheck
         | Command::RankPrompt => Role::Exempt,
+        // A bug report is most needed when the install is out of step.
+        Command::ReportBug(_) => Role::Exempt,
     }
 }
 

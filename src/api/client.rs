@@ -454,6 +454,46 @@ impl ActualApiClient {
             .map(PlanGovernanceReply::Tally)
     }
 
+    /// Send one bug report to `POST /v1/bug-reports` with the sign-in. Any
+    /// answer comes back as a [`BugReportReply`], so the command can tell a
+    /// refusal it can explain from an outage; only a request that never got an
+    /// answer is an error.
+    pub async fn post_bug_report<B: serde::Serialize>(
+        &self,
+        body: &B,
+    ) -> Result<BugReportReply, ActualError> {
+        let url = format!("{}/v1/bug-reports", self.base_url);
+        let response = self
+            .authed(self.client.post(&url))
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| ActualError::ApiError(e.to_string()))?;
+        let status = response.status().as_u16();
+        let retry_after_seconds = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+        let text = |key: &str| {
+            body.get(key)
+                .and_then(|v| v.as_str())
+                .map(sanitize_server_text)
+        };
+        if status == 202 {
+            if let Some(id) = text("id") {
+                return Ok(BugReportReply::Sent { id });
+            }
+        }
+        Ok(BugReportReply::Refused {
+            status,
+            error: text("error"),
+            message: text("message"),
+            retry_after_seconds,
+        })
+    }
+
     async fn handle_response_no_body(response: reqwest::Response) -> Result<(), ActualError> {
         let status = response.status();
         if status.is_success() {
@@ -516,6 +556,21 @@ impl ActualApiClient {
             hint: "actual login  (for the correct organization)".to_string(),
         }
     }
+}
+
+/// What `POST /v1/bug-reports` answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BugReportReply {
+    /// Recorded; `id` is the report's id at Actual.
+    Sent { id: String },
+    /// Any other answer, with the server's error code and message when it
+    /// sent them.
+    Refused {
+        status: u16,
+        error: Option<String>,
+        message: Option<String>,
+        retry_after_seconds: Option<u64>,
+    },
 }
 
 /// Serialize a [`Language`] enum variant to its lowercase string representation.

@@ -291,6 +291,8 @@ pub fn applies_to(command: &Command) -> bool {
             }
             RulesAction::ReportUse(_) => false,
         },
+        // Its preview sends no report and makes no update request.
+        Command::ReportBug(_) => false,
         Command::Session(session) => match &session.action {
             SessionAction::Summary(args) => !(args.claude_hook || args.codex_hook || args.json),
         },
