@@ -263,6 +263,13 @@ pub enum ActualError {
         hint: Option<String>,
         code: i32,
     },
+
+    /// `ACTUAL_TOKEN` is set but can't be used: it isn't an Actual access
+    /// token, Actual AI turned it down, or the command would send it to a
+    /// server other than Actual AI's. The message is the whole remedy, and it
+    /// replaces `NotLoggedIn`'s `actual login` hint, which can't help here.
+    #[error("{0}")]
+    ActualTokenRefused(String),
 }
 
 impl ActualError {
@@ -289,7 +296,8 @@ impl ActualError {
             | Self::AdrAccessDenied { .. }
             | Self::AdrRepoRequired(_)
             | Self::AdrPathway(_)
-            | Self::InvalidArgument(_) => 2,
+            | Self::InvalidArgument(_)
+            | Self::ActualTokenRefused(_) => 2,
             Self::CreditBalanceTooLow { .. } => 3,
             Self::ApiError(_)
             | Self::ApiResponseError { .. }
