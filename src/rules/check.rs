@@ -1297,6 +1297,20 @@ mod tests {
         assert!(prompt.contains("give the verdict alone"));
     }
 
+    /// Two candidates with the same document and id are one rule: the
+    /// first number's verdict stands.
+    #[test]
+    fn test_parse_numbered_keeps_one_verdict_for_a_repeated_rule() {
+        let rule = rules()[0].clone();
+        let value = verdicts_value(serde_json::json!({
+            "1": {"verdict": "followed", "span": "sign with RS256", "reason": "met"},
+            "2": {"verdict": "conflicting", "span": "HS256", "reason": "broken"},
+        }));
+        let verdicts = parse_verdicts(&value, &[rule.clone(), rule]).unwrap();
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].verdict, Verdict::Followed);
+    }
+
     #[test]
     fn test_parse_numbered_maps_each_number_to_its_rule() {
         let value = verdicts_value(serde_json::json!({
