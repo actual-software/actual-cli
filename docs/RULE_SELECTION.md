@@ -224,9 +224,9 @@ for the plan and its diff for the turn's diff.
 
 - **For a diff, the candidates matter most.** Stage 1 finds 17% of the
   governing rules in its top 30, 46% in its top 100 and 61% in its top 150.
-  Ranking 150 and keeping up to 60 put 46% of the governing rules in front of
-  the judge with codex-cli's rank, and 36% with claude-cli's, which keeps
-  fewer; the earlier defaults (30, 20, 40) put 15%. On 8 of the pull
+  Ranking 150 and keeping up to 60 put 42% of the governing rules in front of
+  the judge with codex-cli's rank, and 34% with claude-cli's, which keeps
+  fewer; the earlier defaults (30, 20, 40) put 12%. On 8 of the pull
   requests, the judge then found about three times as many governing rules
   applying, and flagged under 0.1 rules per diff that were not labelled as
   governing.
@@ -236,7 +236,7 @@ for the plan and its diff for the turn's diff.
   it leaves out. Sending stage 1's top 100 found more than twice as many
   governing rules applying on codex-cli, but flagged 1.6 rules per plan that
   were not labelled as governing, against 0.4 at these defaults, which reach
-  20% of the governing rules instead of 16%. Some of those may be rules the
+  17% of the governing rules instead of 14%. Some of those may be rules the
   labels missed; until that is checked by hand, the plan gate stays small.
 - **The rank's time bounds the candidates.** A rank takes about 4 seconds plus
   0.13 a candidate on codex-cli: at 150 candidates, 25 seconds at the median
