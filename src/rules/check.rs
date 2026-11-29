@@ -134,10 +134,11 @@ pub enum ArtifactKind {
 /// comparable in size to the variance actually observed (not a number with a
 /// rigorous bound behind it, since the variance itself didn't scale
 /// predictably with batch size either), while the gates' 200-second hook
-/// timeout leaves 50 seconds above that: up to 15 for the rank, and the rest
-/// for stage 1, the runner's auth probe, shell overhead, and this budget's
-/// own graceful unwind back through the hook rather than an abrupt kill. A
-/// plugin still on the 180-second timeout leaves 15 of those.
+/// timeout leaves 50 seconds above that: up to 35 for the rank, and the
+/// remaining 15 for stage 1, the runner's auth probe, shell overhead, and this
+/// budget's own graceful unwind back through the hook rather than an abrupt
+/// kill. A plugin still on the 180-second timeout is too short: the two
+/// budgets alone total 185 seconds, so it must be on the 200-second one.
 pub const CHECK_BUDGET: Duration = Duration::from_secs(150);
 
 /// The inactivity-timeout cap a caller must resolve the judge's runner with.

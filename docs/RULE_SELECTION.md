@@ -275,9 +275,9 @@ talking is never cut off by it: a measured `claude-cli` call under the earlier
 prompt ran 218 seconds under a 60-second runner timeout. On the 25 pull requests
 above, a rank took 4.0 seconds at the median and 4.3 at the 95th percentile on
 `claude-cli`, and 8.6 and 9.6 on `codex-cli`. Exceeding the deadline degrades to
-the prefilter like any other failure. In the gates' hooks the deadline is 15
-seconds, which the 95th percentile on both queries above stays inside on both
-backends.
+the prefilter like any other failure. In the gates' hooks the deadline is 35
+seconds, which the 95th percentile on both queries above stays well inside on
+both backends.
 
 **Money, on one backend.** A rank inherits `max_budget_usd` from the config, so
 a selection cannot outspend what tailoring is allowed. Only the Claude CLI
