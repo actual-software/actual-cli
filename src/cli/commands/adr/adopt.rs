@@ -683,16 +683,19 @@ impl<'a> RepoFiles<'a> {
     /// by the scope index's rules (brace lists expand). A listing cut short
     /// can't say no, so it says yes.
     fn matches(&self, glob: &str) -> bool {
-        let glob = glob.trim_start_matches("./");
-        let pattern = PathGlob {
-            pattern: glob.to_string(),
-        };
-        let dir = format!("{}/", glob.trim_end_matches("/**").trim_end_matches('/'));
         let files = self.list();
-        files.len() >= self.limit
-            || files
-                .iter()
-                .any(|file| pattern.matches_path(file) == Some(true) || file.starts_with(&dir))
+        if files.len() >= self.limit {
+            return true;
+        }
+        let glob = glob.trim_start_matches("./");
+        let matcher = PathGlob {
+            pattern: glob.to_string(),
+        }
+        .matcher();
+        let dir = format!("{}/", glob.trim_end_matches("/**").trim_end_matches('/'));
+        files.iter().any(|file| {
+            matcher.as_ref().is_some_and(|matches| matches(file)) || file.starts_with(&dir)
+        })
     }
 
     /// The top-level directories, for a model to name a scope with.
