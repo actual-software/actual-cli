@@ -1827,7 +1827,7 @@ pub struct PlanCheckArgs {
     #[arg(long)]
     pub no_rank: bool,
 
-    /// Most individual rules one check judges, in calls of at most 20 sent at
+    /// Most individual rules one check judges, in calls of at most 10 sent at
     /// once. When the selected documents hold more, a prioritized window of
     /// this many is judged and the rest are reported as not checked.
     #[arg(
@@ -2000,7 +2000,7 @@ pub struct ImplCheckArgs {
     #[arg(long)]
     pub no_rank: bool,
 
-    /// Most individual rules one check judges, in calls of at most 20 sent at
+    /// Most individual rules one check judges, in calls of at most 10 sent at
     /// once. When the selected documents hold more, a prioritized window of
     /// this many is judged and the rest are reported as not checked.
     #[arg(
