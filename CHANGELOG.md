@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The local enforcement log drops a round when it can't take its lock within the ledger's wait, rather than writing it without the lock, so `actual stats` can undercount under heavy contention; a hook call that skips the judge no longer repeats the last round number
 - On codex-cli, a stage-2 rank or a `plan-check` or `impl-check` judge run outside a git repository no longer fails with "Not inside a trusted directory". These calls run read-only, so they pass `--skip-git-repo-check`. Tailoring, which writes files, still requires a git repository
 
+### Fixed
+- A Codex agent's answer to the end-of-turn question "which of these ADRs did you use this turn?" is recorded. Under Codex the question now asks for the filled-in `actual rules report-use` command as the agent's whole reply, and `impl-check --codex-hook` reads it from the `Stop` that follows and records it as if it had been run from the hook's repository. Running it in the agent's shell recorded nothing, because Codex's sandbox keeps that shell from writing the session file, and an agent that replied with the command instead lost the answer once the turn ended. Claude Code's question and answer are unchanged
+
 ## [0.17.0] - 2026-11-24
 
 ### Added
