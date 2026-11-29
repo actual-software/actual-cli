@@ -236,9 +236,6 @@ fn expand_braces_into(pattern: &str, depth: usize, out: &mut Vec<String>) -> Opt
     let suffix = &pattern[close + '}'.len_utf8()..];
     for choice in split_brace_choices(inside) {
         expand_braces_into(&format!("{prefix}{choice}{suffix}"), depth + 1, out)?;
-        if out.len() > MAX_BRACE_ALTERNATIVES {
-            return None;
-        }
     }
     Some(())
 }
@@ -1645,11 +1642,7 @@ grep -r "jwt.sign" services/auth/jwks/ --include="*.ts"
         let started = std::time::Instant::now();
         assert!(expand_braces_bounded(&pattern).is_none());
         assert!(glob(&pattern).alternatives().is_empty());
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "took {:?}",
-            started.elapsed()
-        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     /// Every alternative is about as long as its pattern, so a long pattern
