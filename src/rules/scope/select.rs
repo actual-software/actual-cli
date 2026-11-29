@@ -23,8 +23,9 @@
 //! Reproducibility is a property of the parts that are ours. The candidate set,
 //! the order it is presented in, the prompt bytes, and the ordering rule
 //! applied to whatever comes back are all deterministic functions of the plan
-//! and the rule set. The model is allowed to partition the candidates; it is
-//! not allowed to order them, invent them, or empty them.
+//! and the rule set. The model is allowed to score the candidates; it is not
+//! allowed to invent them or empty them, and the order they come back in is
+//! ours: verdict tier, then score, then stage-1 order.
 
 use serde::Serialize;
 

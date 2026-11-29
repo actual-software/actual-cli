@@ -121,6 +121,9 @@ pub const GOVERNS_AT: u64 = 7;
 /// cap of 5, dropping everything below 5 cut recall from 0.91 to 0.60;
 /// dropping below 3 kept it at 0.83 with precision at 0.90. On the 25 pull
 /// requests the cutoff barely moved either score.
+///
+/// The gap to the prompt's anchor is deliberate. Do not "align" this with the
+/// prompt's 5 (or the prompt with this) without re-running those evals.
 pub const RELATED_AT: u64 = 3;
 
 /// How applicable the ranker judged a candidate to be.
