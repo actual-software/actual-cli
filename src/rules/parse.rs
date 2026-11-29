@@ -314,7 +314,7 @@ fn absorb_frontmatter(body: &[&str], doc: &mut RuleDocument) {
         let glob = crate::rules::scope::signals::PathGlob {
             pattern: pattern.to_string(),
         };
-        if glob.matches_path("").is_none() {
+        if glob.matcher().is_none() {
             doc.warnings.push(issue(
                 RuleIssueKind::MalformedFrontmatter,
                 1,

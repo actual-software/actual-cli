@@ -152,13 +152,15 @@ impl PathGlob {
         expand_braces(&self.pattern)
     }
 
-    /// Whether this glob matches `path`, after expanding brace lists.
+    /// This glob compiled for matching, after expanding brace lists. Build it
+    /// once and test it against every path: expanding and compiling do not
+    /// depend on the path.
     ///
-    /// `Some(true)` if any alternative matches. `Some(false)` if every
-    /// alternative compiled and none matched — the glob has answered no.
-    /// `None` if expansion failed or an alternative is not valid glob-crate
-    /// syntax, so there is no answer to stand on.
-    pub(crate) fn matches_path(&self, path: &str) -> Option<bool> {
+    /// The matcher answers true if any alternative matches the path, false if
+    /// none does — the glob has answered no. `None` if expansion failed or an
+    /// alternative is not valid glob-crate syntax, so there is no answer to
+    /// stand on.
+    pub(crate) fn matcher(&self) -> Option<impl Fn(&str) -> bool + use<>> {
         let alternatives = self.alternatives();
         if alternatives.is_empty() {
             return None;
@@ -167,7 +169,7 @@ impl PathGlob {
             .iter()
             .map(|pattern| glob::Pattern::new(pattern).ok())
             .collect::<Option<Vec<_>>>()?;
-        Some(compiled.iter().any(|pattern| pattern.matches(path)))
+        Some(move |path: &str| compiled.iter().any(|pattern| pattern.matches(path)))
     }
 }
 
@@ -1163,18 +1165,19 @@ mod tests {
     /// Matching expands first, so a brace list answers about the files the
     /// author named, and a sibling it declined stays declined.
     #[test]
-    fn test_matches_path_expands_a_brace_list_before_compiling() {
-        let screens = glob("app/lib/*-screen.{ts,tsx}");
-        assert_eq!(screens.matches_path("app/lib/stats-screen.ts"), Some(true));
-        assert_eq!(screens.matches_path("app/lib/stats-screen.tsx"), Some(true));
-        assert_eq!(screens.matches_path("app/lib/apiAuth.ts"), Some(false));
+    fn test_matcher_expands_a_brace_list_before_compiling() {
+        let answer = |pattern: &str, path: &str| glob(pattern).matcher().map(|m| m(path));
+        let screens = "app/lib/*-screen.{ts,tsx}";
+        assert_eq!(answer(screens, "app/lib/stats-screen.ts"), Some(true));
+        assert_eq!(answer(screens, "app/lib/stats-screen.tsx"), Some(true));
+        assert_eq!(answer(screens, "app/lib/apiAuth.ts"), Some(false));
         assert_eq!(
-            glob("app/lib/*-screen.ts").matches_path("app/lib/stats-screen.ts"),
+            answer("app/lib/*-screen.ts", "app/lib/stats-screen.ts"),
             Some(true)
         );
-        assert_eq!(glob("app/lib/{ts").matches_path("app/lib/ts"), None);
+        assert_eq!(answer("app/lib/{ts", "app/lib/ts"), None);
         // `**` must be its own path component; `glob::Pattern` rejects `**a`.
-        assert_eq!(glob("app/**a").matches_path("app/a"), None);
+        assert_eq!(answer("app/**a", "app/a"), None);
     }
 
     // ── shell tokenizing ─────────────────────────────────────────────────

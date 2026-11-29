@@ -249,10 +249,8 @@ impl IndexedDocument {
             let glob = PathGlob {
                 pattern: pattern.clone(),
             };
-            glob.matches_path(path) == Some(true)
-                || probes
-                    .iter()
-                    .all(|probe| glob.matches_path(probe) == Some(true))
+            glob.matcher()
+                .is_some_and(|matches| matches(path) || probes.iter().all(|probe| matches(probe)))
         })
     }
 
@@ -1106,6 +1104,7 @@ fn path_coverage(doc: &IndexedDocument, query_paths: &[String]) -> (f64, Vec<Glo
     let mut matches: Vec<GlobMatch> = Vec::new();
     for glob in doc.path_globs() {
         let literal: Vec<&str> = glob.literal_segments();
+        let matcher = glob.matcher();
         for query_path in query_paths {
             let query_segments: Vec<&str> = query_path
                 .split('/')
@@ -1120,7 +1119,7 @@ fn path_coverage(doc: &IndexedDocument, query_paths: &[String]) -> (f64, Vec<Glo
             // not understand `{ts,tsx}`, and compiling the braces as literals
             // would decline every real file, then `glob_declined` would
             // suppress the prefix that was the only remaining match.
-            let answer = glob.matches_path(query_path);
+            let answer = matcher.as_ref().map(|matches| matches(query_path));
             let exact = answer == Some(true);
             // Partial agreement, in the two directions it can run:
             //
