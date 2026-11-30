@@ -2248,7 +2248,7 @@ pub enum PluginAction {
     ///
     /// Updates it in each coding agent that has it installed, or only in the
     /// one `--agent` names. The new version applies once you restart Claude
-    /// Code, or in a new Codex thread.
+    /// Code, or in a new Codex thread once you trust its hooks.
     Update(PluginUpdateArgs),
 }
 
@@ -2266,8 +2266,9 @@ pub struct PluginUpdateArgs {
     #[arg(long, value_enum)]
     pub agent: Option<PluginAgent>,
 
-    /// Start the update in the background and return at once, at most once a
-    /// day. Prints nothing. The plugin runs this when a session starts.
+    /// Start the Claude Code update in the background and return at once, at
+    /// most once a day. Prints nothing, and never updates Codex. The plugin
+    /// runs this when a session starts.
     #[arg(long)]
     pub background: bool,
 }
