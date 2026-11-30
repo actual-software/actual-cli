@@ -612,6 +612,23 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
         }
     };
 
+    // A round that judged only some of the rules saves the diff it judged, for
+    // the command in its note that checks the rest; one that judged them all
+    // has no use for it.
+    if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
+        if matches!(
+            outcome,
+            Outcome::Verdicts {
+                partial: Some(_),
+                ..
+            }
+        ) {
+            super::adr_report::keep_diff(session_id, &diff_text);
+        } else {
+            super::adr_report::discard_diff(session_id);
+        }
+    }
+
     finish_hook(
         &HookRun {
             host,
@@ -712,6 +729,7 @@ fn record_turn_start(args: &ImplCheckArgs, envelope: &HookEnvelope) {
         session.turn = session.turn.saturating_add(1);
         session.turn_plan = None;
     });
+    super::adr_report::discard_diff(session_id);
 }
 
 /// The digest of the working-tree diff against `head`, which is `HEAD`. A
@@ -2291,10 +2309,15 @@ mod tests {
                 lines: 1,
             });
         });
+        // And the diff a partly-judged round of the last turn saved.
+        let saved = super::super::adr_report::saved_diff_path("sess-turn-1").unwrap();
+        std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        std::fs::write(&saved, "diff --git a/x b/x\n+one\n").unwrap();
         exec_hook_with(&turn_start_args(repo.path()), HookHost::Claude, &raw);
         let state = governance_session::load("sess-turn-1", &rules);
         assert_eq!(state.turn_start, recorded(first.clone()));
         assert_eq!(state.turn_plan, None);
+        assert!(!saved.exists(), "the next prompt discards the saved diff");
 
         std::fs::write(repo.path().join("service.rs"), "fn handler() { 7 }\n").unwrap();
         run_git(

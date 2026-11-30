@@ -461,7 +461,7 @@ fn prepare_round(
         None
     };
 
-    let (selection, rank_seconds) = match early_runner.as_ref() {
+    let (mut selection, rank_seconds) = match early_runner.as_ref() {
         Some(runner) => {
             let started = std::time::Instant::now();
             let selection = runtime.block_on(prefiltered.rank_within(
@@ -500,6 +500,7 @@ fn prepare_round(
         &plan_digest,
         knobs.max_rules,
     );
+    selection.unjudged_covering = gathered.unjudged_covering.clone();
     let tally = filter_tally(&prefiltered, &selection, &gathered);
     Ok(PreparedRound::Prepared(Prepared {
         selection,
@@ -556,6 +557,7 @@ pub(super) fn selection_report(
                 .collect::<Vec<_>>(),
             "rules_considered": prepared.gathered.considered,
             "truncated": prepared.gathered.truncated,
+            "unjudged_covering": prepared.gathered.unjudged_covering,
             "max_rules": knobs.max_rules,
             "rank_seconds": prepared.rank_seconds,
         }),
@@ -625,6 +627,8 @@ struct GatheredRules {
     /// Selected documents with a rule still to judge, none of them inside the
     /// window.
     windowed: usize,
+    /// Covering rules the window left out, when it truncated.
+    unjudged_covering: scope::UnjudgedCovering,
 }
 
 /// Read the individual rules out of every selected document, in selection
@@ -742,9 +746,23 @@ fn gather_rules_capped(
     }
     let considered = candidates.len();
     let truncated = considered > cap;
+    let mut unjudged_covering = scope::UnjudgedCovering::default();
     if truncated {
         let (covering, ordered) = covering_first(candidates, &cover_depths);
+        let left_out: Vec<RuleForJudging> = ordered[..covering].to_vec();
         candidates = select_judged_window_covering(ordered, covering, session, kind, cap);
+        for rule in left_out {
+            let judged = candidates
+                .iter()
+                .any(|c| c.doc_slug == rule.doc_slug && c.rule_id == rule.rule_id);
+            if judged {
+                continue;
+            }
+            unjudged_covering.rules += 1;
+            if !unjudged_covering.documents.contains(&rule.doc_slug) {
+                unjudged_covering.documents.push(rule.doc_slug);
+            }
+        }
     }
     let (judged, windowed): (Vec<_>, Vec<_>) = live
         .into_iter()
@@ -759,6 +777,7 @@ fn gather_rules_capped(
         unusable,
         settled,
         windowed: windowed.len(),
+        unjudged_covering,
     }
 }
 
@@ -1087,6 +1106,10 @@ pub(super) struct CheckJson {
     /// partial by checking for this field.
     #[serde(skip_serializing_if = "Option::is_none")]
     partial: Option<PartialCoverage>,
+    /// Present only when the judged window left out rules of documents whose
+    /// declared paths cover a changed file: how many, and which documents.
+    #[serde(skip_serializing_if = "scope::UnjudgedCovering::is_empty")]
+    unjudged_covering: scope::UnjudgedCovering,
 }
 
 pub(super) fn render_json(outcome: &Outcome, kind: check::ArtifactKind) -> String {
@@ -1109,6 +1132,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             documents_selected: 0,
             verdicts: Vec::new(),
             partial: None,
+            unjudged_covering: scope::UnjudgedCovering::default(),
         },
         Outcome::NoRunner {
             documents_selected,
@@ -1120,6 +1144,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             documents_selected: *documents_selected,
             verdicts: Vec::new(),
             partial: None,
+            unjudged_covering: scope::UnjudgedCovering::default(),
         },
         Outcome::CheckFailed {
             documents_selected,
@@ -1131,6 +1156,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             documents_selected: *documents_selected,
             verdicts: Vec::new(),
             partial: None,
+            unjudged_covering: scope::UnjudgedCovering::default(),
         },
         Outcome::Verdicts {
             selection,
@@ -1156,6 +1182,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
                 documents_selected: selection.selected.len(),
                 verdicts: verdicts.clone(),
                 partial: partial.map(|(judged, total)| PartialCoverage { judged, total }),
+                unjudged_covering: selection.unjudged_covering.clone(),
             }
         }
     }
@@ -2081,7 +2108,7 @@ pub(super) fn hook_deny_reason_for(
         })
         .collect();
     if let Some((judged, total)) = partial {
-        lines.push(partial_coverage_note(judged, total));
+        lines.push(partial_coverage_note(judged, total, kind, session_id));
     }
     if let Some(session_id) = session_id {
         lines.push(match host {
@@ -2727,15 +2754,63 @@ fn codex_typed_override(
     msg
 }
 
+/// The most rules the command in [`partial_coverage_note`] asks one run to
+/// judge. Provisional: set from a burst measured on both runners, so that the
+/// run finishes inside the check's deadline.
+const JUDGE_REST_MAX: usize = 200;
+
 /// The disclosure line for a partially-judged round: plain enough that
 /// "conforming" or "no conflicts among these" is never mistaken for "the
-/// whole plan was checked." Shared between the deny path (appended to
-/// [`hook_deny_reason`]) and the silent-otherwise path (emitted as its own
-/// notice in `exec_hook_with`), so the wording is identical either way.
-pub(super) fn partial_coverage_note(judged: usize, total: usize) -> String {
+/// whole plan was checked", and naming the command that checks the rest.
+/// Shared between the deny path (appended to [`hook_deny_reason`]) and the
+/// silent-otherwise path (emitted as its own notice in `exec_hook_with`), so
+/// the wording is identical either way.
+///
+/// The command holds fixed flags and a number, never a file name or a rule
+/// title. A direct run keeps no session, so it judges the same first rules
+/// again: the number is capped at [`JUDGE_REST_MAX`], and what lies past it
+/// is said to be past it.
+pub(super) fn partial_coverage_note(
+    judged: usize,
+    total: usize,
+    kind: check::ArtifactKind,
+    session_id: Option<&str>,
+) -> String {
+    let copy = artifact_copy(kind);
+    let rest = total.saturating_sub(judged);
+    let rules = total.min(JUDGE_REST_MAX);
+    // In a hook, the diff the judge saw is kept while the session's state is,
+    // so the command reads that one however the work has moved on since.
+    let saved = session_id
+        .and_then(super::adr_report::saved_diff_path)
+        .filter(|path| path.exists());
+    let command = match kind {
+        check::ArtifactKind::Diff => match saved {
+            Some(path) => format!(
+                "run `actual impl-check --diff-file {} --max-rules {rules}`",
+                super::adr_report::shell_word(&path.to_string_lossy())
+            ),
+            None => format!(
+                "run `actual impl-check --max-rules {rules}` on the same changes (add \
+                 `--diff-file` with the diff if you have committed them)"
+            ),
+        },
+        check::ArtifactKind::Plan => {
+            format!("run `actual plan-check --plan-file <your plan> --max-rules {rules}`")
+        }
+    };
+    let past = if total > JUDGE_REST_MAX {
+        format!(
+            " One run judges at most {JUDGE_REST_MAX}, so {} stay unchecked.",
+            total - rules
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "Only {judged} of {total} rules in scope were checked this round — the rest exceeded \
-         the {judged}-rule judging cap and were not evaluated at all."
+        "Checked {judged} of {total} rules that apply to this {}. To check the other {rest}, \
+         {command}.{past}",
+        copy.noun
     )
 }
 
@@ -3261,7 +3336,7 @@ fn finish_verdicts(
     // silence; both together are joined into one notice.
     let mut notes = Vec::new();
     if let Some((judged, total)) = partial {
-        notes.push(partial_coverage_note(judged, total));
+        notes.push(partial_coverage_note(judged, total, kind, session_id));
         // This is the one fail-open path with no other durable trace: a deny
         // keeps per-rule accounting live in the session, and an override or
         // round-limit pass already writes its own audit entry, but
@@ -4090,6 +4165,78 @@ pub(crate) mod tests {
         assert!(!ids.contains(&format!("R-X-{MAX_RULES_JUDGED:04}").as_str()));
     }
 
+    /// The note says what was checked and how to check the rest, in plain
+    /// words and with a command made of flags and a number. It never names the
+    /// judging cap, a file or a rule.
+    #[test]
+    fn test_partial_coverage_note_says_what_was_checked_and_how_to_check_the_rest() {
+        let diff = partial_coverage_note(40, 90, check::ArtifactKind::Diff, None);
+        assert!(diff.starts_with("Checked 40 of 90 rules that apply to this diff."));
+        assert!(diff.contains("check the other 50"));
+        assert!(diff.contains("`actual impl-check --max-rules 90`"));
+        let plan = partial_coverage_note(40, 90, check::ArtifactKind::Plan, None);
+        assert!(plan.starts_with("Checked 40 of 90 rules that apply to this plan."));
+        assert!(plan.contains("actual plan-check --plan-file <your plan> --max-rules 90"));
+        for note in [&diff, &plan] {
+            assert!(!note.contains("cap") && !note.contains("judging"), "{note}");
+            assert!(!note.contains("stay unchecked"));
+        }
+    }
+
+    /// One run judges at most [`JUDGE_REST_MAX`], and the note says what lies
+    /// past it.
+    #[test]
+    fn test_partial_coverage_note_caps_the_command_and_names_what_stays_unchecked() {
+        let note = partial_coverage_note(60, 418, check::ArtifactKind::Diff, None);
+        assert!(note.contains("--max-rules 200"), "{note}");
+        assert!(
+            note.contains("at most 200, so 218 stay unchecked"),
+            "{note}"
+        );
+    }
+
+    /// `--json` names the covering rules a round left out, and says nothing
+    /// when there are none.
+    #[test]
+    fn test_json_reports_the_covering_rules_a_round_left_out() {
+        let selection = |unjudged| Selection {
+            plan: "p".to_string(),
+            paths: Vec::new(),
+            indexed_documents: 1,
+            limit: 10,
+            selected: vec![],
+            considered: vec![],
+            stage2: Stage2::NotRequested,
+            unjudged_covering: unjudged,
+        };
+        let outcome = |unjudged| Outcome::Verdicts {
+            selection: selection(unjudged),
+            verdicts: vec![],
+            runner_label: None,
+            partial: Some((40, 90)),
+            headers: BTreeMap::new(),
+        };
+        let json: serde_json::Value = serde_json::from_str(&render_json(
+            &outcome(scope::UnjudgedCovering {
+                rules: 3,
+                documents: vec!["doc-a".to_string(), "doc-b".to_string()],
+            }),
+            check::ArtifactKind::Diff,
+        ))
+        .unwrap();
+        assert_eq!(json["unjudged_covering"]["rules"], 3);
+        assert_eq!(
+            json["unjudged_covering"]["documents"],
+            serde_json::json!(["doc-a", "doc-b"])
+        );
+        let none: serde_json::Value = serde_json::from_str(&render_json(
+            &outcome(scope::UnjudgedCovering::default()),
+            check::ArtifactKind::Diff,
+        ))
+        .unwrap();
+        assert!(none.get("unjudged_covering").is_none());
+    }
+
     fn judged(slug: &str, rule_id: &str, level: crate::rules::types::RuleLevel) -> RuleForJudging {
         RuleForJudging::new(slug, rule_id, level, "a rule")
     }
@@ -4516,14 +4663,14 @@ pub(crate) mod tests {
     fn test_hook_deny_reason_discloses_partial_coverage_when_present() {
         let a = checked("R-A-002", Verdict::Conflicting, "span", "reason");
         let reason = hook_deny_reason(&[&a], None, Some((60, 85)), check::ArtifactKind::Plan);
-        assert!(reason.contains("Only 60 of 85"));
+        assert!(reason.contains("Checked 60 of 85 rules that apply to this plan"));
     }
 
     #[test]
     fn test_hook_deny_reason_omits_partial_note_when_absent() {
         let a = checked("R-A-002", Verdict::Conflicting, "span", "reason");
         let reason = hook_deny_reason(&[&a], None, None, check::ArtifactKind::Plan);
-        assert!(!reason.contains("judging cap"));
+        assert!(!reason.contains("Checked"));
     }
 
     // ── rendering ────────────────────────────────────────────────────────
@@ -4573,6 +4720,7 @@ pub(crate) mod tests {
             selected: vec![],
             considered: vec![],
             stage2: Stage2::NotRequested,
+            unjudged_covering: scope::UnjudgedCovering::default(),
         };
         let outcome = Outcome::Verdicts {
             selection,
@@ -4610,6 +4758,7 @@ pub(crate) mod tests {
             selected: vec![],
             considered: vec![],
             stage2: Stage2::NotRequested,
+            unjudged_covering: scope::UnjudgedCovering::default(),
         };
         let outcome = Outcome::Verdicts {
             selection,
@@ -4643,6 +4792,7 @@ pub(crate) mod tests {
             selected: vec![],
             considered: vec![],
             stage2: Stage2::NotRequested,
+            unjudged_covering: scope::UnjudgedCovering::default(),
         };
         let outcome = Outcome::Verdicts {
             selection,
@@ -4682,6 +4832,7 @@ pub(crate) mod tests {
             selected: vec![],
             considered: vec![],
             stage2: Stage2::NotRequested,
+            unjudged_covering: scope::UnjudgedCovering::default(),
         };
         let conforming = Outcome::Verdicts {
             selection: selection.clone(),
@@ -4838,6 +4989,7 @@ pub(crate) mod tests {
             selected: Vec::new(),
             considered: vec![],
             stage2: Stage2::NotRequested,
+            unjudged_covering: scope::UnjudgedCovering::default(),
         };
         let outcome = Outcome::Verdicts {
             selection,
@@ -5823,6 +5975,7 @@ pub(crate) mod tests {
                 selected: vec![],
                 considered: vec![],
                 stage2: Stage2::NotRequested,
+                unjudged_covering: scope::UnjudgedCovering::default(),
             },
             verdicts,
             runner_label: Some("claude-cli (sonnet)".to_string()),
@@ -8331,6 +8484,7 @@ pub(crate) mod tests {
             selected: vec![selected("terraform"), selected("many"), selected("oauth")],
             considered: vec![],
             stage2: Stage2::NotRequested,
+            unjudged_covering: scope::UnjudgedCovering::default(),
         };
         let mut session = GovernanceSession::default();
         session.plan.cleared.insert(
@@ -8469,6 +8623,7 @@ pub(crate) mod tests {
                 selected: vec![],
                 considered: vec![],
                 stage2: Stage2::NotRequested,
+                unjudged_covering: scope::UnjudgedCovering::default(),
             },
             verdicts,
             runner_label: Some("claude-cli (sonnet)".to_string()),

@@ -188,6 +188,24 @@ pub struct ConsideredRule {
     pub rank_score: Option<u64>,
 }
 
+/// Covering rules a round could not judge: the window held fewer rules than
+/// the documents whose declared paths cover a changed file stated. Empty when
+/// every covering rule was judged.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct UnjudgedCovering {
+    /// How many covering rules were left out.
+    pub rules: usize,
+    /// The documents they belong to, each once, in the order they would be
+    /// judged next.
+    pub documents: Vec<String>,
+}
+
+impl UnjudgedCovering {
+    pub fn is_empty(&self) -> bool {
+        self.rules == 0
+    }
+}
+
 /// A complete selection, and an account of how it was reached.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Selection {
@@ -201,6 +219,10 @@ pub struct Selection {
     /// so another limit or cutoff can be tried on the same answer.
     pub considered: Vec<ConsideredRule>,
     pub stage2: Stage2,
+    /// Set once the rules are gathered and the judge window is known; empty
+    /// before that and omitted from the JSON then.
+    #[serde(skip_serializing_if = "UnjudgedCovering::is_empty")]
+    pub unjudged_covering: UnjudgedCovering,
 }
 
 /// The deterministic prefilter's output, before anything is discarded.
@@ -590,6 +612,7 @@ impl Prefiltered {
             selected,
             considered,
             stage2,
+            unjudged_covering: UnjudgedCovering::default(),
         }
     }
 }
