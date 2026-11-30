@@ -361,8 +361,52 @@ async fn run_codex_subprocess<T: serde::de::DeserializeOwned>(
     // Strip markdown JSON fences if present (models sometimes wrap output).
     let json_str = strip_markdown_json_fences(&raw);
 
-    let parsed: T = serde_json::from_str(json_str)?;
+    let parsed: T = match serde_json::from_str(json_str) {
+        Ok(parsed) => parsed,
+        // Codex has no schema enforcement, and it sometimes ends an answer one
+        // closing brace short. Close what is open and read it again; any other
+        // failure, or an answer still unreadable, is the original error.
+        Err(e) if e.is_eof() => match close_open_brackets(json_str)
+            .and_then(|closed| serde_json::from_str(&closed).ok())
+        {
+            Some(parsed) => parsed,
+            None => return Err(e.into()),
+        },
+        Err(e) => return Err(e.into()),
+    };
     Ok(parsed)
+}
+
+/// `json` with the `}` and `]` it is missing at the end appended, or `None`
+/// when it ends inside a string, or has a closer that matches nothing. Only the
+/// tail is repaired: nothing in the middle of the text is touched.
+fn close_open_brackets(json: &str) -> Option<String> {
+    let mut open: Vec<char> = Vec::new();
+    let (mut in_string, mut escaped) = (false, false);
+    for c in json.chars() {
+        if in_string {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '{' => open.push('}'),
+            '[' => open.push(']'),
+            '}' | ']' if open.pop() != Some(c) => return None,
+            _ => {}
+        }
+    }
+    if in_string || open.is_empty() {
+        return None;
+    }
+    let mut out = json.to_string();
+    out.extend(open.iter().rev());
+    Some(out)
 }
 
 /// Extract an error detail message from Codex CLI output.
@@ -489,6 +533,26 @@ impl crate::runner::structured::StructuredRunner for CodexCliRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_close_open_brackets_adds_the_missing_closers() {
+        let cut = r#"{"verdicts":{"1":{"verdict":"followed","span":"a } b"}}"#;
+        let closed = close_open_brackets(cut).unwrap();
+        assert_eq!(closed, format!("{cut}}}"));
+        assert!(serde_json::from_str::<serde_json::Value>(&closed).is_ok());
+        assert_eq!(
+            close_open_brackets(r#"{"a":[1,2"#).as_deref(),
+            Some(r#"{"a":[1,2]}"#)
+        );
+    }
+
+    #[test]
+    fn test_close_open_brackets_leaves_other_damage_alone() {
+        // Ends inside a string, a stray closer, and nothing missing.
+        assert_eq!(close_open_brackets(r#"{"a":"cut"#), None);
+        assert_eq!(close_open_brackets(r#"{"a":1}}"#), None);
+        assert_eq!(close_open_brackets(r#"{"a":1}"#), None);
+    }
     use crate::testutil::{EnvGuard, ENV_MUTEX};
 
     /// Extract `RunnerFailed` fields from an `ActualError`, panicking on mismatch.
