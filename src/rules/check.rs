@@ -82,6 +82,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ActualError;
@@ -199,6 +200,18 @@ const JUDGE_EFFORT: &str = "low";
 /// runner. codex-cli blocked the same 21 pull requests; claude-cli blocked
 /// 17 instead of 15, within its run-to-run variation.
 pub const JUDGE_CHUNK: usize = 10;
+
+/// How many judge calls run at once. A check of a few dozen rules is a few
+/// calls and all of them start together, as before; a check of hundreds (a
+/// diff many rules govern, or the rest of one run on its own) is queued behind
+/// this many, so the number of runner subprocesses and the load on the
+/// provider's rate limit do not grow with the number of rules. A call still
+/// waiting its turn has not started, so its [`FIRST_CALL_BUDGET`] has not
+/// either; [`CHECK_BUDGET`] covers the whole queue.
+///
+/// Provisional: six keeps a 60-rule check (the default `impl-check` cap) a
+/// single wave, and is to be set from a burst measured on both runners.
+pub const JUDGE_CONCURRENCY: usize = 6;
 
 /// How the judge classified a rule against the artifact (a plan or a diff).
 ///
@@ -672,8 +685,9 @@ fn checked(candidate: &RuleForJudging, verdict: Verdict, span: &str, reason: &st
 /// about the call (schema, budget, validation) is identical for a plan or a
 /// diff.
 ///
-/// More than [`JUDGE_CHUNK`] rules are judged in [`chunks`], concurrently, and
-/// the deadline is on all of them together. The verdicts come back in the
+/// More than [`JUDGE_CHUNK`] rules are judged in [`chunks`], concurrently (at
+/// most [`JUDGE_CONCURRENCY`] at a time), and the deadline is on all of them
+/// together. The verdicts come back in the
 /// order of `rules`.
 ///
 /// Returns the validated verdicts, or the reason the check could not be used.
@@ -692,11 +706,18 @@ pub async fn check<R: StructuredRunner>(
     let calls = chunks(rules)
         .into_iter()
         .map(|chunk| judge_retrying(runner, kind, text, chunk, model_override, max_budget_usd));
-    let answers = tokio::time::timeout(CHECK_BUDGET, futures::future::join_all(calls))
-        .await
-        .map_err(|_| ActualError::RunnerTimeout {
-            seconds: CHECK_BUDGET.as_secs(),
-        })?;
+    // `buffered`, not `buffer_unordered`: the answers come back in the order of
+    // the chunks, so the verdicts come back in the order of `rules`.
+    let answers = tokio::time::timeout(
+        CHECK_BUDGET,
+        futures::stream::iter(calls)
+            .buffered(JUDGE_CONCURRENCY)
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .map_err(|_| ActualError::RunnerTimeout {
+        seconds: CHECK_BUDGET.as_secs(),
+    })?;
     let mut verdicts = Vec::with_capacity(rules.len());
     for answer in answers {
         verdicts.extend(answer?);
@@ -1486,6 +1507,117 @@ mod tests {
         let ids: Vec<&str> = verdicts.iter().map(|v| v.rule_id.as_str()).collect();
         let expected: Vec<&str> = rules.iter().map(|r| r.rule_id.as_str()).collect();
         assert_eq!(ids, expected);
+    }
+
+    /// Records how many calls are in flight at once, and answers every rule
+    /// after `delay`.
+    struct PeakRunner {
+        delay: Duration,
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PeakRunner {
+        fn new(delay: Duration) -> Self {
+            Self {
+                delay,
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                peak: std::sync::atomic::AtomicUsize::new(0),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl StructuredRunner for PeakRunner {
+        async fn run_structured_json(
+            &self,
+            _prompt: &str,
+            schema: &str,
+            _model_override: Option<&str>,
+            _max_budget_usd: Option<f64>,
+            _tuning: crate::runner::structured::Tuning,
+        ) -> Result<serde_json::Value, ActualError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let schema: serde_json::Value = serde_json::from_str(schema).unwrap();
+            let numbers = schema["properties"]["verdicts"]["required"]
+                .as_array()
+                .unwrap()
+                .clone();
+            self.calls.fetch_add(1, SeqCst);
+            let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+            self.peak.fetch_max(now, SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.in_flight.fetch_sub(1, SeqCst);
+            let answer: serde_json::Map<String, serde_json::Value> = numbers
+                .iter()
+                .map(|n| (n.as_str().unwrap().to_string(), "not_applicable".into()))
+                .collect();
+            Ok(serde_json::json!({ "verdicts": answer }))
+        }
+    }
+
+    /// 420 rules are 42 calls. No more than [`JUDGE_CONCURRENCY`] run at once,
+    /// each is made exactly once, they take seven waves, and the verdicts still
+    /// come back in the order of the rules.
+    #[tokio::test(start_paused = true)]
+    async fn test_check_bounds_how_many_calls_run_at_once() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let runner = PeakRunner::new(Duration::from_secs(10));
+        let rules = many_rules(420);
+        let started = tokio::time::Instant::now();
+        let verdicts = check(&runner, ArtifactKind::Diff, "diff", &rules, None, None)
+            .await
+            .unwrap();
+        assert_eq!(runner.calls.load(SeqCst), 42);
+        assert_eq!(runner.peak.load(SeqCst), JUDGE_CONCURRENCY);
+        assert_eq!(started.elapsed(), Duration::from_secs(70));
+        let ids: Vec<&str> = verdicts.iter().map(|v| v.rule_id.as_str()).collect();
+        let expected: Vec<&str> = rules.iter().map(|r| r.rule_id.as_str()).collect();
+        assert_eq!(ids, expected);
+    }
+
+    /// A call waiting for a place has not started, so its first-call deadline
+    /// has not either: 12 calls of 40 seconds in two waves finish at 80 seconds
+    /// with no call made twice, though 80 is past [`FIRST_CALL_BUDGET`].
+    #[tokio::test(start_paused = true)]
+    async fn test_a_queued_call_does_not_spend_its_first_call_budget_waiting() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let runner = PeakRunner::new(Duration::from_secs(40));
+        let started = tokio::time::Instant::now();
+        check(
+            &runner,
+            ArtifactKind::Diff,
+            "diff",
+            &many_rules(120),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(runner.calls.load(SeqCst), 12);
+        assert_eq!(started.elapsed(), Duration::from_secs(80));
+    }
+
+    /// A call in a later wave that fails twice still fails the whole check.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_failure_in_a_queued_call_fails_the_check() {
+        let runner = ChunkRunner {
+            delay: Duration::from_secs(1),
+            fail_on: Some("R-X-115"),
+            ..ChunkRunner::default()
+        };
+        let err = check(
+            &runner,
+            ArtifactKind::Diff,
+            "diff",
+            &many_rules(120),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ActualError::RuleCheckInvalid(_)));
     }
 
     /// A chunk that did not answer, even made twice, is part of the change
