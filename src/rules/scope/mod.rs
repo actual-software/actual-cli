@@ -57,7 +57,8 @@ pub use eval::{CaseResult, EvaluationReport, GoldenCase, Scores};
 pub use index::{Field, GlobMatch, IndexedDocument, Match, Query, ScopeIndex, Weights};
 pub use rank::{Candidate, RankedVerdict, Verdict};
 pub use select::{
-    prefilter, select, Prefiltered, SelectedRule, Selection, Stage, Stage2, DEFAULT_CANDIDATES,
+    prefilter, select, Prefiltered, SelectedRule, Selection, Stage, Stage2, UnjudgedCovering,
+    DEFAULT_CANDIDATES,
 };
 pub use tally::{FilterTally, KeptFile};
 

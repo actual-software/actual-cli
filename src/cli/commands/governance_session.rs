@@ -747,7 +747,7 @@ pub fn content_digest(text: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn sessions_dir() -> Option<PathBuf> {
+pub(super) fn sessions_dir() -> Option<PathBuf> {
     crate::config::paths::config_dir()
         .ok()
         .map(|dir| dir.join(SESSIONS_DIR_NAME))
@@ -938,7 +938,12 @@ fn prune_stale(dir: &std::path::Path) {
     let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "json") {
+        // A session's state, and the diff a partly-judged round saved for the
+        // command that checks the rest.
+        if path
+            .extension()
+            .is_none_or(|ext| ext != "json" && ext != "diff")
+        {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {

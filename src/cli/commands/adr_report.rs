@@ -44,7 +44,7 @@
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -367,7 +367,7 @@ fn action_id() -> String {
 /// Whether an answer would reach [`report`]: the opt-out gate is not
 /// [`Gate::Off`](crate::telemetry::opt_out::Gate::Off).
 #[cfg(feature = "telemetry")]
-fn reported() -> bool {
+pub(super) fn reported() -> bool {
     !matches!(
         crate::telemetry::opt_out::quiet_gate(),
         crate::telemetry::opt_out::Gate::Off
@@ -375,7 +375,7 @@ fn reported() -> bool {
 }
 
 #[cfg(not(feature = "telemetry"))]
-fn reported() -> bool {
+pub(super) fn reported() -> bool {
     false
 }
 
@@ -479,7 +479,7 @@ fn clean(text: &str, max: usize) -> String {
 }
 
 /// `word` as one shell word: as is when every character is plain, else single-quoted.
-fn shell_word(word: &str) -> String {
+pub(super) fn shell_word(word: &str) -> String {
     if !word.is_empty() && word.chars().all(is_plain) {
         word.to_string()
     } else {
@@ -504,6 +504,41 @@ pub(super) fn keep_plan(session_id: &str, rules_dir: &Path, plan: &str) {
             lines: plan.lines().count(),
         });
     });
+}
+
+/// Where this session's saved diff lives: a `.diff` file beside the session's
+/// state, named by a digest of the session id.
+pub(super) fn saved_diff_path(session_id: &str) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(session_id.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    governance_session::sessions_dir().map(|dir| dir.join(format!("{hex}.diff")))
+}
+
+/// Keep `diff`, the diff a round judged only part of the rules for, so the
+/// command that checks the rest can read it by `--diff-file`, however the work
+/// has moved on since: committed, say. Kept where the rest of the session's
+/// state is, only while that state is kept (telemetry on, or debug mode), with
+/// the same owner-only mode and 7-day prune. With telemetry off nothing is
+/// written and the note names no file.
+pub(super) fn keep_diff(session_id: &str, diff: &str) {
+    if !reported() {
+        return;
+    }
+    let Some(path) = saved_diff_path(session_id) else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = crate::config::paths::write_secure(&path, diff.as_bytes());
+}
+
+/// Remove the saved diff: the rest has been judged, or the next prompt began.
+pub(super) fn discard_diff(session_id: &str) {
+    if let Some(path) = saved_diff_path(session_id) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 // ── the answer ───────────────────────────────────────────────────────────
@@ -1457,6 +1492,105 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
         let fx = Fixture::new(NO_TELEMETRY);
         let _debug = EnvGuard::set(crate::telemetry::debug::ENV, "1");
         assert_eq!(asks_and_keeps(&fx, "debug"), (true, true));
+    }
+
+    /// The diff a partly-judged round saved is kept only while the session's
+    /// state is: telemetry on, or debug mode. It is owner-only, holds the diff
+    /// as given, and is gone once discarded.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_a_saved_diff_is_kept_only_while_session_state_is() {
+        let _lock = lock();
+        let diff = "diff --git a/x b/x\n+one\n";
+
+        let _fx = Fixture::new(TELEMETRY_ON);
+        keep_diff("s-diff", diff);
+        let path = saved_diff_path("s-diff").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), diff);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        discard_diff("s-diff");
+        assert!(!path.exists());
+
+        let _fx = Fixture::new(NO_TELEMETRY);
+        keep_diff("s-off", diff);
+        assert!(!saved_diff_path("s-off").unwrap().exists());
+
+        let _fx = Fixture::new(TELEMETRY_ON);
+        let _env = EnvGuard::set("ACTUAL_NO_TELEMETRY", "1");
+        keep_diff("s-env", diff);
+        assert!(!saved_diff_path("s-env").unwrap().exists());
+
+        let _fx = Fixture::new(NO_TELEMETRY);
+        let _debug = EnvGuard::set(crate::telemetry::debug::ENV, "1");
+        keep_diff("s-debug", diff);
+        assert!(saved_diff_path("s-debug").unwrap().exists());
+    }
+
+    /// The note's command reads the saved diff when there is one, and names no
+    /// file when there is none (telemetry off, or the rest already judged).
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_the_note_names_the_saved_diff_only_when_one_exists() {
+        use crate::rules::check::ArtifactKind;
+        let _lock = lock();
+        let _fx = Fixture::new(TELEMETRY_ON);
+
+        let none = super::super::check_engine::partial_coverage_note(
+            40,
+            90,
+            ArtifactKind::Diff,
+            Some("s-note"),
+        );
+        assert!(
+            !none.contains("--diff-file '") && !none.contains(".diff"),
+            "{none}"
+        );
+        assert!(none.contains("on the same changes"), "{none}");
+
+        keep_diff("s-note", "diff --git a/x b/x\n+one\n");
+        let path = saved_diff_path("s-note").unwrap();
+        let kept = super::super::check_engine::partial_coverage_note(
+            40,
+            90,
+            ArtifactKind::Diff,
+            Some("s-note"),
+        );
+        assert!(
+            kept.contains(&format!(
+                "actual impl-check --diff-file {} --max-rules 90",
+                shell_word(&path.to_string_lossy())
+            )),
+            "{kept}"
+        );
+        // The path is our own state file, never a changed file's name.
+        assert!(!kept.contains("x b/x"));
+    }
+
+    /// A saved diff goes with the rest of the session's state after 7 days.
+    #[cfg(all(feature = "telemetry", unix))]
+    #[test]
+    fn test_a_saved_diff_is_pruned_with_the_rest_of_the_state() {
+        let _lock = lock();
+        let fx = Fixture::new(TELEMETRY_ON);
+        keep_diff("s-old", "diff --git a/x b/x\n+one\n");
+        let path = saved_diff_path("s-old").unwrap();
+        let eight_days = std::time::Duration::from_secs(8 * 24 * 60 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - eight_days)
+            .unwrap();
+        // Any session write prunes.
+        governance_session::update("s-other", &crate::rules::rules_dir(fx.repo.path()), |s| {
+            s.turn = 1;
+        });
+        assert!(!path.exists());
     }
 
     /// A build without the `telemetry` feature reports nothing, so it never
