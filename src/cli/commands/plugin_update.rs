@@ -4,7 +4,9 @@
 //! Without `--agent`, it updates the plugin in each agent whose plugin list
 //! has it. With `--background`, which the plugin runs when a session starts,
 //! it starts that work as a detached child at most once a day and returns at
-//! once, printing nothing.
+//! once, printing nothing. The background run never updates Codex: Codex
+//! replaces the plugin's cached directory in place, so the session that started
+//! it loses its hooks for the rest of that session.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
@@ -64,14 +66,20 @@ fn dispatch(
 /// started within the day. The day is claimed under a lock before the child
 /// starts, so hooks starting together start one.
 fn background(setup: &Setup, agent: Option<PluginAgent>, now: DateTime<Utc>, exe: Option<PathBuf>) {
+    if agent == Some(PluginAgent::Codex) {
+        return;
+    }
     let (Some(exe), true) = (exe, claim_day(&setup.dir, now)) else {
         return;
     };
     let mut child = std::process::Command::new(exe);
-    child.args(["plugin", "update"]);
-    if let Some(agent) = agent {
-        child.args(["--agent", agent_name(agent)]);
-    }
+    // Claude Code only; see the module doc for Codex.
+    child.args([
+        "plugin",
+        "update",
+        "--agent",
+        agent_name(PluginAgent::Claude),
+    ]);
     child
         .current_dir(&setup.dir)
         .stdin(Stdio::null())
@@ -115,8 +123,38 @@ fn agent_label(agent: PluginAgent) -> &'static str {
 fn applies(agent: PluginAgent) -> &'static str {
     match agent {
         PluginAgent::Claude => "It applies once you restart Claude Code.",
-        PluginAgent::Codex => "It applies in a new Codex thread.",
+        PluginAgent::Codex => {
+            "Start a new Codex thread and choose \"Trust all and continue\" to turn its hooks on."
+        }
     }
+}
+
+/// What reinstalls the plugin from a Codex marketplace added from a local
+/// directory.
+const CODEX_ADD: [&str; 3] = ["plugin", "add", PLUGIN_ID];
+
+/// Whether Codex's marketplace for the plugin was added from a local
+/// directory rather than a Git repository.
+fn local_marketplace(setup: &Setup, bin: &Path) -> bool {
+    let Ok(output) = std::process::Command::new(bin)
+        .args(["plugin", "marketplace", "list", "--json"])
+        .current_dir(&setup.dir)
+        .env("PATH", &setup.path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        .ok()
+        .and_then(|list| list.get("marketplaces").cloned())
+        .and_then(|list| serde_json::from_value::<Vec<serde_json::Value>>(list).ok())
+        .unwrap_or_default()
+        .iter()
+        .find(|m| m.get("name").and_then(|n| n.as_str()) == Some(MARKETPLACE))
+        .and_then(|m| m.pointer("/marketplaceSource/sourceType"))
+        .is_some_and(|kind| kind == "local")
 }
 
 /// The commands that update the plugin.
@@ -177,9 +215,9 @@ fn update(setup: &Setup, args: &PluginUpdateArgs, out: &mut dyn Write) -> Result
     }
     for (agent, bin, before) in agents {
         let label = agent_label(agent);
-        for step in steps(agent) {
-            let status = std::process::Command::new(&bin)
-                .args(&step)
+        let run = |step: &[&str]| {
+            std::process::Command::new(&bin)
+                .args(step)
                 .current_dir(&setup.dir)
                 .env("PATH", &setup.path)
                 .stdin(Stdio::null())
@@ -188,7 +226,18 @@ fn update(setup: &Setup, args: &PluginUpdateArgs, out: &mut dyn Write) -> Result
                     message: format!("Couldn't run {}: {e}", bin.display()),
                     hint: None,
                     code: 1,
-                })?;
+                })
+        };
+        // A Codex marketplace added from a local directory has no Git
+        // snapshot to upgrade; adding the plugin again installs its new
+        // version.
+        let steps = if agent == PluginAgent::Codex && local_marketplace(setup, &bin) {
+            vec![CODEX_ADD.to_vec()]
+        } else {
+            steps(agent)
+        };
+        for step in steps {
+            let status = run(&step)?;
             if !status.success() {
                 return Err(ActualError::PluginUpdate {
                     message: format!(
@@ -401,7 +450,7 @@ exit 0
         assert_eq!(
             out,
             "Updated the Actual plugin in Claude Code from 1.13.2 to 1.14.0. It applies once you restart Claude Code.\n\
-             Updated the Actual plugin in Codex from 1.13.2 to 1.14.0. It applies in a new Codex thread.\n"
+             Updated the Actual plugin in Codex from 1.13.2 to 1.14.0. Start a new Codex thread and choose \"Trust all and continue\" to turn its hooks on.\n"
         );
         let home = fake.home.path().display().to_string();
         assert_eq!(
@@ -414,8 +463,11 @@ exit 0
             ]
         );
         assert_eq!(
-            fake.log("codex")[1],
-            format!("{home} plugin marketplace upgrade actual-cli-skills")
+            fake.log("codex")[1..3],
+            [
+                format!("{home} plugin marketplace list --json"),
+                format!("{home} plugin marketplace upgrade actual-cli-skills"),
+            ]
         );
     }
 
@@ -445,9 +497,9 @@ exit 0
         result.unwrap();
         assert_eq!(
             out,
-            "Updated the Actual plugin in Codex. It applies in a new Codex thread.\n"
+            "Updated the Actual plugin in Codex. Start a new Codex thread and choose \"Trust all and continue\" to turn its hooks on.\n"
         );
-        assert_eq!(fake.log("codex").len(), 3);
+        assert_eq!(fake.log("codex").len(), 4);
     }
 
     #[test]
@@ -515,6 +567,75 @@ exit 0
         assert!(err.to_string().starts_with("Couldn't run"), "{err}");
     }
 
+    /// A fake `codex` whose marketplace list names `source_type`:
+    /// `marketplace upgrade` fails as Codex 0.172.0's does for a local one,
+    /// and `plugin add` installs 1.14.0.
+    fn codex_marketplace(fake: &Fake, source_type: &str) {
+        let dir = fake.bin.path();
+        std::fs::write(dir.join("codex.list"), codex_list("1.13.9")).unwrap();
+        std::fs::write(dir.join("codex.updated"), codex_list("1.14.0")).unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+d="{dir}"
+echo "$*" >> "$d/codex.log"
+case "$*" in
+  "plugin list --json") /bin/cat "$d/codex.list" ;;
+  "plugin marketplace list --json") echo '{{"marketplaces":[{{"name":"actual-cli-skills","marketplaceSource":{{"sourceType":"{source_type}","source":"/src"}}}}]}}' ;;
+  "plugin marketplace upgrade actual-cli-skills") echo 'Error: marketplace `actual-cli-skills` is not configured as a Git marketplace' >&2; exit 1 ;;
+  "plugin add {PLUGIN_ID}") /bin/cp "$d/codex.updated" "$d/codex.list" ;;
+esac
+"#,
+            dir = dir.display(),
+        );
+        write_executable_script(&dir.join("codex"), script.as_bytes());
+    }
+
+    #[test]
+    fn a_local_codex_marketplace_is_updated_with_plugin_add() {
+        let fake = Fake::new();
+        codex_marketplace(&fake, "local");
+
+        let (result, out) = fake.run(Some(PluginAgent::Codex));
+
+        result.unwrap();
+        assert!(out.contains("from 1.13.9 to 1.14.0"), "{out}");
+        assert_eq!(
+            fake.log("codex"),
+            [
+                "plugin list --json",
+                "plugin marketplace list --json",
+                &format!("plugin add {PLUGIN_ID}"),
+                "plugin list --json",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_git_marketplace_is_upgraded_and_a_failure_reported() {
+        let fake = Fake::new();
+        codex_marketplace(&fake, "git");
+
+        let err = fake.run(Some(PluginAgent::Codex)).0.unwrap_err();
+
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("marketplace upgrade"), "{err}");
+        assert!(!fake
+            .log("codex")
+            .iter()
+            .any(|l| l.starts_with("plugin add")));
+        // An unreadable marketplace list counts as not local.
+        let unreadable = Fake::new();
+        unreadable.tool("codex", &codex_list("1.13.9"), None, Some(1));
+        assert_eq!(
+            unreadable
+                .run(Some(PluginAgent::Codex))
+                .0
+                .unwrap_err()
+                .exit_code(),
+            1
+        );
+    }
+
     #[test]
     fn parse_list_reads_both_agents_formats() {
         let cases = [
@@ -567,7 +688,7 @@ exit 0
     }
 
     #[test]
-    fn background_starts_one_child_a_day_from_the_config_directory() {
+    fn background_updates_claude_code_once_a_day_and_never_codex() {
         let fake = Fake::new();
         let exe = fake.bin.path().join("actual");
         let log = fake.bin.path().join("actual.log");
@@ -577,15 +698,18 @@ exit 0
         );
         let now = Utc::now();
         let setup = fake.setup();
+        // Codex replaces the cached plugin under the running session, so it
+        // starts nothing and doesn't use up the day.
+        background(&setup, Some(PluginAgent::Codex), now, Some(exe.clone()));
+        assert!(!fake.home.path().join(STAMP_FILENAME).exists());
         std::thread::scope(|scope| {
             for _ in 0..8 {
-                scope
-                    .spawn(|| background(&setup, Some(PluginAgent::Codex), now, Some(exe.clone())));
+                scope.spawn(|| background(&setup, None, now, Some(exe.clone())));
             }
         });
         background(
             &setup,
-            None,
+            Some(PluginAgent::Claude),
             now + chrono::Duration::hours(23),
             Some(exe.clone()),
         );
@@ -596,15 +720,13 @@ exit 0
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
         let home = fake.home.path().display();
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            format!("{home} plugin update --agent codex\n")
-        );
+        let once = format!("{home} plugin update --agent claude\n");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), once);
 
-        // A day later it starts again, with no agent named.
+        // A day later it starts again.
         background(
             &setup,
-            None,
+            Some(PluginAgent::Claude),
             now + chrono::Duration::hours(25),
             Some(exe.clone()),
         );
@@ -614,9 +736,7 @@ exit 0
         {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(std::fs::read_to_string(&log)
-            .unwrap()
-            .ends_with(&format!("{home} plugin update\n")));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), once.repeat(2));
     }
 
     #[test]

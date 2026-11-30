@@ -191,7 +191,7 @@ fn plugin_message(plugin: Option<&str>, current: &str, host: HookHost) -> String
     let plugin = plugin.map_or_else(String::new, |version| format!(" {version}"));
     let then = match host {
         HookHost::Claude => "then restart Claude Code",
-        HookHost::Codex => "then start a new Codex thread",
+        HookHost::Codex => "then start a new Codex thread and choose \"Trust all and continue\"",
     };
     format!(
         "Your Actual plugin{plugin} is too old for actual {current}. Run \"actual plugin update\", {then}."
@@ -368,7 +368,10 @@ mod tests {
         let none = || None;
         for (host, then) in [
             (HookHost::Claude, "then restart Claude Code."),
-            (HookHost::Codex, "then start a new Codex thread."),
+            (
+                HookHost::Codex,
+                "then start a new Codex thread and choose \"Trust all and continue\".",
+            ),
         ] {
             for plugin in ["1.13.1", "1.2.99", "one-point-fourteen"] {
                 assert_eq!(
@@ -417,7 +420,7 @@ mod tests {
     #[test]
     fn a_plugin_that_sets_no_version_gets_an_answer_it_shows() {
         let message = "Your Actual plugin is too old for actual 0.18.0. Run \"actual plugin update\", then restart Claude Code.";
-        let codex = "Your Actual plugin is too old for actual 0.18.0. Run \"actual plugin update\", then start a new Codex thread.";
+        let codex = "Your Actual plugin is too old for actual 0.18.0. Run \"actual plugin update\", then start a new Codex thread and choose \"Trust all and continue\".";
         let cases = [
             (
                 HookHost::Claude,
