@@ -167,7 +167,7 @@ const SIGNED_IN_ONLY: [&str; 9] = [
 /// [`ADR_REVIEWED`]; 11 adds the `actual.usage.*` token totals to
 /// [`SESSION_ENDED`]; 13 adds [`ADR_SURVEYED`] and [`ADR_NORMALIZED`] and
 /// their `actual.adr.survey.*` and `actual.adr.normalize.*` attributes.
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 
 /// `deployment.environment.name`: release builds are the ones users run.
 const ENVIRONMENT: &str = if cfg!(debug_assertions) {
@@ -1841,7 +1841,7 @@ mod tests {
         assert_eq!(value("log.record.uid"), value("actual.event.id"));
         assert_eq!(
             value("actual.event.schema_version"),
-            serde_json::json!({"intValue": "13"})
+            serde_json::json!({"intValue": "14"})
         );
         assert_eq!(value("actual.action.id")["stringValue"], "action-1");
         assert_eq!(value("actual.session.id")["stringValue"], "session-1");
@@ -2426,7 +2426,7 @@ mod tests {
                 .value
                 .as_ref()
                 .and_then(|value| value.value.as_ref()),
-            Some(&common::any_value::Value::IntValue(13))
+            Some(&common::any_value::Value::IntValue(14))
         );
         assert_eq!(keys[4], "actual.session.id");
         assert_eq!(string(record.attributes[4].value.as_ref()), "session-1");
@@ -2645,7 +2645,7 @@ mod tests {
                 "4bf92f3577b34da6a3ce929d0e0e473",
             ),
             whole.replace("00f067aa0ba902b7", "00f067aa0ba902bz"),
-            whole.replace(r#"{"intValue":"13"}"#, r#"{"intValue":"thirteen"}"#),
+            whole.replace(r#"{"intValue":"14"}"#, r#"{"intValue":"fourteen"}"#),
         ];
         assert!(damaged[2..].iter().all(|line| line != whole), "{damaged:?}");
         assert!(records(&damaged).is_empty(), "{damaged:?}");

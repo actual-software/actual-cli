@@ -50,6 +50,11 @@ pub enum Stage {
     Prefilter,
     /// Kept, and possibly promoted, by the runner-backed rank.
     Ranked,
+    /// A document whose declared paths cover a changed file of a diff. It is
+    /// kept without the candidate cap, the rank or the limit: a rule that
+    /// names the file is the rule most worth judging, and nothing it competes
+    /// with on words can outscore that.
+    Covering,
 }
 
 impl Stage {
@@ -57,6 +62,7 @@ impl Stage {
         match self {
             Stage::Prefilter => "prefilter",
             Stage::Ranked => "ranked",
+            Stage::Covering => "covering",
         }
     }
 }
@@ -203,6 +209,9 @@ pub struct Prefiltered {
     indexed_documents: usize,
     limit: usize,
     candidates: Vec<Match>,
+    /// A diff's covering documents, which skip the cap, the rank and the limit.
+    /// Empty for anything but a diff.
+    covering: Vec<Match>,
     /// Per candidate, aligned with `candidates`: the document's verify globs
     /// and prose scope sentence, which stage 2 shows the ranker.
     evidence: Vec<(Vec<String>, Option<String>)>,
@@ -222,7 +231,20 @@ pub fn prefilter(
     limit: usize,
     candidate_cap: usize,
 ) -> Prefiltered {
-    let (candidates, tally) = index.search_tallied(query, candidate_cap.max(limit));
+    let cap = candidate_cap.max(limit);
+    let (candidates, covering, tally) = if query.diff {
+        // Only a document found by its words can be cut: one whose declared
+        // paths cover a changed file is kept whatever its score.
+        let (all, mut tally) = index.search_tallied(query, usize::MAX);
+        let (covering, mut rest): (Vec<Match>, Vec<Match>) =
+            all.into_iter().partition(Match::covers_changed_file);
+        tally.capped += rest.len().saturating_sub(cap);
+        rest.truncate(cap);
+        (rest, covering, tally)
+    } else {
+        let (candidates, tally) = index.search_tallied(query, cap);
+        (candidates, Vec::new(), tally)
+    };
     let evidence = candidates
         .iter()
         .map(|hit| {
@@ -242,19 +264,25 @@ pub fn prefilter(
         indexed_documents: index.len(),
         limit,
         candidates,
+        covering,
         evidence,
         tally,
     }
 }
 
 impl Prefiltered {
-    /// How many candidates stage 1 found.
+    /// How many documents stage 1 found, covering ones included.
     pub fn len(&self) -> usize {
-        self.candidates.len()
+        self.candidates.len() + self.covering.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.candidates.is_empty()
+        self.candidates.is_empty() && self.covering.is_empty()
+    }
+
+    /// How many of them cover a changed file of the diff.
+    pub fn covering_len(&self) -> usize {
+        self.covering.len()
     }
 
     /// True when there is more here than the caller may keep, which is the only
@@ -291,7 +319,10 @@ impl Prefiltered {
         };
         let mut tally = self.tally.clone();
         tally.unrelated = unrelated;
-        tally.capped += self.candidates.len() - unrelated - selection.selected.len();
+        // The covering documents are among `selected` but never competed for a
+        // place, so they are not part of what the limit cut.
+        tally.capped +=
+            self.candidates.len() - unrelated - (selection.selected.len() - self.covering.len());
         tally
     }
 
@@ -309,21 +340,25 @@ impl Prefiltered {
             }
         };
         let selected = self
-            .candidates
-            .iter()
-            .take(self.limit)
-            .map(|hit| SelectedRule {
-                slug: hit.slug.clone(),
-                relative_path: hit.relative_path.clone(),
-                title: hit.title.clone(),
-                adr_id: hit.adr_id.clone(),
-                candidate_group_id: hit.candidate_group_id.clone(),
-                root: hit.root.clone(),
-                score: hit.score,
-                stage: Stage::Prefilter,
-                verdict: None,
-                reason: prefilter_reason(hit),
-            })
+            .covering_selected()
+            .into_iter()
+            .chain(
+                self.candidates
+                    .iter()
+                    .take(self.limit)
+                    .map(|hit| SelectedRule {
+                        slug: hit.slug.clone(),
+                        relative_path: hit.relative_path.clone(),
+                        title: hit.title.clone(),
+                        adr_id: hit.adr_id.clone(),
+                        candidate_group_id: hit.candidate_group_id.clone(),
+                        root: hit.root.clone(),
+                        score: hit.score,
+                        stage: Stage::Prefilter,
+                        verdict: None,
+                        reason: prefilter_reason(hit),
+                    }),
+            )
             .collect();
         self.selection(selected, stage2)
     }
@@ -468,10 +503,14 @@ impl Prefiltered {
         // keep the tiers apart; the tier stays in the key so an unjudged
         // candidate (no score) sorts last however the scores fall.
         kept.sort_by_key(|(tier, score, position, _)| (*tier, *score, *position));
-        let selected: Vec<SelectedRule> = kept
+        let selected: Vec<SelectedRule> = self
+            .covering_selected()
             .into_iter()
-            .take(self.limit)
-            .map(|(_, _, _, rule)| rule)
+            .chain(
+                kept.into_iter()
+                    .take(self.limit)
+                    .map(|(_, _, _, rule)| rule),
+            )
             .collect();
 
         self.selection_scored(
@@ -487,6 +526,25 @@ impl Prefiltered {
         )
     }
 
+    /// The covering documents as selected rules, in stage-1 order.
+    fn covering_selected(&self) -> Vec<SelectedRule> {
+        self.covering
+            .iter()
+            .map(|hit| SelectedRule {
+                slug: hit.slug.clone(),
+                relative_path: hit.relative_path.clone(),
+                title: hit.title.clone(),
+                adr_id: hit.adr_id.clone(),
+                candidate_group_id: hit.candidate_group_id.clone(),
+                root: hit.root.clone(),
+                score: hit.score,
+                stage: Stage::Covering,
+                verdict: None,
+                reason: prefilter_reason(hit),
+            })
+            .collect()
+    }
+
     fn selection(&self, selected: Vec<SelectedRule>, stage2: Stage2) -> Selection {
         self.selection_scored(selected, &[], stage2)
     }
@@ -498,8 +556,9 @@ impl Prefiltered {
         stage2: Stage2,
     ) -> Selection {
         let considered = self
-            .candidates
+            .covering
             .iter()
+            .chain(self.candidates.iter())
             .map(|hit| ConsideredRule {
                 slug: hit.slug.clone(),
                 score: hit.score,
@@ -626,6 +685,136 @@ mod tests {
         let report = load_rule_set(root.path()).unwrap();
         let index = ScopeIndex::build(&report, root.path(), "test".to_string());
         (root, index)
+    }
+
+    /// A v2 rule file: `paths` declared when given, none when empty.
+    fn v2_file(slug: &str, word: &str, paths: &[&str]) -> String {
+        let declared = if paths.is_empty() {
+            String::new()
+        } else {
+            let list: String = paths.iter().map(|p| format!("      - \"{p}\"\n")).collect();
+            format!("    paths:\n{list}")
+        };
+        format!(
+            "---\nversion: 2\nname: {slug}\nmetadata:\n  actual:\n    adr_id: id-{slug}\n  scope:\n    root: .\n{declared}---\n\n# {word} {slug}: Rules\n\nScope: applies to {word}.\n\n### Rules\n\n- **R-A-001** MUST: a rule.\n"
+        )
+    }
+
+    fn index_of_files(files: &[(String, String)]) -> (TempDir, ScopeIndex) {
+        let root = tempdir().unwrap();
+        let dir = rules_dir(root.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        for (slug, body) in files {
+            std::fs::write(dir.join(format!("{slug}.md")), body).unwrap();
+        }
+        let report = load_rule_set(root.path()).unwrap();
+        let index = ScopeIndex::build(&report, root.path(), "test".to_string());
+        (root, index)
+    }
+
+    fn diff_of(path: &str) -> String {
+        format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+signing keys rotate\n"
+        )
+    }
+
+    /// 69fc's case: many decisions tie on path, and the candidate cap, the
+    /// limit and the rank each used to cut some of them. A diff's covering
+    /// documents all survive; a document found only by its words is still cut.
+    #[test]
+    fn test_covering_documents_skip_the_candidate_cap_and_the_limit() {
+        let mut files: Vec<(String, String)> = (0..16)
+            .map(|n| {
+                (
+                    format!("covering-{n:02}"),
+                    v2_file(&format!("covering-{n:02}"), "coverage", &["src/**"]),
+                )
+            })
+            .collect();
+        files.extend((0..3).map(|n| {
+            (
+                format!("words-{n}"),
+                v2_file(&format!("words-{n}"), "signing", &[]),
+            )
+        }));
+        let (_root, index) = index_of_files(&files);
+
+        let prefiltered = prefilter(&index, &Query::for_diff(diff_of("src/x.ts")), 2, 2);
+        assert_eq!(prefiltered.covering_len(), 16);
+        assert_eq!(
+            prefiltered.len(),
+            16 + 2,
+            "two words-only documents fit the cap"
+        );
+        assert!(
+            !prefiltered.needs_rank(),
+            "two candidates fit a limit of two"
+        );
+
+        let selection = prefiltered.finish(Stage2::NotRequested);
+        let covering: Vec<_> = selection
+            .selected
+            .iter()
+            .filter(|rule| rule.stage == Stage::Covering)
+            .collect();
+        assert_eq!(covering.len(), 16);
+        assert!(covering
+            .iter()
+            .all(|rule| rule.slug.starts_with("covering-")));
+        assert_eq!(selection.selected.len(), 18);
+
+        let tally = prefiltered.tally(&selection);
+        assert_eq!(
+            tally.capped, 1,
+            "one words-only document was cut by the cap"
+        );
+    }
+
+    /// A rank keeps every covering document and judges only the rest.
+    #[tokio::test]
+    async fn test_a_rank_never_drops_or_sees_a_covering_document() {
+        let mut files: Vec<(String, String)> = (0..4)
+            .map(|n| {
+                (
+                    format!("covering-{n}"),
+                    v2_file(&format!("covering-{n}"), "coverage", &["src/**"]),
+                )
+            })
+            .collect();
+        files.extend((0..3).map(|n| {
+            (
+                format!("words-{n}"),
+                v2_file(&format!("words-{n}"), "signing", &[]),
+            )
+        }));
+        let (_root, index) = index_of_files(&files);
+        let prefiltered = prefilter(&index, &Query::for_diff(diff_of("src/x.ts")), 1, 30);
+        assert!(
+            prefiltered.needs_rank(),
+            "three candidates over a limit of one"
+        );
+
+        let runner = FakeRunner::ok(serde_json::json!({"scores": []}));
+        let selection = prefiltered.rank_with(&runner, None, None).await;
+        let kinds: Vec<Stage> = selection.selected.iter().map(|rule| rule.stage).collect();
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|stage| **stage == Stage::Covering)
+                .count(),
+            4
+        );
+        let seen = runner.seen.lock().unwrap().clone().unwrap_or_default();
+        assert!(
+            !seen.contains("covering-"),
+            "the rank prompt names no covering rule"
+        );
+    }
+
+    /// Stage names read as text.
+    #[test]
+    fn test_the_covering_stage_reads_as_covering() {
+        assert_eq!(Stage::Covering.as_str(), "covering");
     }
 
     fn token_query() -> Query {
@@ -1165,6 +1354,7 @@ mod tests {
                 query_path: "services/auth/oauth".to_string(),
                 segments: 2,
                 exact: true,
+                declared: false,
             }],
         };
         let reason = prefilter_reason(&hit);
@@ -1221,6 +1411,7 @@ mod tests {
                 query_path: "services".to_string(),
                 segments: 1,
                 exact: false,
+                declared: false,
             }],
         };
         assert!(prefilter_reason(&hit).contains("contains `services`"));

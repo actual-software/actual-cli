@@ -254,6 +254,19 @@ impl IndexedDocument {
         })
     }
 
+    /// Whether a declared glob gives no answer for any path: an unbalanced `{`,
+    /// a bad `[`, or a pattern past the brace-expansion limits. Such a
+    /// document cannot be ruled out by its paths.
+    fn has_unusable_declared_glob(&self) -> bool {
+        self.include_globs.iter().any(|pattern| {
+            PathGlob {
+                pattern: pattern.clone(),
+            }
+            .matches_path("a")
+            .is_none()
+        })
+    }
+
     /// The globs, parsed back into the type that knows how to compare them.
     fn path_globs(&self) -> impl Iterator<Item = PathGlob> + '_ {
         self.globs.iter().map(|pattern| PathGlob {
@@ -295,6 +308,12 @@ pub struct Query {
     /// Documents scoring below this are dropped. Zero, the default, keeps
     /// everything that scored at all.
     pub min_score: f64,
+    /// Whether the text is a unified diff whose `paths` are its file headers.
+    /// Set by [`Query::for_diff`]. A diff names exactly the files it changes, so
+    /// a document that declares paths must cover one of them to be a candidate
+    /// and the paths mined from the diff body are not changed files. A plan or a
+    /// brief's text names paths loosely, and keeps the looser agreement.
+    pub diff: bool,
 }
 
 impl Query {
@@ -303,6 +322,7 @@ impl Query {
             text: text.into(),
             paths: Vec::new(),
             min_score: 0.0,
+            diff: false,
         }
     }
 
@@ -328,7 +348,27 @@ impl Query {
     pub fn for_diff(diff: impl Into<String>) -> Self {
         let text = diff.into();
         let paths = diff_header_paths(&text);
-        Self::new(text).with_paths(paths)
+        let mut query = Self::new(text).with_paths(paths);
+        query.diff = true;
+        query
+    }
+
+    /// The paths a document is scored against. For a diff, only the files its
+    /// headers name: a path-shaped token in an added line (an import, a
+    /// comment) is not a changed file, and must not make a rule cover one the
+    /// diff never touches. For anything else, every path the query names.
+    fn scoring_paths(&self) -> Vec<String> {
+        if !self.diff {
+            return self.all_paths();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for path in &self.paths {
+            let path = path.trim_start_matches("./").trim_end_matches('/');
+            if !path.is_empty() && !out.iter().any(|seen| seen == path) {
+                out.push(path.to_string());
+            }
+        }
+        out
     }
 
     /// Paths the query names: those given explicitly, plus any path-shaped
@@ -372,8 +412,17 @@ fn diff_header_paths(diff: &str) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     let mut in_header = false;
     for line in diff.lines() {
-        if line.starts_with("diff --git ") {
+        if let Some(names) = line.strip_prefix("diff --git ") {
             in_header = true;
+            // A binary file and a mode-only change have no `---`/`+++` lines,
+            // so this line is their only name for the file. Both sides are
+            // the same name unless the file was renamed or copied, and then
+            // the `rename`/`copy` lines name both.
+            if let Some(path) = same_name_both_sides(names) {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
             continue;
         }
         if line.starts_with("@@") {
@@ -401,19 +450,41 @@ fn diff_header_paths(diff: &str) -> Vec<String> {
     paths
 }
 
+/// The file a `diff --git a/X b/X` line names, when both sides are the same
+/// `X`: the line's middle is the space between the two. A quoted name, or two
+/// different names, give `None`.
+fn same_name_both_sides(names: &str) -> Option<String> {
+    if names.starts_with('"') || names.len().is_multiple_of(2) {
+        return None;
+    }
+    let (old, new) = names.split_at(names.len() / 2);
+    let new = new.strip_prefix(' ')?;
+    let old = old.strip_prefix("a/")?;
+    let new = new.strip_prefix("b/")?;
+    (old == new && !old.is_empty()).then(|| old.to_string())
+}
+
 /// One header line's file name: unquoted, without the trailing tab git writes
 /// after a name containing a space, and without `prefix`. `None` for
 /// `/dev/null`, the side of an added or deleted file that has no file.
 fn header_name(name: &str, prefix: &str) -> Option<String> {
     let name = name.trim_end_matches('\t');
-    let name = name
-        .strip_prefix('"')
-        .and_then(|n| n.strip_suffix('"'))
-        .unwrap_or(name);
+    // C-quoted when the name holds unusual bytes: `"b/docs/\303\251/x.md"` is
+    // `b/docs/é/x.md`. A name that does not decode keeps its quotes stripped,
+    // as it was read before.
+    let name = match crate::rules::git_path::unquote(name) {
+        Some(decoded) => decoded,
+        None if name == "/dev/null" => return None,
+        None => name
+            .strip_prefix('"')
+            .and_then(|n| n.strip_suffix('"'))
+            .unwrap_or(name)
+            .to_string(),
+    };
     if name == "/dev/null" {
         return None;
     }
-    Some(name.strip_prefix(prefix).unwrap_or(name).to_string())
+    Some(name.strip_prefix(prefix).unwrap_or(&name).to_string())
 }
 
 /// What one field contributed to a document's score, and on the strength of
@@ -456,6 +527,19 @@ pub struct Match {
     /// Document globs that matched a path the query named, with the number of
     /// agreeing leading segments.
     pub matched_globs: Vec<GlobMatch>,
+}
+
+impl Match {
+    /// Whether one of the globs this document's header declares matches a path
+    /// the query named outright. Agreement by shared prefix, an extensionless
+    /// file the glob could not answer, a glob that would not compile, and a
+    /// glob read from a Verify block or the prose do not count: those are
+    /// guesses, and "covering" is the claim that a rule governs a file.
+    pub fn covers_changed_file(&self) -> bool {
+        self.matched_globs
+            .iter()
+            .any(|glob| glob.exact && glob.declared)
+    }
 }
 
 /// One decision a query matched, and the documents that carry it.
@@ -510,6 +594,10 @@ pub struct GlobMatch {
     /// True when the glob matches the query path outright, rather than the two
     /// merely sharing a prefix.
     pub exact: bool,
+    /// True when the document's header declared this glob, rather than it being
+    /// read from a Verify block or the prose.
+    #[serde(default)]
+    pub declared: bool,
 }
 
 /// Term-frequency half-saturation point. At `tf == TF_SATURATION` a term
@@ -695,7 +783,7 @@ impl ScopeIndex {
             ..FilterTally::default()
         };
         let query_terms: Vec<String> = dedup(signals::terms(&query.text));
-        let query_paths = query.all_paths();
+        let query_paths = query.scoring_paths();
 
         // Normalizing by the query's own total IDF makes coverage a 0..1
         // fraction, so scores are comparable across queries of different
@@ -717,8 +805,21 @@ impl ScopeIndex {
 
         let mut matches: Vec<Match> = Vec::new();
         for doc in &self.documents {
-            match self.score_document(doc, &query_terms, &idf, total_idf, &query_paths, weights) {
-                Scored::Excluded => tally.excluded_path += 1,
+            match self.score_document(
+                doc,
+                &query_terms,
+                &idf,
+                total_idf,
+                QueryPaths {
+                    paths: &query_paths,
+                    diff: query.diff,
+                },
+                weights,
+            ) {
+                // Both are "this document's paths rule out every file the
+                // query names": the root or an exclude does, or the declared
+                // paths cover none of a diff's changed files.
+                Scored::Excluded | Scored::OutOfScope => tally.excluded_path += 1,
                 Scored::NoMatch => tally.no_match += 1,
                 // Applied here rather than inside the cap so it is a statement
                 // about the match, not about the budget: a document below the
@@ -843,9 +944,13 @@ impl ScopeIndex {
         query_terms: &[String],
         idf: &HashMap<&str, f64>,
         total_idf: f64,
-        query_paths: &[String],
+        query: QueryPaths<'_>,
         weights: &Weights,
     ) -> Scored {
+        let QueryPaths {
+            paths: query_paths,
+            diff,
+        } = query;
         let mut contributions: Vec<FieldContribution> = Vec::new();
         let mut score = 0.0;
 
@@ -872,6 +977,21 @@ impl ScopeIndex {
         // Computed once and reused: it is the only field whose evidence is also
         // reported on the match itself.
         let (path_coverage_value, matched_globs) = path_coverage(doc, query_paths);
+
+        // A diff changes exactly the files its headers name, so a document
+        // that declares paths and matches none of them does not govern this
+        // change, however well its words match. A document declaring no paths
+        // (its globs came from Verify blocks or prose) stays word-selectable,
+        // and so does one with a declared glob that gave no answer: with no
+        // answer to stand on it is a candidate, judged like any other.
+        if diff
+            && !query_paths.is_empty()
+            && !doc.include_globs.is_empty()
+            && !matched_globs.iter().any(|glob| glob.exact && glob.declared)
+            && !doc.has_unusable_declared_glob()
+        {
+            return Scored::OutOfScope;
+        }
 
         for field in Field::ALL {
             let weight = weights.get(*field);
@@ -921,12 +1041,22 @@ impl ScopeIndex {
     }
 }
 
+/// The paths a search scores documents against, and whether they are a diff's
+/// changed files.
+#[derive(Clone, Copy)]
+struct QueryPaths<'a> {
+    paths: &'a [String],
+    diff: bool,
+}
+
 /// What scoring one document came to.
 enum Scored {
     Hit(Box<Match>),
     /// Every path the query names is outside the document's root or excluded
     /// by it.
     Excluded,
+    /// A diff changes files none of the document's declared paths match.
+    OutOfScope,
     /// No signal scored.
     NoMatch,
 }
@@ -1175,6 +1305,7 @@ fn path_coverage(doc: &IndexedDocument, query_paths: &[String]) -> (f64, Vec<Glo
                 query_path: query_path.clone(),
                 segments,
                 exact,
+                declared: doc.include_globs.contains(&glob.pattern),
             });
         }
     }
@@ -2396,6 +2527,7 @@ mod tests {
                 query_path: "services/api/x.ts".to_string(),
                 segments: 2,
                 exact: true,
+                declared: false,
             }],
         };
         let words_only = Match {
@@ -2844,6 +2976,159 @@ copy to src/copy.rs
         let diff = added_file_diff("src/generated/a.ts", "quux applies lot");
         assert!(index.search(&Query::for_diff(diff.clone()), 10).is_empty());
         assert!(!index.search(&Query::new(diff), 10).is_empty());
+    }
+
+    // ── a diff must be covered by a rule's declared paths ───────────────
+
+    fn slugs_for_diff(index: &ScopeIndex, diff: &str) -> Vec<String> {
+        index
+            .search(&Query::for_diff(diff), 10)
+            .into_iter()
+            .map(|hit| hit.slug)
+            .collect()
+    }
+
+    /// 5c55's shape: the changed file is inside the rule's root and outside its
+    /// declared paths, and the diff's words match the rule. Before the gate the
+    /// words alone carried it to the judge.
+    #[test]
+    fn test_a_diff_outside_a_rules_declared_paths_does_not_select_it_on_words() {
+        let index = index_of(vec![v2_doc(
+            "handlers",
+            "apps/api-service",
+            &["src/handlers/**", "src/utils/**"],
+        )]);
+        let outside = added_file_diff(
+            "apps/api-service/src/bugReports/route.ts",
+            "quux applies lot",
+        );
+        assert!(
+            !index
+                .search(
+                    &Query::new("quux applies lot")
+                        .with_paths(["apps/api-service/src/bugReports/route.ts".to_string()]),
+                    10
+                )
+                .is_empty(),
+            "the words alone do match, so this tests the path gate"
+        );
+        let (hits, tally) = index.search_tallied(&Query::for_diff(outside), 10);
+        assert!(hits.is_empty());
+        assert_eq!(tally.excluded_path, 1);
+        assert_eq!(tally.accounted(), tally.index_size);
+
+        let inside = added_file_diff("apps/api-service/src/handlers/x.ts", "quux applies lot");
+        assert_eq!(slugs_for_diff(&index, &inside), vec!["handlers"]);
+    }
+
+    /// A path-shaped string in an added line is not a changed file: it must not
+    /// make a rule cover a file the diff never touches.
+    #[test]
+    fn test_a_path_named_in_the_diff_body_is_not_a_changed_file() {
+        let index = index_of(vec![v2_doc(
+            "handlers",
+            "apps/api-service",
+            &["src/handlers/**"],
+        )]);
+        let diff = added_file_diff(
+            "apps/api-service/src/bugReports/route.ts",
+            "import x from 'apps/api-service/src/handlers/x.ts'; quux applies lot",
+        );
+        assert!(slugs_for_diff(&index, &diff).is_empty());
+    }
+
+    /// Plan and brief queries keep their loose agreement: a plan naming a
+    /// directory, or no path at all, still selects a rule that governs files
+    /// below it.
+    #[test]
+    fn test_a_plan_query_keeps_prefix_agreement_and_does_not_cover() {
+        let index = index_of(vec![v2_doc(
+            "handlers",
+            "apps/api-service",
+            &["src/handlers/**"],
+        )]);
+        let by_dir =
+            Query::new("quux applies lot").with_paths(["apps/api-service/src".to_string()]);
+        let hits = index.search(&by_dir, 10);
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].covers_changed_file());
+        assert_eq!(index.search(&Query::new("quux applies lot"), 10).len(), 1);
+    }
+
+    #[test]
+    fn test_a_covering_match_names_a_glob_that_matched_outright() {
+        let index = index_of(vec![v2_doc("handlers", ".", &["src/handlers/**"])]);
+        let diff = added_file_diff("src/handlers/x.ts", "quux");
+        let hits = index.search(&Query::for_diff(diff), 10);
+        assert!(hits[0].covers_changed_file());
+    }
+
+    /// A document with no declared paths (its globs come from prose or Verify)
+    /// has nothing to rule a diff out by, so words still select it.
+    #[test]
+    fn test_a_document_without_declared_paths_stays_selectable_on_words() {
+        let text = "---\nversion: 2\nname: loose\nmetadata:\n  actual:\n    adr_id: id-loose\n  scope:\n    root: .\n---\n\n# Quux\n\nScope: applies to the lot.\n\n### Rules\n\n- **R-A-001** MUST: a rule.\n";
+        let doc = parse_rule_document(&PathBuf::from("/repo/.actual/rules/loose.md"), text)
+            .expect("fixture parses");
+        let index = index_of(vec![doc]);
+        let diff = added_file_diff("somewhere/else.ts", "quux applies lot");
+        assert_eq!(slugs_for_diff(&index, &diff), vec!["loose"]);
+    }
+
+    /// A declared glob that gives no answer cannot rule a diff out: the rule
+    /// stays a candidate, and is not "covering".
+    #[test]
+    fn test_a_declared_glob_that_gives_no_answer_keeps_the_document_a_candidate() {
+        let index = index_of(vec![v2_doc("broken", ".", &["src/{a"])]);
+        let diff = added_file_diff("src/x.ts", "quux applies lot");
+        let hits = index.search(&Query::for_diff(diff), 10);
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].covers_changed_file());
+    }
+
+    /// An extensionless file is not decided by a glob that names extensions,
+    /// and sharing a prefix is not covering it.
+    #[test]
+    fn test_an_extensionless_file_is_not_covered_by_an_extension_glob() {
+        let index = index_of(vec![v2_doc("ts", ".", &["src/handlers/**/*.ts"])]);
+        let diff = added_file_diff("src/handlers/Makefile", "quux applies lot");
+        assert!(slugs_for_diff(&index, &diff).is_empty());
+    }
+
+    /// git quotes a name with non-ASCII bytes or a quote in it. The declared
+    /// glob has to match the decoded name, or a governed file escapes its rule.
+    #[test]
+    fn test_a_quoted_header_name_is_decoded_before_it_is_matched() {
+        let index = index_of(vec![v2_doc("docs", ".", &["docs/é/**"])]);
+        let diff = "diff --git \"a/docs/\\303\\251/x.md\" \"b/docs/\\303\\251/x.md\"\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ \"b/docs/\\303\\251/x.md\"\n@@ -0,0 +1 @@\n+quux applies lot\n";
+        assert_eq!(diff_header_paths(diff), vec!["docs/é/x.md"]);
+        assert_eq!(slugs_for_diff(&index, diff), vec!["docs"]);
+
+        let escaped = "diff --git \"a/we\\\"ird\\n.md\" \"b/we\\\"ird\\n.md\"\n--- \"a/we\\\"ird\\n.md\"\n+++ \"b/we\\\"ird\\n.md\"\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(diff_header_paths(escaped), vec!["we\"ird\n.md"]);
+    }
+
+    /// An added line that reads like a header is a line of the file.
+    #[test]
+    fn test_an_added_line_that_looks_like_a_diff_header_names_no_file() {
+        let diff = added_file_diff("src/a.ts", "diff --git a/x b/x");
+        assert_eq!(diff_header_paths(&diff), vec!["src/a.ts"]);
+    }
+
+    /// A mode-only change and a binary file have no `---`/`+++` lines; the
+    /// `diff --git` line is the only name the file has.
+    #[test]
+    fn test_a_mode_only_or_binary_section_names_its_file_from_the_diff_line() {
+        let diff = "diff --git a/scripts/deploy.sh b/scripts/deploy.sh\nold mode 100644\nnew mode 100755\ndiff --git a/img/logo.png b/img/logo.png\nindex 1..2 100644\nBinary files a/img/logo.png and b/img/logo.png differ\n";
+        assert_eq!(
+            diff_header_paths(diff),
+            vec!["scripts/deploy.sh", "img/logo.png"]
+        );
+        let index = index_of(vec![v2_doc("scripts", ".", &["scripts/**"])]);
+        assert_eq!(slugs_for_diff(&index, diff), vec!["scripts"]);
+        // Two different names are a rename, which the rename lines name.
+        assert_eq!(same_name_both_sides("a/x b/y"), None);
+        assert_eq!(same_name_both_sides("\"a/x y\" \"b/x y\""), None);
     }
 
     // ── adr_id as the decision key ───────────────────────────────────────
