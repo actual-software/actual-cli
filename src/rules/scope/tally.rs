@@ -21,7 +21,9 @@ pub struct FilterTally {
     pub min_score: f64,
     /// A retired status, or nothing left to use when the file was read.
     pub inactive: usize,
-    /// The query's paths are all outside the file's root or excluded by it.
+    /// The query's paths are all outside the file's root or excluded by it, or
+    /// the query is a diff and the file declares paths that none of its changed
+    /// files match.
     pub excluded_path: usize,
     /// Scored nothing against the query.
     pub no_match: usize,

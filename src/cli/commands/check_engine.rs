@@ -7980,6 +7980,43 @@ pub(crate) mod tests {
         assert_eq!(tally.excluded_path, 1);
     }
 
+    /// A diff inside a rule's root but outside its declared paths drops the
+    /// rule by path, whatever the diff's words say. The same diff touching a
+    /// path the rule declares keeps it. 5c55's shape: the rule is rooted at the
+    /// service and declares only its handlers.
+    #[test]
+    fn test_a_diff_outside_a_rules_declared_paths_counts_as_an_excluded_path() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let scoped = v2_oauth("accepted").replace(
+            "root: .",
+            "root: services/auth\n    paths:\n      - \"oauth/**\"",
+        );
+        let root = seed(&[("cross-cutting-token-signing-1c57.md", &scoped)]);
+        let outside = "diff --git a/services/auth/reports/route.rs b/services/auth/reports/route.rs\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/services/auth/reports/route.rs\n@@ -0,0 +1 @@\n+sign access tokens with RS256\n";
+
+        let (outcome, tally) = filtered_without_a_runner(
+            root.path(),
+            outside,
+            &no_runner_args(),
+            check::ArtifactKind::Diff,
+        );
+        assert!(matches!(outcome, Outcome::NothingApplies));
+        assert_eq!(tally.excluded_path, 1);
+        assert_eq!(tally.accounted(), tally.index_size);
+
+        let inside = outside.replace("reports/route.rs", "oauth/sign.rs");
+        let (outcome, tally) = filtered_without_a_runner(
+            root.path(),
+            &inside,
+            &no_runner_args(),
+            check::ArtifactKind::Diff,
+        );
+        assert!(!matches!(outcome, Outcome::NothingApplies));
+        assert_eq!(tally.excluded_path, 0);
+    }
+
     /// The candidate cap and stage 2's rank are counted from the selection:
     /// a candidate judged unrelated, and one the limit left out.
     #[test]

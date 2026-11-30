@@ -21,6 +21,7 @@
 pub mod brief;
 pub mod check;
 pub mod discover;
+pub(crate) mod git_path;
 pub mod parse;
 mod prompt_fence;
 pub mod scope;
