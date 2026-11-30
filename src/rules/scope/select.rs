@@ -164,6 +164,11 @@ pub struct SelectedRule {
     /// be compared.
     pub score: f64,
     pub stage: Stage,
+    /// For a covering document, the number of literal path segments of the
+    /// declared glob that matched a changed file: the deeper it is, the
+    /// narrower the scope. Zero for any other rule. Not part of the JSON form.
+    #[serde(skip)]
+    pub cover_depth: usize,
     /// The ranker's verdict, absent when stage 2 did not run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
@@ -355,6 +360,7 @@ impl Prefiltered {
                         root: hit.root.clone(),
                         score: hit.score,
                         stage: Stage::Prefilter,
+                        cover_depth: 0,
                         verdict: None,
                         reason: prefilter_reason(hit),
                     }),
@@ -493,6 +499,7 @@ impl Prefiltered {
                     } else {
                         Stage::Prefilter
                     },
+                    cover_depth: 0,
                     verdict,
                     reason,
                 },
@@ -539,6 +546,13 @@ impl Prefiltered {
                 root: hit.root.clone(),
                 score: hit.score,
                 stage: Stage::Covering,
+                cover_depth: hit
+                    .matched_globs
+                    .iter()
+                    .filter(|glob| glob.exact && glob.declared)
+                    .map(|glob| glob.segments)
+                    .max()
+                    .unwrap_or(0),
                 verdict: None,
                 reason: prefilter_reason(hit),
             })

@@ -692,6 +692,9 @@ fn gather_rules_capped(
     cap: usize,
 ) -> GatheredRules {
     let mut candidates = Vec::new();
+    // Parallel to `candidates`: the depth of the declared glob that covers a
+    // changed file, for a rule from a covering document.
+    let mut cover_depths: Vec<Option<usize>> = Vec::new();
     let mut excluded = 0usize;
     let mut headers = BTreeMap::new();
     let mut unusable = 0usize;
@@ -730,6 +733,8 @@ fn gather_rules_capped(
                 rule.level,
                 rule.statement,
             ));
+            cover_depths
+                .push((selected.stage == scope::Stage::Covering).then_some(selected.cover_depth));
         }
         if let Some(meta) = doc.meta {
             headers.insert(selected.slug.clone(), meta);
@@ -738,7 +743,8 @@ fn gather_rules_capped(
     let considered = candidates.len();
     let truncated = considered > cap;
     if truncated {
-        candidates = select_judged_window_capped(candidates, session, kind, cap);
+        let (covering, ordered) = covering_first(candidates, &cover_depths);
+        candidates = select_judged_window_covering(ordered, covering, session, kind, cap);
     }
     let (judged, windowed): (Vec<_>, Vec<_>) = live
         .into_iter()
@@ -789,29 +795,88 @@ fn select_judged_window(
 }
 
 /// [`select_judged_window`] with a window of `cap` rules.
+#[cfg(test)]
 fn select_judged_window_capped(
     candidates: Vec<RuleForJudging>,
     session: &GovernanceSession,
     kind: check::ArtifactKind,
     cap: usize,
 ) -> Vec<RuleForJudging> {
+    select_judged_window_covering(candidates, 0, session, kind, cap)
+}
+
+/// Put the rules of covering documents first, in a total deterministic order:
+/// level (MUST, then MUST NOT, then the rest), then the narrowest scope (the
+/// deepest declared glob), then document slug, then rule id. Returns how many
+/// leading rules are covering, and the rules with the rest after them in the
+/// order they had. Nothing here depends on a map's or a file's order.
+fn covering_first(
+    candidates: Vec<RuleForJudging>,
+    cover_depths: &[Option<usize>],
+) -> (usize, Vec<RuleForJudging>) {
+    let (mut covering, rest): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .zip(cover_depths.iter().copied())
+        .partition(|(_, depth)| depth.is_some());
+    covering.sort_by(|(a, depth_a), (b, depth_b)| {
+        a.level
+            .cmp(&b.level)
+            .then_with(|| depth_b.cmp(depth_a))
+            .then_with(|| a.doc_slug.cmp(&b.doc_slug))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+    let count = covering.len();
+    let ordered = covering
+        .into_iter()
+        .chain(rest)
+        .map(|(rule, _)| rule)
+        .collect();
+    (count, ordered)
+}
+
+/// [`select_judged_window`] with a window of `cap` rules, the first `covering`
+/// of `candidates` being the rules of covering documents, already in their
+/// order.
+///
+/// A rule already denied is pinned first. Then come the covering rules, in
+/// order and with no rotation: a covering rule judged and passed is cleared and
+/// leaves the list on its own, so each round takes the first `cap` that are
+/// still to judge and none is skipped. The rules found by words rotate through
+/// whatever slots are left.
+fn select_judged_window_covering(
+    candidates: Vec<RuleForJudging>,
+    covering: usize,
+    session: &GovernanceSession,
+    kind: check::ArtifactKind,
+    cap: usize,
+) -> Vec<RuleForJudging> {
     let active = session.loop_state(kind);
-    let (mut pinned, mut rest): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|rule| {
+    let is_pinned = |rule: &RuleForJudging| {
         active
             .deny_counts
             .contains_key(&governance_session::key(&rule.doc_slug, &rule.rule_id))
-    });
+    };
+    let mut covering_rules = candidates;
+    let words_rules = covering_rules.split_off(covering.min(covering_rules.len()));
+    let (mut pinned, covering_rest): (Vec<_>, Vec<_>) =
+        covering_rules.into_iter().partition(|rule| is_pinned(rule));
+    let (pinned_words, mut rest): (Vec<_>, Vec<_>) =
+        words_rules.into_iter().partition(|rule| is_pinned(rule));
+    pinned.extend(pinned_words);
     if pinned.len() >= cap {
         pinned.truncate(cap);
         return pinned;
     }
-    let remaining = cap - pinned.len();
-    if !rest.is_empty() {
+    let mut remaining = cap - pinned.len();
+    let taken = covering_rest.len().min(remaining);
+    remaining -= taken;
+    pinned.extend(covering_rest.into_iter().take(taken));
+    if remaining > 0 && !rest.is_empty() {
         let offset = rotation_offset(active.rounds, remaining, rest.len());
         rest.rotate_left(offset);
+        rest.truncate(remaining);
+        pinned.extend(rest);
     }
-    rest.truncate(remaining);
-    pinned.extend(rest);
     pinned
 }
 
@@ -4023,6 +4088,180 @@ pub(crate) mod tests {
         assert!(ids.contains(&"R-X-0000"));
         assert!(ids.contains(&format!("R-X-{:04}", MAX_RULES_JUDGED - 1).as_str()));
         assert!(!ids.contains(&format!("R-X-{MAX_RULES_JUDGED:04}").as_str()));
+    }
+
+    fn judged(slug: &str, rule_id: &str, level: crate::rules::types::RuleLevel) -> RuleForJudging {
+        RuleForJudging::new(slug, rule_id, level, "a rule")
+    }
+
+    /// 69fc's lesson for the window: a broad MUST rule is not pushed out of
+    /// the judged window by sixty narrow rules of a weaker level.
+    #[test]
+    fn test_covering_first_puts_a_broad_must_rule_ahead_of_narrow_weaker_ones() {
+        use crate::rules::types::RuleLevel;
+        let mut candidates: Vec<RuleForJudging> = (0..60)
+            .map(|n| judged(&format!("narrow-{n:02}"), "R-N-001", RuleLevel::Should))
+            .collect();
+        candidates.push(judged("broad", "R-B-001", RuleLevel::Must));
+        let mut depths = vec![Some(3); 60];
+        depths.push(Some(1));
+
+        let (covering, ordered) = covering_first(candidates, &depths);
+        assert_eq!(covering, 61);
+        assert_eq!(ordered[0].doc_slug, "broad");
+
+        let session = GovernanceSession::default();
+        let window = select_judged_window_covering(
+            ordered,
+            covering,
+            &session,
+            check::ArtifactKind::Diff,
+            40,
+        );
+        assert_eq!(window.len(), 40);
+        assert_eq!(window[0].doc_slug, "broad");
+    }
+
+    /// Level, then the deepest declared glob, then slug, then rule id; the
+    /// order does not depend on the order the rules came in.
+    #[test]
+    fn test_covering_first_orders_by_level_depth_slug_then_rule_id_whatever_the_input_order() {
+        use crate::rules::types::RuleLevel;
+        let cases = vec![
+            (judged("b", "R-1", RuleLevel::Must), Some(2)),
+            (judged("a", "R-2", RuleLevel::Must), Some(2)),
+            (judged("a", "R-1", RuleLevel::Must), Some(2)),
+            (judged("z", "R-1", RuleLevel::Must), Some(4)),
+            (judged("c", "R-1", RuleLevel::MustNot), Some(9)),
+            (judged("d", "R-1", RuleLevel::Should), Some(9)),
+        ];
+        let expected = ["z/R-1", "a/R-1", "a/R-2", "b/R-1", "c/R-1", "d/R-1"];
+        for rotation in 0..cases.len() {
+            let mut shuffled = cases.clone();
+            shuffled.rotate_left(rotation);
+            if rotation % 2 == 1 {
+                shuffled.reverse();
+            }
+            let (rules, depths): (Vec<_>, Vec<_>) = shuffled.into_iter().unzip();
+            let (_, ordered) = covering_first(rules, &depths);
+            let got: Vec<String> = ordered
+                .iter()
+                .map(|r| format!("{}/{}", r.doc_slug, r.rule_id))
+                .collect();
+            assert_eq!(got, expected, "rotation {rotation}");
+        }
+    }
+
+    /// Covering rules are judged once each across rounds: the windows are
+    /// disjoint, their union is every covering rule, and none is skipped.
+    /// A passed rule is cleared, so it is gone from the next round's list.
+    #[test]
+    fn test_covering_windows_across_rounds_are_disjoint_and_cover_every_rule() {
+        use crate::rules::types::RuleLevel;
+        let session = GovernanceSession::default();
+        let all: Vec<RuleForJudging> = (0..90)
+            .map(|n| judged(&format!("doc-{n:02}"), "R-A-001", RuleLevel::Must))
+            .collect();
+        let mut remaining = all.clone();
+        let mut seen: Vec<String> = Vec::new();
+        let mut sizes = Vec::new();
+        while !remaining.is_empty() {
+            let depths = vec![Some(2); remaining.len()];
+            let (covering, ordered) = covering_first(remaining.clone(), &depths);
+            let window = select_judged_window_covering(
+                ordered,
+                covering,
+                &session,
+                check::ArtifactKind::Diff,
+                40,
+            );
+            sizes.push(window.len());
+            for rule in &window {
+                assert!(
+                    !seen.contains(&rule.doc_slug),
+                    "judged twice: {}",
+                    rule.doc_slug
+                );
+                seen.push(rule.doc_slug.clone());
+            }
+            remaining.retain(|rule| !window.iter().any(|w| w.doc_slug == rule.doc_slug));
+        }
+        assert_eq!(sizes, vec![40, 40, 10]);
+        assert_eq!(seen.len(), 90);
+        // The order is the plain sorted order: the first window is the first 40.
+        assert_eq!(seen[0], "doc-00");
+        assert_eq!(seen[39], "doc-39");
+    }
+
+    /// Covering rules take the window before the rules found by words, and
+    /// only the leftover slots rotate.
+    #[test]
+    fn test_words_rules_rotate_only_through_slots_the_covering_rules_leave() {
+        use crate::rules::types::RuleLevel;
+        let mut candidates: Vec<RuleForJudging> = (0..3)
+            .map(|n| judged(&format!("cover-{n}"), "R-C-001", RuleLevel::Must))
+            .collect();
+        candidates
+            .extend((0..4).map(|n| judged(&format!("words-{n}"), "R-W-001", RuleLevel::Must)));
+        let mut session = GovernanceSession::default();
+        session.diff.rounds = 1;
+        let window =
+            select_judged_window_covering(candidates, 3, &session, check::ArtifactKind::Diff, 5);
+        let slugs: Vec<&str> = window.iter().map(|r| r.doc_slug.as_str()).collect();
+        // Two slots remain after the three covering rules; round 1 starts the
+        // words rules two in.
+        assert_eq!(
+            slugs,
+            vec!["cover-0", "cover-1", "cover-2", "words-2", "words-3"]
+        );
+    }
+
+    /// Through `gather_rules`: a deeper declared glob is judged before a
+    /// shallower one, whatever order selection listed the documents in.
+    #[test]
+    fn test_gather_rules_judges_the_narrower_covering_document_first_when_truncated() {
+        let doc = |slug: &str, path: &str| {
+            format!(
+                "---\nversion: 2\nname: {slug}\nmetadata:\n  actual:\n    adr_id: id-{slug}\n  scope:\n    root: .\n    paths:\n      - \"{path}\"\n---\n\n# Widget {slug}: Handling\n\nThese rules are ALWAYS ACTIVE.\n\n### Rules\n\n- **R-A-001** MUST: first.\n- **R-A-002** MUST: second.\n"
+            )
+        };
+        let root = seed(&[
+            ("aaa-shallow.md", &doc("aaa-shallow", "services/**")),
+            ("zzz-deep.md", &doc("zzz-deep", "services/widgets/api/**")),
+        ]);
+        let report = crate::rules::load_rule_set(root.path()).unwrap();
+        let index = crate::rules::scope::ScopeIndex::build(&report, root.path(), "fp".to_string());
+        let diff = "diff --git a/services/widgets/api/x.rs b/services/widgets/api/x.rs\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/services/widgets/api/x.rs\n@@ -0,0 +1 @@\n+fn x() {}\n";
+        let selection =
+            select::prefilter(&index, &Query::for_diff(diff), 10, 30).finish(Stage2::NotRequested);
+        assert!(selection
+            .selected
+            .iter()
+            .all(|rule| rule.stage == scope::Stage::Covering));
+
+        let session = GovernanceSession::default();
+        let gathered = gather_rules_capped(
+            &selection,
+            root.path(),
+            &session,
+            check::ArtifactKind::Diff,
+            "digest",
+            3,
+        );
+        assert!(gathered.truncated);
+        let got: Vec<String> = gathered
+            .rules
+            .iter()
+            .map(|r| format!("{}/{}", r.doc_slug, r.rule_id))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                "zzz-deep/R-A-001",
+                "zzz-deep/R-A-002",
+                "aaa-shallow/R-A-001"
+            ]
+        );
     }
 
     #[test]
@@ -8080,6 +8319,7 @@ pub(crate) mod tests {
             root: None,
             score: 1.0,
             stage: scope::Stage::Prefilter,
+            cover_depth: 0,
             verdict: None,
             reason: String::new(),
         };
