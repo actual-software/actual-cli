@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `actual rules brief --file` names the decisions whose declared paths cover the file that `--limit` or the brief's size cut: up to three by title and "and N more", with the command that briefs them, inside `--max-chars`. Naming a decision doesn't mark it briefed, so a later read can still show it
 - `--json` and `--selection-only` report `unjudged_covering`, how many rules of the documents whose declared paths cover a changed file a check left out because the judged window was full, and which documents they belong to. The field is absent when every such rule was judged
 - When an `impl-check` hook round judges only some of the rules that apply, it keeps the diff it judged beside the session's state (`0600`, removed at the next prompt or once every rule is judged, pruned after 7 days) so the command in its note reads it with `--diff-file`. With telemetry off, outside debug mode, nothing is kept and the note names no file. See `PRIVACY.md`
 

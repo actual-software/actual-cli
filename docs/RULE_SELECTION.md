@@ -261,6 +261,39 @@ Not yet measured: a held-out set of pull requests, any
 second repository, and whether the plan gate's extra flags are rules the
 labels missed.
 
+## Rules that name the changed file
+
+A rule file can declare the paths it governs. For a diff, `impl-check` treats
+that declaration as an answer, not a hint.
+
+- **A rule whose declared paths match none of the diff's changed files is not
+  selected**, however well its words match. The changed files are the ones in
+  the diff's headers, with git's quoted names decoded; a path named inside an
+  added line is not a changed file. A rule that declares no paths, and one
+  whose glob can't be evaluated, is still selected on its words. The drop
+  counts under `excluded_path` in the tally.
+- **A rule whose declared paths match a changed file outright is "covering".**
+  Covering rules skip `--candidates`, the rank and `--limit`; only a rule found
+  by its words can be cut. Their stage in `selection` is `covering`.
+- **When `--max-rules` is smaller than the rules that apply, covering rules
+  take the window first**, in a fixed order: MUST and MUST NOT before the
+  rest, then the narrowest scope (the deepest matching glob), then the
+  document's name, then the rule's id. They are not rotated. In a hook, a rule
+  judged and passed is cleared, so each round takes the next ones not yet
+  judged; the rules found by words rotate through the slots left over.
+- **Nothing is left out silently.** `--json` and `--selection-only` report
+  `unjudged_covering` (a count and the documents), and the note says
+  "Checked X of Y rules that apply", with a command for the rest. A direct run
+  keeps no session, so the command asks for at most 200 rules and the note
+  says how many stay unchecked past that.
+- **`rules brief --file` names what it leaves out.** Decisions whose declared
+  paths cover the file, that `--limit` cut, are named after the brief: up to
+  three titles and "and N more", with the command that briefs them. Naming a
+  decision does not brief it.
+
+Plan queries and a brief's own text keep the looser agreement of a shared
+prefix, since a plan names paths loosely.
+
 ## Cost
 
 Stage 1 is sub-millisecond against a built index. Stage 2 is a single model

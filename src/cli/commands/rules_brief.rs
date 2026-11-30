@@ -654,6 +654,16 @@ fn brief_for(
         record_folder(&resolved.index, who, &key_dir, &relative, governed);
     }
     let matched = files_of(&decisions);
+    // What the limit is about to cut: each decision's place, its title, and
+    // whether a path its header declares matches this file outright.
+    let ranked: Vec<RankedDecision> = decisions
+        .iter()
+        .map(|decision| RankedDecision {
+            key: decision.key.clone(),
+            heading: brief_heading(decision).to_string(),
+            covering: decision.documents.iter().any(Match::covers_changed_file),
+        })
+        .collect();
     decisions.truncate(args.limit);
     if let Some((_, _, state)) = &memory {
         decisions.retain(|decision| !state.has_briefed(&decision.key));
@@ -702,11 +712,31 @@ fn brief_for(
         })
         .collect();
 
-    let Some(rendered) =
-        render_brief_shown(&relative, &briefed, args.rules_per_decision, args.max_chars)
-    else {
+    // Decisions whose declared paths cover this file that neither the limit
+    // nor the memory let into the brief are named, so a decision the file is
+    // named in is never silently left out. The note is counted inside
+    // `--max-chars`, and naming a decision is not briefing it: it stays
+    // eligible, and the memory below records only what was shown.
+    let note = unbriefed_covering_note(
+        file,
+        &ranked,
+        &decisions,
+        memory.as_ref().map(|(_, _, state)| state),
+        args.max_chars,
+    );
+    let reserve = note.as_ref().map_or(0, |note| note.chars().count() + 1);
+    let Some(mut rendered) = render_brief_shown(
+        &relative,
+        &briefed,
+        args.rules_per_decision,
+        args.max_chars.saturating_sub(reserve),
+    ) else {
         return Err(NoBrief::NothingToShow);
     };
+    if let Some(note) = note {
+        rendered.brief.push('\n');
+        rendered.brief.push_str(&note);
+    }
     tally.kept = rendered
         .reached
         .iter()
@@ -775,6 +805,80 @@ fn brief_for(
         brief_memory::store(&dir, &key, &state);
     }
     Ok(rendered.brief)
+}
+
+/// A decision as the search ranked it, before the limit and the memory cut.
+struct RankedDecision {
+    key: String,
+    heading: String,
+    /// A path its header declares matches the file outright.
+    covering: bool,
+}
+
+/// The most decisions the note names by title.
+const NAMED_UNBRIEFED: usize = 3;
+
+/// The longest a title is shown, in characters.
+const NAMED_TITLE_CHARS: usize = 60;
+
+/// A title as one line of plain text: control characters become spaces, runs of
+/// whitespace one space, and a long title is cut. A title is free text from a
+/// rule file.
+fn plain_title(title: &str) -> String {
+    let one_line: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if one_line.chars().count() <= NAMED_TITLE_CHARS {
+        return one_line;
+    }
+    let cut: String = one_line.chars().take(NAMED_TITLE_CHARS).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// The note naming covering decisions the brief leaves out: up to
+/// [`NAMED_UNBRIEFED`] by title and "and N more", with the command that briefs
+/// them. `None` when there are none, or when the note would take more than
+/// half of `max_chars`.
+///
+/// A decision is left out when `--limit` cut it, and it is not one the memory
+/// already briefed. The command's limit reaches the last of them in rank order.
+fn unbriefed_covering_note(
+    file: &str,
+    ranked: &[RankedDecision],
+    offered: &[AdrGroup],
+    memory: Option<&brief_memory::BriefSession>,
+    max_chars: usize,
+) -> Option<String> {
+    let left_out: Vec<(usize, &RankedDecision)> = ranked
+        .iter()
+        .enumerate()
+        .filter(|(_, decision)| {
+            decision.covering
+                && !offered.iter().any(|d| d.key == decision.key)
+                && !memory.is_some_and(|state| state.has_briefed(&decision.key))
+        })
+        .collect();
+    let last = left_out.last()?.0;
+    let named: Vec<String> = left_out
+        .iter()
+        .take(NAMED_UNBRIEFED)
+        .map(|(_, decision)| plain_title(&decision.heading))
+        .collect();
+    let more = left_out.len().saturating_sub(NAMED_UNBRIEFED);
+    let mut names = named.join("; ");
+    if more > 0 {
+        names.push_str(&format!(" and {more} more"));
+    }
+    let note = format!(
+        "Also governing this file, not shown here: {names}. To brief them, run `actual rules brief --file {} --limit {}`.",
+        super::adr_report::shell_word(file),
+        last + 1
+    );
+    (note.chars().count() * 2 <= max_chars).then_some(note)
 }
 
 /// How many rule files `decisions` hold between them.
@@ -1106,6 +1210,122 @@ mod tests {
                 Err(NoBrief::Ungoverned)
             );
         });
+    }
+
+    /// `count` v2 decisions, each declaring `src/**` and each with a title of
+    /// its own, so they all cover `src/x.ts` and tie on path.
+    fn covering_repo(count: usize, title_of: impl Fn(usize) -> String) -> TempDir {
+        let root = tempdir().unwrap();
+        let dir = crate::rules::rules_dir(root.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..count {
+            let doc = format!(
+                "---\nversion: 2\nname: decision-{n:03}\nmetadata:\n  actual:\n    adr_id: adr-{n:03}\n  scope:\n    root: .\n    paths:\n      - \"src/**\"\n---\n\n# {}\n\n### Rules\n\n- **R-D-001** MUST: rule of decision {n}.\n",
+                title_of(n)
+            );
+            std::fs::write(dir.join(format!("decision-{n:03}-a{n:03}.md")), doc).unwrap();
+        }
+        root
+    }
+
+    /// 69fc's case: 82 decisions cover one file and tie on path. The brief
+    /// keeps its limit and its size cap, names at most three of the rest by
+    /// title, and says how many more there are.
+    #[test]
+    fn test_a_brief_names_the_covering_decisions_it_leaves_out() {
+        with_scratch_config(|| {
+            let root = covering_repo(82, |n| format!("Decision number {n:03}"));
+            let a = args(root.path());
+            let file = root.path().join("src/x.ts").to_string_lossy().to_string();
+            let brief = brief_for(root.path(), &file, &a, None).unwrap();
+
+            assert!(brief.chars().count() <= a.max_chars, "{}", brief.len());
+            let note = brief
+                .lines()
+                .find(|line| line.starts_with("Also governing this file"))
+                .unwrap_or_else(|| panic!("no note in {brief}"));
+            assert_eq!(note.matches("Decision number").count(), 3, "{note}");
+            assert!(note.contains(" and 77 more."), "{note}");
+            assert!(note.contains("--limit 82"), "{note}");
+            // The two the limit kept are briefed, not named.
+            assert_eq!(brief.matches("R-D-001").count(), 2, "{brief}");
+        });
+    }
+
+    /// With room for every covering decision there is nothing to name.
+    #[test]
+    fn test_a_brief_that_fits_every_covering_decision_names_none() {
+        with_scratch_config(|| {
+            let root = covering_repo(2, |n| format!("Decision number {n:03}"));
+            let a = args(root.path());
+            let file = root.path().join("src/x.ts").to_string_lossy().to_string();
+            let brief = brief_for(root.path(), &file, &a, None).unwrap();
+            assert!(!brief.contains("Also governing"), "{brief}");
+        });
+    }
+
+    /// A title and a file name are free text: no control character reaches the
+    /// note, and the command's file name is one intact shell word.
+    #[cfg(unix)]
+    #[test]
+    fn test_the_note_strips_control_characters_and_quotes_the_file_name() {
+        with_scratch_config(|| {
+            let root = covering_repo(5, |n| format!("Decision \u{1b}[31m{n:03}\u{7} red"));
+            let a = args(root.path());
+            let name = "src/x';touch pwn;'.ts";
+            let file = root.path().join(name).to_string_lossy().to_string();
+            let brief = brief_for(root.path(), &file, &a, None).unwrap();
+
+            let note = brief
+                .lines()
+                .find(|line| line.starts_with("Also governing this file"))
+                .unwrap();
+            assert!(!note.chars().any(char::is_control), "{note:?}");
+            let quoted = note
+                .split("--file ")
+                .nth(1)
+                .and_then(|rest| rest.split(" --limit").next())
+                .unwrap();
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("printf %s {quoted}"))
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), file);
+            assert!(!root.path().join("pwn").exists());
+        });
+    }
+
+    /// A decision the memory already briefed is not named as left out, and a
+    /// title is cut to one short line.
+    #[test]
+    fn test_the_note_skips_decisions_already_briefed_and_cuts_long_titles() {
+        let decision = |key: &str, heading: &str, covering: bool| RankedDecision {
+            key: key.to_string(),
+            heading: heading.to_string(),
+            covering,
+        };
+        let ranked = vec![
+            decision("a", "Shown", true),
+            decision("b", "Briefed already", true),
+            decision("c", "Not covering", false),
+            decision("d", &format!("Very long {}", "title ".repeat(30)), true),
+        ];
+        let mut memory = brief_memory::BriefSession::default();
+        memory.record("b");
+        let note = unbriefed_covering_note(
+            "src/x.ts",
+            &ranked,
+            &[],
+            Some(&memory),
+            crate::rules::brief::DEFAULT_MAX_CHARS,
+        );
+        let note = note.unwrap();
+        assert!(note.contains("Shown"));
+        assert!(!note.contains("Briefed already") && !note.contains("Not covering"));
+        assert!(note.contains('…'), "{note}");
+        assert!(note.contains("--file src/x.ts --limit 4"), "{note}");
+        assert_eq!(plain_title("a\n\tb\u{1b}c"), "a b c");
     }
 
     /// A v2 decision whose title names no decision, so the heading must not be
