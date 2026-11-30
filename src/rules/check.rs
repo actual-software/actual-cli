@@ -142,6 +142,13 @@ pub enum ArtifactKind {
 /// budgets alone total 185 seconds, so it must be on the 200-second one.
 pub const CHECK_BUDGET: Duration = Duration::from_secs(150);
 
+/// The timeout the plugin ships for the two gates' hooks
+/// (`hooks/hooks.json` in `actual-skill`: 200 seconds for `plan-check` and
+/// `impl-check`). The rank and the judge run one after the other inside it, so
+/// a test holds their deadlines, and what else the hook does, to it. Keep it
+/// equal to the shipped value.
+pub const GATE_HOOK_TIMEOUT: Duration = Duration::from_secs(200);
+
 /// The inactivity-timeout cap a caller must resolve the judge's runner with.
 ///
 /// `CHECK_BUDGET` is a wall-clock deadline on the whole call, enforced by the
@@ -209,9 +216,13 @@ pub const JUDGE_CHUNK: usize = 10;
 /// waiting its turn has not started, so its [`FIRST_CALL_BUDGET`] has not
 /// either; [`CHECK_BUDGET`] covers the whole queue.
 ///
-/// Provisional: six keeps a 60-rule check (the default `impl-check` cap) a
-/// single wave, and is to be set from a burst measured on both runners.
-pub const JUDGE_CONCURRENCY: usize = 6;
+/// Eight, from a burst of 42 calls (416 rules) on claude-cli and codex-cli:
+/// no call failed or was retried at four, six or eight at once, and eight
+/// finished all 416 rules in 34 seconds on claude-cli and 54 to 63 on
+/// codex-cli, where six took 40 to 43 and 81 to 82. Four was too slow: 200
+/// rules took 47 to 49 seconds on codex-cli. Up to 80 rules, which holds the
+/// gates' default of 60, is a single wave.
+pub const JUDGE_CONCURRENCY: usize = 8;
 
 /// How the judge classified a rule against the artifact (a plan or a diff).
 ///
@@ -832,7 +843,7 @@ mod tests {
     /// the hook does under the plugin's 200-second gate timeout.
     #[test]
     fn test_the_gate_rank_and_the_judge_fit_inside_the_hook_timeout() {
-        let hook_timeout = Duration::from_secs(200);
+        let hook_timeout = GATE_HOOK_TIMEOUT;
         let spent = CHECK_BUDGET + crate::rules::scope::rank::GATE_RANK_BUDGET;
         assert!(spent < hook_timeout, "{spent:?}");
         assert!(hook_timeout - spent >= Duration::from_secs(15));
@@ -1558,8 +1569,8 @@ mod tests {
     }
 
     /// 420 rules are 42 calls. No more than [`JUDGE_CONCURRENCY`] run at once,
-    /// each is made exactly once, they take seven waves, and the verdicts still
-    /// come back in the order of the rules.
+    /// each is made exactly once, they take as many waves as that allows, and
+    /// the verdicts still come back in the order of the rules.
     #[tokio::test(start_paused = true)]
     async fn test_check_bounds_how_many_calls_run_at_once() {
         use std::sync::atomic::Ordering::SeqCst;
@@ -1571,7 +1582,8 @@ mod tests {
             .unwrap();
         assert_eq!(runner.calls.load(SeqCst), 42);
         assert_eq!(runner.peak.load(SeqCst), JUDGE_CONCURRENCY);
-        assert_eq!(started.elapsed(), Duration::from_secs(70));
+        let waves = 42usize.div_ceil(JUDGE_CONCURRENCY) as u64;
+        assert_eq!(started.elapsed(), Duration::from_secs(10 * waves));
         let ids: Vec<&str> = verdicts.iter().map(|v| v.rule_id.as_str()).collect();
         let expected: Vec<&str> = rules.iter().map(|r| r.rule_id.as_str()).collect();
         assert_eq!(ids, expected);

@@ -2755,8 +2755,10 @@ fn codex_typed_override(
 }
 
 /// The most rules the command in [`partial_coverage_note`] asks one run to
-/// judge. Provisional: set from a burst measured on both runners, so that the
-/// run finishes inside the check's deadline.
+/// judge. Two hundred rules took 17 to 18 seconds on claude-cli and 31 to 34 on
+/// codex-cli with eight calls at once, four or five times inside the check's
+/// 150-second deadline; all 416 took 34 and 54 to 63, about two and a half
+/// times inside it, which leaves less room for a slow period.
 const JUDGE_REST_MAX: usize = 200;
 
 /// The disclosure line for a partially-judged round: plain enough that
