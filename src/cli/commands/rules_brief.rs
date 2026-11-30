@@ -825,18 +825,14 @@ const NAMED_TITLE_CHARS: usize = 60;
 /// whitespace one space, and a long title is cut. A title is free text from a
 /// rule file.
 fn plain_title(title: &str) -> String {
-    let one_line: String = title
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let one_line = super::adr_report::clean(title, usize::MAX);
     if one_line.chars().count() <= NAMED_TITLE_CHARS {
         return one_line;
     }
-    let cut: String = one_line.chars().take(NAMED_TITLE_CHARS).collect();
-    format!("{}…", cut.trim_end())
+    format!(
+        "{}…",
+        super::adr_report::clean(&one_line, NAMED_TITLE_CHARS).trim_end()
+    )
 }
 
 /// The note naming covering decisions the brief leaves out: up to

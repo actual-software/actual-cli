@@ -145,7 +145,13 @@ names several files keeps the decision for the ones it can still govern.
 file headers, with git's `a/` and `b/` prefixes removed, so root and excludes
 judge `packages/web/src/x.ts` and not `b/packages/web/src/x.ts`. The prefixed
 copies those headers leave in the diff's text, and `/dev/null`, are not read as
-paths. Other paths named in the diff's lines still count.
+paths. Paths named in the diff's lines (an import, a comment) are not changed
+files and are never scored. A document that declares `paths` is selected for a
+diff only when one of those globs matches a changed file; otherwise it is
+dropped and counted under `excluded_path`, however well its words match. A
+document that declares no paths, or whose glob can't be evaluated, is still
+selected on its words. See "Rules that name the changed file" in
+`RULE_SELECTION.md`.
 
 **Status.** `deleted`, `draft`, `archived-draft`, `deferred`, `rejected` and
 `suggested` mark a decision that does not govern, as do `superseded` and `deprecated`, which no

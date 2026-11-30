@@ -469,7 +469,7 @@ fn question(
 
 /// `text` with control characters and runs of whitespace folded to one space,
 /// cut to `max` characters.
-fn clean(text: &str, max: usize) -> String {
+pub(super) fn clean(text: &str, max: usize) -> String {
     let folded: String = text
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty())
@@ -537,7 +537,7 @@ pub(super) fn keep_diff(session_id: &str, diff: &str) {
 /// Remove the saved diff: the rest has been judged, or the next prompt began.
 pub(super) fn discard_diff(session_id: &str) {
     if let Some(path) = saved_diff_path(session_id) {
-        let _ = std::fs::remove_file(path);
+        let _ = crate::config::paths::remove_secure(&path);
     }
 }
 
@@ -1550,7 +1550,7 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
             !none.contains("--diff-file '") && !none.contains(".diff"),
             "{none}"
         );
-        assert!(none.contains("on the same changes"), "{none}");
+        assert!(none.contains("if you have committed the changes"), "{none}");
 
         keep_diff("s-note", "diff --git a/x b/x\n+one\n");
         let path = saved_diff_path("s-note").unwrap();
@@ -1591,6 +1591,35 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
             s.turn = 1;
         });
         assert!(!path.exists());
+    }
+
+    /// A write that died halfway leaves `<hash>.diff.tmp`, a plaintext diff.
+    /// Discarding removes it with the file, and the prune takes one that was
+    /// left behind for 7 days.
+    #[cfg(all(feature = "telemetry", unix))]
+    #[test]
+    fn test_a_half_written_saved_diff_is_removed_and_pruned() {
+        let _lock = lock();
+        let fx = Fixture::new(TELEMETRY_ON);
+        keep_diff("s-tmp", "diff --git a/x b/x\n+one\n");
+        let path = saved_diff_path("s-tmp").unwrap();
+        let tmp = path.with_extension("diff.tmp");
+        std::fs::write(&tmp, "diff --git a/x b/x\n+two\n").unwrap();
+        discard_diff("s-tmp");
+        assert!(!path.exists() && !tmp.exists());
+
+        std::fs::write(&tmp, "left behind").unwrap();
+        let eight_days = std::time::Duration::from_secs(8 * 24 * 60 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - eight_days)
+            .unwrap();
+        governance_session::update("s-other", &crate::rules::rules_dir(fx.repo.path()), |s| {
+            s.turn = 1;
+        });
+        assert!(!tmp.exists());
     }
 
     /// A build without the `telemetry` feature reports nothing, so it never

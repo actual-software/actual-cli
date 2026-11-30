@@ -279,8 +279,8 @@ that declaration as an answer, not a hint.
   take the window first**, in a fixed order: MUST and MUST NOT before the
   rest, then the narrowest scope (the deepest matching glob), then the
   document's name, then the rule's id. They are not rotated. In a hook, a rule
-  judged and passed is cleared, so each round takes the next ones not yet
-  judged; the rules found by words rotate through the slots left over.
+  judged and passed is cleared, so a round on an unchanged diff takes the next
+  ones not yet judged; the command in the note reaches the rest; the rules found by words rotate through the slots left over.
 - **Nothing is left out silently.** `--json` and `--selection-only` report
   `unjudged_covering` (a count and the documents), and the note says
   "Checked X of Y rules that apply", with a command for the rest. A direct run
@@ -404,8 +404,10 @@ in stage-1 order, with its stage-1 `score` and, when stage 2 scored it, its
 or cutoff can be tried on the same answer without asking the model again.
 
 `plan-check` and `impl-check` select the same way before they judge, and take
-`--limit`, `--candidates` and `--no-rank` with the same meaning, plus
-`--max-rules N` (default 40), the most individual rules one check judges. The
+`--limit`, `--candidates` and `--no-rank` with the same meaning (for a diff,
+rules whose declared paths match a changed file skip all three; see above),
+plus `--max-rules N` (default 40 for `plan-check`, 60 for `impl-check`), the
+most individual rules one check judges. The
 judge reads them in calls of at most 10, sent at once, so its time follows the
 largest call rather than the whole list.
 `--selection-only` prints, as JSON, what the judge would be handed — the

@@ -656,12 +656,12 @@ struct GatheredRules {
 /// sees round 0's window (offset zero, identical to the old fixed-prefix
 /// behavior), and a session that revises only a few times before approval
 /// may never rotate far enough to reach a very large tail of rules it has
-/// not yet judged even once. Judging the entire candidate set in a single
-/// round regardless of size needs concurrent, sharded judge calls instead
-/// of a bigger one, which is real implementation work tracked separately as
-/// AK-743 — this only ensures the gap moves round over round instead of
-/// calcifying on the same never-judged rules forever, and never lets a rule
-/// already known to conflict drop out of view.
+/// not yet judged even once. Rules of documents whose declared paths cover a
+/// changed file take the window first, in a fixed order (see
+/// [`gather_rules_capped`]); this rotation only moves the rest, so the gap
+/// moves round over round instead of calcifying on the same never-judged
+/// rules forever, and never lets a rule already known to conflict drop out of
+/// view. What a round leaves out is disclosed with the command that checks it.
 ///
 /// A document that no longer parses (removed, edited to something invalid,
 /// between selection and this read) is skipped rather than failing the whole
@@ -2777,7 +2777,6 @@ pub(super) fn partial_coverage_note(
     session_id: Option<&str>,
 ) -> String {
     let copy = artifact_copy(kind);
-    let rest = total.saturating_sub(judged);
     let rules = total.min(JUDGE_REST_MAX);
     // In a hook, the diff the judge saw is kept while the session's state is,
     // so the command reads that one however the work has moved on since.
@@ -2791,25 +2790,30 @@ pub(super) fn partial_coverage_note(
                 super::adr_report::shell_word(&path.to_string_lossy())
             ),
             None => format!(
-                "run `actual impl-check --max-rules {rules}` on the same changes (add \
-                 `--diff-file` with the diff if you have committed them)"
+                "run `actual impl-check --max-rules {rules}`, adding `--diff-file <diff>` if you \
+                 have committed the changes"
             ),
         },
         check::ArtifactKind::Plan => {
             format!("run `actual plan-check --plan-file <your plan> --max-rules {rules}`")
         }
     };
-    let past = if total > JUDGE_REST_MAX {
-        format!(
-            " One run judges at most {JUDGE_REST_MAX}, so {} stay unchecked.",
-            total - rules
+    // The command is a direct run, which keeps no session: it judges the first
+    // rules again along with the rest, so it is said to check them all, or as
+    // many as one run holds.
+    let (goal, past) = if total > JUDGE_REST_MAX {
+        (
+            format!("To check up to {rules} of them"),
+            format!(
+                " The other {} stay unchecked: one run judges at most {JUDGE_REST_MAX}.",
+                total - rules
+            ),
         )
     } else {
-        String::new()
+        (format!("To check all {total}"), String::new())
     };
     format!(
-        "Checked {judged} of {total} rules that apply to this {}. To check the other {rest}, \
-         {command}.{past}",
+        "Checked {judged} of {total} rules that apply to this {}. {goal}, {command}.{past}",
         copy.noun
     )
 }
@@ -4172,7 +4176,8 @@ pub(crate) mod tests {
     fn test_partial_coverage_note_says_what_was_checked_and_how_to_check_the_rest() {
         let diff = partial_coverage_note(40, 90, check::ArtifactKind::Diff, None);
         assert!(diff.starts_with("Checked 40 of 90 rules that apply to this diff."));
-        assert!(diff.contains("check the other 50"));
+        assert!(diff.contains("To check all 90, run"));
+        assert!(!diff.contains("the other"));
         assert!(diff.contains("`actual impl-check --max-rules 90`"));
         let plan = partial_coverage_note(40, 90, check::ArtifactKind::Plan, None);
         assert!(plan.starts_with("Checked 40 of 90 rules that apply to this plan."));
@@ -4189,10 +4194,12 @@ pub(crate) mod tests {
     fn test_partial_coverage_note_caps_the_command_and_names_what_stays_unchecked() {
         let note = partial_coverage_note(60, 418, check::ArtifactKind::Diff, None);
         assert!(note.contains("--max-rules 200"), "{note}");
+        assert!(note.contains("To check up to 200 of them"), "{note}");
         assert!(
-            note.contains("at most 200, so 218 stay unchecked"),
+            note.contains("The other 218 stay unchecked: one run judges at most 200"),
             "{note}"
         );
+        assert!(!note.contains("the other 358"), "{note}");
     }
 
     /// `--json` names the covering rules a round left out, and says nothing

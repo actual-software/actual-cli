@@ -938,11 +938,12 @@ fn prune_stale(dir: &std::path::Path) {
     let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
-        // A session's state, and the diff a partly-judged round saved for the
-        // command that checks the rest.
+        // A session's state, the diff a partly-judged round saved for the
+        // command that checks the rest, and what a write that died halfway
+        // left beside either.
         if path
             .extension()
-            .is_none_or(|ext| ext != "json" && ext != "diff")
+            .is_none_or(|ext| ext != "json" && ext != "diff" && ext != "tmp")
         {
             continue;
         }
