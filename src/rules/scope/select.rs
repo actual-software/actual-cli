@@ -169,6 +169,10 @@ pub struct SelectedRule {
     /// narrower the scope. Zero for any other rule. Not part of the JSON form.
     #[serde(skip)]
     pub cover_depth: usize,
+    /// For a covering document, the changed files its declared globs match.
+    /// Empty for any other rule. Not part of the JSON form.
+    #[serde(skip)]
+    pub cover_files: Vec<String>,
     /// The ranker's verdict, absent when stage 2 did not run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
@@ -383,6 +387,7 @@ impl Prefiltered {
                         score: hit.score,
                         stage: Stage::Prefilter,
                         cover_depth: 0,
+                        cover_files: Vec::new(),
                         verdict: None,
                         reason: prefilter_reason(hit),
                     }),
@@ -522,6 +527,7 @@ impl Prefiltered {
                         Stage::Prefilter
                     },
                     cover_depth: 0,
+                    cover_files: Vec::new(),
                     verdict,
                     reason,
                 },
@@ -575,6 +581,7 @@ impl Prefiltered {
                     .map(|glob| glob.segments)
                     .max()
                     .unwrap_or(0),
+                cover_files: hit.covered_files(),
                 verdict: None,
                 reason: prefilter_reason(hit),
             })

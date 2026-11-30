@@ -450,6 +450,34 @@ fn diff_header_paths(diff: &str) -> Vec<String> {
     paths
 }
 
+/// A unified diff cut into one section per file, each with the paths its own
+/// header names. A section starts at a `diff --git ` line in column 0 and runs
+/// to the next one, so an added line that merely reads `diff --git` (it starts
+/// with `+`) never starts one. Text before the first such line is the
+/// preamble, a section with no paths. Joining the sections' text gives the
+/// diff back.
+pub fn diff_sections(diff: &str) -> Vec<(String, Vec<String>)> {
+    let mut starts: Vec<usize> = Vec::new();
+    let mut offset = 0;
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    let mut out = Vec::new();
+    let first = starts.first().copied().unwrap_or(diff.len());
+    if first > 0 {
+        out.push((diff[..first].to_string(), Vec::new()));
+    }
+    for (i, &start) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(diff.len());
+        let text = &diff[start..end];
+        out.push((text.to_string(), diff_header_paths(text)));
+    }
+    out
+}
+
 /// The file a `diff --git a/X b/X` line names, when both sides are the same
 /// `X`: the line's middle is the space between the two. A quoted name, or two
 /// different names, give `None`.
@@ -530,6 +558,18 @@ pub struct Match {
 }
 
 impl Match {
+    /// The changed files this document's declared globs match outright, in
+    /// first-seen order and without duplicates. Empty unless it covers one.
+    pub fn covered_files(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for glob in &self.matched_globs {
+            if glob.exact && glob.declared && !out.contains(&glob.query_path) {
+                out.push(glob.query_path.clone());
+            }
+        }
+        out
+    }
+
     /// Whether one of the globs this document's header declares matches a path
     /// the query named outright. Agreement by shared prefix, an extensionless
     /// file the glob could not answer, a glob that would not compile, and a

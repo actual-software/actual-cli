@@ -286,6 +286,12 @@ that declaration as an answer, not a hint.
   "Checked X of Y rules that apply", with a command for the rest. A direct run
   keeps no session, so the command asks for at most 200 rules and the note
   says how many stay unchecked past that.
+- **Each covering rule is judged on its own files.** Covering rules are
+  grouped by the changed files they matched (at most six groups; past six the
+  two smallest merge and see both sets), and a group is shown only those
+  files' sections of the diff. A rule found by its words alone, or one whose
+  files can't be matched to a section, sees the whole diff. A violation in
+  another file can't block a rule whose files are clean.
 - **`rules brief --file` names what it leaves out.** Decisions whose declared
   paths cover the file, that `--limit` cut, are named after the brief: up to
   three titles and "and N more", with the command that briefs them. Naming a
