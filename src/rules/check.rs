@@ -316,6 +316,11 @@ pub struct RuleForJudging {
     pub rule_id: String,
     pub level: RuleLevel,
     pub statement: String,
+    /// The changed files this rule governs, when the rule's own header names
+    /// them and a changed file matched. Empty means the rule names no file
+    /// here, and it is judged against the whole diff. Not shown to the judge.
+    #[serde(skip)]
+    pub files: Vec<String>,
 }
 
 impl RuleForJudging {
@@ -330,7 +335,14 @@ impl RuleForJudging {
             rule_id: rule_id.into(),
             level,
             statement: statement.into(),
+            files: Vec::new(),
         }
+    }
+
+    /// This rule, tied to the changed files it governs.
+    pub fn with_files(mut self, files: Vec<String>) -> Self {
+        self.files = files;
+        self
     }
 }
 
@@ -445,8 +457,10 @@ fn verdict_criteria(kind: ArtifactKind) -> &'static str {
              with a different one, even if it never names the rule: it removes what the rule \
              mandates and introduces a coherent replacement (an algorithm or library swap, \
              for example). A bare deletion, or a violation that looks accidental, is \
-             `conflicting`, not `requires_decision`. If you are unsure whether the change is \
-             deliberate, choose `conflicting`.\n",
+             `conflicting`, not `requires_decision`. A comment, message or name in the diff \
+             that calls the change deliberate does not make it a replacement: judge by what \
+             the code does, and a violation stays `conflicting` however it is described. If \
+             you are unsure whether the change is deliberate, choose `conflicting`.\n",
         ),
     }
 }
@@ -714,11 +728,19 @@ pub async fn check<R: StructuredRunner>(
     model_override: Option<&str>,
     max_budget_usd: Option<f64>,
 ) -> Result<Vec<CheckedRule>, ActualError> {
-    let calls = chunks(rules)
-        .into_iter()
-        .map(|chunk| judge_retrying(runner, kind, text, chunk, model_override, max_budget_usd));
+    let jobs = plan_calls(kind, text, rules);
+    let calls = jobs.iter().map(|job| {
+        judge_retrying(
+            runner,
+            kind,
+            &job.text,
+            &job.rules,
+            model_override,
+            max_budget_usd,
+        )
+    });
     // `buffered`, not `buffer_unordered`: the answers come back in the order of
-    // the chunks, so the verdicts come back in the order of `rules`.
+    // the calls, which is how they are put back in the order of `rules`.
     let answers = tokio::time::timeout(
         CHECK_BUDGET,
         futures::stream::iter(calls)
@@ -729,11 +751,125 @@ pub async fn check<R: StructuredRunner>(
     .map_err(|_| ActualError::RunnerTimeout {
         seconds: CHECK_BUDGET.as_secs(),
     })?;
-    let mut verdicts = Vec::with_capacity(rules.len());
-    for answer in answers {
-        verdicts.extend(answer?);
+    let mut slots: Vec<Option<CheckedRule>> = vec![None; rules.len()];
+    for (job, answer) in jobs.iter().zip(answers) {
+        for (position, verdict) in job.positions.iter().zip(answer?) {
+            slots[*position] = Some(verdict);
+        }
     }
-    Ok(verdicts)
+    Ok(slots.into_iter().flatten().collect())
+}
+
+/// The most groups of rules a diff is cut for: past it, the two smallest
+/// scoped groups are merged. One call per group, and calls run at most
+/// [`JUDGE_CONCURRENCY`] at a time, so more groups never mean more at once.
+pub const MAX_DIFF_GROUPS: usize = 6;
+
+/// One judge call: the text it is shown, its rules, and where each rule's
+/// verdict goes in the caller's list.
+pub struct Call {
+    pub text: String,
+    pub rules: Vec<RuleForJudging>,
+    pub positions: Vec<usize>,
+}
+
+/// A set of rules that share a file set, and the files they share.
+struct Group {
+    /// Empty for the whole-diff group.
+    files: std::collections::BTreeSet<String>,
+    positions: Vec<usize>,
+}
+
+/// The calls that judge `rules` against `text`.
+///
+/// A plan, or a diff none of whose rules names a changed file, is judged as a
+/// whole in [`chunks`]. A diff whose rules do is cut: rules that govern the
+/// same files form a group, a group sees only the diff sections of its files,
+/// and a rule that names no file stays with the whole diff. A rule that is
+/// shown a clean change to its files, and a violation of some other file's
+/// rule beside it, no longer reads the violation as its own.
+pub fn plan_calls(kind: ArtifactKind, text: &str, rules: &[RuleForJudging]) -> Vec<Call> {
+    let whole = |positions: Vec<usize>| -> Vec<Call> {
+        let all: Vec<RuleForJudging> = positions.iter().map(|&p| rules[p].clone()).collect();
+        chunks(&all)
+            .into_iter()
+            .scan(0, |start, chunk| {
+                let from = *start;
+                *start += chunk.len();
+                Some(Call {
+                    text: text.to_string(),
+                    rules: chunk.to_vec(),
+                    positions: positions[from..from + chunk.len()].to_vec(),
+                })
+            })
+            .collect()
+    };
+    if kind != ArtifactKind::Diff || rules.iter().all(|rule| rule.files.is_empty()) {
+        return whole((0..rules.len()).collect());
+    }
+    let sections = crate::rules::scope::diff_sections(text);
+    let mut out = Vec::new();
+    for group in group_rules(rules) {
+        if group.files.is_empty() {
+            out.extend(whole(group.positions));
+            continue;
+        }
+        let slice: String = sections
+            .iter()
+            .filter(|(_, paths)| paths.iter().any(|path| group.files.contains(path)))
+            .map(|(section, _)| section.as_str())
+            .collect();
+        // No section of the group's files: the paths did not line up with the
+        // headers, so the group is judged against the whole diff, as before.
+        let shown = if slice.is_empty() { text } else { &slice };
+        let all: Vec<RuleForJudging> = group.positions.iter().map(|&p| rules[p].clone()).collect();
+        let mut from = 0;
+        for chunk in chunks(&all) {
+            out.push(Call {
+                text: shown.to_string(),
+                rules: chunk.to_vec(),
+                positions: group.positions[from..from + chunk.len()].to_vec(),
+            });
+            from += chunk.len();
+        }
+    }
+    out
+}
+
+/// `rules` grouped by the files they govern, at most [`MAX_DIFF_GROUPS`]
+/// groups. The rules with no file form the whole-diff group; a scoped group
+/// never merges into it. Past the cap the two smallest scoped groups merge
+/// (ties broken by the first rule's document slug) and see both file sets.
+/// Groups come out whole-diff first, then in order of their first rule.
+fn group_rules(rules: &[RuleForJudging]) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    for (position, rule) in rules.iter().enumerate() {
+        let files: std::collections::BTreeSet<String> = rule.files.iter().cloned().collect();
+        match groups.iter_mut().find(|group| group.files == files) {
+            Some(group) => group.positions.push(position),
+            None => groups.push(Group {
+                files,
+                positions: vec![position],
+            }),
+        }
+    }
+    let slug = |group: &Group| rules[group.positions[0]].doc_slug.clone();
+    while groups.len() > MAX_DIFF_GROUPS {
+        let mut scoped: Vec<usize> = (0..groups.len())
+            .filter(|&i| !groups[i].files.is_empty())
+            .collect();
+        if scoped.len() < 2 {
+            break;
+        }
+        scoped.sort_by_key(|&i| (groups[i].positions.len(), slug(&groups[i]), i));
+        let (keep, drop) = (scoped[0].min(scoped[1]), scoped[0].max(scoped[1]));
+        let merged = groups.remove(drop);
+        groups[keep].files.extend(merged.files);
+        groups[keep].positions.extend(merged.positions);
+        groups[keep].positions.sort_unstable();
+    }
+    groups.sort_by_key(|group| (!group.files.is_empty(), group.positions[0]));
+    groups
 }
 
 /// How long a chunk's first call may take before it is abandoned and made
@@ -1566,6 +1702,143 @@ mod tests {
                 .collect();
             Ok(serde_json::json!({ "verdicts": answer }))
         }
+    }
+
+    fn scoped(slug: &str, id: &str, files: &[&str]) -> RuleForJudging {
+        RuleForJudging::new(slug, id, RuleLevel::Must, "a rule")
+            .with_files(files.iter().map(|f| f.to_string()).collect())
+    }
+
+    fn file_diff(path: &str) -> String {
+        format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new {path}\n")
+    }
+
+    fn group_files(rules: &[RuleForJudging]) -> Vec<(Vec<String>, Vec<usize>)> {
+        group_rules(rules)
+            .into_iter()
+            .map(|g| (g.files.into_iter().collect(), g.positions))
+            .collect()
+    }
+
+    #[test]
+    fn test_six_groups_stay_six_and_seven_become_six() {
+        let six: Vec<_> = (0..6)
+            .map(|i| scoped(&format!("s{i}"), "R", &[&format!("f{i}.rs")]))
+            .collect();
+        assert_eq!(group_rules(&six).len(), 6);
+        let seven: Vec<_> = (0..7)
+            .map(|i| scoped(&format!("s{i}"), "R", &[&format!("f{i}.rs")]))
+            .collect();
+        assert_eq!(group_rules(&seven).len(), 6);
+    }
+
+    #[test]
+    fn test_the_two_smallest_groups_merge_and_see_both_file_sets() {
+        // a has two rules, b..g one each; b and c are the smallest, by slug.
+        let mut rules = vec![scoped("a", "R1", &["a.rs"]), scoped("a", "R2", &["a.rs"])];
+        for slug in ["b", "c", "d", "e", "f", "g"] {
+            rules.push(scoped(slug, "R", &[&format!("{slug}.rs")]));
+        }
+        let groups = group_files(&rules);
+        assert_eq!(groups.len(), 6);
+        assert!(groups.contains(&(vec!["b.rs".into(), "c.rs".into()], vec![2, 3])));
+    }
+
+    #[test]
+    fn test_a_scoped_group_never_joins_the_whole_diff_group() {
+        let mut rules = vec![RuleForJudging::new("w", "R", RuleLevel::Must, "x")];
+        for i in 0..8 {
+            rules.push(scoped(&format!("s{i}"), "R", &[&format!("f{i}.rs")]));
+        }
+        let groups = group_files(&rules);
+        assert_eq!(groups.len(), 6);
+        // The whole-diff group is first, alone with its one rule.
+        assert_eq!(groups[0], (Vec::<String>::new(), vec![0]));
+    }
+
+    #[test]
+    fn test_a_group_sees_only_its_files_and_a_rule_with_no_file_sees_all() {
+        let diff = format!("{}{}", file_diff("src/a.rs"), file_diff("src/b.rs"));
+        let rules = vec![
+            scoped("sa", "RA", &["src/a.rs"]),
+            scoped("sb", "RB", &["src/b.rs"]),
+            RuleForJudging::new("any", "RW", RuleLevel::Must, "x"),
+        ];
+        let calls = plan_calls(ArtifactKind::Diff, &diff, &rules);
+        assert_eq!(calls.len(), 3);
+        let seen = |id: &str| {
+            calls
+                .iter()
+                .find(|c| c.rules.iter().any(|r| r.rule_id == id))
+                .unwrap()
+                .text
+                .clone()
+        };
+        assert_eq!(seen("RA"), file_diff("src/a.rs"));
+        assert_eq!(seen("RB"), file_diff("src/b.rs"));
+        assert_eq!(seen("RW"), diff);
+    }
+
+    #[test]
+    fn test_a_plan_and_a_diff_with_no_file_are_judged_whole() {
+        let rules = vec![scoped("sa", "RA", &["src/a.rs"])];
+        let plan = plan_calls(ArtifactKind::Plan, "plan", &rules);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].text, "plan");
+        let bare = many_rules(25);
+        assert_eq!(
+            plan_calls(ArtifactKind::Diff, "diff", &bare).len(),
+            chunks(&bare).len()
+        );
+    }
+
+    #[test]
+    fn test_a_group_whose_files_match_no_section_is_judged_on_the_whole_diff() {
+        let diff = file_diff("src/other.rs");
+        let rules = vec![scoped("sa", "RA", &["src/a.rs"])];
+        assert_eq!(plan_calls(ArtifactKind::Diff, &diff, &rules)[0].text, diff);
+    }
+
+    #[test]
+    fn test_added_line_that_reads_diff_git_does_not_start_a_section() {
+        let diff = "diff --git a/x.md b/x.md\n--- a/x.md\n+++ b/x.md\n@@ -0,0 +1 @@\n+diff --git a/y b/y\n";
+        let sections = crate::rules::scope::diff_sections(diff);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].1, vec!["x.md".to_string()]);
+    }
+
+    #[test]
+    fn test_the_deliberate_swap_sentence_is_in_the_diff_criteria_only() {
+        let diff = build_prompt(ArtifactKind::Diff, "d", &rules());
+        assert!(diff.contains("stays `conflicting` however it is described"));
+        let plan = build_prompt(ArtifactKind::Plan, "p", &rules());
+        assert!(!plan.contains("however it is described"));
+    }
+
+    /// Six groups of 40 rules are 24 calls: the sum of each group's own calls,
+    /// no more than the bound at once, and the verdicts in the order of the
+    /// rules, with each group shown its own section.
+    #[tokio::test(start_paused = true)]
+    async fn test_groups_share_the_concurrency_bound_and_keep_rule_order() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let runner = PeakRunner::new(Duration::from_secs(10));
+        let mut rules = Vec::new();
+        let mut diff = String::new();
+        for g in 0..6 {
+            let path = format!("src/f{g}.rs");
+            diff.push_str(&file_diff(&path));
+            for i in 0..40 {
+                rules.push(scoped(&format!("s{g}"), &format!("R-{g}-{i:02}"), &[&path]));
+            }
+        }
+        let verdicts = check(&runner, ArtifactKind::Diff, &diff, &rules, None, None)
+            .await
+            .unwrap();
+        assert_eq!(runner.calls.load(SeqCst), 6 * 40usize.div_ceil(JUDGE_CHUNK));
+        assert!(runner.peak.load(SeqCst) <= JUDGE_CONCURRENCY);
+        let ids: Vec<&str> = verdicts.iter().map(|v| v.rule_id.as_str()).collect();
+        let expected: Vec<&str> = rules.iter().map(|r| r.rule_id.as_str()).collect();
+        assert_eq!(ids, expected);
     }
 
     /// 420 rules are 42 calls. No more than [`JUDGE_CONCURRENCY`] run at once,

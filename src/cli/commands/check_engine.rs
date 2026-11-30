@@ -353,7 +353,7 @@ pub(super) fn run_pipeline_filtered(
     tracing::info!(
         "judge: {} rules in {} calls, {:.1} s, {}",
         gathered.rules.len(),
-        check::chunks(&gathered.rules).len(),
+        check::plan_calls(kind, plan_text, &gathered.rules).len(),
         judge_started.elapsed().as_secs_f64(),
         if answer.is_ok() { "answered" } else { "failed" }
     );
@@ -731,12 +731,10 @@ fn gather_rules_capped(
                 excluded += 1;
                 continue;
             }
-            candidates.push(RuleForJudging::new(
-                selected.slug.clone(),
-                rule.id,
-                rule.level,
-                rule.statement,
-            ));
+            candidates.push(
+                RuleForJudging::new(selected.slug.clone(), rule.id, rule.level, rule.statement)
+                    .with_files(selected.cover_files.clone()),
+            );
             cover_depths
                 .push((selected.stage == scope::Stage::Covering).then_some(selected.cover_depth));
         }
@@ -4411,6 +4409,12 @@ pub(crate) mod tests {
                 "aaa-shallow/R-A-001"
             ]
         );
+        // Each rule carries the changed file its document's glob matched, so
+        // the judge can be shown that file's part of the diff.
+        assert!(gathered
+            .rules
+            .iter()
+            .all(|r| r.files == vec!["services/widgets/api/x.rs".to_string()]));
     }
 
     #[test]
@@ -8475,6 +8479,7 @@ pub(crate) mod tests {
             score: 1.0,
             stage: scope::Stage::Prefilter,
             cover_depth: 0,
+            cover_files: Vec::new(),
             verdict: None,
             reason: String::new(),
         };

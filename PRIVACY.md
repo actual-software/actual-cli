@@ -780,7 +780,7 @@ text goes out as you work, without anyone typing a command.
 | Command | What the prompt holds |
 |---------|-----------------------|
 | `plan-check` | The plan's full text, and each judged rule's document slug, id, level and statement |
-| `impl-check` | The diff's full text, including the whole of any new file git doesn't ignore, and the same rule fields |
+| `impl-check` | The diff's text, including the whole of any new file git doesn't ignore, and the same rule fields. Rules whose declared paths match a changed file see only the part of the diff for the files they govern (see below); every other rule sees the whole diff |
 | `rules select` | The plan, the paths it names or `--file` adds, and each candidate rule's title (its slug when it has none), scope and up to four path patterns. Sent only when the first pass finds more rules than `--limit` keeps |
 
 `claude-cli` runs these calls with no tools, and the API runners have no file
@@ -797,7 +797,12 @@ it (the plugin passes it when `ACTUAL_GATE_RANK=off`), and so does
 `rules select --by-adr`. A check with more than 10 rules to judge sends the
 plan or diff in several prompts at once, each with up to 10 of the rules, and
 sends a prompt once more on the same runner when its answer fails or takes
-longer than 75 seconds; every one holds the same plan or diff.
+longer than 75 seconds. For a plan, every one holds the same plan. For a diff,
+the rules whose declared paths match a changed file are grouped by the files
+they govern (at most six groups), and a group's prompts hold only the diff
+sections of those files; the rules that name no file are judged against the
+whole diff. A rank prompt still holds the whole diff. No file is sent that a
+whole-diff prompt would not have sent.
 `rules eval --rank` can make it for each case in the file you give it. No prompt
 goes out when no rule applies or no runner is available. Turning telemetry off
 doesn't stop any of these calls.

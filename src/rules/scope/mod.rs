@@ -54,7 +54,9 @@ use crate::rules::{
 };
 
 pub use eval::{CaseResult, EvaluationReport, GoldenCase, Scores};
-pub use index::{Field, GlobMatch, IndexedDocument, Match, Query, ScopeIndex, Weights};
+pub use index::{
+    diff_sections, Field, GlobMatch, IndexedDocument, Match, Query, ScopeIndex, Weights,
+};
 pub use rank::{Candidate, RankedVerdict, Verdict};
 pub use select::{
     prefilter, select, Prefiltered, SelectedRule, Selection, Stage, Stage2, UnjudgedCovering,
