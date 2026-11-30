@@ -614,18 +614,15 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
 
     // A round that judged only some of the rules saves the diff it judged, for
     // the command in its note that checks the rest; one that judged them all
-    // has no use for it.
+    // has no use for it. A round that could not judge at all (no runner, a
+    // failed check) leaves an earlier round's saved diff where it is.
     if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
-        if matches!(
-            outcome,
+        match &outcome {
             Outcome::Verdicts {
-                partial: Some(_),
-                ..
-            }
-        ) {
-            super::adr_report::keep_diff(session_id, &diff_text);
-        } else {
-            super::adr_report::discard_diff(session_id);
+                partial: Some(_), ..
+            } => super::adr_report::keep_diff(session_id, &diff_text),
+            Outcome::NoRunner { .. } | Outcome::CheckFailed { .. } => {}
+            _ => super::adr_report::discard_diff(session_id),
         }
     }
 

@@ -577,7 +577,7 @@ impl Prefiltered {
                 cover_depth: hit
                     .matched_globs
                     .iter()
-                    .filter(|glob| glob.exact && glob.declared)
+                    .filter(|glob| glob.is_cover())
                     .map(|glob| glob.segments)
                     .max()
                     .unwrap_or(0),

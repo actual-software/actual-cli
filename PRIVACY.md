@@ -791,7 +791,7 @@ doesn't stop them, and anything they read goes to their provider.
 
 A `plan-check` or `impl-check` can make that `rules select` call first, with
 the diff standing in for the plan on `impl-check`, whether you run it yourself
-or a hook does. That rank prompt holds the same plan or diff the check sends,
+or a hook does. That rank prompt holds the whole plan or diff,
 and the candidate rules' titles, scopes and path patterns. `--no-rank` skips
 it (the plugin passes it when `ACTUAL_GATE_RANK=off`), and so does
 `rules select --by-adr`. A check with more than 10 rules to judge sends the

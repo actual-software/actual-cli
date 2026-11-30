@@ -51,8 +51,8 @@
 //!   `--claude-hook` mode, which prefix gets judged also rotates by round
 //!   (see [`gather_rules`]) so a rule in the truncated tail is not silently
 //!   unjudged for the entire life of a session — a mitigation, not a
-//!   guarantee: judging the full candidate set in one round regardless of
-//!   size is tracked separately (AK-743). A round whose judged prefix has
+//!   guarantee: the disclosure note names the command that judges the rest.
+//!   A round whose judged prefix has
 //!   nothing blocking is always recorded to the durable audit log even when
 //!   the hook itself stays silent-but-for-the-disclosure-notice, precisely
 //!   because this is the one fail-open path a human is least likely to

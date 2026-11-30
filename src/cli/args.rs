@@ -1923,7 +1923,8 @@ and clean\" from \"could not check\"; read --json's `status` field for that dist
 )]
 pub struct ImplCheckArgs {
     /// Read the diff from this file instead of stdin or the working-tree
-    /// diff. Mainly for scripting and testing. Ignored under `--claude-hook`,
+    /// diff. For scripting and testing, and to check the rest of a partly
+    /// judged hook round from the diff it saved. Ignored under `--claude-hook`,
     /// which always resolves the diff from the working tree (tracked changes
     /// plus untracked, non-ignored files, against the commit the turn started
     /// from when a `UserPromptSubmit` hook recorded one, otherwise against
@@ -1988,12 +1989,15 @@ pub struct ImplCheckArgs {
     #[arg(long, requires = "codex_ask")]
     pub codex_picker: bool,
 
-    /// Maximum number of rule documents to judge the diff against.
+    /// Maximum number of rule documents to judge the diff against. Documents
+    /// whose declared paths match a changed file are always kept; this caps
+    /// only those found by their words.
     #[arg(long, default_value_t = crate::cli::commands::check_engine::IMPL_LIMIT)]
     pub limit: usize,
 
     /// How many candidates the deterministic prefilter retrieves before the
-    /// limit is applied. Raised to `--limit` when smaller.
+    /// limit is applied (documents whose declared paths match a changed file
+    /// are kept regardless). Raised to `--limit` when smaller.
     #[arg(long, default_value_t = crate::cli::commands::check_engine::IMPL_CANDIDATES)]
     pub candidates: usize,
 

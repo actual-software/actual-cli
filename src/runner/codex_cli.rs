@@ -369,7 +369,10 @@ async fn run_codex_subprocess<T: serde::de::DeserializeOwned>(
         Err(e) if e.is_eof() => match close_open_brackets(json_str)
             .and_then(|closed| serde_json::from_str(&closed).ok())
         {
-            Some(parsed) => parsed,
+            Some(parsed) => {
+                tracing::warn!("codex answer ended before its closing brackets; closed them");
+                parsed
+            }
             None => return Err(e.into()),
         },
         Err(e) => return Err(e.into()),

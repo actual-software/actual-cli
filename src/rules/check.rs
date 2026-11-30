@@ -147,7 +147,8 @@ pub const CHECK_BUDGET: Duration = Duration::from_secs(150);
 /// `impl-check`). The rank and the judge run one after the other inside it, so
 /// a test holds their deadlines, and what else the hook does, to it. Keep it
 /// equal to the shipped value.
-pub const GATE_HOOK_TIMEOUT: Duration = Duration::from_secs(200);
+#[cfg(test)]
+const GATE_HOOK_TIMEOUT: Duration = Duration::from_secs(200);
 
 /// The inactivity-timeout cap a caller must resolve the judge's runner with.
 ///
@@ -789,29 +790,14 @@ struct Group {
 /// shown a clean change to its files, and a violation of some other file's
 /// rule beside it, no longer reads the violation as its own.
 pub fn plan_calls(kind: ArtifactKind, text: &str, rules: &[RuleForJudging]) -> Vec<Call> {
-    let whole = |positions: Vec<usize>| -> Vec<Call> {
-        let all: Vec<RuleForJudging> = positions.iter().map(|&p| rules[p].clone()).collect();
-        chunks(&all)
-            .into_iter()
-            .scan(0, |start, chunk| {
-                let from = *start;
-                *start += chunk.len();
-                Some(Call {
-                    text: text.to_string(),
-                    rules: chunk.to_vec(),
-                    positions: positions[from..from + chunk.len()].to_vec(),
-                })
-            })
-            .collect()
-    };
     if kind != ArtifactKind::Diff || rules.iter().all(|rule| rule.files.is_empty()) {
-        return whole((0..rules.len()).collect());
+        return calls_over(text, rules, (0..rules.len()).collect());
     }
     let sections = crate::rules::scope::diff_sections(text);
     let mut out = Vec::new();
     for group in group_rules(rules) {
         if group.files.is_empty() {
-            out.extend(whole(group.positions));
+            out.extend(calls_over(text, rules, group.positions));
             continue;
         }
         let slice: String = sections
@@ -822,18 +808,28 @@ pub fn plan_calls(kind: ArtifactKind, text: &str, rules: &[RuleForJudging]) -> V
         // No section of the group's files: the paths did not line up with the
         // headers, so the group is judged against the whole diff, as before.
         let shown = if slice.is_empty() { text } else { &slice };
-        let all: Vec<RuleForJudging> = group.positions.iter().map(|&p| rules[p].clone()).collect();
-        let mut from = 0;
-        for chunk in chunks(&all) {
-            out.push(Call {
-                text: shown.to_string(),
-                rules: chunk.to_vec(),
-                positions: group.positions[from..from + chunk.len()].to_vec(),
-            });
-            from += chunk.len();
-        }
+        out.extend(calls_over(shown, rules, group.positions));
     }
     out
+}
+
+/// The calls that judge the rules at `positions` against `text`: the fewest
+/// of at most [`JUDGE_CHUNK`] rules, in order, as near equal as they divide.
+fn calls_over(text: &str, rules: &[RuleForJudging], positions: Vec<usize>) -> Vec<Call> {
+    let all: Vec<RuleForJudging> = positions.iter().map(|&p| rules[p].clone()).collect();
+    let mut from = 0;
+    chunks(&all)
+        .into_iter()
+        .map(|chunk| {
+            let call = Call {
+                text: text.to_string(),
+                rules: chunk.to_vec(),
+                positions: positions[from..from + chunk.len()].to_vec(),
+            };
+            from += chunk.len();
+            call
+        })
+        .collect()
 }
 
 /// `rules` grouped by the files they govern, at most [`MAX_DIFF_GROUPS`]

@@ -262,7 +262,7 @@ impl IndexedDocument {
             PathGlob {
                 pattern: pattern.clone(),
             }
-            .matches_path("a")
+            .matcher()
             .is_none()
         })
     }
@@ -479,10 +479,20 @@ pub fn diff_sections(diff: &str) -> Vec<(String, Vec<String>)> {
 }
 
 /// The file a `diff --git a/X b/X` line names, when both sides are the same
-/// `X`: the line's middle is the space between the two. A quoted name, or two
-/// different names, give `None`.
+/// `X`: the line's middle is the space between the two. Quoted names are
+/// decoded first. Two different names, or one that does not decode, give `None`.
 fn same_name_both_sides(names: &str) -> Option<String> {
-    if names.starts_with('"') || names.len().is_multiple_of(2) {
+    if let Some(rest) = names.strip_prefix('"') {
+        // Both names are quoted, git quotes by content. The two are split at
+        // the `" "` between them, and each is decoded like a header name.
+        let (old, new) = rest.split_once("\" \"")?;
+        let old = crate::rules::git_path::unquote(&format!("\"{old}\""))?;
+        let new = crate::rules::git_path::unquote(&format!("\"{new}"))?;
+        let old = old.strip_prefix("a/")?;
+        let new = new.strip_prefix("b/")?;
+        return (old == new && !old.is_empty()).then(|| old.to_string());
+    }
+    if names.len().is_multiple_of(2) {
         return None;
     }
     let (old, new) = names.split_at(names.len() / 2);
@@ -563,7 +573,7 @@ impl Match {
     pub fn covered_files(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for glob in &self.matched_globs {
-            if glob.exact && glob.declared && !out.contains(&glob.query_path) {
+            if glob.is_cover() && !out.contains(&glob.query_path) {
                 out.push(glob.query_path.clone());
             }
         }
@@ -576,9 +586,7 @@ impl Match {
     /// glob read from a Verify block or the prose do not count: those are
     /// guesses, and "covering" is the claim that a rule governs a file.
     pub fn covers_changed_file(&self) -> bool {
-        self.matched_globs
-            .iter()
-            .any(|glob| glob.exact && glob.declared)
+        self.matched_globs.iter().any(GlobMatch::is_cover)
     }
 }
 
@@ -638,6 +646,14 @@ pub struct GlobMatch {
     /// read from a Verify block or the prose.
     #[serde(default)]
     pub declared: bool,
+}
+
+impl GlobMatch {
+    /// Whether this match is a document's own declared glob matching a changed
+    /// file outright: the one thing "covering" means.
+    pub fn is_cover(&self) -> bool {
+        self.exact && self.declared
+    }
 }
 
 /// Term-frequency half-saturation point. At `tf == TF_SATURATION` a term
@@ -1027,7 +1043,7 @@ impl ScopeIndex {
         if diff
             && !query_paths.is_empty()
             && !doc.include_globs.is_empty()
-            && !matched_globs.iter().any(|glob| glob.exact && glob.declared)
+            && !matched_globs.iter().any(GlobMatch::is_cover)
             && !doc.has_unusable_declared_glob()
         {
             return Scored::OutOfScope;
@@ -1290,7 +1306,12 @@ fn path_coverage(doc: &IndexedDocument, query_paths: &[String]) -> (f64, Vec<Glo
             // would decline every real file, then `glob_declined` would
             // suppress the prefix that was the only remaining match.
             let answer = matcher.as_ref().map(|matches| matches(query_path));
-            let exact = answer == Some(true);
+            // A declared file with no extension git or the index recognizes
+            // (`Dockerfile`, `mix.exs`) is rewritten to the directory glob
+            // `Dockerfile/**`, which does not match the file itself. The rule
+            // names that file, so it matches outright.
+            let names_the_file = glob.pattern.strip_suffix("/**") == Some(query_path.as_str());
+            let exact = answer == Some(true) || names_the_file;
             // Partial agreement, in the two directions it can run:
             //
             //   query is an ancestor of the glob's literal prefix -- a plan
@@ -3135,6 +3156,35 @@ copy to src/copy.rs
         assert!(slugs_for_diff(&index, &diff).is_empty());
     }
 
+    /// A declared file with no recognized extension names that file: the rule
+    /// covers a diff that touches it.
+    #[test]
+    fn test_a_declared_extensionless_file_covers_a_diff_that_touches_it() {
+        for file in ["Dockerfile", "mix.exs", "app/Makefile"] {
+            let index = index_of(vec![v2_doc("named", ".", &[file])]);
+            let diff = added_file_diff(file, "quux applies lot");
+            let hits = index.search(&Query::for_diff(diff), 10);
+            assert_eq!(hits.len(), 1, "{file}");
+            assert!(hits[0].covers_changed_file(), "{file}");
+        }
+        // Naming one file does not cover a neighbor.
+        let index = index_of(vec![v2_doc("named", ".", &["Dockerfile"])]);
+        let other = added_file_diff("Dockerfile.dev", "quux applies lot");
+        assert!(slugs_for_diff(&index, &other).is_empty());
+    }
+
+    /// A binary file or mode change with a quoted name has only the
+    /// `diff --git` line to name it.
+    #[test]
+    fn test_a_quoted_mode_only_or_binary_section_names_its_file() {
+        let diff = "diff --git \"a/d/\\303\\251.bin\" \"b/d/\\303\\251.bin\"\nindex 1..2 100644\nBinary files \"a/d/\\303\\251.bin\" and \"b/d/\\303\\251.bin\" differ\n";
+        assert_eq!(diff_header_paths(diff), vec!["d/é.bin"]);
+        let index = index_of(vec![v2_doc("bins", ".", &["d/**"])]);
+        assert_eq!(slugs_for_diff(&index, diff), vec!["bins"]);
+        // A rename between two quoted names is not one file.
+        assert_eq!(same_name_both_sides("\"a/\\303\\251\" \"b/x\""), None);
+    }
+
     /// git quotes a name with non-ASCII bytes or a quote in it. The declared
     /// glob has to match the decoded name, or a governed file escapes its rule.
     #[test]
@@ -3168,7 +3218,10 @@ copy to src/copy.rs
         assert_eq!(slugs_for_diff(&index, diff), vec!["scripts"]);
         // Two different names are a rename, which the rename lines name.
         assert_eq!(same_name_both_sides("a/x b/y"), None);
-        assert_eq!(same_name_both_sides("\"a/x y\" \"b/x y\""), None);
+        assert_eq!(
+            same_name_both_sides("\"a/x y\" \"b/x y\"").as_deref(),
+            Some("x y")
+        );
     }
 
     // ── adr_id as the decision key ───────────────────────────────────────

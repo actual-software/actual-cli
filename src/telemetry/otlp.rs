@@ -166,7 +166,9 @@ const SIGNED_IN_ONLY: [&str; 9] = [
 /// adds `actual.adr.review.pathway` and `actual.adr.review.prior_status` to
 /// [`ADR_REVIEWED`]; 11 adds the `actual.usage.*` token totals to
 /// [`SESSION_ENDED`]; 13 adds [`ADR_SURVEYED`] and [`ADR_NORMALIZED`] and
-/// their `actual.adr.survey.*` and `actual.adr.normalize.*` attributes.
+/// their `actual.adr.survey.*` and `actual.adr.normalize.*` attributes; 14
+/// widens what `actual.filter.dropped.excluded_path` counts to the rule files a
+/// diff's changed files fall outside the declared paths of.
 const SCHEMA_VERSION: i64 = 14;
 
 /// `deployment.environment.name`: release builds are the ones users run.
