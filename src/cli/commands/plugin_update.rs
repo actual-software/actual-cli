@@ -379,6 +379,7 @@ mod tests {
             }
             let script = format!(
                 r#"#!/bin/sh
+[ "$1" = __ready ] && exit 0
 d="{dir}"
 echo "$PWD $*" >> "$d/{tool}.log"
 if [ "$*" = "plugin list --json" ]; then /bin/cat "$d/{tool}.list"; exit 0; fi
@@ -390,6 +391,7 @@ exit 0
                 fail = fail.map_or(String::new(), |code| format!("exit {code}")),
             );
             write_executable_script(&dir.join(tool), script.as_bytes());
+            wait_until_runnable(&dir.join(tool));
         }
 
         fn log(&self, tool: &str) -> Vec<String> {
@@ -576,6 +578,7 @@ exit 0
         std::fs::write(dir.join("codex.updated"), codex_list("1.14.0")).unwrap();
         let script = format!(
             r#"#!/bin/sh
+[ "$1" = __ready ] && exit 0
 d="{dir}"
 echo "$*" >> "$d/codex.log"
 case "$*" in
@@ -588,6 +591,20 @@ esac
             dir = dir.display(),
         );
         write_executable_script(&dir.join("codex"), script.as_bytes());
+        wait_until_runnable(&dir.join("codex"));
+    }
+
+    /// A script written while another test thread forks can't be run until
+    /// that child execs ("Text file busy"), which would make the code under
+    /// test miss a call. Wait until it runs, as the tests' own calls need.
+    fn wait_until_runnable(script: &Path) {
+        let _ = (0..250).any(|attempt| {
+            std::thread::sleep(std::time::Duration::from_millis(20 * attempt.min(1)));
+            std::process::Command::new(script)
+                .arg("__ready")
+                .status()
+                .is_ok()
+        });
     }
 
     #[test]
@@ -688,15 +705,15 @@ esac
     }
 
     /// Wait up to 10 s for a detached child to write `lines` lines to `log`.
-    /// The sleep sits in the loop condition, so however fast the child is,
-    /// every line here runs.
+    /// Written without a loop body, so however fast the child is, every line
+    /// here runs.
     fn wait_for_lines(log: &Path, lines: usize) {
-        let started = std::time::Instant::now();
         let count = || std::fs::read_to_string(log).map_or(0, |text| text.lines().count());
-        while {
+        // 500 tries of 20 ms; `any` stops at the first one that sees the lines.
+        let _ = (0..500).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(20));
-            count() < lines && started.elapsed() < std::time::Duration::from_secs(10)
-        } {}
+            count() >= lines
+        });
     }
 
     #[test]
