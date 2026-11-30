@@ -687,6 +687,18 @@ esac
         assert_eq!(find("claude", OsStr::new(".")), None);
     }
 
+    /// Wait up to 10 s for a detached child to write `lines` lines to `log`.
+    /// The sleep sits in the loop condition, so however fast the child is,
+    /// every line here runs.
+    fn wait_for_lines(log: &Path, lines: usize) {
+        let started = std::time::Instant::now();
+        let count = || std::fs::read_to_string(log).map_or(0, |text| text.lines().count());
+        while {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            count() < lines && started.elapsed() < std::time::Duration::from_secs(10)
+        } {}
+    }
+
     #[test]
     fn background_updates_claude_code_once_a_day_and_never_codex() {
         let fake = Fake::new();
@@ -714,10 +726,7 @@ esac
             Some(exe.clone()),
         );
         background(&setup, None, now, None);
-        let started = std::time::Instant::now();
-        while !log.exists() && started.elapsed() < std::time::Duration::from_secs(10) {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        wait_for_lines(&log, 1);
         std::thread::sleep(std::time::Duration::from_millis(200));
         let home = fake.home.path().display();
         let once = format!("{home} plugin update --agent claude\n");
@@ -730,12 +739,7 @@ esac
             now + chrono::Duration::hours(25),
             Some(exe.clone()),
         );
-        let started = std::time::Instant::now();
-        while std::fs::read_to_string(&log).unwrap().lines().count() < 2
-            && started.elapsed() < std::time::Duration::from_secs(10)
-        {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        wait_for_lines(&log, 2);
         assert_eq!(std::fs::read_to_string(&log).unwrap(), once.repeat(2));
     }
 
