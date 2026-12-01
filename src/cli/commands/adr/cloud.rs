@@ -13,7 +13,7 @@ use super::{
     content_from_flags, interactive, json_text, missing_level, pick_repo, rule_spelling, runtime,
     save_status, session, Repo, RepoPick, Session,
 };
-use crate::adr::context_file::{self, js_trim, ContextFile};
+use crate::adr::context_file::{self, js_trim, split_lines, ContextFile};
 use crate::adr::files::{self, DecisionFile, RenameOutcome};
 use crate::adr::overlap::{find_overlaps, ExistingDecision};
 use crate::adr::workflow::{self, DecisionEdit, LevelEdit, Listed, PolicyEdit};
@@ -417,6 +417,7 @@ async fn create_from_flags(
             repo,
             &adr_id,
             scope,
+            &[],
             status == SaveStatus::Accepted,
         )
         .await
@@ -444,21 +445,39 @@ struct Finished {
     publish_problem: Option<String>,
 }
 
-/// Set `paths` as the scope of the draft just saved as `adr_id`, then
-/// publish it when `publish` asks. A step that fails leaves a draft, and its
-/// problem says how to finish.
+/// Set `paths` as the scope of the draft just saved as `adr_id` and
+/// `points` as its context, then publish it when `publish` asks. A step that
+/// fails leaves a draft, and its problem says how to finish.
 async fn scope_and_publish(
     session: &Session,
     repo: &Repo,
     adr_id: &str,
     paths: &[String],
+    points: &[String],
     publish: bool,
 ) -> Finished {
     let id = sanitize_server_text(adr_id);
-    let scope_problem = if paths.is_empty() {
+    let scope_problem = if paths.is_empty() && points.len() < 2 {
         None
+    } else if paths.is_empty() {
+        set_fields(session, repo, adr_id, paths, points)
+            .await
+            .err()
+            .map(|e| {
+                let mut problem = format!(
+                    "The decision was saved, but its context reads as one point ({e}). Run \
+                     `actual adr update {id}` with one `--context` per point to split it."
+                );
+                if publish {
+                    let _ = write!(
+                        problem,
+                        " It stays a draft until then; `actual adr publish {id}` publishes it."
+                    );
+                }
+                problem
+            })
     } else {
-        set_scope(session, repo, adr_id, paths)
+        set_fields(session, repo, adr_id, paths, points)
             .await
             .err()
             .map(|e| {
@@ -573,6 +592,7 @@ pub(super) async fn finish_file_save(
         repo,
         adr_id,
         &paths,
+        &doc.context,
         status == SaveStatus::Accepted,
     )
     .await;
@@ -604,13 +624,16 @@ pub(super) async fn finish_file_save(
     }
 }
 
-/// Give a just-saved decision the scope `paths`, as the web app's Edit does:
-/// read the decision, then save it whole with the new paths.
-async fn set_scope(
+/// Give a just-saved decision the scope `paths` (none keeps its scope) and
+/// the context `points`, as the web app's Edit does: read the decision, then
+/// save it whole. An import joins a file's context points into one, so they
+/// are written back one per line unless the decision already has them so.
+async fn set_fields(
     session: &Session,
     repo: &Repo,
     adr_id: &str,
     paths: &[String],
+    points: &[String],
 ) -> Result<(), ActualError> {
     let rows = read(session, Some(&repo.id)).await?;
     let listed = workflow::find(&rows, adr_id).ok_or_else(|| {
@@ -619,13 +642,31 @@ async fn set_scope(
             sanitize_server_text(adr_id)
         ))
     })?;
+    let context = split_context(listed.decision.context.as_deref(), points);
+    if paths.is_empty() && context.is_none() {
+        return Ok(());
+    }
     let edit = DecisionEdit {
-        scope: Some(paths.to_vec()),
+        context,
+        scope: (!paths.is_empty()).then(|| paths.to_vec()),
         ..DecisionEdit::default()
     };
     let write =
         workflow::edit_write(listed, &edit, &session.org_id).map_err(ActualError::AdrNotAllowed)?;
     session.client.write_decision(&write).await
+}
+
+/// `points` one per line, when there are two or more and `stored` doesn't
+/// already hold them line by line.
+fn split_context(stored: Option<&str>, points: &[String]) -> Option<String> {
+    if points.len() < 2 {
+        return None;
+    }
+    let held: Vec<&str> = split_lines(stored.unwrap_or_default())
+        .map(js_trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    (held != points.iter().map(|p| js_trim(p)).collect::<Vec<_>>()).then(|| points.join("\n"))
 }
 
 /// Refuse to send a decision the repository already has: the file's own
@@ -1623,10 +1664,14 @@ mod tests {
 
     /// Write a pair with `adr new` into `root`, as a person at a terminal would.
     fn new_pair(root: &Path, scope: &[&str]) -> PathBuf {
+        new_pair_with_context(root, scope, &["We need one relational store."])
+    }
+
+    fn new_pair_with_context(root: &Path, scope: &[&str], context: &[&str]) -> PathBuf {
         let args = AdrCreateArgs {
             title: Some("Use Postgres for storage".to_string()),
             content: AdrContentArgs {
-                context: vec!["We need one relational store.".to_string()],
+                context: context.iter().map(|s| s.to_string()).collect(),
                 policies: vec!["MUST: Store relational data in Postgres.".to_string()],
             },
             scope: scope.iter().map(|s| s.to_string()).collect(),
@@ -1741,6 +1786,231 @@ mod tests {
         assert!(!text.contains("warning"), "{text}");
         let moved = crate::adr::files::find_rule_file(repo_dir.path(), ADR);
         assert!(moved.is_some(), "the rule file now names the new id");
+    }
+
+    #[test]
+    fn split_context_writes_points_the_stored_context_runs_together() {
+        let points = vec!["First point.".to_string(), "Second point.".to_string()];
+        assert_eq!(
+            split_context(Some("First point. Second point."), &points).as_deref(),
+            Some("First point.\nSecond point.")
+        );
+        assert_eq!(
+            split_context(None, &points).as_deref(),
+            Some("First point.\nSecond point.")
+        );
+        assert_eq!(
+            split_context(Some("First point.\r\n\n Second point. "), &points),
+            None
+        );
+        assert_eq!(
+            split_context(Some("Other."), &["One point.".to_string()]),
+            None
+        );
+        assert_eq!(split_context(Some("Other."), &[]), None);
+    }
+
+    /// The server's import of a file with two context points, which runs
+    /// them together into one.
+    fn imported_with_run_on_context(context: &str) -> String {
+        web_json(
+            ADR,
+            "Use Postgres for storage",
+            "draft",
+            &[("MUST", "Store relational data in Postgres.")],
+        )
+        .replace(r#""context":"Why.""#, &format!(r#""context":"{context}""#))
+    }
+
+    /// Mock a file save whose import stores `stored` as the context, and
+    /// return the saved file with the read and publish mocks.
+    fn mock_multi_point_save(
+        server: &mut mockito::Server,
+        repo_dir: &Path,
+        scope: &[&str],
+        stored: &str,
+        publishes: usize,
+    ) -> (PathBuf, mockito::Mock, mockito::Mock) {
+        git_repo(
+            repo_dir,
+            Some("https://github.com/actual-software/actual-cli"),
+        );
+        let doc = new_pair_with_context(repo_dir, scope, &["First point.", "Second point."]);
+        server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        server
+            .mock("POST", "/v1/gcp/product/adr-import")
+            .with_status(200)
+            .with_body(imported_body())
+            .expect(1)
+            .create();
+        let reads = server
+            .mock("GET", READ)
+            .match_query(repo_read())
+            .with_status(200)
+            .with_body(read_body(&[imported_with_run_on_context(stored)]))
+            .expect(1)
+            .create();
+        let publish = server
+            .mock("POST", "/v1/gcp/product/adr-publish")
+            .with_status(200)
+            .with_body(r#"{"success":true}"#)
+            .expect(publishes)
+            .create();
+        (doc, reads, publish)
+    }
+
+    fn group_update_ok(server: &mut mockito::Server, content: serde_json::Value) -> mockito::Mock {
+        server
+            .mock("POST", "/v1/gcp/product/adr-group-update")
+            .match_body(Matcher::PartialJson(
+                json!({"group_id": ADR, "content": content}),
+            ))
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"success":true,"members":[{{"adr_id":"{ADR}"}}]}}"#
+            ))
+            .expect(1)
+            .create()
+    }
+
+    #[test]
+    fn create_from_a_file_with_no_scope_writes_its_context_one_point_per_line() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let repo_dir = tempdir().unwrap();
+        let mut server = mockito::Server::new();
+        let (doc, reads, publish) = mock_multi_point_save(
+            &mut server,
+            repo_dir.path(),
+            &[],
+            "First point. Second point.",
+            1,
+        );
+        let context = group_update_ok(
+            &mut server,
+            json!({"context": "First point.\nSecond point.", "scope": {"root": ".", "paths": []}}),
+        );
+        let args = AdrCreateArgs {
+            allow_duplicate: true,
+            ..file_args(&server, doc)
+        };
+        let text = block(run_create(&args, tmp.path(), true)).unwrap();
+        reads.assert();
+        context.assert();
+        publish.assert();
+        assert!(text.contains("as accepted"), "{text}");
+        assert!(!text.contains("warning"), "{text}");
+    }
+
+    #[test]
+    fn create_from_a_file_with_a_scope_sets_it_and_the_context_in_one_write() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let repo_dir = tempdir().unwrap();
+        let mut server = mockito::Server::new();
+        let (doc, reads, publish) = mock_multi_point_save(
+            &mut server,
+            repo_dir.path(),
+            &["src/**"],
+            "First point. Second point.",
+            1,
+        );
+        let write = group_update_ok(
+            &mut server,
+            json!({"context": "First point.\nSecond point.", "scope": {"root": ".", "paths": ["src/**"]}}),
+        );
+        let args = AdrCreateArgs {
+            allow_duplicate: true,
+            ..file_args(&server, doc)
+        };
+        let text = block(run_create(&args, tmp.path(), true)).unwrap();
+        reads.assert();
+        write.assert();
+        publish.assert();
+        assert!(!text.contains("warning"), "{text}");
+    }
+
+    #[test]
+    fn create_from_a_file_whose_context_the_import_kept_apart_sends_no_edit() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let repo_dir = tempdir().unwrap();
+        let mut server = mockito::Server::new();
+        let (doc, reads, publish) = mock_multi_point_save(
+            &mut server,
+            repo_dir.path(),
+            &[],
+            r"First point.\nSecond point.",
+            1,
+        );
+        let edit = server
+            .mock("POST", "/v1/gcp/product/adr-group-update")
+            .expect(0)
+            .create();
+        let args = AdrCreateArgs {
+            allow_duplicate: true,
+            ..file_args(&server, doc)
+        };
+        let text = block(run_create(&args, tmp.path(), true)).unwrap();
+        reads.assert();
+        edit.assert();
+        publish.assert();
+        assert!(text.contains("as accepted"), "{text}");
+    }
+
+    #[test]
+    fn create_from_a_file_whose_context_edit_fails_stays_a_draft_and_says_how_to_split_it() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let repo_dir = tempdir().unwrap();
+        let mut server = mockito::Server::new();
+        let (doc, reads, publish) = mock_multi_point_save(
+            &mut server,
+            repo_dir.path(),
+            &[],
+            "First point. Second point.",
+            0,
+        );
+        server
+            .mock("POST", "/v1/gcp/product/adr-group-update")
+            .with_status(500)
+            .with_body(r#"{"error":"boom"}"#)
+            .create();
+        let args = AdrCreateArgs {
+            allow_duplicate: true,
+            api: AdrApiOptions {
+                json: true,
+                ..api(&server)
+            },
+            ..file_args(&server, doc)
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&block(run_create(&args, tmp.path(), true)).unwrap()).unwrap();
+        reads.assert();
+        publish.assert();
+        assert_eq!(json["status"], "draft", "{json}");
+        let problem = json["scope_problem"].as_str().unwrap();
+        assert!(
+            problem.contains("its context reads as one point"),
+            "{problem}"
+        );
+        assert!(
+            problem.contains(&format!("actual adr update {ADR}")),
+            "{problem}"
+        );
+        assert!(
+            problem.contains(&format!("actual adr publish {ADR}")),
+            "{problem}"
+        );
     }
 
     #[test]

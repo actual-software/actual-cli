@@ -1011,7 +1011,7 @@ fn saved_text(outcome: &CreateOutcome) -> String {
         sanitize_server_text(&created.adr_id)
     );
     if outcome.scope_problem.is_some() {
-        text.push_str(" (its scope wasn't set)");
+        text.push_str(" (its scope or context wasn't set)");
     } else if outcome.publish_problem.is_some() {
         text.push_str(" (publishing it failed)");
     }
@@ -3174,7 +3174,7 @@ mod tests {
         };
         assert_eq!(
             saved_text(&report.saved[0].outcome),
-            "saved as a draft, id-1 (its scope wasn't set)"
+            "saved as a draft, id-1 (its scope or context wasn't set)"
         );
         assert_eq!(
             saved_text(&report.saved[1].outcome),
