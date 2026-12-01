@@ -246,10 +246,9 @@ pub fn record_gate_scores(
     rules_dir: &Path,
     scores: impl IntoIterator<Item = (String, u64)>,
 ) {
-    let Some(dir) = ranks_dir() else {
-        return;
-    };
-    record_gate_scores_in(&dir, session_id, rules_dir, scores);
+    if let Some(dir) = ranks_dir() {
+        record_gate_scores_in(&dir, session_id, rules_dir, scores);
+    }
 }
 
 pub(crate) fn record_gate_scores_in(
@@ -331,10 +330,7 @@ pub(super) fn start_prompt_rank(
     let Some(prompt) = usable_prompt(prompt) else {
         return false;
     };
-    let Some(dir) = ranks_dir() else {
-        return false;
-    };
-    if !claim(&dir, session_id, rules_dir) {
+    if !ranks_dir().is_some_and(|dir| claim(&dir, session_id, rules_dir)) {
         return false;
     }
     spawn_child(&PromptRank {
@@ -448,11 +444,14 @@ fn rank_from(raw: &str) {
 }
 
 fn run(spec: &PromptRank) {
-    let Some(dir) = ranks_dir() else {
-        return;
-    };
+    // `None` is a step that could not run; the child has nothing to report.
+    let _ = try_run(spec);
+}
+
+fn try_run(spec: &PromptRank) -> Option<()> {
+    let dir = ranks_dir()?;
     let Ok(resolved) = scope::resolve_in(&spec.rules_dir, &spec.root, false) else {
-        return;
+        return None;
     };
     let cfg = crate::config::paths::load().unwrap_or_default();
     let defaults = if spec.codex {
@@ -461,14 +460,12 @@ fn run(spec: &PromptRank) {
         rules_rank::DEFAULT_RUNNERS
     };
     let Ok(runner) = rules_rank::resolve_for_rank(None, None, &cfg, defaults) else {
-        return;
+        return None;
     };
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    else {
-        return;
-    };
+        .ok()?;
     let scores = runtime.block_on(rank_prompt(
         &resolved.index,
         &spec.prompt,
@@ -477,6 +474,7 @@ fn run(spec: &PromptRank) {
         GATE_RANK_BUDGET,
     ));
     record_prompt_scores(&dir, &spec.session_id, &spec.rules_dir, scores);
+    Some(())
 }
 
 /// Keep the prompt rank's scores. Loaded afresh, so a gate's scores written
