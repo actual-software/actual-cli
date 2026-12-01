@@ -758,6 +758,9 @@ mod tests {
 
     #[test]
     fn fresh_latest_reads_a_lookup_from_the_last_day_and_otherwise_asks() {
+        // Other tests set the opt-out variable, which turns lookups off.
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _opt_out = EnvGuard::remove(OPT_OUT_ENV);
         let dir = tempdir().unwrap();
         let cache = dir.path().join(CACHE_FILENAME);
         let now = Utc::now();
@@ -788,11 +791,17 @@ mod tests {
         let mock = server
             .mock("GET", "/tags")
             .with_body(r#"{"latest":"9.1.0"}"#)
+            .expect(2)
             .create();
         let url = format!("{}/tags", server.url());
         let next_day = later + chrono::Duration::hours(30);
         assert_eq!(
             fresh_latest(Some(&config), &url, Some(&cache), next_day).as_deref(),
+            Some("9.1.0")
+        );
+        // With no cache to hold the day's attempt, it asks every time.
+        assert_eq!(
+            fresh_latest(Some(&config), &url, None, next_day).as_deref(),
             Some("9.1.0")
         );
         mock.assert();
