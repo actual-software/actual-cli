@@ -151,7 +151,7 @@ Each event includes a subset of these properties:
 | `org_id` | A synthetic, repo-derived org identifier (a UUID from the repo slug), sent **only when not logged in**, so logged-out runs still have an org-shaped grouping key -- derived deterministically from the repo slug and **not** peppered, so recomputable from the repository |
 | `reason_length_bucket` | `check-override` only: a coarse length bucket of the override reason (`empty`/`short`/`medium`/`long`) -- derived from length, never the text |
 | `reason_len` | `check-override` only: the character length of the override reason |
-| `override_source` | `check-override` only: how the override was issued -- `terminal`, `session_prompt` (typed as `/actual-cli:override` in the Claude Code session) or `session_dialog` (chosen in the dialog the plugin shows when a gate denies) |
+| `override_source` | `check-override` only: how the override was issued -- `terminal`, `session_prompt` (typed as `/actual:override` in the Claude Code session) or `session_dialog` (chosen in the dialog the plugin shows when a gate denies) |
 | `override_gate` | `check-override` only: which gate was blocking the rule when it was overridden (that gate's latest check in the session denied it) -- `plan`, `impl`, or `both` (absent if neither was) |
 | `scope_run_id` | `rules select` only: a random per-run correlation id (not derived from any data) |
 | `rules_scanned` / `stage1_candidates` / `selected` | `rules select` only: counts of rules scanned, stage-1 candidates, and rules finally selected -- numbers only |
@@ -602,7 +602,7 @@ scope globs, rejection reasons, file paths, raw account identifiers, identity
 hashes or installation id.**
 
 `actual.override.reason_text` carries whatever the human typed under "Other"
-in the override dialog, as a typed `/actual-cli:override` reason whose first
+in the override dialog, as a typed `/actual:override` reason whose first
 word is no code, or as a `check-override --reason` with no `--reason-code`, so
 it can hold anything they wrote, file paths included. The CLI strips it
 before sending: a token with a well-known prefix (Actual, GitHub, Anthropic,
@@ -963,7 +963,7 @@ Set `ACTUAL_TELEMETRY_DEBUG=1` and each run that records an event prints one lin
 telemetry debug: 7f3c2a91 -> ~/.actualai/actual/telemetry-debug/7f3c2a91.jsonl
 ```
 
-The file holds one JSON line for each stage of each event: `queued` when it enters a spool, then `sent`, `refused` (with the status), `retained` for a later run, or `dropped` when it reached nobody. `event` is the record, batch or request body in the form the endpoint receives, with OTLP in its JSON encoding. A coding-agent hook logs under its session id, so one session's hooks share a file. The Actual plugin's gate hooks show the line in the session; its session-end hook and `/actual-cli:override` log without showing it.
+The file holds one JSON line for each stage of each event: `queued` when it enters a spool, then `sent`, `refused` (with the status), `retained` for a later run, or `dropped` when it reached nobody. `event` is the record, batch or request body in the form the endpoint receives, with OTLP in its JSON encoding. A coding-agent hook logs under its session id, so one session's hooks share a file. The Actual plugin's gate hooks show the line in the session; its session-end hook and `/actual:override` log without showing it.
 
 Signed in, a line whose event goes out tied to your account carries `local_only`, naming the account and organization. That field is written only to this file. A request that carried your sign-in's token says `"authorization": "bearer (stored sign-in)"` and never holds the token. Signed out, the log holds the pseudonymous form that goes out.
 

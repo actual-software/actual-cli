@@ -118,8 +118,8 @@
 //!    `actual check-override` directly, from an interactive terminal —
 //!    [`exec_override`]'s own doc comment explains why that check exists and
 //!    what it does and does not guarantee — or overrides from inside the
-//!    session, by typing `/actual-cli:override` or choosing an override in
-//!    the plugin's dialog, which the plugin records with `actual
+//!    session, by typing the plugin's override command or choosing an
+//!    override in the plugin's dialog, which the plugin records with `actual
 //!    check-override --claude-hook`. An overridden rule is excluded from
 //!    judging from that point on, exactly like a cleared rule, but every
 //!    subsequent round says so out loud in a non-blocking notice: an override

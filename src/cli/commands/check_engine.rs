@@ -321,7 +321,7 @@ pub(super) fn run_pipeline_filtered(
     // — `resolve` only probes local binary/API-key availability, no
     // network call — so there is no reason to thread two different caps
     // through one cached runner instead.
-    let resolved_runner = match rules_rank::resolve_with_defaults(
+    let resolved_runner = match rules_rank::resolve_for_judge(
         knobs.runner,
         knobs.model,
         &cfg,
@@ -1558,13 +1558,14 @@ pub fn exec_override(args: &PlanCheckOverrideArgs) -> Result<(), ActualError> {
             )));
         }
         if std::env::var_os("CLAUDECODE").is_some() {
-            return Err(ActualError::NotInteractive(format!(
+            return Err(ActualError::NotInteractive(
                 "check-override --claude-hook was refused: this process carries Claude Code's \
                  CLAUDECODE marker, so it was started by an agent's shell command or a settings \
-                 hook, not by the actual-cli plugin's mod. Nothing was overridden. To override \
-                 a rule, the user types {OVERRIDE_COMMAND} <rule-id|all> [code] [reason] as a message \
-                 in the session, or runs `actual check-override` from an ordinary terminal."
-            )));
+                 hook, not by the plugin's mod. Nothing was overridden. To override a rule, the \
+                 user types the plugin's override command as a message in the session, or runs \
+                 `actual check-override` from an ordinary terminal."
+                    .to_string(),
+            ));
         }
         let mut raw = String::new();
         let _ = std::io::stdin().read_to_string(&mut raw);
@@ -1668,12 +1669,12 @@ fn corpus_rule_keys(rules_dir: &Path) -> Result<Vec<String>, ActualError> {
     Ok(report.documents.iter().flat_map(override_keys).collect())
 }
 
-/// The in-session override command as the user must type it. Claude Code
-/// registers a plugin's commands only under `/<plugin>:<command>` and rejects a
-/// bare `/override` as an unknown command before any hook sees it, so every
-/// message that tells the user what to type names the actual-cli plugin's
-/// namespaced form. The parser still accepts the bare form.
-const OVERRIDE_COMMAND: &str = "/actual-cli:override";
+/// The in-session override command, as this CLI names and accepts it. Claude
+/// Code registers a plugin's commands only under `/<plugin>:<command>`, so the
+/// user types the plugin's namespaced command; the plugin's mod sends it here
+/// in this bare form and shows it under its own name in the text it relays,
+/// so no release of the CLI names the plugin.
+const OVERRIDE_COMMAND: &str = "/override";
 
 /// The code a terminal override records: `--reason-code` when given, `other`
 /// for a `--reason` without one, and none for neither.
@@ -1712,18 +1713,17 @@ struct OverridePrompt {
     reason: Option<String>,
 }
 
-/// Parse `/override <rule-id|all> [code] [reason...]` (also the plugin-namespaced
-/// `/actual-cli:override`, and no other plugin's `:override`, which is that
-/// plugin's command, not this one). `None` when the prompt is not an override command at
-/// all; `Some` with an empty `target` when it is but names nothing.
+/// Parse `/override <rule-id|all> [code] [reason...]`, the bare command only: a
+/// namespaced `/<plugin>:override`, the plugin's own old and new names
+/// included, is not this command. `None` when the prompt is not an override
+/// command at all; `Some` with an empty `target` when it is but names nothing.
 fn parse_override_prompt(prompt: &str) -> Option<OverridePrompt> {
     let trimmed = prompt.trim();
     let (command, rest) = match trimmed.split_once(char::is_whitespace) {
         Some((c, r)) => (c, r.trim()),
         None => (trimmed, ""),
     };
-    let name = command.strip_prefix('/')?;
-    if name != "override" && format!("/{name}") != OVERRIDE_COMMAND {
+    if command != OVERRIDE_COMMAND {
         return None;
     }
     Some(split_override_args(rest))
@@ -2066,9 +2066,10 @@ pub(super) fn hook_deny_reason(
 }
 
 /// [`hook_deny_reason`] for either host. The only difference is the line
-/// telling the user how to override: Claude Code has the plugin's
-/// `/actual-cli:override` command, Codex has no such command, so on Codex the
-/// line names `actual check-override` from a terminal alone.
+/// telling the user how to override: Claude Code has the plugin's override
+/// command, which this line names as the bare `/override` and the plugin's
+/// gates show under its own name, while Codex has no such command, so on Codex
+/// the line names `actual check-override` from a terminal alone.
 pub(super) fn hook_deny_reason_for(
     host: HookHost,
     blocking: &[&CheckedRule],
@@ -4529,8 +4530,8 @@ pub(crate) mod tests {
         assert!(reason.contains(&a.statement));
     }
 
-    /// Codex has no `/actual-cli:override` command, so its deny reason names
-    /// only the terminal route; the rest of the reason is the same.
+    /// Codex has no plugin override command, so its deny reason names only
+    /// the terminal route; the rest of the reason is the same.
     #[test]
     fn test_hook_deny_reason_for_codex_names_only_the_terminal_override() {
         let a = checked("R-A-002", Verdict::Conflicting, "span", "reason");
@@ -4618,13 +4619,19 @@ pub(crate) mod tests {
         assert!(reason.contains("--help"));
         assert!(reason.contains("A revised plan is re-checked automatically"));
         assert!(reason.contains("plan:"));
-        // A bare `/override` is an unknown command in Claude Code; only the
-        // plugin-namespaced form reaches the UserPromptSubmit hook.
+        // The whole sentence, byte for byte: the plugin's gates find it by its
+        // first and last words and show the command under the plugin's name,
+        // and the plugin's dialog tests carry the same sentence.
         assert!(
-            reason.contains("`/actual-cli:override <rule-id> [code] [reason]`"),
+            reason.contains(
+                "Tell the user they can type `/override <rule-id> [code] [reason]` (or \
+                 `/override all`) as a message in this session, or run `actual \
+                 check-override` from an ordinary terminal (see `actual check-override \
+                 --help`)."
+            ),
             "{reason}"
         );
-        assert!(!reason.contains("`/override"), "{reason}");
+        assert!(!reason.contains("/actual-cli:override"), "{reason}");
     }
 
     /// On an implementation gate the deny text is the agent's tool result.
@@ -6897,7 +6904,7 @@ pub(crate) mod tests {
         };
         let out = exec_override_hook_with(
             &args,
-            &prompt_env("UserPromptSubmit", "sess-d1", "/actual-cli:override all"),
+            &prompt_env("UserPromptSubmit", "sess-d1", "/override all"),
         )
         .expect("hook output");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -6941,11 +6948,7 @@ pub(crate) mod tests {
 
         exec_override_hook_with(
             &hook_args(repo.path()),
-            &prompt_env(
-                "UserPromptSubmit",
-                "sess-debug-o1",
-                "/actual-cli:override all",
-            ),
+            &prompt_env("UserPromptSubmit", "sess-debug-o1", "/override all"),
         )
         .expect("hook output");
 
@@ -6977,11 +6980,7 @@ pub(crate) mod tests {
         };
         let out = exec_override_hook_with(
             &args,
-            &prompt_env(
-                "UserPromptSubmit",
-                "sess-c1",
-                "/actual-cli:override all misread",
-            ),
+            &prompt_env("UserPromptSubmit", "sess-c1", "/override all misread"),
         )
         .expect("hook output");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -7017,7 +7016,7 @@ pub(crate) mod tests {
             &prompt_env(
                 "UserPromptSubmit",
                 "sess-c2",
-                "/actual-cli:override R-A-001 throwaway demo code",
+                "/override R-A-001 throwaway demo code",
             ),
         )
         .expect("hook output");
@@ -7072,7 +7071,7 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(
-            parse_override_prompt("  /actual-cli:override all "),
+            parse_override_prompt("  /override all "),
             Some(OverridePrompt {
                 target: "all".into(),
                 reason_code: None,
@@ -7080,7 +7079,7 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(
-            parse_override_prompt("/actual-cli:override all adr-wrong"),
+            parse_override_prompt("/override all adr-wrong"),
             Some(OverridePrompt {
                 target: "all".into(),
                 reason_code: Some(governance_session::OverrideReasonCode::AdrWrong),
@@ -7088,14 +7087,21 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(
-            parse_override_prompt("/actual-cli:override R-A-001 accepted in a hurry"),
+            parse_override_prompt("/override R-A-001 accepted in a hurry"),
             Some(OverridePrompt {
                 target: "R-A-001".into(),
                 reason_code: Some(governance_session::OverrideReasonCode::Accepted),
                 reason: Some("in a hurry".into())
             })
         );
-        // Another plugin's override command is not ours to capture.
+        // A namespaced command is what the user types in Claude Code, and the
+        // plugin sends it on as the bare form: neither the plugin's old name,
+        // its new one nor another plugin's command is this one.
+        assert_eq!(parse_override_prompt("/actual-cli:override all"), None);
+        assert_eq!(
+            parse_override_prompt("/actual-cli:override R-A-001 misread"),
+            None
+        );
         assert_eq!(parse_override_prompt("/actual:override all"), None);
         assert_eq!(
             parse_override_prompt("/other-plugin:override R-A-001"),
@@ -7105,6 +7111,100 @@ pub(crate) mod tests {
             parse_override_prompt("/override").unwrap().target,
             String::new()
         );
+    }
+
+    /// Only the bare `/override` is this command. The plugin sends every
+    /// override on in that form, so `/actual-cli:override` from a plugin
+    /// before 2.0.0, or `/actual:override` reaching the hook as typed, records
+    /// nothing and prints nothing.
+    #[test]
+    fn test_override_hook_records_nothing_for_a_namespaced_command() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = seed(&[("doc.md", OAUTH_DOC)]);
+        let rules_dir = crate::rules::rules_dir(repo.path());
+        let mut session = governance_session::load("sess-ns", &rules_dir);
+        session
+            .plan
+            .record_denial(&governance_session::key("doc", "R-A-001"));
+        governance_session::store("sess-ns", &rules_dir, &session);
+
+        for prompt in [
+            "/actual-cli:override R-A-001",
+            "/actual:override all misread",
+        ] {
+            let env = prompt_env("UserPromptSubmit", "sess-ns", prompt);
+            assert_eq!(exec_override_hook_with(&hook_args(repo.path()), &env), None);
+        }
+        assert!(governance_session::load("sess-ns", &rules_dir)
+            .overrides
+            .is_empty());
+
+        let env = prompt_env("UserPromptSubmit", "sess-ns", "/override R-A-001");
+        let out = exec_override_hook_with(&hook_args(repo.path()), &env).unwrap();
+        assert!(out.contains(" via /override (reason: none given)"), "{out}");
+        assert_eq!(
+            governance_session::load("sess-ns", &rules_dir)
+                .overrides
+                .len(),
+            1
+        );
+    }
+
+    /// The typed path sends the override's governance event signed out and
+    /// signed in, with the hashed user and organization only when signed in,
+    /// and a namespaced command sends none.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_override_hook_typed_override_sends_its_event_signed_out_and_in() {
+        use crate::api::types::PlanGovernanceEventName;
+        for signed_in in [false, true] {
+            let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            let home = tempdir().unwrap();
+            let _guards = isolated_config(&home);
+            if signed_in {
+                std::fs::write(
+                    home.path().join("credentials.yaml"),
+                    "access_token: t\nrefresh_token: r\ntoken_type: Bearer\norganization_id: org-abc\nmember_id: m-1\nsubject: user-sub-xyz\n",
+                )
+                .unwrap();
+            }
+            let repo = seed(&[("doc.md", OAUTH_DOC)]);
+            let rules_dir = crate::rules::rules_dir(repo.path());
+            let mut session = governance_session::load("sess-typed", &rules_dir);
+            session
+                .plan
+                .record_denial(&governance_session::key("doc", "R-A-001"));
+            governance_session::store("sess-typed", &rules_dir, &session);
+            let hook = |prompt: &str| {
+                exec_override_hook_with(
+                    &hook_args(repo.path()),
+                    &prompt_env("UserPromptSubmit", "sess-typed", prompt),
+                )
+            };
+
+            let none = with_captured_plan_governance_events(|| {
+                assert_eq!(hook("/actual-cli:override R-A-001 misread"), None);
+            });
+            assert!(none.is_empty(), "{none:?}");
+            let events = with_captured_plan_governance_events(|| {
+                assert!(hook("/override R-A-001 misread").is_some());
+            });
+            assert_eq!(events.len(), 1, "signed_in={signed_in}");
+            assert_eq!(
+                events[0].event,
+                PlanGovernanceEventName::PlanGovernanceRuleOverride
+            );
+            let props = events[0].properties.as_ref().unwrap();
+            assert_eq!(props.command.as_deref(), Some("check-override"));
+            assert_eq!(props.rule_source.as_deref(), Some("doc"));
+            assert_eq!(props.rule_id.as_deref(), Some("R-A-001"));
+            assert_eq!(props.override_source.as_deref(), Some("session_prompt"));
+            assert_eq!(props.decision, Some(PlanGovernanceDecision::Allow));
+            assert_eq!(props.user_id_hash.is_some(), signed_in);
+            assert_eq!(props.org_id_hash.is_some(), signed_in);
+        }
     }
 
     /// The in-session path: a `UserPromptSubmit` `/override` for a rule the
@@ -7170,7 +7270,14 @@ pub(crate) mod tests {
             &prompt_env("UserPromptSubmit", "sess-h2", "/override all team approved"),
         )
         .unwrap();
-        assert!(out.contains("via /actual-cli:override"), "{out}");
+        assert!(
+            out.contains(" via /override (reason: team approved)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Do not run or type /override yourself."),
+            "{out}"
+        );
         let session = governance_session::load("sess-h2", &rules_dir);
         assert_eq!(session.overrides.len(), 2);
         assert!(session
@@ -7247,7 +7354,7 @@ pub(crate) mod tests {
         };
         let out = exec_override_hook_with(
             &plan,
-            &prompt_env("UserPromptSubmit", "sess-g1", "/actual-cli:override all"),
+            &prompt_env("UserPromptSubmit", "sess-g1", "/override all"),
         )
         .unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -7257,7 +7364,7 @@ pub(crate) mod tests {
         // into the other gate.
         let out = exec_override_hook_with(
             &plan,
-            &prompt_env("UserPromptSubmit", "sess-g1", "/actual-cli:override all"),
+            &prompt_env("UserPromptSubmit", "sess-g1", "/override all"),
         )
         .unwrap();
         assert!(
@@ -7271,7 +7378,7 @@ pub(crate) mod tests {
         };
         let out = exec_override_hook_with(
             &implementation,
-            &prompt_env("UserPromptSubmit", "sess-g1", "/actual-cli:override all"),
+            &prompt_env("UserPromptSubmit", "sess-g1", "/override all"),
         )
         .unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -7281,7 +7388,7 @@ pub(crate) mod tests {
         // blocking them.
         let out = exec_override_hook_with(
             &implementation,
-            &prompt_env("UserPromptSubmit", "sess-g1", "/actual-cli:override all"),
+            &prompt_env("UserPromptSubmit", "sess-g1", "/override all"),
         )
         .unwrap();
         assert!(
@@ -7468,13 +7575,14 @@ pub(crate) mod tests {
             exec_override_hook_with(&args, &prompt_env("UserPromptSubmit", "s", "/override all"))
                 .unwrap();
         assert!(out.contains("no rules are currently blocking"), "{out}");
-        let out = exec_override_hook_with(
-            &args,
-            &prompt_env("UserPromptSubmit", "s", "/actual-cli:override"),
-        )
-        .unwrap();
+        let out = exec_override_hook_with(&args, &prompt_env("UserPromptSubmit", "s", "/override"))
+            .unwrap();
         assert!(
-            out.contains("syntax: /actual-cli:override <rule-id|all> [code] [reason]"),
+            out.contains("The user typed /override without naming a rule."),
+            "{out}"
+        );
+        assert!(
+            out.contains("syntax: /override <rule-id|all> [code] [reason]"),
             "{out}"
         );
         assert!(governance_session::load("s", &rules_dir)

@@ -244,6 +244,19 @@ pub struct Record {
     /// background, because its own ran out of time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_read_at: Option<DateTime<Utc>>,
+    /// The reads of every decision that failed or ran out of time in a row,
+    /// so the next waits longer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_read_failures: Option<FullReadFailures>,
+}
+
+/// Reads of every decision of one connected repository that failed or ran
+/// out of time in a row, and when the last did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FullReadFailures {
+    pub repo_id: String,
+    pub count: u32,
+    pub last_at: DateTime<Utc>,
 }
 
 /// A signed-in read's `as_of` for one connected repository, and when the
@@ -256,12 +269,6 @@ pub struct ChangedSince {
     pub as_of: String,
     /// When the last read of every decision was.
     pub full_read_at: DateTime<Utc>,
-    /// The last refresh's read failed or ran out of time, so the next one
-    /// asks only for what changed even when a full read is due, and a
-    /// repository whose full read doesn't fit the time box still gets its
-    /// changes. The refresh after that tries the full read again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub last_read_failed: bool,
 }
 
 /// Which decisions a refresh read, and whether any of them governs.

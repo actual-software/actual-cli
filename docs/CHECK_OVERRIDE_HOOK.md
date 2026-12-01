@@ -1,6 +1,6 @@
 # In-session overrides: the `check-override --claude-hook` contract
 
-When `plan-check` or `impl-check` denies a rule, the user can override it without leaving the session by typing `/actual-cli:override <rule-id|all> [code] [reason]` as a message, or by choosing an override in the dialog the actual-cli plugin raises. The plugin's mod records either one by running `actual check-override --claude-hook`. This page is the contract between the two. The plugin lives in a separate repository and relies on everything below.
+When `plan-check` or `impl-check` denies a rule, the user can override it without leaving the session by typing `/actual:override <rule-id|all> [code] [reason]` as a message, or by choosing an override in the dialog the Actual.AI Plugin raises. The plugin's mod records either one by running `actual check-override --claude-hook` and, from plugin 2.0.0 on, hands it the command as the bare `/override`. This page is the contract between the two. The plugin lives in a separate repository and relies on everything below.
 
 ## Invocation
 
@@ -29,12 +29,12 @@ A Claude Code `UserPromptSubmit` hook envelope as JSON on stdin. The fields read
 | `session_id` | yes | Claude Code's session id. Must be non-empty |
 | `prompt` | yes, except with `--list-blocking` | The user's message |
 
-The prompt must start with `/actual-cli:override` or a bare `/override`. Another plugin's `/<plugin>:override` is not matched. The first word after the command is the target, and anything after it is the reason:
+The prompt must start with the bare `/override`, the form the plugin sends its override command in. A namespaced `/<plugin>:override` is not matched, the plugin's own old and new names included, so a typed or dialog override from a plugin before 2.0.0, which sends its old name, records nothing. The first word after the command is the target, and anything after it is the reason:
 
 - `all` overrides every rule a gate is blocking now: a rule the gate's latest check denied that isn't already overridden. With `--gate`, only that gate's.
 - A rule id, bare (`R-A-001`) or full (`<doc-slug>::<rule-id>`), overrides that rule. A rule a gate is blocking now wins over others with the same id; otherwise any rule in the corpus matches. A rule that isn't blocking is still overridden, and the reply says so.
 
-The reason's first word can be a reason code: `misread`, `not-here`, `adr-wrong`, `adr-outdated` or `accepted`, matched without regard to case or trailing punctuation. That word is stored as the override's code and the rest as its text. A reason that starts with any other word is stored whole, with the code `other`, and no reason means no code. So the mod's dialog sends a picked code as `/actual-cli:override all misread` and passes text typed under "Other" through unchanged. Other text that starts with a code word is read the same way: `accepted, in a hurry` is stored as the code `accepted` with the text `in a hurry`, and that text is not sent. CLI 0.13.0 and earlier store the whole reason as text, code word included. Telemetry sends the code, and for `other` from a signed-in run the typed text as well, stripped of anything that looks like a secret and cut to 280 characters; see [PRIVACY.md](../PRIVACY.md).
+The reason's first word can be a reason code: `misread`, `not-here`, `adr-wrong`, `adr-outdated` or `accepted`, matched without regard to case or trailing punctuation. That word is stored as the override's code and the rest as its text. A reason that starts with any other word is stored whole, with the code `other`, and no reason means no code. So the mod's dialog sends a picked code as `/override all misread` and passes text typed under "Other" through unchanged. Other text that starts with a code word is read the same way: `accepted, in a hurry` is stored as the code `accepted` with the text `in a hurry`, and that text is not sent. CLI 0.13.0 and earlier store the whole reason as text, code word included. Telemetry sends the code, and for `other` from a signed-in run the typed text as well, stripped of anything that looks like a secret and cut to 280 characters; see [PRIVACY.md](../PRIVACY.md).
 
 ## Output
 
@@ -42,7 +42,7 @@ Exit code 0 in every case below. Stdout is one JSON object, or nothing. When thi
 
 ### Not an override command
 
-Anything else (another event, no `session_id`, unparseable JSON, a prompt that isn't `/actual-cli:override` or `/override`) prints nothing and records nothing. The mod should treat silence as "not ours".
+Anything else (another event, no `session_id`, unparseable JSON, a prompt that isn't `/override`) prints nothing and records nothing. The mod should treat silence as "not ours".
 
 ### Override recorded
 
@@ -50,7 +50,7 @@ Anything else (another event, no `session_id`, unparseable JSON, a prompt that i
 {
   "hookSpecificOutput": {
     "hookEventName": "UserPromptSubmit",
-    "additionalContext": "The user overrode <keys> via /actual-cli:override (reason: ...). ..."
+    "additionalContext": "The user overrode <keys> via /override (reason: ...). ..."
   },
   "overridden": ["<doc-slug>::<rule-id>", "..."]
 }
@@ -66,7 +66,7 @@ With `--list-blocking`, any envelope with a `session_id` prints the rules the `-
 { "blocking": ["<doc-slug>::<rule-id>", "..."] }
 ```
 
-This is the set `/actual-cli:override all` with the same `--gate` records, so a dialog that lists it shows exactly what choosing "Override all" will turn off. Read it from here rather than from the deny text: the deny text quotes the plan or diff, which the agent writes.
+This is the set `/override all` with the same `--gate` records, so a dialog that lists it shows exactly what choosing "Override all" will turn off. Read it from here rather than from the deny text: the deny text quotes the plan or diff, which the agent writes.
 
 ### Nothing recorded
 
@@ -90,7 +90,7 @@ Codex shows `stopReason` to the user and never to the model, and it outranks a b
 
 **`impl-check --codex-hook` on `UserPromptSubmit`.** It records the turn start as on Claude Code, then reads the envelope's `prompt`:
 
-- **An override.** The prompt starts with `actual override` (any case) followed by `all`, a rule id with a hyphen, or a full `<doc-slug>::<rule-id>`, or with nothing at all. `/override` and `/actual-cli:override` work too. The target, code and reason are read as above, and the gate whose conflicts are waiting is the one `all` covers. The override is recorded with source `session_prompt`. The reply is `{"continue":false,"stopReason":"Actual AI: overrode ..."}`, which keeps the prompt from reaching the model. It says what was recorded, what still blocks, or why nothing was recorded. A message such as "actual override is confusing" is not an override and reaches the agent.
+- **An override.** The prompt starts with `actual override` (any case) followed by `all`, a rule id with a hyphen, or a full `<doc-slug>::<rule-id>`, or with nothing at all. A bare `/override` works too. The target, code and reason are read as above, and the gate whose conflicts are waiting is the one `all` covers. The override is recorded with source `session_prompt`. The reply is `{"continue":false,"stopReason":"Actual AI: overrode ..."}`, which keeps the prompt from reaching the model. It says what was recorded, what still blocks, or why nothing was recorded. A message such as "actual override is confusing" is not an override and reaches the agent.
 - **Otherwise, with conflicts waiting.** The reply is `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"..."}}`. It tells the agent that its last turn was stopped on these conflicts and that the user's message answers them, and the conflicts are no longer kept.
 - **Otherwise.** Nothing.
 

@@ -18,18 +18,18 @@
   <a href="https://github.com/actual-software/actual-cli/stargazers"><img src="https://img.shields.io/github/stars/actual-software/actual-cli?style=flat" alt="Stars"></a>
 </p>
 
-The Actual CLI checks your coding agent's plans and changes against your team's architecture decisions. In Claude Code, the [Actual.AI Plugin](https://github.com/actual-software/actual-skill) runs the checks for you: a plan that conflicts with a decision goes back to the agent before you approve it, and so does a change at the end of a turn. The same checks run from your terminal and in CI.
+The Actual CLI checks your coding agent's plans and changes against your team's architecture decisions. In Claude Code, the [Actual.AI Plugin](https://github.com/actual-software/actual-plugin) runs the checks for you: a plan that conflicts with a decision goes back to the agent before you approve it, and so does a change at the end of a turn. The same checks run from your terminal and in CI.
 
 ## Installation
 
 Install the Actual.AI Plugin for Claude Code. Run each command on its own, in a Claude Code session:
 
 ```
-/plugin marketplace add actual-software/actual-skill
+/plugin marketplace add actual-software/actual-plugin
 ```
 
 ```
-/plugin install actual-cli@actual-cli-skills
+/plugin install actual@actual-ai
 ```
 
 ```
@@ -62,7 +62,7 @@ From a coding agent's shell, it writes a draft instead, which no check reads unt
 
 ## Checking plans and changes
 
-In Claude Code, the plugin runs `actual plan-check` on your agent's plan when it leaves plan mode, before you see the approval dialog, and `actual impl-check` on its changes at the end of every turn. A conflict goes back to the agent with the rule and the reason. The turn continues until it's fixed. To clear a denied rule for the rest of the session, type `/actual-cli:override <rule-id> [code] [reason]` in the session (CLI 0.13.0 or later, and 0.14.0 or later to record the code); [Governance](docs/HOW_IT_WORKS.md#governance) has the details.
+In Claude Code, the plugin runs `actual plan-check` on your agent's plan when it leaves plan mode, before you see the approval dialog, and `actual impl-check` on its changes at the end of every turn. A conflict goes back to the agent with the rule and the reason. The turn continues until it's fixed. To clear a denied rule for the rest of the session, type `/actual:override <rule-id> [code] [reason]` in the session (CLI 0.13.0 or later, and 0.14.0 or later to record the code); [Governance](docs/HOW_IT_WORKS.md#governance) has the details.
 
 From a terminal or in CI:
 
@@ -103,7 +103,7 @@ Once a day the CLI also asks the npm registry whether a newer version is out, na
 
 ## Contributing
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions, coding standards, and PR guidelines. Changes to how agents call the CLI, such as prompts, hooks, and plugin setup, belong in [actual-skill](https://github.com/actual-software/actual-skill).
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions, coding standards, and PR guidelines. Changes to how agents call the CLI, such as prompts, hooks, and plugin setup, belong in [actual-plugin](https://github.com/actual-software/actual-plugin).
 
 To report a vulnerability, **do not open a public issue**. See [SECURITY.md](SECURITY.md) for responsible disclosure.
 

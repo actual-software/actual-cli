@@ -9,11 +9,11 @@
 The checks run in Claude Code through the Actual.AI Plugin. Run each command on its own, in a Claude Code session:
 
 ```
-/plugin marketplace add actual-software/actual-skill
+/plugin marketplace add actual-software/actual-plugin
 ```
 
 ```
-/plugin install actual-cli@actual-cli-skills
+/plugin install actual@actual-ai
 ```
 
 ```

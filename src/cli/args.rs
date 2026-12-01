@@ -2087,7 +2087,7 @@ pub struct ImplCheckArgs {
 /// --claude-hook --via`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverrideVia {
-    /// Typed `/actual-cli:override` as a message in the session.
+    /// Typed the plugin's override command as a message in the session.
     Prompt,
     /// Chose an override in the dialog the plugin's mod raises when a gate
     /// denies.
@@ -2178,10 +2178,10 @@ pub struct PlanCheckOverrideArgs {
     #[arg(long, value_name = "CODE", value_enum, conflicts_with = "claude_hook")]
     pub reason_code: Option<OverrideReasonCodeArg>,
 
-    /// Hook mode, for the actual-cli plugin's mod: read a `UserPromptSubmit`
-    /// envelope on stdin and, if its prompt is `/actual-cli:override
-    /// <rule-id|all> [code] [reason]` (a bare `/override` is accepted too),
-    /// record that override. A first word after the target that names a
+    /// Hook mode, for the plugin's mod: read a `UserPromptSubmit` envelope on
+    /// stdin and, if its prompt is `/override <rule-id|all> [code] [reason]`,
+    /// the bare form the plugin sends its override command in, record that
+    /// override. A first word after the target that names a
     /// `--reason-code` is the code; any other text is recorded as `other`.
     /// Does not require a terminal, and an unrecognized or unresolvable
     /// prompt records nothing. Prints hook JSON whose top-level
@@ -2216,7 +2216,7 @@ pub struct PlanCheckOverrideArgs {
     /// With `--claude-hook --gate`: record nothing, and print the rules that
     /// gate is blocking now as `{"blocking": ["<doc-slug>::<rule-id>", ...]}`.
     /// The mod lists these in its dialog, so what the user is shown is
-    /// exactly what `/actual-cli:override all` with the same `--gate` records.
+    /// exactly what `/override all` with the same `--gate` records.
     #[arg(long, requires = "gate")]
     pub list_blocking: bool,
 
