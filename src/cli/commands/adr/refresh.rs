@@ -12,9 +12,12 @@
 //! Signed in, a refresh reads only the decisions that changed since the
 //! last one (`updated_since`, the last read's `as_of`), and reads every
 //! decision when the last full read is [`FULL_READ_EVERY`] old, the
-//! connected repository changed, or a changed-since read fails. Only a full
-//! read removes the rule file of a decision deleted outright, and lists the
-//! files `create --all` would send. It reads nothing between calls.
+//! connected repository changed, or a changed-since read fails. A full read
+//! that fails or runs out of time waits [`full_read_retry`] before the next,
+//! doubling each time, and the refreshes in between ask only for what
+//! changed. Only a full read removes the rule file of a decision deleted
+//! outright, and lists the files `create --all` would send. It reads nothing
+//! between calls.
 //!
 //! It never renews a sign-in itself. Actual AI rotates refresh tokens, so a
 //! renewal cut off by the time box, or by the hook's own timeout, would spend
@@ -41,8 +44,8 @@ use crate::adr::context_file::Policy;
 use crate::adr::files::{rule_files_by_id, DECISION_DIR, RULES_DIR};
 use crate::adr::header::REPOSITORY_ROOT;
 use crate::adr::refresh::{
-    self as core, Applied, ChangedSince, CloudRule, ConnectedRepo, Governing, Origin, Planner,
-    Record, RuleSource, Unnormalized, Unresolved, RECORD_FORMAT,
+    self as core, Applied, ChangedSince, CloudRule, ConnectedRepo, FullReadFailures, Governing,
+    Origin, Planner, Record, RuleSource, Unnormalized, Unresolved, RECORD_FORMAT,
 };
 use crate::api::adr_types::Decision;
 use crate::api::{resolve_api_url, ActualApiClient};
@@ -120,6 +123,7 @@ pub(super) fn refresh(
     today: &str,
     dir: Option<&Path>,
 ) -> Report {
+    let started_at = Utc::now();
     let record = dir.map(|dir| load(dir, root)).unwrap_or_default();
     let scan = core::scan_docs(root, today);
     let on_disk = rule_files_by_id(root);
@@ -166,6 +170,7 @@ pub(super) fn refresh(
                 repo: repo.as_ref(),
                 unresolved: unresolved.as_ref(),
                 changed_since: record.changed_since.as_ref(),
+                failures: record.full_read_failures.as_ref(),
                 full: args.full,
                 missing: record.rules.iter().any(|(id, entry)| {
                     entry.origin == Origin::ActualAi && !on_disk.contains_key(id)
@@ -185,7 +190,6 @@ pub(super) fn refresh(
                             repo_id: read.connected.repo_id.clone(),
                             as_of,
                             full_read_at: Utc::now(),
-                            last_read_failed: false,
                         })),
                     };
                     // What every decision says, only a full read knows.
@@ -224,6 +228,12 @@ pub(super) fn refresh(
                     repo_learned = true;
                     (Mode::SignedIn, None, None)
                 }
+                Err(Unread::Waiting(connected)) => {
+                    repo = Some(connected);
+                    unresolved = None;
+                    repo_learned = true;
+                    (Mode::SignedIn, None, None)
+                }
                 Err(Unread::Failed {
                     problem,
                     found,
@@ -254,10 +264,14 @@ pub(super) fn refresh(
                         }
                         _ => problems.push(problem),
                     }
-                    // After a full read fails or is cut off, the next asks
-                    // only for what changed; after a changed-since read
-                    // fails, the next reads every decision.
-                    since = Since::ReadFailed { full: full_read };
+                    // A full read of a known repository that fails or is
+                    // cut off makes the next wait; a changed-since read that
+                    // failed fell back to one already.
+                    if let Some(read) = found.as_ref().filter(|_| full_read) {
+                        since = Since::FullReadFailed {
+                            repo_id: read.repo_id.clone(),
+                        };
+                    }
                     if found.is_some() {
                         repo = found;
                         unresolved = None;
@@ -316,7 +330,12 @@ pub(super) fn refresh(
         record.governing = governing.or(record.governing);
         match since {
             Since::Keep => {}
-            Since::Set(changed_since) => record.changed_since = changed_since,
+            // A full read that came back, or a refused one: the record
+            // starts over.
+            Since::Set(changed_since) => {
+                record.changed_since = changed_since;
+                record.full_read_failures = None;
+            }
             Since::Advanced { repo_id, as_of } => {
                 if let Some(last) = record
                     .changed_since
@@ -327,12 +346,29 @@ pub(super) fn refresh(
                     if as_of > last.as_of {
                         last.as_of = as_of;
                     }
-                    last.last_read_failed = false;
                 }
             }
-            Since::ReadFailed { full } => {
-                if let Some(last) = record.changed_since.as_mut() {
-                    last.last_read_failed = full;
+            Since::FullReadFailed { repo_id } => {
+                let now = Utc::now();
+                match record
+                    .full_read_failures
+                    .as_mut()
+                    .filter(|last| last.repo_id == repo_id)
+                {
+                    // Refreshes cut off together count once: one that
+                    // started before the last failure was saved adds none.
+                    Some(last) if (started_at..=now).contains(&last.last_at) => {}
+                    Some(last) => {
+                        last.count = last.count.saturating_add(1);
+                        last.last_at = now;
+                    }
+                    None => {
+                        record.full_read_failures = Some(FullReadFailures {
+                            repo_id,
+                            count: 1,
+                            last_at: now,
+                        })
+                    }
                 }
             }
         }
@@ -437,11 +473,9 @@ const BACKGROUND_READ_STARTED: &str = "Your rule files will be up to date within
 enum Since {
     Keep,
     Set(Option<ChangedSince>),
-    /// A read failed or was cut off; `full` says it was of every decision.
-    /// Set rather than flipped, so a background read that fails can't undo
-    /// the foreground's choice of a changed-since read next.
-    ReadFailed {
-        full: bool,
+    /// A read of every decision of this repository failed or was cut off.
+    FullReadFailed {
+        repo_id: String,
     },
     /// A changed-since read: the as_of it got, applied to the record as it is
     /// at save time, so a newer full read a background refresh saved
@@ -458,6 +492,7 @@ struct Cached<'a> {
     repo: Option<&'a ConnectedRepo>,
     unresolved: Option<&'a Unresolved>,
     changed_since: Option<&'a ChangedSince>,
+    failures: Option<&'a FullReadFailures>,
     /// Read every decision (`--full`), whatever else holds.
     full: bool,
     /// A rule file written from Actual AI is gone from disk (a branch
@@ -493,6 +528,10 @@ enum Unread {
         /// The time box cut it off.
         cut_off: bool,
     },
+    /// A full read is due but the last ones failed, and this repository has
+    /// no as_of to ask for only the changes from, so nothing is read until
+    /// [`full_read_retry`] has passed.
+    Waiting(ConnectedRepo),
     /// Actual AI turned the read down, as it would for a repository no
     /// longer connected, so the next refresh looks the repository up again.
     Refused(String),
@@ -509,6 +548,23 @@ impl Unread {
     }
 }
 
+/// How long after `failures` full reads in a row failed or ran out of time
+/// the next is tried: two minutes, doubling up to an hour.
+fn full_read_retry(failures: u32) -> chrono::TimeDelta {
+    let minutes = 2_i64 << failures.saturating_sub(1).min(5);
+    chrono::TimeDelta::minutes(minutes.min(60))
+}
+
+/// Whether the full reads of `repo_id` failed recently enough that the next
+/// waits. A failure saved in the future (a clock set back) doesn't hold.
+fn waiting(failures: Option<&FullReadFailures>, repo_id: &str) -> bool {
+    failures.is_some_and(|last| {
+        last.repo_id == repo_id
+            && (chrono::TimeDelta::zero()..full_read_retry(last.count))
+                .contains(&(Utc::now() - last.last_at))
+    })
+}
+
 /// The repository's decisions in Actual AI, read within `timeout_ms`, and
 /// the connected repository they came from; or why they couldn't be read.
 fn read_cloud(
@@ -520,12 +576,15 @@ fn read_cloud(
 ) -> Result<CloudRead, Unread> {
     // Set while the read is of every decision, so a cut-off one is told apart.
     let full = std::cell::Cell::new(cached.full || cached.changed_since.is_none());
+    // The repository being read, once known, so a cut-off read keeps it
+    // and is counted against it.
+    let reading = std::cell::RefCell::new(None);
     let rt =
         runtime().map_err(|e| Unread::failed(format!("Couldn't read Actual AI ({e}), {KEPT}.")))?;
     match within(
         rt,
         timeout_ms,
-        read_decisions(root, creds, api, cached, &full),
+        read_decisions(root, creds, api, cached, &full, &reading),
     ) {
         Some(Ok(read)) => Ok(read),
         Some(Err(Unread::Failed { problem, found, .. })) => Err(Unread::Failed {
@@ -540,7 +599,7 @@ fn read_cloud(
             let problem = format!("Actual AI didn't answer within {timeout_ms} ms, {KEPT}.");
             Err(Unread::Failed {
                 problem,
-                found: None,
+                found: reading.take(),
                 full_read: full.get(),
                 cut_off: true,
             })
@@ -571,6 +630,7 @@ async fn read_decisions(
     api: &AdrApiOptions,
     cached: Cached<'_>,
     full: &std::cell::Cell<bool>,
+    reading: &std::cell::RefCell<Option<ConnectedRepo>>,
 ) -> Result<CloudRead, Unread> {
     let unread = |e: ActualError| format!("Couldn't read your decisions in Actual AI ({e})");
     let session = Session {
@@ -615,26 +675,39 @@ async fn read_decisions(
         remote,
         repo_id,
     };
+    reading.replace(Some(connected.clone()));
     // Only what changed since the last read, while it was of this repository
-    // and no full read is due, or the last one failed. A changed-since read
-    // that fails, such as one an api-service without it turns down, falls
-    // back to a full read.
+    // and no full read is due, or the last ones failed recently. A
+    // changed-since read that fails, such as one an api-service without it
+    // turns down, falls back to a full read.
+    let wait = !cached.full && waiting(cached.failures, &connected.repo_id);
     let since = cached
         .changed_since
         .filter(|last| {
             reuse.is_some()
                 && !cached.full
                 && last.repo_id == connected.repo_id
-                && (last.last_read_failed
-                    || (!cached.missing && Utc::now() - last.full_read_at < FULL_READ_EVERY))
+                && (wait || (!cached.missing && Utc::now() - last.full_read_at < FULL_READ_EVERY))
         })
         .map(|last| last.as_of.as_str());
+    if since.is_none() && wait {
+        return Err(Unread::Waiting(connected));
+    }
     if let Some(since) = since {
-        if let Ok(response) = session
+        let changed = session
             .client
             .read_decisions(&session.org_id, Some(&connected.repo_id), Some(since))
-            .await
-        {
+            .await;
+        // While full reads wait, one that fails doesn't fall back to one.
+        if let (Err(e), true) = (&changed, wait) {
+            return Err(Unread::Failed {
+                problem: format!("Couldn't read your decisions in Actual AI ({e})"),
+                found: Some(connected),
+                full_read: false,
+                cut_off: false,
+            });
+        }
+        if let Ok(response) = changed {
             // An api-service that ignores `updated_since` answers with every
             // decision and no `as_of`: that's a full read.
             let as_of = response.as_of.clone();
@@ -1030,6 +1103,16 @@ mod tests {
         /// started.
         pub(super) static SPAWNED: std::cell::RefCell<Vec<Vec<String>>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// As if the wait after the last failed full read were over.
+    fn wait_over(records: &Path, root: &Path) {
+        save(records, root, |record| {
+            if let Some(last) = record.full_read_failures.as_mut() {
+                last.last_at = Utc::now() - chrono::TimeDelta::hours(1);
+            }
+        })
+        .unwrap();
     }
 
     /// How many detached runs this thread started whose arguments begin
@@ -1444,6 +1527,7 @@ mod tests {
         still_delta.assert();
         full_fails.remove();
         still_delta.remove();
+        wait_over(&records, root);
         let no_delta = server
             .mock("GET", "/v1/gcp/product/decisions")
             .match_query(Matcher::UrlEncoded(
@@ -1531,11 +1615,15 @@ mod tests {
         failing.assert();
         skipped.remove();
         failing.remove();
-        let kept = load(&records, root).changed_since.unwrap();
-        assert_eq!(kept.as_of, "2026-11-25T10:02:00.000Z");
-        assert!(kept.last_read_failed);
+        let kept = load(&records, root);
+        assert_eq!(
+            kept.changed_since.unwrap().as_of,
+            "2026-11-25T10:02:00.000Z"
+        );
+        assert_eq!(kept.full_read_failures.unwrap().count, 1);
 
-        // So the next asks only for what changed, though a full read is due...
+        // So for the next two minutes, refreshes ask only for what changed,
+        // though a full read is due...
         let catch_up = server
             .mock("GET", "/v1/gcp/product/decisions")
             .match_query(Matcher::UrlEncoded(
@@ -1551,7 +1639,12 @@ mod tests {
         catch_up.assert();
         catch_up.remove();
 
-        // ...and the one after that reads every decision.
+        // ...and after them a refresh reads every decision again.
+        save(&records, root, |record| {
+            record.full_read_failures.as_mut().unwrap().last_at =
+                Utc::now() - full_read_retry(1) - chrono::TimeDelta::seconds(1);
+        })
+        .unwrap();
         let due = server
             .mock("GET", "/v1/gcp/product/decisions")
             .match_query(Matcher::Exact(full_query))
@@ -1566,6 +1659,7 @@ mod tests {
         );
         due.assert();
         due.remove();
+        assert!(load(&records, root).full_read_failures.is_none());
 
         // A checkout whose remote now names another connected repository
         // reads all of that repository's decisions, not the changes since
@@ -1603,7 +1697,7 @@ mod tests {
     }
 
     #[test]
-    fn a_background_read_leaves_its_notices_to_the_next_refresh_and_failures_set_the_flag() {
+    fn a_background_read_leaves_its_notices_to_the_next_refresh_and_failures_count() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let config = tempdir().unwrap();
         let _guards = sign_in(config.path());
@@ -1646,9 +1740,8 @@ mod tests {
         assert_eq!(told.recommendation, Some(BOOTSTRAP_SKILL), "{told:?}");
         full.remove();
 
-        // A failed full read sets the flag, so the next asks only for what
-        // changed, however many failures save after it (a background read's
-        // too).
+        // A failed full read counts, and so does a background read's that
+        // started after it.
         server
             .mock("GET", "/v1/gcp/product/decisions")
             .match_query(Matcher::Exact(full_query))
@@ -1661,7 +1754,169 @@ mod tests {
         .unwrap();
         refresh(root, &args(Some(&server)), TODAY, dir);
         refresh(root, &background, TODAY, dir);
-        assert!(load(&records, root).changed_since.unwrap().last_read_failed);
+        assert_eq!(load(&records, root).full_read_failures.unwrap().count, 2);
+    }
+
+    #[test]
+    fn a_full_read_that_keeps_failing_is_tried_less_and_less_often() {
+        // Two minutes, doubling up to an hour.
+        let minutes = |n| full_read_retry(n).num_minutes();
+        assert_eq!([1, 2, 3, 6, 7, 40].map(minutes), [2, 4, 8, 60, 60, 60]);
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, Some("git@github.com:actual-software/actual-cli.git"));
+        let records = config.path().join(DIR_NAME);
+        let dir = Some(records.as_path());
+        let failures = || load(&records, root).full_read_failures;
+        let mut slow = mockito::Server::new();
+        slow.mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        slow.mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_chunked_body(|w| {
+                std::thread::sleep(Duration::from_millis(800));
+                w.write_all(DECISIONS.as_bytes())
+            })
+            .create();
+        let mut hurried = args(Some(&slow));
+        hurried.timeout_ms = 200;
+        let started = spawned("adr");
+
+        // A repository whose full read never fits: the first is cut off and
+        // counted, and a background read starts.
+        let first = refresh(root, &hurried, TODAY, dir);
+        assert_eq!(first.problems, [BACKGROUND_READ_STARTED], "{first:?}");
+        assert_eq!(spawned("adr"), started + 1);
+        assert_eq!(failures().unwrap().count, 1);
+        // With no as_of to ask for only the changes from, the refreshes in
+        // the next two minutes read nothing, at once and quietly.
+        let mut idle = mockito::Server::new();
+        let none = idle
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .expect(0)
+            .create();
+        let quiet = refresh(root, &args(Some(&idle)), TODAY, dir);
+        assert!(quiet.kept && quiet.problems.is_empty(), "{quiet:?}");
+        none.assert();
+        assert_eq!(spawned("adr"), started + 1);
+        // The background read, cut off too, counts a second failure: four
+        // minutes now.
+        let mut background = args(Some(&slow));
+        background.timeout_ms = 200;
+        background.full = true;
+        refresh(root, &background, TODAY, dir);
+        assert_eq!(failures().unwrap().count, 2);
+        let back = |by: chrono::TimeDelta| {
+            save(&records, root, |record| {
+                let last = record.full_read_failures.as_mut().unwrap();
+                last.last_at = Utc::now() - by;
+                record.background_read_at = Some(Utc::now() - by);
+            })
+            .unwrap();
+        };
+        back(chrono::TimeDelta::minutes(3));
+        assert!(refresh(root, &hurried, TODAY, dir).problems.is_empty());
+        assert_eq!(spawned("adr"), started + 1);
+        // After them, the foreground tries again, and a background read with
+        // it, without promising anything this time.
+        back(full_read_retry(2) + chrono::TimeDelta::seconds(1));
+        let again = refresh(root, &hurried, TODAY, dir);
+        assert!(
+            again.problems[0].contains("didn't answer within 200 ms"),
+            "{again:?}"
+        );
+        assert_eq!(spawned("adr"), started + 2);
+        assert_eq!(failures().unwrap().count, 3);
+
+        // Refreshes cut off together count once: one that started before
+        // another's failure was saved adds none.
+        let mut racing = mockito::Server::new();
+        let (meanwhile, checkout) = (records.clone(), root.to_path_buf());
+        racing
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .with_status(500)
+            .with_chunked_body(move |_| {
+                save(&meanwhile, &checkout, |record| {
+                    record.full_read_failures.as_mut().unwrap().last_at = Utc::now();
+                })
+                .unwrap();
+                Ok(())
+            })
+            .expect(1)
+            .create();
+        let mut forced = args(Some(&racing));
+        forced.full = true;
+        refresh(root, &forced, TODAY, dir);
+        assert_eq!(failures().unwrap().count, 3);
+
+        // With an as_of, a refresh in the wait asks only for the changes, and
+        // one that fails doesn't fall back to a full read.
+        save(&records, root, |record| {
+            record.changed_since = Some(ChangedSince {
+                repo_id: REPO.to_string(),
+                as_of: "2026-11-25T10:00:00.000Z".to_string(),
+                full_read_at: Utc::now() - FULL_READ_EVERY,
+            });
+            record.full_read_failures.as_mut().unwrap().last_at = Utc::now();
+        })
+        .unwrap();
+        let mut flaky = mockito::Server::new();
+        let changes = flaky
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Regex("updated_since".into()))
+            .with_status(500)
+            .expect(1)
+            .create();
+        let no_full = flaky
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .expect(0)
+            .create();
+        assert!(refresh(root, &args(Some(&flaky)), TODAY, dir).kept);
+        changes.assert();
+        no_full.assert();
+        assert_eq!(failures().unwrap().count, 3);
+        // A failure saved in the future (a clock set back) doesn't hold the
+        // wait, and the next failure counts and is saved at the present.
+        save(&records, root, |record| {
+            record.full_read_failures.as_mut().unwrap().last_at =
+                Utc::now() + chrono::TimeDelta::hours(1);
+        })
+        .unwrap();
+        let mut failing = mockito::Server::new();
+        failing
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .with_status(500)
+            .create();
+        let mut forced = args(Some(&failing));
+        forced.full = true;
+        refresh(root, &forced, TODAY, dir);
+        let last = failures().unwrap();
+        assert_eq!(last.count, 4);
+        assert!(last.last_at <= Utc::now());
+
+        // A full read that comes back clears them.
+        let mut fast = mockito::Server::new();
+        fast.mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(DECISIONS)
+            .expect(1)
+            .create();
+        let mut full = args(Some(&fast));
+        full.full = true;
+        assert!(!refresh(root, &full, TODAY, dir).kept);
+        assert!(failures().is_none());
     }
 
     #[test]
@@ -1845,6 +2100,7 @@ mod tests {
         assert!(!json.contains("\"create_all\": "), "{json}");
 
         // The list empties: said once.
+        wait_over(&records, root);
         std::fs::remove_file(new).unwrap();
         let empty = refresh(root, &args(Some(&server)), TODAY, Some(&records));
         assert_eq!(empty.create_all, Some(Vec::new()));
@@ -1940,6 +2196,7 @@ mod tests {
         assert!(load(&records, root).unresolved.is_none());
 
         // A server that answers after the time box.
+        wait_over(&records, root);
         let mut slow = mockito::Server::new();
         let decisions = |server: &mut mockito::Server| {
             server
@@ -1947,7 +2204,7 @@ mod tests {
                 .match_query(Matcher::Any)
                 .with_status(200)
                 .with_chunked_body(|w| {
-                    std::thread::sleep(Duration::from_millis(400));
+                    std::thread::sleep(Duration::from_millis(800));
                     w.write_all(DECISIONS.as_bytes())
                 })
                 .create()
@@ -1959,7 +2216,7 @@ mod tests {
             .expect(0)
             .create();
         let mut hurried = args(Some(&slow));
-        hurried.timeout_ms = 50;
+        hurried.timeout_ms = 200;
         let started = spawned("adr");
         let report = refresh(root, &hurried, TODAY, dir);
         assert!(report.kept);
@@ -1972,16 +2229,22 @@ mod tests {
         // A refresh cut off by the time box keeps the repository too.
         assert_eq!(load(&records, root).connected_repo, Some(found));
         no_lookup.assert();
-        // While that read can still be running, a cut-off refresh starts no
-        // other; a while later one starts again. Neither promises anything,
-        // since the first may never have finished: they say this one timed
-        // out.
+        // The refreshes right after it read nothing; once the wait is over,
+        // one tries again and starts another background read, without
+        // promising anything, since the first may never have finished.
         let timed_out = |report: &Report| {
-            report.problems == ["Actual AI didn't answer within 50 ms, so the rule files were left as they are."]
+            report.problems == ["Actual AI didn't answer within 200 ms, so the rule files were left as they are."]
         };
+        let report = refresh(root, &hurried, TODAY, dir);
+        assert!(report.kept && report.problems.is_empty(), "{report:?}");
+        assert_eq!(spawned("adr"), started + 1);
+        // A refresh cut off while that read can still be running, as one of
+        // several cut off together is, starts no other.
+        wait_over(&records, root);
         let report = refresh(root, &hurried, TODAY, dir);
         assert!(timed_out(&report), "{report:?}");
         assert_eq!(spawned("adr"), started + 1);
+        wait_over(&records, root);
         save(&records, root, |record| {
             record.background_read_at =
                 Some(Utc::now() - BACKGROUND_READ_EVERY - chrono::TimeDelta::seconds(1));
@@ -2002,7 +2265,7 @@ mod tests {
         // other.
         save(&records, root, |record| record.background_read_at = None).unwrap();
         let mut background = args(Some(&slow));
-        background.timeout_ms = 50;
+        background.timeout_ms = 200;
         background.full = true;
         let report = refresh(root, &background, TODAY, dir);
         assert!(report.kept && !report.problems[0].contains(BACKGROUND_READ_STARTED));
@@ -2026,7 +2289,6 @@ mod tests {
                         repo_id: REPO.to_string(),
                         as_of: "2026-11-25T10:09:00.000Z".to_string(),
                         full_read_at: Utc::now(),
-                        last_read_failed: false,
                     });
                 })
                 .unwrap();
@@ -2034,6 +2296,7 @@ mod tests {
             })
             .expect(1)
             .create();
+        wait_over(&records, root);
         let report = refresh(root, &args(Some(&racing)), TODAY, dir);
         assert!(report.kept, "{report:?}");
         let kept_since = load(&records, root).changed_since.unwrap();
@@ -2074,7 +2337,6 @@ mod tests {
             repo_id: REPO.to_string(),
             as_of: as_of.to_string(),
             full_read_at: Utc::now(),
-            last_read_failed: false,
         };
         save(&records, root, |record| {
             record.changed_since = Some(since_then("2026-11-25T10:09:00.000Z"));
@@ -2111,6 +2373,7 @@ mod tests {
             .match_query(Matcher::Any)
             .with_status(404)
             .create();
+        wait_over(&records, root);
         let report = refresh(root, &args(Some(&gone)), TODAY, dir);
         assert!(
             report.kept && report.problems[0].contains("HTTP 404"),
