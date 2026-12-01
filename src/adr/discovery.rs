@@ -363,13 +363,23 @@ fn classify_headed(
 
     // Actual AI's sync writes a doc only with its rule file, drafts included
     // (it writes neither), so a doc without one is never the sync's.
+    // A decision that isn't accepted has no rule file: the checks skip one,
+    // `actual adr refresh` removes it, and `publish` writes it on accepting.
+    let not_accepted = format!(
+        "It isn't accepted, so it has no rule file and no check reads it; \
+         `actual adr publish {id}` accepts it."
+    );
     let Some(rule) = rule else {
-        let reason = if meta.is_active() {
-            format!("No rule file under {RULES_DIR}/ names this decision, so no check reads it.")
+        if meta.is_active() {
+            entry.set_state(
+                State::MissingRule,
+                format!(
+                    "No rule file under {RULES_DIR}/ names this decision, so no check reads it."
+                ),
+            );
         } else {
-            format!("No rule file under {RULES_DIR}/ names this decision.")
-        };
-        entry.set_state(State::MissingRule, reason);
+            entry.set_state(State::Managed, not_accepted);
+        }
         entry.doc = parsed.ok();
         return entry;
     };
@@ -393,6 +403,13 @@ fn classify_headed(
     let as_draft = !status.trim().eq_ignore_ascii_case("accepted");
     if let Err(reasons) = check_document(&doc, as_draft, "1970-01-01") {
         entry.set_state(State::Broken, reasons.join(" "));
+        return entry;
+    }
+    // A rule file an older CLI wrote for it is left to `actual adr refresh`,
+    // which removes it; re-indexing would only write it again.
+    if !meta.is_active() {
+        entry.set_state(State::Managed, not_accepted);
+        entry.doc = Some(doc);
         return entry;
     }
     let root_dir = meta.root.clone().unwrap_or_else(|| ".".to_string());
@@ -695,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn a_headed_doc_without_a_rule_file_misses_one_whatever_its_status() {
+    fn a_headed_doc_without_a_rule_file_misses_one_unless_it_is_not_accepted() {
         let dir = tempdir().unwrap();
         let root = dir.path();
         let body = context_file::render(&doc("Use Postgres", "Store data in Postgres."));
@@ -712,15 +729,14 @@ mod tests {
         assert_eq!(active.state, State::MissingRule);
         assert_eq!(active.action, Action::Reindex);
         assert!(active.reason.ends_with("so no check reads it."));
-        // `adr new` and `adr normalize` write a draft's rule file too, and the
-        // sync writes neither file for a draft, so a draft without one lost it.
+        // A draft has no rule file, as `refresh` and `publish` keep it, so it
+        // misses nothing.
         let draft = find(&entries, "draft.md");
-        assert_eq!(draft.state, State::MissingRule);
-        assert_eq!(draft.action, Action::Reindex);
-        assert_eq!(
-            draft.reason,
-            format!("No rule file under {RULES_DIR}/ names this decision.")
-        );
+        assert_eq!(draft.state, State::Managed);
+        assert_eq!(draft.action, Action::None);
+        assert!(draft
+            .reason
+            .starts_with("It isn't accepted, so it has no rule file"));
     }
 
     #[test]
