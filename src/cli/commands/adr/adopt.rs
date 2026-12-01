@@ -678,6 +678,46 @@ struct RepoFiles<'a> {
     files: OnceCell<Vec<String>>,
 }
 
+/// Whether `file` is configuration or docs rather than code: deploy and
+/// build config, data formats, prose, and dotfiles.
+fn config_or_docs(file: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "yaml",
+        "yml",
+        "json",
+        "toml",
+        "ini",
+        "cfg",
+        "conf",
+        "env",
+        "properties",
+        "xml",
+        "tpl",
+        "lock",
+        "md",
+        "mdx",
+        "txt",
+        "rst",
+        "adoc",
+    ];
+    const NAMES: &[&str] = &[
+        "dockerfile",
+        "makefile",
+        "procfile",
+        "license",
+        "codeowners",
+    ];
+    let name = file.rsplit('/').next().unwrap_or(file).to_ascii_lowercase();
+    let extension = name.rsplit_once('.');
+    match extension {
+        Some(("", _)) => true,
+        Some((stem, ext)) => {
+            EXTENSIONS.contains(&ext) || NAMES.iter().any(|known| stem.starts_with(known))
+        }
+        None => NAMES.iter().any(|known| name.starts_with(known)),
+    }
+}
+
 /// The most files listed for scope checks.
 const MAX_REPO_FILES: usize = 50_000;
 
@@ -710,6 +750,16 @@ impl<'a> RepoFiles<'a> {
     /// by the scope index's rules (brace lists expand). A listing cut short
     /// can't say no, so it says yes.
     fn matches(&self, glob: &str) -> bool {
+        self.matches_where(glob, |_| true)
+    }
+
+    /// Whether `glob` matches a file other than configuration or docs, as
+    /// [`RepoFiles::matches`] reads a glob.
+    fn matches_code(&self, glob: &str) -> bool {
+        self.matches_where(glob, |file| !config_or_docs(file))
+    }
+
+    fn matches_where(&self, glob: &str, keep: impl Fn(&str) -> bool) -> bool {
         let files = self.list();
         if files.len() >= self.limit {
             return true;
@@ -721,7 +771,8 @@ impl<'a> RepoFiles<'a> {
         .matcher();
         let dir = format!("{}/", glob.trim_end_matches("/**").trim_end_matches('/'));
         files.iter().any(|file| {
-            matcher.as_ref().is_some_and(|matches| matches(file)) || file.starts_with(&dir)
+            keep(file)
+                && (matcher.as_ref().is_some_and(|matches| matches(file)) || file.starts_with(&dir))
         })
     }
 
@@ -814,8 +865,10 @@ async fn run_normalize<R: StructuredRunner>(
         keep_declared_scope(&entry, &mut read.found);
         let mut merged = read.found.clone();
         // An agent's extraction is a correction of what the layout gave, so
-        // each field it sets wins; a model's answer only fills the gaps.
-        if let Some(extraction) = keyed(&extracted, &rel, &entry.path) {
+        // each field it sets wins; a model's answer only fills the gaps. A
+        // scope it sets is its inference, which plan checks.
+        if let Some(mut extraction) = keyed(&extracted, &rel, &entry.path) {
+            extraction.scope_inferred = extraction.scope.is_some();
             merged = read.found.overlay(&extraction);
         }
         converting.push(Prepared {
@@ -888,6 +941,7 @@ async fn run_normalize<R: StructuredRunner>(
                                 extraction.scope = None;
                                 extraction.uncertain.retain(|field| field != "scope");
                             }
+                            extraction.scope_inferred = extraction.scope.is_some();
                             prepared.merged = extraction.overlay(&prepared.read.found);
                             prepared.by_model = true;
                         }
@@ -1063,6 +1117,7 @@ async fn convert(
         .unwrap_or_default();
     let fallback_title = normalize::title_from_name(&stem);
     let matches = |glob: &str| repo_files.matches(glob);
+    let matches_code = |glob: &str| repo_files.matches_code(glob);
     let settings = Settings {
         duplicate: entry.state == State::PossibleDuplicate,
         allow_duplicate: args.allow_duplicate,
@@ -1070,6 +1125,7 @@ async fn convert(
         today,
         fallback_title: &fallback_title,
         matches: &matches,
+        matches_code: &matches_code,
     };
 
     // A person answers a round at a time; the answers can raise new
@@ -1262,6 +1318,9 @@ fn ask_questions(term: &dyn TerminalIO, questions: &[Question]) -> Result<Extrac
                 answers.status = question.options.get(pick).cloned();
             }
             "policies" => answers.policies = Some(ask_policies(term, question)?),
+            "deciders" => {
+                answers.deciders = Some(js_trim(&term.read_line(&question.question)?).to_string())
+            }
             _ => answers.scope = Some(ask_scope(term, question)?),
         }
     }
@@ -2294,6 +2353,74 @@ mod tests {
             ask_questions(&term, &questions[4..]).unwrap().scope,
             Some(Vec::new())
         );
+        // Deciders, trimmed; empty keeps the line blank.
+        let term = MockTerminal::new(vec!["  Platform team  ", ""]);
+        let deciders = [q("deciders", &[], &[]), q("deciders", &[], &[])];
+        let answers = ask_questions(&term, &deciders[..1]).unwrap();
+        assert_eq!(answers.deciders.as_deref(), Some("Platform team"));
+        let answers = ask_questions(&term, &deciders[1..]).unwrap();
+        assert_eq!(answers.deciders.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn config_and_docs_are_told_from_code() {
+        for file in [
+            "deploy/chart/values.yaml",
+            "deploy/chart/Chart.yaml",
+            "deploy/chart/templates/_helpers.tpl",
+            "apps/worker/Dockerfile",
+            "apps/worker/Dockerfile.dev",
+            "apps/worker/.helmignore",
+            "Makefile",
+            "README.md",
+            "package.json",
+        ] {
+            assert!(config_or_docs(file), "{file}");
+        }
+        for file in [
+            "src/main.rs",
+            "apps/worker/src/index.ts",
+            "bin/run",
+            "workers/job.py",
+        ] {
+            assert!(!config_or_docs(file), "{file}");
+        }
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("deploy/chart/values.yaml"), "");
+        write(&root.join("apps/worker/src/index.ts"), "");
+        write(&root.join("apps/worker/Dockerfile"), "");
+        let files = RepoFiles::new(root);
+        assert!(files.matches("deploy/**") && !files.matches_code("deploy/**"));
+        assert!(files.matches_code("apps/worker"));
+    }
+
+    #[test]
+    fn a_model_scope_that_misses_the_code_its_policy_names_is_asked_about() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("deploy/worker/values.yaml"), "");
+        write(&root.join("backend/workflows/scan.py"), "");
+        adr(root, "0008-cache.md", PROSE);
+        let mut answer = model_answer();
+        answer["policies"] =
+            serde_json::json!(["MUST: Workflows live in backend/workflows and run on a queue."]);
+        answer["scope"] = serde_json::json!(["deploy/worker/**"]);
+        let report = run(&args(&[]), root, None, Some(Ok(answer))).unwrap();
+        let prose = file(&report, "0008-cache.md");
+        assert_eq!(prose.outcome, Outcome::NeedsInput, "{prose:#?}");
+        let scope = prose.questions.iter().find(|q| q.field == "scope").unwrap();
+        assert!(
+            scope.question.starts_with(
+                "Only configuration or docs files match deploy/worker/**. Its policies name \
+                 backend/workflows, which the scope doesn't cover."
+            ),
+            "{}",
+            scope.question
+        );
+        assert_eq!(scope.suggested, ["backend/workflows/**"]);
+        assert!(prose.questions.iter().any(|q| q.field == "deciders"));
     }
 
     #[test]

@@ -87,6 +87,10 @@ pub struct Extraction {
     /// For a possible duplicate: write it anyway.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_duplicate: Option<bool>,
+    /// The scope is a model's or an agent's inference, not the file's or a
+    /// person's, so [`plan`] checks it. Never read from or written to JSON.
+    #[serde(skip)]
+    pub scope_inferred: bool,
 }
 
 impl Extraction {
@@ -125,6 +129,11 @@ impl Extraction {
             rationale: pick(&top.rationale, &self.rationale),
             uncertain,
             keep_duplicate: pick(&top.keep_duplicate, &self.keep_duplicate),
+            scope_inferred: if top.scope.is_some() {
+                top.scope_inferred
+            } else {
+                self.scope_inferred
+            },
         }
     }
 
@@ -922,7 +931,8 @@ fn consequences(body: &str) -> Option<MappedConsequences> {
 /// the file's [`Extraction`] that `field` names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Question {
-    /// `keep_duplicate`, `is_adr`, `policies`, `status` or `scope`.
+    /// `keep_duplicate`, `is_adr`, `policies`, `status`, `scope` or
+    /// `deciders`.
     pub field: &'static str,
     pub question: String,
     /// The answers to choose from, when there is a fixed set.
@@ -969,6 +979,67 @@ pub struct Settings<'a> {
     pub fallback_title: &'a str,
     /// Whether a glob matches a file in the repository.
     pub matches: &'a dyn Fn(&str) -> bool,
+    /// Whether a glob matches a file other than configuration or docs.
+    pub matches_code: &'a dyn Fn(&str) -> bool,
+}
+
+/// The repository paths a policy names, such as `backend/src/workflows` or
+/// `apps/temporal-worker-*`: words with a `/` that aren't URLs or absolute
+/// paths. Words like `input/output` are left to the caller, which keeps only
+/// the paths the repository has.
+fn paths_named(policies: &[Policy]) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for policy in policies {
+        for word in policy.statement.split_whitespace() {
+            let word = word
+                .trim_matches(|c: char| "`\"'()[],;:.".contains(c))
+                .trim_start_matches("./")
+                .trim_end_matches('/');
+            if word.contains('/')
+                && !word.contains("://")
+                && !word.starts_with('/')
+                && !paths.iter().any(|path| path == word)
+            {
+                paths.push(word.to_string());
+            }
+        }
+    }
+    paths
+}
+
+/// Whether `scope` reaches `path`: a positive glob matches it or a file in
+/// it, or names it or a folder above it. A scope with no positive glob is
+/// the whole repository.
+fn covers(scope: &[String], path: &str) -> bool {
+    let mut positive = scope
+        .iter()
+        .filter(|glob| !glob.starts_with('!'))
+        .peekable();
+    positive.peek().is_none()
+        || positive.any(|glob| {
+            let glob = glob.trim_start_matches("./");
+            let matcher = crate::rules::scope::signals::PathGlob {
+                pattern: glob.to_string(),
+            }
+            .matcher();
+            let folder = glob.trim_end_matches("/**").trim_end_matches('/');
+            matcher
+                .as_ref()
+                .is_some_and(|matches| matches(path) || matches(&format!("{path}/file")))
+                || path == folder
+                || path.starts_with(&format!("{folder}/"))
+        })
+}
+
+/// The glob for a path a policy names: the file itself, or everything in a
+/// folder.
+fn glob_for(path: &str) -> String {
+    let last = path.rsplit('/').next().unwrap_or(path);
+    if last.contains('.') && !last.ends_with('*') {
+        path.to_string()
+    } else {
+        format!("{path}/**")
+    }
 }
 
 /// Settle a file: the decision to write, the questions still open, or why
@@ -1097,35 +1168,101 @@ pub fn plan(read: &Read, merged: &Extraction, settings: &Settings) -> Plan {
         .filter(|glob| !glob.starts_with('!') && !(settings.matches)(glob))
         .cloned()
         .collect();
-    if !unmatched.is_empty() || merged.is_uncertain("scope") {
+    // A scope a model or an agent inferred should reach the paths the
+    // policies name, and code rather than only configuration or docs.
+    let (config_only, uncovered) = if merged.scope_inferred {
+        let config_only: Vec<String> = scope
+            .iter()
+            .filter(|glob| {
+                !glob.starts_with('!')
+                    && !unmatched.contains(glob)
+                    && !(settings.matches_code)(glob)
+            })
+            .cloned()
+            .collect();
+        let uncovered: Vec<String> = paths_named(&policies)
+            .into_iter()
+            .filter(|path| (settings.matches)(path) && !covers(&scope, path))
+            .collect();
+        (config_only, uncovered)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut reasons: Vec<String> = Vec::new();
+    if !unmatched.is_empty() {
+        reasons.push(format!("No file matches {}.", unmatched.join(", ")));
+    }
+    if !config_only.is_empty() {
+        reasons.push(format!(
+            "Only configuration or docs files match {}.",
+            config_only.join(", ")
+        ));
+    }
+    if !uncovered.is_empty() {
+        reasons.push(format!(
+            "Its policies name {}, which the scope doesn't cover.",
+            uncovered.join(", ")
+        ));
+    }
+    if !reasons.is_empty() || merged.is_uncertain("scope") {
+        let mut suggested: Vec<String> = scope
+            .iter()
+            .filter(|glob| !unmatched.contains(glob) && !config_only.contains(glob))
+            .cloned()
+            .collect();
+        for glob in uncovered.iter().map(|path| glob_for(path)) {
+            if !suggested.contains(&glob) {
+                suggested.push(glob);
+            }
+        }
         if settings.yes {
-            scope.retain(|glob| !unmatched.contains(glob));
             draft = true;
-            defaulted.push(if unmatched.is_empty() {
+            defaulted.push(if reasons.is_empty() {
                 "Its scope was a guess, so it is a draft.".to_string()
-            } else {
+            } else if config_only.is_empty() && uncovered.is_empty() {
                 format!(
                     "No file matches {}, so it was dropped and the decision is a draft.",
                     unmatched.join(", ")
                 )
+            } else {
+                format!(
+                    "{} Its scope is {} instead, and the decision is a draft.",
+                    reasons.join(" "),
+                    if suggested.iter().all(|glob| glob.starts_with('!')) {
+                        "the whole repository".to_string()
+                    } else {
+                        suggested.join(", ")
+                    }
+                )
             });
+            scope = suggested;
         } else {
             questions.push(Question {
                 field: "scope",
-                question: if unmatched.is_empty() {
-                    "Which paths does this decision apply to? An empty list is the whole repository."
-                        .to_string()
-                } else {
-                    format!(
-                        "No file matches {}. Which paths does this decision apply to? An empty \
-                         list is the whole repository.",
-                        unmatched.join(", ")
-                    )
-                },
+                question: format!(
+                    "{}Which paths does this decision apply to? An empty list is the whole \
+                     repository.",
+                    reasons
+                        .iter()
+                        .map(|reason| format!("{reason} "))
+                        .collect::<String>()
+                ),
                 options: Vec::new(),
-                suggested: scope.iter().filter(|g| !unmatched.contains(g)).cloned().collect(),
+                suggested,
             });
         }
+    }
+
+    // Asked only alongside other questions: a blank Deciders line alone
+    // doesn't hold a decision up.
+    if !questions.is_empty() && merged.deciders.is_none() {
+        questions.push(Question {
+            field: "deciders",
+            question: "Who made this decision? Leave it empty to keep the Deciders line blank."
+                .to_string(),
+            options: Vec::new(),
+            suggested: Vec::new(),
+        });
     }
 
     if !questions.is_empty() {
@@ -1263,6 +1400,7 @@ mod tests {
             today: TODAY,
             fallback_title: "From name",
             matches,
+            matches_code: &any,
         }
     }
 
@@ -1286,8 +1424,151 @@ mod tests {
         q
     }
 
+    /// The fields asked about, less the Deciders question that rides along
+    /// with any other (see `deciders_are_asked_only_alongside_other_questions`).
     fn questions(plan: Plan) -> Vec<&'static str> {
-        asked(plan).iter().map(|q| q.field).collect()
+        asked(plan)
+            .iter()
+            .map(|q| q.field)
+            .filter(|field| *field != "deciders")
+            .collect()
+    }
+
+    fn policy(statement: &str) -> Policy {
+        Policy {
+            level: RuleLevel::Must,
+            statement: statement.to_string(),
+        }
+    }
+
+    #[test]
+    fn paths_named_keeps_path_like_words_only() {
+        let policies = [
+            policy("Start jobs on a queue served by apps/temporal-worker-* or backend/src/python/workers."),
+            policy("Keep `src/lib.rs` small; see https://example.com/a/b and /etc/hosts (input/output)."),
+            policy("Again: ./backend/src/python/workers/ only."),
+        ];
+        assert_eq!(
+            paths_named(&policies),
+            [
+                "apps/temporal-worker-*",
+                "backend/src/python/workers",
+                "src/lib.rs",
+                "input/output"
+            ]
+        );
+        assert_eq!(
+            glob_for("apps/temporal-worker-*"),
+            "apps/temporal-worker-*/**"
+        );
+        assert_eq!(glob_for("src/lib.rs"), "src/lib.rs");
+        let scope = |globs: &[&str]| globs.iter().map(|g| g.to_string()).collect::<Vec<_>>();
+        assert!(covers(&scope(&[]), "anything/here"));
+        assert!(covers(&scope(&["!vendor/**"]), "src/x"));
+        assert!(covers(
+            &scope(&["apps/temporal-worker-*/**"]),
+            "apps/temporal-worker-*"
+        ));
+        assert!(covers(
+            &scope(&["backend/**"]),
+            "backend/src/python/workers"
+        ));
+        assert!(covers(&scope(&["src/*.rs"]), "src/lib.rs"));
+        assert!(!covers(&scope(&["apps/**"]), "backend/src/python/workers"));
+    }
+
+    #[test]
+    fn an_inferred_scope_is_checked_against_the_policies_and_the_code() {
+        let text =
+            "# Run jobs as workflows\n\nStatus: accepted\nDeciders: Platform\n\n## Context\n\n\
+                    - Jobs run long.\n\n## Decision\n\n1. MUST: Start jobs on a queue served by \
+                    backend/src/python/workers.\n";
+        let read = read(text);
+        let mut merged = read.found.overlay(&Extraction {
+            scope: Some(vec!["deploy/**".to_string(), "apps/**".to_string()]),
+            scope_inferred: true,
+            ..Extraction::default()
+        });
+        // deploy/ holds only Helm charts; apps/ has code.
+        let code = |glob: &str| glob != "deploy/**";
+        let mut s = settings(&any);
+        s.matches_code = &code;
+        let questions = asked(plan(&read, &merged, &s));
+        assert_eq!(questions.len(), 1, "{questions:#?}");
+        assert_eq!(questions[0].field, "scope");
+        assert_eq!(
+            questions[0].question,
+            "Only configuration or docs files match deploy/**. Its policies name \
+             backend/src/python/workers, which the scope doesn't cover. Which paths does this \
+             decision apply to? An empty list is the whole repository."
+        );
+        assert_eq!(
+            questions[0].suggested,
+            ["apps/**", "backend/src/python/workers/**"]
+        );
+
+        // --yes takes the suggestion, as a draft.
+        let mut yes = settings(&any);
+        yes.matches_code = &code;
+        yes.yes = true;
+        let r = ready(plan(&read, &merged, &yes));
+        assert_eq!(r.scope, ["apps/**", "backend/src/python/workers/**"]);
+        assert_eq!(r.status, "draft");
+        assert!(r.defaulted[0].ends_with(
+            "Its scope is apps/**, backend/src/python/workers/** instead, and the decision is a draft."
+        ));
+
+        // A person's answer, or the file's own scope, isn't second-guessed.
+        let answered = merged.overlay(&Extraction {
+            scope: Some(vec!["deploy/**".to_string()]),
+            ..Extraction::default()
+        });
+        assert!(!answered.scope_inferred);
+        assert_eq!(ready(plan(&read, &answered, &s)).scope, ["deploy/**"]);
+        merged.scope_inferred = false;
+        assert!(matches!(plan(&read, &merged, &s), Plan::Ready(_)));
+
+        // A covering scope that reaches code passes.
+        let fine = read.found.overlay(&Extraction {
+            scope: Some(vec!["backend/**".to_string()]),
+            scope_inferred: true,
+            ..Extraction::default()
+        });
+        assert_eq!(ready(plan(&read, &fine, &s)).status, "accepted");
+    }
+
+    #[test]
+    fn deciders_are_asked_only_alongside_other_questions() {
+        let text = "# Use Postgres\n\n## Context\n\n- Data is relational.\n\n## Decision\n\n\
+                    1. MUST: Store data in Postgres.\n";
+        let read = read(text);
+        assert_eq!(read.found.deciders, None);
+        let fields: Vec<_> = asked(plan(&read, &read.found, &settings(&any)))
+            .iter()
+            .map(|q| q.field)
+            .collect();
+        assert_eq!(fields, ["status", "deciders"]);
+
+        // Answered, it's written; nothing else open, it isn't asked.
+        let answered = read.found.overlay(&Extraction {
+            status: Some("accepted".to_string()),
+            deciders: Some("Platform team".to_string()),
+            ..Extraction::default()
+        });
+        assert_eq!(
+            ready(plan(&read, &answered, &settings(&any))).doc.deciders,
+            "Platform team"
+        );
+        let status_only = read.found.overlay(&Extraction {
+            status: Some("accepted".to_string()),
+            ..Extraction::default()
+        });
+        assert_eq!(
+            ready(plan(&read, &status_only, &settings(&any)))
+                .doc
+                .deciders,
+            ""
+        );
     }
 
     fn skip(p: Plan) -> String {
