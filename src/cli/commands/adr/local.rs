@@ -1,6 +1,7 @@
 //! `actual adr create` signed out, also `adr new`, and `actual adr check`:
 //! decisions as files in this repository, with no sign-in needed.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -11,6 +12,7 @@ use super::refresh::{record_dir, refresh_decision};
 use super::telemetry::{CheckCounts, Creation};
 use super::{content_from_flags, json_text, pick_repo, runtime, session, today, RepoPick};
 use crate::adr::context_file::{self, ContextFile};
+use crate::adr::discovery;
 use crate::adr::files::{self, DecisionFile, DECISION_DIR};
 use crate::adr::header::REPOSITORY_ROOT;
 use crate::adr::names::decision_doc_file_name;
@@ -325,6 +327,9 @@ async fn run_check(args: &AdrCheckArgs, root: &Path, today: &str) -> CheckReport
         (files, unreadable, Vec::new())
     };
 
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let checked_paths: HashSet<PathBuf> = files.iter().map(|file| canonical(&file.path)).collect();
     let mut checked: Vec<Checked> = files
         .iter()
         .map(|file| check_file(root, file, today))
@@ -343,7 +348,15 @@ async fn run_check(args: &AdrCheckArgs, root: &Path, today: &str) -> CheckReport
 
     let (cloud, cloud_decisions) =
         cloud_decisions(args.no_cloud, args.repo.as_deref(), &args.api, root).await;
-    let duplicates = find_duplicates(&checked, &cloud_decisions);
+    // Every other decision doc the repository holds, those with no ADR
+    // header included, read as `discover` reads them: the same comparison
+    // `discover` makes, so the two commands find the same duplicates.
+    let repository: Vec<ExistingDecision> = discovery::discover(root)
+        .into_iter()
+        .filter(|entry| !checked_paths.contains(&canonical(&entry.path)))
+        .filter_map(|entry| entry.comparable(root))
+        .collect();
+    let duplicates = find_duplicates(&checked, &repository, &cloud_decisions);
     CheckReport {
         files: checked.into_iter().map(|c| c.result).collect(),
         duplicates,
@@ -460,9 +473,15 @@ fn comparable(id: String, doc: &ContextFile) -> ExistingDecision {
 }
 
 /// Likely duplicates for each file that parses: among the files after it,
-/// so each pair is reported once, and among the cloud decisions other than
-/// the file's own (a synced file shares its decision's id).
-fn find_duplicates(checked: &[Checked], cloud: &[ExistingDecision]) -> Vec<Duplicate> {
+/// so each pair is reported once; among the repository's other decision
+/// docs (`repository`), headerless ones included; and among the cloud
+/// decisions other than the file's own (a synced file shares its decision's
+/// id).
+fn find_duplicates(
+    checked: &[Checked],
+    repository: &[ExistingDecision],
+    cloud: &[ExistingDecision],
+) -> Vec<Duplicate> {
     let local: Vec<(usize, ExistingDecision)> = checked
         .iter()
         .enumerate()
@@ -471,7 +490,11 @@ fn find_duplicates(checked: &[Checked], cloud: &[ExistingDecision]) -> Vec<Dupli
     let mut duplicates = Vec::new();
     for (n, (i, this)) in local.iter().enumerate() {
         let file = &checked[*i].result;
-        let later: Vec<ExistingDecision> = local[n + 1..].iter().map(|(_, d)| d.clone()).collect();
+        let later: Vec<ExistingDecision> = local[n + 1..]
+            .iter()
+            .map(|(_, d)| d.clone())
+            .chain(repository.iter().cloned())
+            .collect();
         for overlap in find_overlaps(&this.title, &this.policies, &later) {
             duplicates.push(Duplicate {
                 file: file.path.clone(),
@@ -938,6 +961,73 @@ mod tests {
         let text = render_report(&report);
         assert!(text.contains("Likely duplicates"), "{text}");
         assert!(text.contains(" and docs/adr/"), "{text}");
+    }
+
+    #[test]
+    fn check_compares_with_every_other_decision_doc_headerless_ones_included() {
+        let _config = scratch_config();
+        let tmp = tempdir().unwrap();
+        let adr_dir = tmp.path().join(DECISION_DIR);
+        std::fs::create_dir_all(&adr_dir).unwrap();
+        // An ADR written elsewhere, with no ADR header: discover reads it.
+        std::fs::write(
+            adr_dir.join("0007-use-postgres.md"),
+            "# Use Postgres for storage\n\n## Decision\n\nWe store relational data in Postgres.\n",
+        )
+        .unwrap();
+        let new = write_new(
+            &new_args(
+                "Use Postgres for storage",
+                &["MUST: Store relational data in Postgres."],
+                &[],
+            ),
+            tmp.path(),
+            TODAY,
+            None,
+        )
+        .unwrap();
+
+        // Every file, and the new file alone (as adr-draft checks it): both
+        // find the headerless doc, as discover does.
+        for files in [vec![], vec![new.decision_file.clone()]] {
+            let report = block(run_check(&check_args(&files), tmp.path(), TODAY));
+            assert_eq!(report.duplicates.len(), 1, "{:#?}", report.duplicates);
+            assert_eq!(
+                report.duplicates[0].other_file.as_deref(),
+                Some("docs/adr/0007-use-postgres.md")
+            );
+        }
+        let entries = discovery::discover(tmp.path());
+        assert!(entries
+            .iter()
+            .any(|e| e.state == discovery::State::PossibleDuplicate));
+
+        // A file named alone is compared with the headed files it wasn't
+        // given too, and never with itself.
+        let other = write_new(
+            &new_args(
+                "Use Postgres for storage",
+                &["MUST: Store relational data in Postgres."],
+                &[],
+            ),
+            tmp.path(),
+            TODAY,
+            None,
+        )
+        .unwrap();
+        let report = block(run_check(
+            &check_args(std::slice::from_ref(&other.decision_file)),
+            tmp.path(),
+            TODAY,
+        ));
+        let others: Vec<_> = report
+            .duplicates
+            .iter()
+            .filter_map(|d| d.other_file.clone())
+            .collect();
+        assert_eq!(others.len(), 2, "{others:?}");
+        let own = discovery::relative(tmp.path(), &other.decision_file);
+        assert!(!others.contains(&own), "{others:?}");
     }
 
     #[test]
