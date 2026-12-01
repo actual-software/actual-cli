@@ -135,6 +135,20 @@ pub(super) struct CheckKnobs<'a> {
     /// The most individual rules one judge call reads: `--max-rules`,
     /// [`MAX_RULES_JUDGED`] unless given.
     pub(super) max_rules: usize,
+    /// The hook session a round keeps its stage-2 scores for, so `rules brief`
+    /// can order by them (see [`super::task_rank`]). `None` run by hand, where
+    /// there is no session to brief.
+    pub(super) rank_sink: Option<&'a str>,
+}
+
+impl<'a> CheckKnobs<'a> {
+    /// These knobs, keeping the round's stage-2 scores for `session_id`.
+    pub(super) fn with_rank_sink(self, session_id: Option<&'a str>) -> Self {
+        Self {
+            rank_sink: session_id.filter(|id| !id.is_empty()),
+            ..self
+        }
+    }
 }
 
 impl CheckKnobs<'_> {
@@ -169,6 +183,7 @@ impl PlanCheckArgs {
             default_runners: rules_rank::DEFAULT_RUNNERS,
             rank_budget: RANK_BUDGET,
             max_rules: usize::try_from(self.max_rules).unwrap_or(usize::MAX),
+            rank_sink: None,
         }
     }
 }
@@ -471,6 +486,18 @@ fn prepare_round(
                 knobs.rank_budget,
             ));
             let seconds = started.elapsed().as_secs_f64();
+            // What the rank scored is what the task is about: keep it, so the
+            // brief of the files the agent reads next orders by it.
+            if let (Some(session_id), true) = (knobs.rank_sink, selection.stage2.is_applied()) {
+                super::task_rank::record_gate_scores(
+                    session_id,
+                    rules_dir,
+                    selection
+                        .considered
+                        .iter()
+                        .filter_map(|rule| rule.rank_score.map(|score| (rule.slug.clone(), score))),
+                );
+            }
             // Timing for anyone tuning the gates: `RUST_LOG=actual_cli=info`.
             tracing::info!(
                 "stage 2: {} of {} candidates kept in {seconds:.1} s ({})",

@@ -39,8 +39,9 @@ pub struct HookEnvelope {
     /// tell a Plan-mode turn (no edits, nothing to check) from any other.
     pub transcript_path: Option<String>,
     pub turn_id: Option<String>,
-    /// Codex only: the text of a `UserPromptSubmit`, read for an override the
-    /// user typed (see `check_engine::codex_prompt_reply`).
+    /// The text of a `UserPromptSubmit`: on Codex, read for an override the
+    /// user typed (see `check_engine::codex_prompt_reply`); on both hosts, the
+    /// task the session's first rank is made against (see `task_rank`).
     pub prompt: Option<String>,
     /// Codex only: a `PostToolUse` on `request_user_input` carries the
     /// questions asked and the user's answers (see

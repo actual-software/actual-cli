@@ -4692,3 +4692,27 @@ fn test_captured_codex_envelopes_drive_the_codex_hooks() {
         }
     }
 }
+
+/// `__rank-prompt` is the detached child the turn start spawns: it takes its
+/// spec on stdin, never prints, never fails whatever it is given, and stays out
+/// of `--help`.
+#[test]
+fn test_rank_prompt_is_a_silent_hidden_child_that_ignores_a_bad_spec() {
+    cmd()
+        .arg("__rank-prompt")
+        .write_stdin("not a spec")
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::is_empty());
+    cmd()
+        .arg("__rank-prompt")
+        .write_stdin(vec![0xffu8, 0xfe])
+        .assert()
+        .success();
+    cmd()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("__rank-prompt").not());
+}

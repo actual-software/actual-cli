@@ -301,6 +301,44 @@ that declaration as an answer, not a hint.
 Plan queries and a brief's own text keep the looser agreement of a shared
 prefix, since a plan names paths loosely.
 
+## The session task rank
+
+`rules brief` runs on every read and write inside the plugin's two-second hook
+timeout, and scores a file by its path alone, so when more decisions govern a
+file than `--limit` keeps (two by default) it keeps the two the path favours,
+whatever the agent is doing. A model call per read is far too slow and too
+costly, so the task is ranked once and the brief reads the answer from a file.
+
+**The prompt rank.** When `impl-check --claude-hook` or `--codex-hook` records a
+turn start, a prompt of 20 characters or more that is the first of its session
+(or of its session since a `clear`) starts `actual __rank-prompt`, a detached
+process that gets the prompt on its stdin, and returns at once. The process runs
+stage 1 with the prompt as the query (60 candidates) and, when more than 10
+match, the same stage-2 rank the gates make, inside the same 35-second deadline.
+It records each candidate's score, 0 to 9. A prompt is cut to its first 4,000
+characters. Nothing is made when no runner is available, the rank fails or
+misses its deadline, or the rule set is small enough that the path already
+orders it. `ACTUAL_PROMPT_RANK=off` skips it.
+
+**The gates' scores.** `plan-check` and `impl-check` run from a hook keep the
+scores their own rank gives against the plan or the diff, which cost nothing
+extra. They outrank the prompt's score for the same rule, whichever finished
+last: they judged real work.
+
+**What the brief does with it.** A decision with a document scored 7 or more
+(`governs`) comes first; one whose every document was scored below 3
+(`unrelated`) comes last; every other decision, including any the ranker never
+saw, keeps the place the path search gave it. This is a prior and never a
+filter: nothing is dropped and nothing is added, because the ranker saw only the
+candidates the prompt's words retrieved, so a rule it never saw says nothing
+about whether it applies. The order is applied before `--limit`, so the limit
+keeps the decisions the task needs.
+
+The ranking is one file per session and rules directory under
+`~/.actualai/actual/task-ranks/`, mode `0600`, holding rule slugs and scores. It
+never holds the prompt, which reaches the process on its stdin. A `clear`
+removes it, a `compact` keeps it, and files older than seven days are pruned.
+
 ## Cost
 
 Stage 1 is sub-millisecond against a built index. Stage 2 is a single model

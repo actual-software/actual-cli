@@ -64,6 +64,7 @@ use serde::{Deserialize, Serialize};
 use crate::cli::args::RulesBriefArgs;
 use crate::cli::commands::brief_ledger::{self, LedgerKey};
 use crate::cli::commands::brief_memory::{self, SessionKey};
+use crate::cli::commands::task_rank;
 use crate::error::ActualError;
 use crate::rules::brief::{render_brief_shown, BriefDecision};
 use crate::rules::scope::{
@@ -212,6 +213,13 @@ fn session_start(raw: &str, args: &RulesBriefArgs) {
     if let Some(dir) = brief_memory::sessions_dir() {
         let agent_id = envelope.agent_id.as_deref().filter(|id| !id.is_empty());
         brief_memory::reset(&dir, &session_id, agent_id, &resolve(&rules_dir));
+    }
+    // A cleared context starts a new task, so the next prompt is ranked afresh.
+    // A compaction keeps the task, and its ranking.
+    if envelope.source.as_deref() == Some("clear") {
+        if let Some(dir) = task_rank::ranks_dir() {
+            task_rank::reset(&dir, &session_id, &rules_dir);
+        }
     }
 }
 
@@ -627,6 +635,13 @@ fn brief_for(
     // `--limit`. The cap is applied below.
     let (mut decisions, mut tally) =
         governing_tallied(&resolved.index, &relative, min_score(args, root));
+    // What the session's task is about, when a rank has said: decisions that
+    // govern it go first, ones scored unrelated last, and the path's order
+    // stays within each group. Before the limit, so the limit keeps the ones
+    // the task needs. Nothing scored, nothing moved.
+    if let (Some(who), Some(dir)) = (session, task_rank::ranks_dir()) {
+        task_rank::load(&dir, who.session_id, &rules_dir).order(&mut decisions);
+    }
 
     // Decisions this context was already briefed on are dropped after the
     // search, so `--limit` still means "the top N for this file" rather than
@@ -1837,6 +1852,77 @@ mod tests {
             crate::testutil::EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap());
         let _file = crate::testutil::EnvGuard::remove("ACTUAL_CONFIG");
         body();
+    }
+
+    /// A second decision governing the same files as [`OAUTH`].
+    const ROTATION: &str = "# Rotate Signing Keys: Key Rotation\n\nThese rules are ALWAYS ACTIVE for OAuth key rotation in `services/auth/oauth/`.\n\n### Rules\n\n- **R-K-001** MUST: rotate signing keys on a schedule.\n\n### Verify\n\n```bash\ngrep -r \"rotate\" services/auth/oauth/ --include=\"*.ts\"\n```\n";
+
+    /// Two decisions govern the file and the limit keeps one: the one the
+    /// session's task ranking scores as governing, whichever the path favours.
+    #[test]
+    fn test_the_task_ranking_orders_what_the_limit_keeps() {
+        with_scratch_config(|| {
+            let root = repo();
+            let rules_dir = crate::rules::rules_dir(root.path());
+            std::fs::write(
+                rules_dir.join("cross-cutting-key-rotation-77aa.md"),
+                ROTATION,
+            )
+            .unwrap();
+            let mut a = args(root.path());
+            a.limit = 1;
+            let file = governed(root.path());
+            let ranks = task_rank::ranks_dir().unwrap();
+            let favour = |session: &str, slug: &str, other: &str| {
+                task_rank::record_gate_scores_in(
+                    &ranks,
+                    session,
+                    &rules_dir,
+                    [(slug.to_string(), 9), (other.to_string(), 0)],
+                );
+            };
+            let signing = "cross-cutting-token-signing-e410";
+            let rotation = "cross-cutting-key-rotation-77aa";
+
+            favour("s-rotation", rotation, signing);
+            let reply = hook_reply(
+                &session_envelope(root.path(), "s-rotation", None, &file),
+                &a,
+            )
+            .unwrap();
+            assert!(reply.contains("Rotate Signing Keys"), "{reply}");
+            assert!(!reply.contains("Asymmetric Keys"), "{reply}");
+
+            favour("s-signing", signing, rotation);
+            let reply =
+                hook_reply(&session_envelope(root.path(), "s-signing", None, &file), &a).unwrap();
+            assert!(reply.contains("Asymmetric Keys"), "{reply}");
+            assert!(!reply.contains("Rotate Signing Keys"), "{reply}");
+        });
+    }
+
+    /// Clearing the context starts a new task, so its ranking goes; a
+    /// compaction keeps the task, so its ranking stays.
+    #[test]
+    fn test_a_clear_forgets_the_task_ranking_and_a_compaction_keeps_it() {
+        with_scratch_config(|| {
+            let root = repo();
+            let a = args(root.path());
+            let rules_dir = crate::rules::rules_dir(root.path());
+            let ranks = task_rank::ranks_dir().unwrap();
+            task_rank::record_gate_scores_in(
+                &ranks,
+                "s1",
+                &rules_dir,
+                [("cross-cutting-token-signing-e410".to_string(), 9)],
+            );
+
+            session_start(&session_start_envelope(root.path(), "s1", "compact"), &a);
+            assert!(!task_rank::load(&ranks, "s1", &rules_dir).is_empty());
+
+            session_start(&session_start_envelope(root.path(), "s1", "clear"), &a);
+            assert!(task_rank::load(&ranks, "s1", &rules_dir).is_empty());
+        });
     }
 
     /// The decision is stated once; asking again in the same session is

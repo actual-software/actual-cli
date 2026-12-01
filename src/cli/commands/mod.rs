@@ -53,6 +53,7 @@ pub mod status;
 pub mod sync;
 pub(crate) mod sync_kb_poller;
 pub(crate) mod sync_wiring;
+pub(crate) mod task_rank;
 pub mod telemetry_flush;
 pub mod version;
 pub mod whoami;

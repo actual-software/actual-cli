@@ -473,6 +473,15 @@ pub enum Command {
     #[command(name = "__telemetry-flush", hide = true)]
     TelemetryFlush,
 
+    /// Internal: rank a session's rules against its first prompt, spec on stdin.
+    ///
+    /// Spawned as a detached child by the `UserPromptSubmit` turn start of
+    /// `impl-check --claude-hook` and `--codex-hook`, so the model call runs
+    /// off the hook's critical path. Hidden from `--help`; not a user-facing
+    /// command.
+    #[command(name = "__rank-prompt", hide = true)]
+    RankPrompt,
+
     /// Internal: record a Claude Code or Codex SessionEnd envelope from stdin.
     #[command(name = "__session-ended", hide = true)]
     SessionEnded,

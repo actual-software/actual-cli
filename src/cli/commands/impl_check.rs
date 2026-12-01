@@ -104,6 +104,7 @@ impl ImplCheckArgs {
             default_runners: crate::cli::commands::rules_rank::DEFAULT_RUNNERS,
             rank_budget: crate::rules::scope::rank::RANK_BUDGET,
             max_rules: usize::try_from(self.max_rules).unwrap_or(usize::MAX),
+            rank_sink: None,
         }
     }
 }
@@ -662,6 +663,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
             return;
         }
         record_turn_start(args, &envelope);
+        start_prompt_rank(args, host, &envelope);
         if host == HookHost::Codex {
             if let Some(reply) = codex_turn_start_reply(args, &envelope) {
                 emit(reply);
@@ -768,7 +770,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
         &diff_text,
         &root,
         &rules_dir,
-        &args.check_knobs().for_host(host),
+        &args.check_knobs().for_host(host).with_rank_sink(session_id),
         ArtifactKind::Diff,
         !args.no_rank,
         &session,
@@ -899,6 +901,34 @@ fn record_turn_start(args: &ImplCheckArgs, envelope: &HookEnvelope) {
         session.turn_plan = None;
     });
     super::adr_report::discard_diff(session_id);
+}
+
+/// Start ranking the session's rules against its first substantive prompt, in
+/// a detached child, so `rules brief` can order what it briefs by the task. See
+/// [`super::task_rank`]. Returns at once and prints nothing: a
+/// `UserPromptSubmit` hook's stdout is added to the prompt on Claude Code.
+fn start_prompt_rank(args: &ImplCheckArgs, host: HookHost, envelope: &HookEnvelope) {
+    let (Some(session_id), Some(prompt)) =
+        (envelope.session_id.as_deref(), envelope.prompt.as_deref())
+    else {
+        return;
+    };
+    let root = repo_root(args.repo.as_ref());
+    let rules_dir = args
+        .rules_dir
+        .clone()
+        .unwrap_or_else(|| crate::rules::rules_dir(&root));
+    // A checkout with no rules has nothing to rank, and no reason to spawn.
+    if !rules_dir.is_dir() {
+        return;
+    }
+    super::task_rank::start_prompt_rank(
+        session_id,
+        prompt,
+        &root,
+        &rules_dir,
+        host == HookHost::Codex,
+    );
 }
 
 /// The digest of the working-tree diff against `head`, which is `HEAD`. A
@@ -2295,12 +2325,16 @@ mod tests {
         let raw = serde_json::json!({"session_id": "sess-rank-1"}).to_string();
         exec_hook_with(&args, HookHost::Claude, &raw);
         assert_eq!(calls(), "rank\njudge\n");
+        // What the rank scored is kept for the session, for `rules brief`.
+        let ranks = crate::cli::commands::task_rank::ranks_dir().unwrap();
+        assert!(!crate::cli::commands::task_rank::load(&ranks, "sess-rank-1", &rules).is_empty());
 
         std::fs::remove_file(&log).unwrap();
         args.no_rank = true;
         let raw = serde_json::json!({"session_id": "sess-rank-2"}).to_string();
         exec_hook_with(&args, HookHost::Claude, &raw);
         assert_eq!(calls(), "judge\n");
+        assert!(crate::cli::commands::task_rank::load(&ranks, "sess-rank-2", &rules).is_empty());
     }
 
     /// The acceptance criterion from the module doc: a `session_id` no prior
@@ -2783,6 +2817,72 @@ mod tests {
         std::fs::write(repo.path().join("HEAD"), "not a revision\n").unwrap();
         let diff = working_tree_diff(repo.path()).unwrap().text;
         assert!(diff.contains("not a revision"), "{diff}");
+    }
+
+    /// The first substantive prompt of a session starts a rank, once; a short
+    /// prompt, a later one, `ACTUAL_PROMPT_RANK=off`, a subagent and a checkout
+    /// with no rules start none.
+    #[test]
+    fn test_a_turn_start_ranks_the_first_substantive_prompt_once() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let args = turn_start_args(repo.path());
+        let prompt = |session: &str, text: &str| {
+            serde_json::json!({
+                "session_id": session,
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": text,
+            })
+            .to_string()
+        };
+        let task = "Add a retry with backoff to the OAuth token refresh";
+        crate::cli::commands::task_rank::take_spawned();
+
+        // No rules directory: nothing to rank.
+        exec_hook_with(&args, HookHost::Claude, &prompt("s1", task));
+        assert!(crate::cli::commands::task_rank::take_spawned().is_empty());
+
+        std::fs::create_dir_all(crate::rules::rules_dir(repo.path())).unwrap();
+        exec_hook_with(&args, HookHost::Claude, &prompt("s1", "ok"));
+        assert!(
+            crate::cli::commands::task_rank::take_spawned().is_empty(),
+            "too short"
+        );
+
+        exec_hook_with(&args, HookHost::Claude, &prompt("s1", task));
+        let started = crate::cli::commands::task_rank::take_spawned();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].session_id, "s1");
+        assert_eq!(started[0].prompt, task);
+        assert!(!started[0].codex);
+
+        exec_hook_with(&args, HookHost::Claude, &prompt("s1", task));
+        assert!(
+            crate::cli::commands::task_rank::take_spawned().is_empty(),
+            "once per session"
+        );
+
+        exec_hook_with(&args, HookHost::Codex, &prompt("s2", task));
+        assert!(crate::cli::commands::task_rank::take_spawned()[0].codex);
+
+        let subagent = serde_json::json!({
+            "session_id": "s3", "agent_id": "a1",
+            "hook_event_name": "UserPromptSubmit", "prompt": task,
+        })
+        .to_string();
+        exec_hook_with(&args, HookHost::Codex, &subagent);
+        assert!(crate::cli::commands::task_rank::take_spawned().is_empty());
+
+        {
+            let _off = EnvGuard::set(crate::cli::commands::task_rank::PROMPT_RANK_ENV, "off");
+            exec_hook_with(&args, HookHost::Claude, &prompt("s4", task));
+            assert!(crate::cli::commands::task_rank::take_spawned().is_empty());
+        }
+        // Off did not claim the session: turning it back on ranks it.
+        exec_hook_with(&args, HookHost::Claude, &prompt("s4", task));
+        assert_eq!(crate::cli::commands::task_rank::take_spawned().len(), 1);
     }
 
     /// The marker stores `HEAD` against the session, keeps it while a later
