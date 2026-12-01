@@ -1000,9 +1000,13 @@ fn governing_tallied(
     if !whole_repository_only {
         return (decisions, tally);
     }
+    // The retry matches on words, so it is held to the file's scope: a
+    // decision whose declared paths don't cover the file doesn't govern it,
+    // and `rules select` and the checks never apply it there.
     let by_text = Query::new(relative.replace('/', " "))
         .with_paths([relative.to_string()])
-        .with_min_score(floor);
+        .with_min_score(floor)
+        .for_exact_paths();
     let (mut retried, retry_tally) = retry_by_text(index, &by_text);
     if decisions.is_empty() {
         return (retried, retry_tally);
@@ -1254,6 +1258,48 @@ mod tests {
                 brief_for(root.path(), &path("packages/api/src/x.ts"), &a, None),
                 Err(NoBrief::Ungoverned)
             );
+        });
+    }
+
+    /// A v2 decision declaring the Temporal workers' paths, whose title shares
+    /// the words `workflow` and `test` with files outside them.
+    const TEMPORAL_V2: &str = "---\nversion: 2\nname: temporal-1a2b\nmetadata:\n  actual:\n    adr_id: adr-temporal\n  scope:\n    root: .\n    paths:\n      - \"apps/temporal-worker-*/**\"\n---\n\n# Run workflow jobs as Temporal workflows, test helpers included\n\n### Rules\n\n- **R-TMP-001** MUST: start long-running jobs as workflows.\n";
+
+    #[test]
+    fn test_the_text_retry_never_briefs_a_decision_whose_declared_paths_miss_the_file() {
+        with_scratch_config(|| {
+            let root = tempdir().unwrap();
+            let dir = crate::rules::rules_dir(root.path());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("temporal-1a2b.md"), TEMPORAL_V2).unwrap();
+            let a = args(root.path());
+            let path = |file: &str| root.path().join(file).to_string_lossy().to_string();
+
+            // Words alone used to brief it here, where `rules select` and the
+            // checks never apply it.
+            assert_eq!(
+                brief_for(root.path(), &path("src/test/workflow-helpers.ts"), &a, None),
+                Err(NoBrief::Ungoverned)
+            );
+            let brief = brief_for(
+                root.path(),
+                &path("apps/temporal-worker-scan/src/workflow.ts"),
+                &a,
+                None,
+            )
+            .unwrap();
+            assert!(brief.contains("Temporal"), "{brief}");
+
+            // A decision declaring no paths is still found by its words.
+            std::fs::write(dir.join("app-reading-progress-7f21.md"), PATHLESS).unwrap();
+            std::fs::write(dir.join("bar-chart-rendering-3c4d.md"), CHARTS).unwrap();
+            let pathless = brief_for(
+                root.path(),
+                &path("src/reading/progress/tracker.ts"),
+                &a,
+                None,
+            );
+            assert!(pathless.is_ok(), "{pathless:?}");
         });
     }
 

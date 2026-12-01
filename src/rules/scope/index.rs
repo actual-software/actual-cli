@@ -315,6 +315,12 @@ pub struct Query {
     /// and the paths mined from the diff body are not changed files. A plan or a
     /// brief's text names paths loosely, and keeps the looser agreement.
     pub diff: bool,
+    /// Whether `paths` are exactly the files the query is about, as a diff's
+    /// are, with no diff text: a document that declares paths must cover one
+    /// of them. Set by [`Query::for_exact_paths`]. `rules brief` asks about one
+    /// file, so a document declaring other paths doesn't govern it however
+    /// well its words match the file's name.
+    pub exact_paths: bool,
 }
 
 impl Query {
@@ -324,7 +330,15 @@ impl Query {
             paths: Vec::new(),
             min_score: 0.0,
             diff: false,
+            exact_paths: false,
         }
+    }
+
+    /// Hold every document that declares paths to the query's paths: one
+    /// that covers none of them is out of scope, as for a diff.
+    pub fn for_exact_paths(mut self) -> Self {
+        self.exact_paths = true;
+        self
     }
 
     /// Drop documents scoring below `min_score`.
@@ -869,7 +883,7 @@ impl ScopeIndex {
                 total_idf,
                 QueryPaths {
                     paths: &query_paths,
-                    diff: query.diff,
+                    diff: query.diff || query.exact_paths,
                 },
                 weights,
             ) {
