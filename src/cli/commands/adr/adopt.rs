@@ -2450,6 +2450,43 @@ mod tests {
     }
 
     #[test]
+    fn an_in_scope_list_naming_no_path_is_asked_about_without_a_model() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("backend/activities/models.py"), "");
+        write(&root.join("frontend/DecisionCard.tsx"), "");
+        adr(
+            root,
+            "0009-models.md",
+            "# Use Pydantic models for activity I/O\n\n## Status\n\nAccepted\n\n\
+             ## Policy Block\n\n- MUST: Activity inputs and outputs are Pydantic models.\n\n\
+             ### In scope\n\n- All Temporal activity input and output models\n",
+        );
+        let mut no_model = args(&[]);
+        no_model.no_model = true;
+        let report = run(&no_model, root, None, None).unwrap();
+        let asked = file(&report, "0009-models.md");
+        assert_eq!(asked.outcome, Outcome::NeedsInput, "{asked:#?}");
+        let scope = asked.questions.iter().find(|q| q.field == "scope").unwrap();
+        assert!(scope.suggested.is_empty(), "{scope:#?}");
+        assert!(!root.join(RULES_DIR).exists());
+
+        // --yes takes the whole repository, as a draft.
+        no_model.yes = true;
+        let report = run(&no_model, root, None, None).unwrap();
+        let written = file(&report, "0009-models.md");
+        assert_eq!(written.outcome, Outcome::Written, "{written:#?}");
+        assert_eq!(written.status.as_deref(), Some("draft"));
+        assert!(
+            written
+                .defaulted
+                .iter()
+                .any(|d| d.contains("scope was a guess")),
+            "{written:#?}"
+        );
+    }
+
+    #[test]
     fn possible_duplicates_and_stale_docs_over_the_cap() {
         let dir = tempdir().unwrap();
         let root = dir.path();
