@@ -982,7 +982,7 @@ pub struct AdrDiscoverArgs {
 }
 
 /// Arguments for `adr normalize`
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 #[command(group(clap::ArgGroup::new("which").required(true).args(["files", "all"])))]
 pub struct AdrNormalizeArgs {
     /// Decision docs under docs/adr/ to normalize or re-index.
