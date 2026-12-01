@@ -1,0 +1,15 @@
+brew install (published, from GitHub) exit=0: actual 0.18.0
+keg binary replaced by #985 375c9ba build: 6a54370ae9ff68e5
+tap remote: file:///Users/runner/p/tap.git at a5c0257 actual v0.19.0 (proof: #985 375c9ba)
+=== before s1 (2026-12-01T05:37:16Z)
+brew list --versions actual: actual 0.18.0
+which actual: ../Cellar/actual/0.18.0/bin/actual
+actual --version: actual 0.18.0
+local tap HEAD: d9af826 actual v0.18.0
+claude plugin list: [('actual-cli@actual-cli-skills', '2.0.1', True)]
+registry stand-in: {"latest":"0.19.0"}
+session started 05:37:24; keg: ../Cellar/actual/0.18.0/bin/actual
+self-update started 05:37:32
+self-update ended 05:37:36, exit=0
+after: actual 0.18.0 0.19.0; ../Cellar/actual/0.19.0/bin/actual; actual 0.19.0
+hook calls: 28, nonzero exits: 0

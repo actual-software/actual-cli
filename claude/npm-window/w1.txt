@@ -1,0 +1,42 @@
+
+
+● actual-cli: ▌ NO CHANGE  briefed earlier  README.md
+
+● Five of the 12 README reads are done, so I'm running number 6 now.
+
+  Ran 6 shell commands
+
+● actual-cli: ▌ NO CHANGE  briefed earlier  README.md
+
+● actual-cli: ▌ NO CHANGE  briefed earlier  README.md
+
+● actual-cli: ▌ NO CHANGE  briefed earlier  README.md
+
+● actual-cli: ▌ NO CHANGE  briefed earlier  README.md
+
+● actual-cli: ▌ NO CHANGE  briefed earlier  README.md
+
+● actual-cli: ▌ NO CHANGE  briefed earlier  README.md
+
+● Eleven of the 12 README reads are done. I'm running the last one now, then actual --version.
+
+  Ran 2 shell commands
+
+● actual-cli: ▌ NO CHANGE  briefed earlier  README.md
+
+● actual --version printed actual 0.18.0.
+
+  I ran sleep 1; cat README.md 12 times, one call each. Every run printed the same two lines: # Proof repo and A file the rule below governs. The
+  first run also surfaced a repo rule, readme-proof/R-00000000-001, which says README.md must stay under 20 lines. The file is well under that.
+
+  The actual CLI also reported that no ADRs under docs/adr/ govern this repo yet. The plugin's adr-bootstrap skill can draft a first set. Do you want
+  me to run it?
+  ⎿  Stop says: impl-check found no diff to check (nothing has changed since this turn started and there are no untracked files).
+
+✻ Brewed for 38s · done 6:00 AM
+Actual AI: 1 of 1 ADR added to context                                                                                                            [-]
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

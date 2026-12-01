@@ -1,0 +1,42 @@
+
+  Ran 1 shell command
+
+⏺ actual-cli: ▌ NO CHANGE  briefed earlier  README.md
+
+⏺ Run 11 of 12.
+
+  Ran 1 shell command
+
+⏺ actual-cli: ▌ NO CHANGE  briefed earlier  README.md
+
+⏺ Run 12 of 12.
+
+  Ran 1 shell command
+
+⏺ actual-cli: ▌ NO CHANGE  briefed earlier  README.md
+
+⏺ Now the version check.
+
+  Ran 1 shell command
+
+⏺ actual --version printed actual 0.19.0.
+
+  I ran sleep 1; cat README.md 12 times, one call at a time. Every run printed the same two lines:
+
+  # Proof repo
+
+  A file the rule below governs.
+
+  The README is well under the repo's 20-line limit.
+
+  The actual CLI also reported that no ADRs exist under docs/adr/ yet. The plugin's adr-bootstrap skill can survey this repo and draft a first set. Do
+  you want me to run it?
+  ⎿  Stop says: impl-check found no diff to check (nothing has changed since this turn started and there are no untracked files).
+
+✻ Cogitated for 38s · done 5:38 AM
+Actual AI: 1 of 1 ADR added to context                                                                                                            [-]
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

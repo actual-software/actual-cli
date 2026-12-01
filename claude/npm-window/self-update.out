@@ -1,0 +1,7 @@
+actual 0.18.0 is out (you have 0.16.0). To upgrade, actual self-update runs:
+  npm install -g --prefix /home/user/workspace/proof/cl/npm-window/home/npm @actualai/actual@latest
+Close any Claude Code or Codex session that uses actual first, or its checks can fail while npm runs.
+
+changed 2 packages in 1s
+Updated actual at /home/user/workspace/proof/cl/npm-window/home/npm/bin/actual from 0.16.0 to 0.18.0 with npm.
+exit=0 at 06:00:28.385

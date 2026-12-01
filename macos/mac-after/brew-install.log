@@ -1,0 +1,11 @@
+==> Fetching downloads for: actual
+✔︎ Formula actual (0.18.0)
+==> Installing actual from actual-software/actual
+🍺  /opt/homebrew/Cellar/actual/0.18.0: 4 files, 36.7MB, built in 0 seconds
+==> Caveats
+==> actual
+Apple-approved code signing is on the way — our Apple Developer
+application is currently under review.
+
+If macOS Gatekeeper blocks the binary on first run, unquarantine it:
+  xattr -d com.apple.quarantine /opt/homebrew/bin/actual

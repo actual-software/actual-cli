@@ -1,0 +1,23 @@
+keg: ../Cellar/actual/0.18.0/bin/actual (actual 0.18.0, #985 375c9ba build); local tap HEAD d9af826 (0.18.0), tap remote a5c0257 actual v0.19.0 (proof: #985 375c9ba)
+codex plugin add: Installed plugin root: /Users/runner/p/cl/mac-codex/home/.codex/plugins/cache/actual-cli-skills/actual-cli/2.0.1
+actual plugin update exit=0 stdout=[The Actual plugin in Codex is up to date (2.0.1). ]
+== T1 first thread (registry latest 0.18.0)
+  [t1] review prompt: YES (8 hooks are new or changed)
+  [t1] hook CLI calls: 15 by keg:  15 keg=../Cellar/actual/0.18.0/bin/actual;
+  [t1] update --auto calls: 05:55:57 keg=../Cellar/actual/0.18.0/bin/actual update --auto --agent codex --budget 20|
+  [t1] hook errors on screen: 0
+  [t1] after: actual 0.18.0; ../Cellar/actual/0.18.0/bin/actual; actual 0.18.0
+== T2 registry latest 0.19.0
+  [t2] review prompt: no
+  [t2] hook CLI calls: 15 by keg:  1 keg=../Cellar/actual/0.18.0/bin/actual; 14 keg=../Cellar/actual/0.19.0/bin/actual;
+  [t2] update --auto calls: 05:56:34 keg=../Cellar/actual/0.18.0/bin/actual update --auto --agent codex --budget 20|
+  [t2] hook errors on screen: 0
+  [t2] after: actual 0.18.0 0.19.0; ../Cellar/actual/0.19.0/bin/actual; actual 0.19.0
+  local tap HEAD now: a5c0257 actual v0.19.0 (proof: #985 375c9ba)
+== T3 next thread
+  [t3] review prompt: no
+  [t3] hook CLI calls: 15 by keg:  15 keg=../Cellar/actual/0.19.0/bin/actual;
+  [t3] update --auto calls: 05:57:11 keg=../Cellar/actual/0.19.0/bin/actual update --auto --agent codex --budget 20|
+  [t3] hook errors on screen: 0
+  [t3] after: actual 0.18.0 0.19.0; ../Cellar/actual/0.19.0/bin/actual; actual 0.19.0
+(script note: this line was a false positive: the comparison used the changed HOME; auth.json was unchanged)

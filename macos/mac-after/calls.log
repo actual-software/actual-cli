@@ -1,0 +1,15 @@
+05:35:31 | actual session summary --session 83c4b59e-f577-4c08-8957-9b70fa03c644 --rules-dir /Users/runner/p/cl/mac-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 22ms | ../Cellar/actual/0.18.0/bin/actual
+05:35:42 | actual update --auto --agent claude --budget 20 | plugin=2.0.1 | exit=0 | 11457ms | ../Cellar/actual/0.19.0/bin/actual
+05:35:42 | actual adr refresh --json --root /Users/runner/p/cl/mac-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 22ms | ../Cellar/actual/0.19.0/bin/actual
+05:35:42 | actual --version | plugin=2.0.1 | exit=0 | 19ms | ../Cellar/actual/0.19.0/bin/actual
+05:35:53 | actual adr refresh --json --root /Users/runner/p/cl/mac-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 18ms | ../Cellar/actual/0.19.0/bin/actual
+05:35:53 | actual --version | plugin=2.0.1 | exit=0 | 18ms | ../Cellar/actual/0.19.0/bin/actual
+05:35:53 | actual impl-check --claude-hook --rules-dir /Users/runner/p/cl/mac-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 29ms | ../Cellar/actual/0.19.0/bin/actual
+05:35:57 | actual --version | plugin=unset | exit=0 | 20ms | ../Cellar/actual/0.19.0/bin/actual
+05:35:57 | actual rules brief --help | plugin=unset | exit=0 | 18ms | ../Cellar/actual/0.19.0/bin/actual
+05:35:57 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-after/repo --rules-dir /Users/runner/p/cl/mac-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 27ms | ../Cellar/actual/0.19.0/bin/actual
+05:35:57 | actual session summary --session 83c4b59e-f577-4c08-8957-9b70fa03c644 --rules-dir /Users/runner/p/cl/mac-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 20ms | ../Cellar/actual/0.19.0/bin/actual
+05:35:59 | actual adr refresh --json --root /Users/runner/p/cl/mac-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 18ms | ../Cellar/actual/0.19.0/bin/actual
+05:35:59 | actual impl-check --claude-hook --rules-dir /Users/runner/p/cl/mac-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 38ms | ../Cellar/actual/0.19.0/bin/actual
+05:35:59 | actual session summary --session 83c4b59e-f577-4c08-8957-9b70fa03c644 --rules-dir /Users/runner/p/cl/mac-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 16ms | ../Cellar/actual/0.19.0/bin/actual
+05:36:03 | actual __session-ended | plugin=2.0.1 | exit=0 | 17ms | ../Cellar/actual/0.19.0/bin/actual

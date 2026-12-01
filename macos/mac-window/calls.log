@@ -1,0 +1,170 @@
+05:37:17 | actual session summary --session 2528733a-0fda-4143-8582-c847a49639d5 --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 24ms | ../Cellar/actual/0.18.0/bin/actual
+05:37:19 | actual update --auto --agent claude --budget 20 | plugin=2.0.1 | exit=0 | 1762ms | ../Cellar/actual/0.18.0/bin/actual
+05:37:19 | actual adr refresh --json --root /Users/runner/p/cl/mac-window/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 19ms | ../Cellar/actual/0.18.0/bin/actual
+05:37:19 | actual --version | plugin=2.0.1 | exit=0 | 17ms | ../Cellar/actual/0.18.0/bin/actual
+05:37:24 | actual adr refresh --json --root /Users/runner/p/cl/mac-window/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 17ms | ../Cellar/actual/0.18.0/bin/actual
+05:37:24 | actual --version | plugin=2.0.1 | exit=0 | 17ms | ../Cellar/actual/0.18.0/bin/actual
+05:37:25 | actual impl-check --claude-hook --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 28ms | ../Cellar/actual/0.18.0/bin/actual
+05:37:29 | actual rules brief --help | plugin=unset | exit=0 | 21ms | ../Cellar/actual/0.18.0/bin/actual
+05:37:29 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-window/repo --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 19ms | ../Cellar/actual/0.18.0/bin/actual
+05:37:29 | actual session summary --session 2528733a-0fda-4143-8582-c847a49639d5 --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 17ms | ../Cellar/actual/0.18.0/bin/actual
+05:37:31 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-window/repo --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 22ms | ../Cellar/actual/0.18.0/bin/actual
+    stderr: actual rules brief: no-brief=already-briefed README.md
+05:37:34 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-window/repo --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 21ms | ../Cellar/actual/0.18.0/bin/actual
+    stderr: actual rules brief: no-brief=already-briefed README.md
+05:37:36 | actual self-update --yes | plugin=unset | exit=0 | 3552ms | ../Cellar/actual/0.19.0/bin/actual
+    stderr: actual 0.19.0 is out (you have 0.18.0). To upgrade, actual self-update runs:
+    stderr:   /opt/homebrew/bin/brew update
+    stderr:   /opt/homebrew/bin/brew upgrade actual-software/actual/actual
+    stderr: ==> Updating Homebrew...
+    stderr: ==> Homebrew's analytics have entirely moved to our InfluxDB instance in the EU.
+    stderr: We gather less data than before and have destroyed all Google Analytics data:
+    stderr:   https://docs.brew.sh/Analytics
+    stderr: Please reconsider re-enabling analytics to help our volunteer maintainers with:
+    stderr:   brew analytics on
+    stderr: ==> Homebrew is run entirely by unpaid volunteers. Please consider donating:
+    stderr:   https://github.com/Homebrew/brew#-donations
+    stderr: 
+    stderr: Installing from the API is now the default behaviour!
+    stderr: You can save space and time by running:
+    stderr:   brew untap homebrew/core
+    stderr: Updated 1 tap (actual-software/actual).
+    stderr: ==> Outdated Formulae
+    stderr: ada-url
+    stderr: apr-util
+    stderr: aws-c-auth
+    stderr: aws-c-common
+    stderr: aws-c-http
+    stderr: aws-c-io
+    stderr: aws-c-mqtt
+    stderr: aws-c-s3
+    stderr: awscli
+    stderr: azcopy
+    stderr: bazelisk
+    stderr: ca-certificates
+    stderr: cmake
+    stderr: dav1d
+    stderr: docker
+    stderr: docker-buildx
+    stderr: dotnet
+    stderr: fastlane
+    stderr: fmt
+    stderr: fontconfig
+    stderr: freetds
+    stderr: gh
+    stderr: git
+    stderr: glib
+    stderr: gnutls
+    stderr: go
+    stderr: gradle
+    stderr: harfbuzz
+    stderr: httpd
+    stderr: krb5
+    stderr: libffi
+    stderr: libksba
+    stderr: libngtcp2
+    stderr: libomp
+    stderr: libpq
+    stderr: libyaml
+    stderr: little-cms2
+    stderr: llhttp
+    stderr: llvm
+    stderr: lz4
+    stderr: maven
+    stderr: merve
+    stderr: nbytes
+    stderr: nginx
+    stderr: node
+    stderr: openjdk
+    stderr: p11-kit
+    stderr: php
+    stderr: pkgconf
+    stderr: powershell
+    stderr: ruby
+    stderr: ruby-build
+    stderr: ruby@3.4
+    stderr: rust
+    stderr: rustup
+    stderr: s2n
+    stderr: selenium-server
+    stderr: simdjson
+    stderr: simdutf
+    stderr: swiftformat
+    stderr: xcodes
+    stderr: yq
+    stderr: z3
+    stderr: zstd
+    stderr: ==> Outdated Casks
+    stderr: azure-cli
+    stderr: codeql
+    stderr: google-chrome
+    stderr: 
+    stderr: You have 64 outdated formulae and 3 outdated casks installed.
+    stderr: You can upgrade them with brew upgrade
+    stderr: or list them with brew outdated.
+    stderr: ==> Trusted formula actual-software/actual/actual
+    stderr: Warning: The following taps are not trusted:
+    stderr:   azure/bicep
+    stderr:   buildkite/buildkite
+    stderr:   hashicorp/tap
+    stderr: 
+    stderr: Homebrew is currently ignoring formulae, casks and commands
+    stderr: from these taps because tap trust is required.
+    stderr: Prefer trusting only the specific formulae, casks or commands you need.
+    stderr: Trust installed formulae from these taps with:
+    stderr:   brew trust --formula azure/bicep/bicep
+    stderr:   brew trust --formula buildkite/buildkite/bktec
+    stderr:   brew trust --formula hashicorp/tap/packer
+    stderr: Trust other specific casks and commands with:
+    stderr:   brew trust --cask <user>/<tap>/<cask>
+    stderr:   brew trust --command <user>/<tap>/<command>
+    stderr: Whole-tap trust is broader and includes all current and future formulae,
+    stderr: casks and commands from the listed taps. Trust whole taps with:
+    stderr:   brew trust azure/bicep buildkite/buildkite hashicorp/tap
+    stderr: Untap them with:
+    stderr:   brew untap azure/bicep buildkite/buildkite hashicorp/tap
+    stderr: For more information, see:
+    stderr:   https://docs.brew.sh/Tap-Trust
+    stderr: 
+    stderr: ==> Fetching downloads for: actual
+    stderr: ✔︎ Formula actual (0.19.0)
+    stderr: ==> Upgrading actual-software/actual/actual
+    stderr:   0.18.0 -> 0.19.0 
+    stderr: 🍺  /opt/homebrew/Cellar/actual/0.19.0: 4 files, 36.9MB, built in 1 second
+    stderr: ==> Caveats
+    stderr: ==> actual
+    stderr: Apple-approved code signing is on the way — our Apple Developer
+    stderr: application is currently under review.
+    stderr: 
+    stderr: If macOS Gatekeeper blocks the binary on first run, unquarantine it:
+    stderr:   xattr -d com.apple.quarantine /opt/homebrew/bin/actual
+    stderr: 
+    stderr: The following actual executables are shadowed by commands in /Users/runner/p/cl/mac-window/home/.local/bin:
+    stderr: actual
+    stderr: Running these by name will not invoke the version provided by Homebrew
+    stderr: because the shadowing commands come earlier in your PATH.
+05:37:36 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-window/repo --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 19ms | ../Cellar/actual/0.19.0/bin/actual
+    stderr: actual rules brief: no-brief=already-briefed README.md
+05:37:38 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-window/repo --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 27ms | ../Cellar/actual/0.19.0/bin/actual
+    stderr: actual rules brief: no-brief=already-briefed README.md
+05:37:41 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-window/repo --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 25ms | ../Cellar/actual/0.19.0/bin/actual
+    stderr: actual rules brief: no-brief=already-briefed README.md
+05:37:44 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-window/repo --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 21ms | ../Cellar/actual/0.19.0/bin/actual
+    stderr: actual rules brief: no-brief=already-briefed README.md
+05:37:46 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-window/repo --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 22ms | ../Cellar/actual/0.19.0/bin/actual
+    stderr: actual rules brief: no-brief=already-briefed README.md
+05:37:49 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-window/repo --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 23ms | ../Cellar/actual/0.19.0/bin/actual
+    stderr: actual rules brief: no-brief=already-briefed README.md
+05:37:51 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-window/repo --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 23ms | ../Cellar/actual/0.19.0/bin/actual
+    stderr: actual rules brief: no-brief=already-briefed README.md
+05:37:54 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-window/repo --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 25ms | ../Cellar/actual/0.19.0/bin/actual
+    stderr: actual rules brief: no-brief=already-briefed README.md
+05:37:56 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-window/repo --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 22ms | ../Cellar/actual/0.19.0/bin/actual
+    stderr: actual rules brief: no-brief=already-briefed README.md
+05:37:59 | actual rules brief --claude-hook --repo /Users/runner/p/cl/mac-window/repo --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 23ms | ../Cellar/actual/0.19.0/bin/actual
+    stderr: actual rules brief: no-brief=already-briefed README.md
+05:38:01 | actual --version | plugin=unset | exit=0 | 20ms | ../Cellar/actual/0.19.0/bin/actual
+05:38:03 | actual adr refresh --json --root /Users/runner/p/cl/mac-window/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 18ms | ../Cellar/actual/0.19.0/bin/actual
+05:38:03 | actual impl-check --claude-hook --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules | plugin=2.0.1 | exit=0 | 34ms | ../Cellar/actual/0.19.0/bin/actual
+05:38:03 | actual session summary --session 2528733a-0fda-4143-8582-c847a49639d5 --rules-dir /Users/runner/p/cl/mac-window/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 17ms | ../Cellar/actual/0.19.0/bin/actual
+05:38:07 | actual __session-ended | plugin=2.0.1 | exit=0 | 19ms | ../Cellar/actual/0.19.0/bin/actual

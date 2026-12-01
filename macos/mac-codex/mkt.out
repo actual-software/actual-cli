@@ -1,0 +1,4 @@
+Added marketplace `actual-cli-skills` from http://127.0.0.1:8765/cl-skill.git.
+Installed marketplace root: /Users/runner/p/cl/mac-codex/home/.codex/.tmp/marketplaces/actual-cli-skills
+Added plugin `actual-cli` from marketplace `actual-cli-skills`.
+Installed plugin root: /Users/runner/p/cl/mac-codex/home/.codex/plugins/cache/actual-cli-skills/actual-cli/2.0.1

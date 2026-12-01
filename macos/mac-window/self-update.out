@@ -1,0 +1,133 @@
+Updated actual at /opt/homebrew/bin/actual from 0.18.0 to 0.19.0 with Homebrew.
+actual 0.19.0 is out (you have 0.18.0). To upgrade, actual self-update runs:
+  /opt/homebrew/bin/brew update
+  /opt/homebrew/bin/brew upgrade actual-software/actual/actual
+==> Updating Homebrew...
+==> Homebrew's analytics have entirely moved to our InfluxDB instance in the EU.
+We gather less data than before and have destroyed all Google Analytics data:
+  https://docs.brew.sh/Analytics
+Please reconsider re-enabling analytics to help our volunteer maintainers with:
+  brew analytics on
+==> Homebrew is run entirely by unpaid volunteers. Please consider donating:
+  https://github.com/Homebrew/brew#-donations
+
+Installing from the API is now the default behaviour!
+You can save space and time by running:
+  brew untap homebrew/core
+Updated 1 tap (actual-software/actual).
+==> Outdated Formulae
+ada-url
+apr-util
+aws-c-auth
+aws-c-common
+aws-c-http
+aws-c-io
+aws-c-mqtt
+aws-c-s3
+awscli
+azcopy
+bazelisk
+ca-certificates
+cmake
+dav1d
+docker
+docker-buildx
+dotnet
+fastlane
+fmt
+fontconfig
+freetds
+gh
+git
+glib
+gnutls
+go
+gradle
+harfbuzz
+httpd
+krb5
+libffi
+libksba
+libngtcp2
+libomp
+libpq
+libyaml
+little-cms2
+llhttp
+llvm
+lz4
+maven
+merve
+nbytes
+nginx
+node
+openjdk
+p11-kit
+php
+pkgconf
+powershell
+ruby
+ruby-build
+ruby@3.4
+rust
+rustup
+s2n
+selenium-server
+simdjson
+simdutf
+swiftformat
+xcodes
+yq
+z3
+zstd
+==> Outdated Casks
+azure-cli
+codeql
+google-chrome
+
+You have 64 outdated formulae and 3 outdated casks installed.
+You can upgrade them with brew upgrade
+or list them with brew outdated.
+==> Trusted formula actual-software/actual/actual
+Warning: The following taps are not trusted:
+  azure/bicep
+  buildkite/buildkite
+  hashicorp/tap
+
+Homebrew is currently ignoring formulae, casks and commands
+from these taps because tap trust is required.
+Prefer trusting only the specific formulae, casks or commands you need.
+Trust installed formulae from these taps with:
+  brew trust --formula azure/bicep/bicep
+  brew trust --formula buildkite/buildkite/bktec
+  brew trust --formula hashicorp/tap/packer
+Trust other specific casks and commands with:
+  brew trust --cask <user>/<tap>/<cask>
+  brew trust --command <user>/<tap>/<command>
+Whole-tap trust is broader and includes all current and future formulae,
+casks and commands from the listed taps. Trust whole taps with:
+  brew trust azure/bicep buildkite/buildkite hashicorp/tap
+Untap them with:
+  brew untap azure/bicep buildkite/buildkite hashicorp/tap
+For more information, see:
+  https://docs.brew.sh/Tap-Trust
+
+==> Fetching downloads for: actual
+✔︎ Formula actual (0.19.0)
+==> Upgrading actual-software/actual/actual
+  0.18.0 -> 0.19.0 
+🍺  /opt/homebrew/Cellar/actual/0.19.0: 4 files, 36.9MB, built in 1 second
+==> Caveats
+==> actual
+Apple-approved code signing is on the way — our Apple Developer
+application is currently under review.
+
+If macOS Gatekeeper blocks the binary on first run, unquarantine it:
+  xattr -d com.apple.quarantine /opt/homebrew/bin/actual
+
+The following actual executables are shadowed by commands in /Users/runner/p/cl/mac-window/home/.local/bin:
+actual
+Running these by name will not invoke the version provided by Homebrew
+because the shadowing commands come earlier in your PATH.
+exit=0
+05:37:36

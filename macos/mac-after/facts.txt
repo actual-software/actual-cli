@@ -1,0 +1,21 @@
+brew install (published, from GitHub) exit=0: actual 0.18.0
+keg binary replaced by #985 375c9ba build: 6a54370ae9ff68e5
+tap remote: file:///Users/runner/p/tap.git at f37dbe4 actual v0.19.0 (proof: #985 375c9ba)
+=== before s1 (2026-12-01T05:35:30Z)
+brew list --versions actual: actual 0.18.0
+which actual: ../Cellar/actual/0.18.0/bin/actual
+actual --version: actual 0.18.0
+local tap HEAD: d9af826 actual v0.18.0
+claude plugin list: [('actual-cli@actual-cli-skills', '2.0.1', True)]
+registry stand-in: {"latest":"0.19.0"}
+=== after s1 (2026-12-01T05:36:07Z)
+brew list --versions actual: actual 0.18.0 0.19.0
+which actual: ../Cellar/actual/0.19.0/bin/actual
+actual --version: actual 0.19.0
+local tap HEAD: f37dbe4 actual v0.19.0 (proof: #985 375c9ba)
+claude plugin list: [('actual-cli@actual-cli-skills', '2.0.1', True)]
+registry stand-in: {"latest":"0.19.0"}
+stamp cli-0.19.0.stamp: 2026-12-01T05:35:31.000263+00:00
+stamp plugin-update-claude.stamp: 2026-12-01T05:35:31.000263+00:00
+brew outdated/actual keg dirs: 0.18.0
+0.19.0

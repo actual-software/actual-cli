@@ -1,0 +1,15 @@
+05:56:34 v=2.0.1 host=codex keg=../Cellar/actual/0.18.0/bin/actual update --auto --agent codex --budget 20
+05:56:38 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual adr refresh --json --root /Users/runner/p/cl/mac-codex/repo --timeout-ms 1000
+05:56:39 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual --version
+05:56:39 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual rules brief --codex-session-start --repo /Users/runner/p/cl/mac-codex/repo --rules-dir /Users/runner/p/cl/mac-codex/repo/.actual/rules
+05:56:39 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual adr refresh --json --root /Users/runner/p/cl/mac-codex/repo --timeout-ms 1000
+05:56:39 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual --version
+05:56:39 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual impl-check --codex-hook --rules-dir /Users/runner/p/cl/mac-codex/repo/.actual/rules
+05:56:42 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual rules brief --codex-hook --max-session-chars 48000 --repo /Users/runner/p/cl/mac-codex/repo --rules-dir /Users/runner/p/cl/mac-codex/repo/.actual/rules
+05:56:42 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual rules brief --codex-hook --max-session-chars 48000 --repo /Users/runner/p/cl/mac-codex/repo --rules-dir /Users/runner/p/cl/mac-codex/repo/.actual/rules
+05:56:43 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual adr refresh --json --root /Users/runner/p/cl/mac-codex/repo --timeout-ms 1000
+05:56:43 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual adr refresh --json --root /Users/runner/p/cl/mac-codex/repo --timeout-ms 1000
+05:56:43 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual adr refresh --json --root /Users/runner/p/cl/mac-codex/repo --timeout-ms 1000
+05:56:43 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual session summary --codex-hook --repo /Users/runner/p/cl/mac-codex/repo --rules-dir /Users/runner/p/cl/mac-codex/repo/.actual/rules
+05:56:43 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual plan-check --codex-hook --codex-ask --codex-picker --rules-dir /Users/runner/p/cl/mac-codex/repo/.actual/rules
+05:56:43 v=2.0.1 host=codex keg=../Cellar/actual/0.19.0/bin/actual impl-check --codex-hook --codex-ask --codex-picker --rules-dir /Users/runner/p/cl/mac-codex/repo/.actual/rules
