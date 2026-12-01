@@ -369,9 +369,10 @@ cross the cap is dropped whole and is not recorded as delivered, so it stays
 eligible; the first time that happens the reply is a note that briefing has
 stopped, and after that the hook is silent (`no-brief=budget-spent`). `0` turns
 briefing off without the note. It applies in either hook mode and only with a
-`session_id`. The Codex hooks pass it; on Claude Code the actual-cli mod keeps
-its own budget instead, so the flag is deliberately not read from
-`ACTUAL_RULES_BRIEF_MAX_SESSION_CHARS`.
+`session_id`. A compaction or clear of the main agent's context starts the
+budget over (see `--claude-session-start` below). The Codex hooks pass it; on
+Claude Code the actual-cli mod keeps its own budget instead, so the flag is
+deliberately not read from `ACTUAL_RULES_BRIEF_MAX_SESSION_CHARS`.
 
 Every path is placed from the repository root: `--repo`, else `<root>` when
 `--rules-dir` is `<root>/.actual/rules`, else the envelope's `cwd` under
@@ -413,7 +414,8 @@ whole. Files untouched for a week are pruned. A context compaction
 empties the context the brief lived in, so a `SessionStart` hook should run
 `actual rules brief --claude-session-start`: on source `compact` or `clear` it
 forgets what was briefed to the agent that envelope names (a subagent's
-`agent_id` clears that subagent, never the parent), and for `startup` and
+`agent_id` clears that subagent, never the parent), and for the main agent
+starts the session's `--max-session-chars` budget over; for `startup` and
 `resume` it does nothing.
 Damaged state reads as nothing briefed, so the failure mode is a repeated brief,
 never a missing one. Concurrent hook runs are last-write-wins: a lost update only
@@ -427,8 +429,9 @@ decision it has briefed, so a summary can say how many decisions a whole
 session was given: one file per `session_id` and rules directory in
 `brief-ledger/` under the user config directory, with no `agent_id`, so the main
 agent and its subagents add to one record. A decision enters it by the
-memory's rule, and nothing resets it: `--claude-session-start` clears only the
-memory, and a decision briefed again after a compaction is already counted.
+memory, and a reset leaves it in place: `--claude-session-start` clears the
+memory and, for the main agent, only the record's budget, and a decision
+briefed again after a compaction is already counted.
 Every write holds a lock from its read to its rename, so concurrent hook runs
 lose neither the file nor each other's decisions, and a run that cannot take
 the lock within a short wait skips its write. Damaged or older-format state

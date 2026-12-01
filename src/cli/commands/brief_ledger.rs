@@ -5,10 +5,11 @@
 //!
 //! **Its own file, beside [`super::brief_memory`].** The memory belongs to
 //! one agent's context and is wiped when that context compacts, so the agent
-//! is briefed again. This record belongs to the whole session, so nothing
-//! resets it: `rules brief --claude-session-start` clears only the memory, and
-//! a decision briefed again after a compaction is already here and adds
-//! nothing.
+//! is briefed again. This record belongs to the whole session, so a reset
+//! leaves it in place: `rules brief --claude-session-start` clears the memory
+//! and, for the main agent, only the budget fields (`briefed_chars`,
+//! `budget_spent`), and a decision briefed again after a compaction is already
+//! here and adds nothing.
 //!
 //! **Identity is `(session_id, rules_dir)`, with no `agent_id`.** The main
 //! agent and every subagent write to one record, so a decision briefed to any
@@ -38,7 +39,7 @@
 //!
 //! **Reported ADRs.** The OpenTelemetry events sent once per session keep
 //! their keys here too, since every agent shares this record and compaction
-//! never resets it: the brief's in `reported_adrs`, and the gates' used and
+//! never resets them: the brief's in `reported_adrs`, and the gates' used and
 //! breached events per stage. A used ADR keeps the strongest verdict it was
 //! reported with, so a later round reports it again only with a stronger one.
 //!
