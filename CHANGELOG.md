@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Signed in, `actual adr create --all` publishes each file marked accepted right after saving it and renames it to the decision's own names, from a coding agent's shell as from a terminal. Before, with no person at the terminal, as when the Actual.AI Plugin's agent runs it, an accepted file was saved as a draft that a later run published only once the file was on the default branch. The next run on the same machine sends again and publishes each accepted file an earlier run left as a draft, and a file whose scope or publish step fails is sent again the run after. Draft and proposed files still become drafts. `--json` no longer reports `merged` or `saved[].waits_for_merge`. See [Send every decision file to Actual AI](https://docs.actual.ai/guides/write-and-draft-decisions#send-every-decision-file-to-actual-ai)
+
 ### Fixed
 - The **Why** under each broken rule in a check's feedback and the override dialog no longer opens with the rule id and restates the rule printed above it: it names the code and says what breaking the rule costs. `actual impl-check` and `actual plan-check` now print each broken rule's statement above that line. See [Overrides](https://docs.actual.ai/guides/overrides)
 

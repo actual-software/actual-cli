@@ -158,10 +158,12 @@ fn interactive() -> bool {
     std::io::stdin().is_terminal()
 }
 
-/// The status a signed-in save uses: the flag, else accepted at a terminal
-/// and draft with no person at one, so an agent run never publishes a
-/// governing decision in Actual AI on its own. A signed-out create writes an
-/// accepted file unless told otherwise.
+/// The status a signed-in `create` from flags or `--file` uses: the flag,
+/// else accepted at a terminal and draft with no person at one, so an agent
+/// run never publishes a governing decision in Actual AI on its own.
+/// `create --all` instead keeps each file's own status, since a file already
+/// marked accepted records a person's decision. A signed-out create writes
+/// an accepted file unless told otherwise.
 fn save_status(flag: Option<SaveStatus>, interactive: bool) -> SaveStatus {
     flag.unwrap_or(if interactive {
         SaveStatus::Accepted

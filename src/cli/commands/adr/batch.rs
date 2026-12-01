@@ -10,11 +10,9 @@
 //! second save of one file, from any checkout, returns the decision the
 //! first made, and a draft takes the new text. A draft or proposed file
 //! becomes a cloud draft and keeps its name. An accepted file is accepted at
-//! once, and renamed to the decision's own names, only with a person at the
-//! terminal. Otherwise it is saved as a draft, and the first run after the
-//! file reaches the default branch sends that branch's text and accepts the
-//! draft, so what governs is what the merge reviewed; the sync then replaces
-//! the file.
+//! once and renamed to the decision's own names, from a terminal or an
+//! agent's shell alike; one whose publish fails stays a draft that the next
+//! run sends again and accepts.
 //!
 //! A run reads the repository's decisions once, then takes the files in path
 //! order. It stops at the first save whose outcome is unknown, and at the
@@ -25,16 +23,13 @@
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
 
-use chrono::Utc;
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::cloud::{decisions, finish_file_save, CreateOutcome, Rename};
+use super::cloud::{decisions, finish_file_save, CreateOutcome};
 use super::record::{self, Entry, Key, Outcome, Record};
-use super::{interactive, json_text, pick_repo, runtime, session, today, Repo, RepoPick, Session};
+use super::{json_text, pick_repo, runtime, session, today, Repo, RepoPick, Session};
 use crate::adr::context_file::{self, ContextFile};
 use crate::adr::files::{self, DecisionFile, DECISION_DIR};
 use crate::adr::overlap::{find_overlaps, ExistingDecision};
@@ -48,9 +43,6 @@ use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
 
-/// How long one git read of the default branch may take.
-const GIT_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// A file saved, with what `create --file` reports for it.
 #[derive(Debug, Serialize)]
 struct Saved {
@@ -58,10 +50,6 @@ struct Saved {
     /// The file's path was saved before, so this is that save's decision.
     #[serde(skip_serializing_if = "is_false")]
     already_saved: bool,
-    /// Saved as a draft from an accepted file, which a later run accepts
-    /// once the file is on the default branch.
-    #[serde(skip_serializing_if = "is_false")]
-    waits_for_merge: bool,
     #[serde(flatten)]
     outcome: CreateOutcome,
 }
@@ -89,9 +77,6 @@ struct BatchReport {
     /// `docs/adr/drafts/` left out.
     files: usize,
     saved: Vec<Saved>,
-    /// Drafts saved earlier from accepted files whose file reached the
-    /// default branch, each sent again with that branch's text and accepted.
-    merged: Vec<Saved>,
     skipped: Vec<FileNote>,
     not_saved: Vec<FileNote>,
     /// The file the run stopped at, and why; `not_sent` lists the files
@@ -109,7 +94,6 @@ struct BatchReport {
 
 pub(super) fn exec_create_all(args: &AdrCreateArgs) -> Result<(), ActualError> {
     let run = Run {
-        interactive: interactive(),
         allow_duplicate: args.allow_duplicate,
     };
     let target = Target {
@@ -145,8 +129,6 @@ fn finish(report: &BatchReport, stop: Option<ActualError>) -> Result<(), ActualE
 /// How a run treats its files.
 #[derive(Debug, Clone, Copy)]
 struct Run {
-    /// A person is at the terminal, so an accepted file is accepted at once.
-    interactive: bool,
     allow_duplicate: bool,
 }
 
@@ -168,15 +150,6 @@ struct Pending<'a> {
     name: String,
     file: &'a DecisionFile,
     text: String,
-}
-
-/// A draft saved from an accepted file, whose file is accepted on the
-/// default branch and passes the check there: that copy, to send instead.
-struct Merged {
-    name: String,
-    file: DecisionFile,
-    doc: ContextFile,
-    entry: Entry,
 }
 
 /// The repository's decisions as they were read, and the ones a file can
@@ -291,9 +264,7 @@ fn slug(url: &str) -> Option<String> {
 /// so a skipped file is weighed again), and the decision it was saved as, if
 /// any, is a draft in `decisions` or missing from it. The record is the one
 /// for organization `org_id` and the repository the remote URL `remote`
-/// names, under `record_dir`, or [`record::dir`] when that is `None`. A draft
-/// that waits for its file to reach the default branch isn't listed: only a
-/// run's git read finds it there.
+/// names, under `record_dir`, or [`record::dir`] when that is `None`.
 pub(super) fn unsent_paths(
     root: &Path,
     decisions: &[Decision],
@@ -378,7 +349,6 @@ async fn run_publish(
             Some(Pending { name, file, text })
         })
         .collect();
-    let merged = merged_copies(&book, root, today).await;
 
     let cloud = open_cloud(target, root).await?;
     report.repo_unique_id = Some(cloud.repo.id.clone());
@@ -392,17 +362,6 @@ async fn run_publish(
         book,
         report,
     };
-    for item in merged {
-        let name = item.name.clone();
-        if let Err(e) = publishing.accept_merged(item).await {
-            let rest = pending
-                .iter()
-                .filter(|item| item.name != name)
-                .map(|item| item.name.clone())
-                .collect();
-            return Ok(publishing.stop(name, e, rest));
-        }
-    }
     let total = pending.len();
     for (index, item) in pending.iter().enumerate() {
         let step = format!("[{}/{total}] {}", index + 1, item.name);
@@ -429,93 +388,8 @@ struct Publishing<'a> {
 }
 
 impl Publishing<'_> {
-    /// Send a merged file's default branch copy and accept its draft. An
-    /// error stops the run.
-    async fn accept_merged(&mut self, item: Merged) -> Result<(), ActualError> {
-        if let Some((outcome, note)) = merged_settled(&self.cloud.known, &item) {
-            let _ = writeln!(self.progress, "{}: skipped, {}", note.file, note.reason);
-            let entry = Entry {
-                outcome,
-                at: Utc::now(),
-                ..item.entry
-            };
-            self.book.note(&item.name, entry);
-            self.report.skipped.push(note);
-            return Ok(());
-        }
-        let imported = match import(&self.cloud, &item.name, &item.file.body).await {
-            Ok(imported) => imported,
-            Err(e) => {
-                let reason = self.refused(&item.name, e)?;
-                let _ = writeln!(self.progress, "{}: not accepted, {reason}", item.name);
-                let entry = Entry {
-                    outcome: Outcome::Skipped,
-                    at: Utc::now(),
-                    ..item.entry
-                };
-                self.book.note(&item.name, entry);
-                self.report.not_saved.push(FileNote {
-                    file: item.name,
-                    reason,
-                });
-                return Ok(());
-            }
-        };
-        let outcome = finish_file_save(
-            &self.cloud.session,
-            &self.cloud.repo,
-            self.root,
-            &item.file,
-            &item.doc,
-            SaveStatus::Accepted,
-            &imported.adr_id,
-            Rename::Never,
-        )
-        .await;
-        let accepted = outcome.created.status == SaveStatus::Accepted.as_str();
-        let _ = writeln!(
-            self.progress,
-            "{}: on the default branch, {}",
-            item.name,
-            saved_text(&outcome)
-        );
-        let entry = Entry {
-            outcome: if accepted {
-                Outcome::Accepted
-            } else {
-                Outcome::WaitsForMerge
-            },
-            adr_id: Some(imported.adr_id.clone()),
-            at: Utc::now(),
-            ..item.entry
-        };
-        self.book.note(&item.name, entry);
-        self.report.merged.push(Saved {
-            file: item.name,
-            already_saved: imported.already_saved,
-            waits_for_merge: !accepted,
-            outcome,
-        });
-        Ok(())
-    }
-
     /// Send one file, or list why not. An error stops the run.
     async fn send(&mut self, step: &str, item: &Pending<'_>) -> Result<(), ActualError> {
-        let settled = self
-            .report
-            .merged
-            .iter()
-            .any(|saved| saved.file == item.name)
-            || self
-                .report
-                .skipped
-                .iter()
-                .any(|note| note.file == item.name);
-        if settled {
-            // Its default branch copy went up this run, or its draft turned
-            // out to be one no longer.
-            return Ok(());
-        }
         if let Some(id) = self.unchanged_draft(item) {
             // The draft holds this text already, and a person may have edited
             // it in Actual AI since, so the file stays where it is.
@@ -575,32 +449,25 @@ impl Publishing<'_> {
             &item.name,
             Entry::new(&item.text, Outcome::Unconfirmed, Some(&imported.adr_id)),
         );
-        let (save_as, rename) = match status {
-            SaveStatus::Accepted if self.run.interactive => {
-                (SaveStatus::Accepted, Rename::IfAccepted)
-            }
-            _ => (SaveStatus::Draft, Rename::Never),
-        };
         let outcome = finish_file_save(
             &self.cloud.session,
             &self.cloud.repo,
             self.root,
             item.file,
             &doc,
-            save_as,
+            status,
             &imported.adr_id,
-            rename,
         )
         .await;
-        let accepted = outcome.created.status == SaveStatus::Accepted.as_str();
-        let waits = status == SaveStatus::Accepted && !accepted;
         let _ = writeln!(self.progress, "{step}: {}", saved_text(&outcome));
-        let recorded = if accepted {
-            Outcome::Accepted
-        } else if waits {
-            Outcome::WaitsForMerge
-        } else {
-            Outcome::Draft
+        let recorded = match (
+            status,
+            outcome.created.status == SaveStatus::Accepted.as_str(),
+        ) {
+            (_, true) => Outcome::Accepted,
+            // Its publish failed: the next run sends it again.
+            (SaveStatus::Accepted, false) => Outcome::Unconfirmed,
+            (SaveStatus::Draft, false) => Outcome::Draft,
         };
         self.book.note(
             &item.name,
@@ -614,7 +481,6 @@ impl Publishing<'_> {
         self.report.saved.push(Saved {
             file: item.name.clone(),
             already_saved: imported.already_saved,
-            waits_for_merge: waits,
             outcome,
         });
         Ok(())
@@ -622,13 +488,11 @@ impl Publishing<'_> {
 
     /// The draft `item` was saved as, when the record shows its current text
     /// went up and the read at the start shows that decision as a draft or
-    /// not at all. A file waiting for the default branch counts only with no
-    /// person at the terminal, since a person's run accepts it.
+    /// not at all.
     fn unchanged_draft(&self, item: &Pending<'_>) -> Option<String> {
         let entry = self.book.entry(&item.name)?;
-        let waits = entry.outcome == Outcome::WaitsForMerge && !self.run.interactive;
         let id = entry.adr_id.as_deref()?;
-        ((entry.outcome == Outcome::Draft || waits)
+        (entry.outcome == Outcome::Draft
             && entry.sent(&item.text)
             && self.cloud.known.owned(id).is_none())
         .then(|| id.to_string())
@@ -693,35 +557,19 @@ impl Publishing<'_> {
     /// The report the run leaves, saying so when its record wasn't kept.
     fn finished(mut self, stop: Option<ActualError>) -> (BatchReport, Option<ActualError>) {
         if self.book.unsaved {
-            let waits = self
-                .report
-                .saved
-                .iter()
-                .chain(&self.report.merged)
-                .any(|saved| saved.waits_for_merge);
-            self.report.record_problem = Some(unsaved_record(waits));
+            self.report.record_problem = Some(UNSAVED_RECORD.to_string());
         }
         (self.report, stop)
     }
 }
 
 /// Why a record the run couldn't keep matters: the next run reads it to tell
-/// a file's own draft from a look-alike and to find the drafts that wait for
-/// the default branch.
-fn unsaved_record(waits: bool) -> String {
-    let mut problem = String::from(
-        "Couldn't save the record under adr-create-all/ in the user config directory, so the \
-         next run can take a file saved now for its own draft's look-alike and skip it.",
-    );
-    if waits {
-        problem.push_str(
-            " A file marked accepted that waits for the default branch isn't accepted from \
-             here without it; once the record can be saved, `actual adr create --all \
-             --allow-duplicate` sends the file again.",
-        );
-    }
-    problem
-}
+/// a file's own draft from a look-alike.
+const UNSAVED_RECORD: &str =
+    "Couldn't save the record under adr-create-all/ in the user config directory, so the next \
+     run can take a file saved now for its own draft's look-alike and skip it; once the record \
+     can be saved, `actual adr create --all --allow-duplicate` sends such a file again, and any \
+     other look-alike with it.";
 
 /// Sign in, pick the repository and read its decisions.
 async fn open_cloud(target: &Target<'_>, root: &Path) -> Result<Cloud, ActualError> {
@@ -789,108 +637,6 @@ fn no_longer_draft<'k>(known: &'k Known, imported: &ImportResponse) -> Option<&'
         return None;
     }
     known.owned(&imported.adr_id)
-}
-
-/// A merged file whose draft the read at the start shows is a draft no
-/// longer: what to record, and the note to list it with.
-fn merged_settled(known: &Known, item: &Merged) -> Option<(Outcome, FileNote)> {
-    let found = known.owned(item.entry.adr_id.as_deref()?)?;
-    let note = FileNote {
-        file: item.name.clone(),
-        reason: already(found),
-    };
-    Some((owned(found), note))
-}
-
-/// The drafts the record says wait for their accepted file to reach the
-/// default branch, whose file is now there, accepted and passing the check.
-async fn merged_copies(book: &Book, root: &Path, today: &str) -> Vec<Merged> {
-    let waiting: Vec<(&String, &Entry)> = book
-        .record
-        .files
-        .iter()
-        .filter(|(_, entry)| entry.outcome == Outcome::WaitsForMerge)
-        .collect();
-    if waiting.is_empty() {
-        return Vec::new();
-    }
-    let Some(branch) = default_branch(root).await else {
-        return Vec::new();
-    };
-    let mut merged = Vec::new();
-    for (name, entry) in waiting {
-        // A copy past the size limit fails the check, as a file in the
-        // checkout does.
-        let Some(text) = git(root, &["show", &format!("{branch}:./{name}")]).await else {
-            continue;
-        };
-        let file = files::decision_file_from_text(&root.join(name), &text);
-        let checked = check_markdown(&file.body, false, today).result;
-        let (Ok(SaveStatus::Accepted), Ok(doc)) = (own_status(&file), checked) else {
-            continue;
-        };
-        merged.push(Merged {
-            name: name.clone(),
-            file,
-            doc,
-            entry: entry.clone(),
-        });
-    }
-    merged
-}
-
-/// The default branch as the last fetch left it: the one `origin/HEAD`
-/// names, else `origin/main` or `origin/master`.
-async fn default_branch(root: &Path) -> Option<String> {
-    let head = git(
-        root,
-        &[
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ],
-    )
-    .await;
-    if let Some(head) = head
-        .as_deref()
-        .map(str::trim)
-        .filter(|head| !head.is_empty())
-    {
-        return Some(head.to_string());
-    }
-    for branch in ["origin/main", "origin/master"] {
-        let found = git(
-            root,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/remotes/{branch}"),
-            ],
-        )
-        .await;
-        if found.is_some() {
-            return Some(branch.to_string());
-        }
-    }
-    None
-}
-
-/// What `git <args>` prints in `root`, when it succeeds in time.
-async fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.args(args)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let child = cmd.spawn().ok()?;
-    match tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(output)) if output.status.success() => String::from_utf8(output.stdout).ok(),
-        _ => None,
-    }
 }
 
 /// `path` under `root` as the repository names it, with `/` between its
@@ -1043,28 +789,12 @@ fn render(report: &BatchReport) -> String {
             accepted,
             count(report.saved.len() - accepted, "draft", "drafts"),
         );
-        let waiting = report
-            .saved
-            .iter()
-            .filter(|saved| saved.waits_for_merge)
-            .count();
-        if waiting > 0 {
-            let _ = writeln!(
-                out,
-                "{} marked accepted {} a draft until {} on the default branch, as no person \
-                 is at the terminal.",
-                count(waiting, "file", "files"),
-                if waiting == 1 { "is" } else { "are" },
-                if waiting == 1 { "it is" } else { "each is" },
-            );
-        }
-        if accepted > 0 || report.merged.iter().any(|saved| !saved.waits_for_merge) {
+        if accepted > 0 {
             out.push_str(
                 "Actual AI opens a pull request that writes the accepted decisions' rule files.\n",
             );
         }
     }
-    out.push_str(&render_merged(report));
     out.push_str(&render_notes(report));
     for saved in &report.saved {
         let outcome = &saved.outcome;
@@ -1099,24 +829,6 @@ fn render(report: &BatchReport) -> String {
                 "have"
             }
         );
-    }
-    out
-}
-
-/// The drafts accepted this run now that their files are on the default
-/// branch.
-fn render_merged(report: &BatchReport) -> String {
-    let mut out = String::new();
-    if report.merged.is_empty() {
-        return out;
-    }
-    let _ = writeln!(
-        out,
-        "\nOn the default branch now ({}):",
-        report.merged.len()
-    );
-    for saved in &report.merged {
-        let _ = writeln!(out, "  {}: {}", saved.file, saved_text(&saved.outcome));
     }
     out
 }
@@ -1179,6 +891,7 @@ mod tests {
     const NEW_A: &str = "bbbbbbbb-0000-4000-8000-00000000000a";
     const NEW_B: &str = "bbbbbbbb-0000-4000-8000-00000000000b";
     const NEW_I: &str = "bbbbbbbb-0000-4000-8000-00000000000c";
+    const NEW_H: &str = "bbbbbbbb-0000-4000-8000-00000000000d";
 
     /// A decision as the list read returns it.
     fn web_json(id: &str, title: &str, status: &str, policy: &str) -> String {
@@ -1206,12 +919,8 @@ mod tests {
         }
     }
 
-    /// A run with a person at the terminal, or without one.
-    fn create_all(interactive: bool, allow_duplicate: bool) -> Run {
-        Run {
-            interactive,
-            allow_duplicate,
-        }
+    fn create_all(allow_duplicate: bool) -> Run {
+        Run { allow_duplicate }
     }
 
     /// One run over `root`, as `args` names the repository.
@@ -1353,40 +1062,6 @@ mod tests {
 
     fn block<T>(future: impl std::future::Future<Output = T>) -> T {
         runtime().unwrap().block_on(future)
-    }
-
-    /// Run git in `dir`, as a committer that needs no configuration.
-    fn git_in(dir: &Path, args: &[&str]) {
-        let output = std::process::Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "git {args:?}: {output:?}");
-    }
-
-    /// Commit each file under `root` with the text given, point
-    /// `origin/main` at the commit as a fetch would, and put the checkout's
-    /// own text back.
-    fn merge(root: &Path, files: &[(&str, &str)]) {
-        let mut kept = Vec::new();
-        for (name, text) in files {
-            let path = root.join(name);
-            kept.push((path.clone(), std::fs::read_to_string(&path).ok()));
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, text).unwrap();
-            git_in(root, &["add", name]);
-        }
-        git_in(root, &["commit", "-q", "--allow-empty", "-m", "merge"]);
-        git_in(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        for (path, text) in kept {
-            match text {
-                Some(text) => std::fs::write(path, text).unwrap(),
-                None => std::fs::remove_file(path).unwrap(),
-            }
-        }
     }
 
     /// The test checkout's record key.
@@ -1532,13 +1207,8 @@ mod tests {
         let publish_a = published(&mut server, NEW_A);
 
         let mut progress = Vec::new();
-        let (report, stop) = publish(
-            &all_args(&server),
-            root,
-            create_all(true, false),
-            &mut progress,
-        )
-        .unwrap();
+        let (report, stop) =
+            publish(&all_args(&server), root, create_all(false), &mut progress).unwrap();
 
         first_read.assert();
         scope_read.assert();
@@ -1648,10 +1318,12 @@ mod tests {
         assert!(json["saved"][0].get("already_saved").is_none());
         assert_eq!(json["repo_unique_id"], REPO);
         assert!(json.get("stopped").is_none());
+        assert!(json.get("merged").is_none());
+        assert!(json["saved"][0].get("waits_for_merge").is_none());
     }
 
     #[test]
-    fn create_all_with_no_person_at_the_terminal_leaves_accepted_files_as_drafts() {
+    fn create_all_sends_an_accepted_file_whose_publish_failed_again_and_accepts_it() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempdir().unwrap();
         let _guards = sign_in(tmp.path());
@@ -1666,52 +1338,62 @@ mod tests {
             &[],
             false,
         );
-        doc(root, "b-proposed.md", "local-b", "proposed", DECISION);
         let mut server = mockito::Server::new();
         connected(&mut server);
-        read(&mut server, &[]);
-        let sent = [
-            import(&mut server, root, &a, 200, &saved(NEW_A, false)),
-            import(
-                &mut server,
-                root,
-                &root.join("docs/adr/b-proposed.md"),
-                200,
-                &saved(NEW_B, false),
-            ),
-        ];
-        let never_published = server.mock("POST", PUBLISH).expect(0).create();
-        let (report, stop) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        for mock in &sent {
-            mock.assert();
-        }
-        never_published.assert();
-        assert!(stop.is_none());
-        assert_eq!(report.saved.len(), 2);
-        assert!(report.saved[0].waits_for_merge);
+        let first_read = read(&mut server, &[]);
+        let first = import(&mut server, root, &a, 200, &saved(NEW_A, false));
+        let refused = server
+            .mock("POST", PUBLISH)
+            .with_status(500)
+            .expect(1)
+            .create();
+        let mut progress = Vec::new();
+        let (report, stop) =
+            publish(&all_args(&server), root, create_all(false), &mut progress).unwrap();
+        first.assert();
+        refused.assert();
+        refused.remove();
+        first_read.remove();
+        assert!(stop.is_none(), "{stop:?}");
         assert_eq!(report.saved[0].outcome.created.status, "draft");
-        // A proposed file is a draft, and waits for nothing.
-        assert!(!report.saved[1].waits_for_merge);
+        assert!(report.saved[0].outcome.publish_problem.is_some());
+        assert!(String::from_utf8(progress).unwrap().contains(
+            "saved as a draft, bbbbbbbb-0000-4000-8000-00000000000a (publishing it failed)"
+        ),);
         assert!(a.exists(), "a draft keeps its file's name");
-        let record = recorded(tmp.path());
-        assert_eq!(record["docs/adr/a.md"].outcome, Outcome::WaitsForMerge);
-        assert_eq!(record["docs/adr/b-proposed.md"].outcome, Outcome::Draft);
-        let text = render(&report);
-        assert!(
-            text.contains("0 accepted, 2 drafts.\n1 file marked accepted is a draft until it is on the default branch"),
-            "{text}"
+        assert_eq!(
+            recorded(tmp.path())["docs/adr/a.md"].outcome,
+            Outcome::Unconfirmed
         );
-        assert!(!text.contains("pull request"), "{text}");
-        let json: serde_json::Value = serde_json::from_str(&json_text(&report)).unwrap();
-        assert_eq!(json["saved"][0]["waits_for_merge"], true);
-    }
 
+        // The file is unchanged and its draft looks just like it, yet the
+        // next run sends it again and accepts it.
+        read(
+            &mut server,
+            &[web_json(
+                NEW_A,
+                "Use Postgres for storage",
+                "draft",
+                "Store data in Postgres.",
+            )],
+        );
+        let resent = import(&mut server, root, &a, 200, &saved(NEW_A, true));
+        let accept = published(&mut server, NEW_A);
+        let (report, _) =
+            publish(&all_args(&server), root, create_all(false), &mut Vec::new()).unwrap();
+        resent.assert();
+        accept.assert();
+        assert_eq!(
+            report.saved[0].outcome.created.status, "accepted",
+            "{report:?}"
+        );
+        assert!(!a.exists());
+        assert!(files::find_rule_file(root, NEW_A).is_some());
+        assert_eq!(
+            recorded(tmp.path())["docs/adr/a.md"].outcome,
+            Outcome::Accepted
+        );
+    }
     #[test]
     fn create_all_leaves_an_unchanged_draft_to_actual_ai() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -1732,13 +1414,7 @@ mod tests {
         connected(&mut server);
         let first_read = read(&mut server, &[]);
         let first = import(&mut server, root, &a, 200, &saved(NEW_A, false));
-        publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
+        publish(&all_args(&server), root, create_all(false), &mut Vec::new()).unwrap();
         first.assert();
         first_read.remove();
 
@@ -1755,13 +1431,8 @@ mod tests {
         );
         let never = server.mock("POST", IMPORT).expect(0).create();
         let mut progress = Vec::new();
-        let (report, stop) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut progress,
-        )
-        .unwrap();
+        let (report, stop) =
+            publish(&all_args(&server), root, create_all(false), &mut progress).unwrap();
         never.assert();
         never.remove();
         assert!(stop.is_none());
@@ -1788,92 +1459,11 @@ mod tests {
         let text = std::fs::read_to_string(&a).unwrap();
         std::fs::write(&a, text.replacen("Why.", "Why, now.", 1)).unwrap();
         let again = import(&mut server, root, &a, 200, &saved(NEW_A, true));
-        let (report, _) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
+        let (report, _) =
+            publish(&all_args(&server), root, create_all(false), &mut Vec::new()).unwrap();
         again.assert();
         assert_eq!(report.saved.len(), 1, "{report:?}");
         assert!(report.saved[0].already_saved);
-    }
-
-    #[test]
-    fn create_all_still_accepts_an_unchanged_waiting_draft_at_a_terminal() {
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempdir().unwrap();
-        let _guards = sign_in(tmp.path());
-        let repo = tempdir().unwrap();
-        let root = repo.path();
-        git_repo(root, Some(ORIGIN));
-        let a = pair(
-            root,
-            "a.md",
-            "Use Postgres for storage",
-            "MUST: Store data in Postgres.",
-            &[],
-            false,
-        );
-        let mut server = mockito::Server::new();
-        connected(&mut server);
-        let first_read = read(&mut server, &[]);
-        let first = import(&mut server, root, &a, 200, &saved(NEW_A, false));
-        publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        first.assert();
-        first_read.remove();
-        assert_eq!(
-            recorded(tmp.path())["docs/adr/a.md"].outcome,
-            Outcome::WaitsForMerge
-        );
-        read(
-            &mut server,
-            &[web_json(
-                NEW_A,
-                "Use Postgres for storage",
-                "draft",
-                "Store data in Postgres.",
-            )],
-        );
-
-        // With no person at the terminal the unchanged file waits on.
-        let never = server.mock("POST", IMPORT).expect(0).create();
-        let (report, _) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        never.assert();
-        never.remove();
-        assert_eq!(report.skipped.len(), 1, "{report:?}");
-
-        // A person's run accepts it at once, unchanged as it is.
-        let resent = import(&mut server, root, &a, 200, &saved(NEW_A, true));
-        let accept = published(&mut server, NEW_A);
-        let (report, _) = publish(
-            &all_args(&server),
-            root,
-            create_all(true, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        resent.assert();
-        accept.assert();
-        assert_eq!(report.saved.len(), 1, "{report:?}");
-        assert_eq!(report.saved[0].outcome.created.status, "accepted");
-        assert_eq!(
-            recorded(tmp.path())["docs/adr/a.md"].outcome,
-            Outcome::Accepted
-        );
     }
 
     #[test]
@@ -1890,7 +1480,7 @@ mod tests {
             "Use Postgres for storage",
             "MUST: Store data in Postgres.",
             &[],
-            false,
+            true,
         );
         let mut server = mockito::Server::new();
         connected(&mut server);
@@ -1899,17 +1489,13 @@ mod tests {
         // Another run holds the record's lock past the wait.
         let dir = tmp.path().join("adr-create-all");
         std::fs::create_dir_all(&dir).unwrap();
-        let _held = crate::cli::commands::brief_ledger::lock(&dir, Duration::ZERO).unwrap();
-        let (report, stop) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
+        let _held =
+            crate::cli::commands::brief_ledger::lock(&dir, std::time::Duration::ZERO).unwrap();
+        let (report, stop) =
+            publish(&all_args(&server), root, create_all(false), &mut Vec::new()).unwrap();
         sent.assert();
         assert!(stop.is_none());
-        assert!(report.saved[0].waits_for_merge, "{report:?}");
+        assert_eq!(report.saved.len(), 1, "{report:?}");
         let problem = report.record_problem.clone().unwrap();
         assert!(problem.starts_with("Couldn't save the record"), "{problem}");
         assert!(problem.contains("--allow-duplicate"), "{problem}");
@@ -1960,7 +1546,7 @@ mod tests {
             ..all_args(&server)
         };
         let mut progress = Vec::new();
-        let (report, stop) = publish(&args, root, create_all(true, false), &mut progress).unwrap();
+        let (report, stop) = publish(&args, root, create_all(false), &mut progress).unwrap();
         sent.assert();
         assert!(
             matches!(&stop, Some(ActualError::AdrCreateUnconfirmed { .. })),
@@ -2015,13 +1601,8 @@ mod tests {
         connected(&mut server);
         read(&mut server, &[]);
         let lost = import(&mut server, root, &a, 200, "not json");
-        let (_, stop) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
+        let (_, stop) =
+            publish(&all_args(&server), root, create_all(false), &mut Vec::new()).unwrap();
         lost.assert();
         assert!(
             matches!(stop, Some(ActualError::AdrCreateUnconfirmed { .. })),
@@ -2050,13 +1631,8 @@ mod tests {
         connected(&mut server);
         read(&mut server, &[draft]);
         let again = import(&mut server, root, &a, 200, &saved(NEW_A, true));
-        let (report, stop) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
+        let (report, stop) =
+            publish(&all_args(&server), root, create_all(false), &mut Vec::new()).unwrap();
         again.assert();
         assert!(stop.is_none(), "{stop:?}");
         assert!(report.saved[0].already_saved, "{report:?}");
@@ -2103,7 +1679,7 @@ mod tests {
             api: &args.api,
         };
         let mut progress = Vec::new();
-        let run = run_publish(&target, root, create_all(true, false), TODAY, &mut progress);
+        let run = run_publish(&target, root, create_all(false), TODAY, &mut progress);
         let cut = block(async {
             tokio::time::timeout(std::time::Duration::from_millis(1_000), run).await
         });
@@ -2127,13 +1703,8 @@ mod tests {
         read(&mut server, &[draft]);
         import(&mut server, root, &a, 200, &saved(NEW_A, true));
         let publish_it = published(&mut server, NEW_A);
-        let (report, stop) = publish(
-            &all_args(&server),
-            root,
-            create_all(true, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
+        let (report, stop) =
+            publish(&all_args(&server), root, create_all(false), &mut Vec::new()).unwrap();
         publish_it.assert();
         assert!(stop.is_none() && report.skipped.is_empty(), "{report:?}");
         assert_eq!(
@@ -2195,13 +1766,7 @@ mod tests {
             api: &args.api,
         };
         let mut progress = Vec::new();
-        let run = run_publish(
-            &target,
-            root,
-            create_all(false, false),
-            TODAY,
-            &mut progress,
-        );
+        let run = run_publish(&target, root, create_all(false), TODAY, &mut progress);
         let cut = block(async {
             tokio::time::timeout(std::time::Duration::from_millis(1_000), run).await
         });
@@ -2213,13 +1778,8 @@ mod tests {
         read(&mut server, &[draft]);
         import(&mut server, root, &a, 200, &saved(NEW_A, true));
         let scoped = scope(&mut server, false);
-        let (report, stop) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
+        let (report, stop) =
+            publish(&all_args(&server), root, create_all(false), &mut Vec::new()).unwrap();
         scoped.assert();
         assert!(stop.is_none() && report.skipped.is_empty(), "{report:?}");
         let entry = &recorded(tmp.path())["docs/adr/a.md"];
@@ -2260,7 +1820,7 @@ mod tests {
             ..all_args(&server)
         };
         // An archived decision is no duplicate.
-        let (report, _) = publish(&args, root, create_all(true, false), &mut Vec::new()).unwrap();
+        let (report, _) = publish(&args, root, create_all(false), &mut Vec::new()).unwrap();
         assert_eq!(report.saved.len(), 1);
         sent.assert();
         archived.remove();
@@ -2290,7 +1850,7 @@ mod tests {
         );
         // a.md is the draft NEW_A was saved from, so that draft is no duplicate
         // of it; KAFKA is, until --allow-duplicate.
-        let (report, _) = publish(&args, root, create_all(true, false), &mut Vec::new()).unwrap();
+        let (report, _) = publish(&args, root, create_all(false), &mut Vec::new()).unwrap();
         let reasons: Vec<&str> = report.skipped.iter().map(|n| n.reason.as_str()).collect();
         assert_eq!(
             reasons,
@@ -2310,7 +1870,7 @@ mod tests {
             allow_duplicate: true,
             ..args
         };
-        let (report, _) = publish(&args, root, create_all(true, true), &mut Vec::new()).unwrap();
+        let (report, _) = publish(&args, root, create_all(true), &mut Vec::new()).unwrap();
         for mock in &again {
             mock.assert();
         }
@@ -2335,13 +1895,8 @@ mod tests {
             "x".repeat(files::MAX_FILE_SIZE as usize + 1),
         )
         .unwrap();
-        let (report, stop) = publish(
-            &all_args(&server),
-            root,
-            create_all(true, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
+        let (report, stop) =
+            publish(&all_args(&server), root, create_all(false), &mut Vec::new()).unwrap();
         assert!(stop.is_none());
         assert_eq!((report.files, report.not_saved.len()), (1, 1));
         let text = render(&report);
@@ -2368,13 +1923,7 @@ mod tests {
             &[],
             true,
         );
-        let err = publish(
-            &all_args(&server),
-            root,
-            create_all(true, false),
-            &mut Vec::new(),
-        )
-        .err();
+        let err = publish(&all_args(&server), root, create_all(false), &mut Vec::new()).err();
         assert!(matches!(err, Some(ActualError::NotLoggedIn)), "{err:?}");
     }
 
@@ -2394,13 +1943,7 @@ mod tests {
             true,
         );
         let mut server = mockito::Server::new();
-        let err = publish(
-            &all_args(&server),
-            root,
-            create_all(true, false),
-            &mut Vec::new(),
-        )
-        .err();
+        let err = publish(&all_args(&server), root, create_all(false), &mut Vec::new()).err();
         assert!(
             matches!(&err, Some(ActualError::AdrRepoRequired(m)) if m.contains("no origin remote")),
             "{err:?}"
@@ -2414,7 +1957,7 @@ mod tests {
             .match_query(Matcher::Any)
             .with_status(500)
             .create();
-        let err = publish(&args, root, create_all(true, false), &mut Vec::new()).err();
+        let err = publish(&args, root, create_all(false), &mut Vec::new()).err();
         assert!(
             matches!(&err, Some(ActualError::AdrNotSaved(m)) if m.starts_with("Couldn't read the repository's decisions")),
             "{err:?}"
@@ -2425,161 +1968,8 @@ mod tests {
             .match_query(Matcher::Any)
             .with_status(401)
             .create();
-        let err = publish(&args, root, create_all(true, false), &mut Vec::new()).err();
+        let err = publish(&args, root, create_all(false), &mut Vec::new()).err();
         assert!(matches!(err, Some(ActualError::NotLoggedIn)), "{err:?}");
-    }
-
-    #[test]
-    fn create_all_accepts_a_waiting_draft_with_the_default_branch_copy() {
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempdir().unwrap();
-        let _guards = sign_in(tmp.path());
-        let repo = tempdir().unwrap();
-        let root = repo.path();
-        git_repo(root, Some(ORIGIN));
-        let a = pair(
-            root,
-            "a.md",
-            "Use Postgres for storage",
-            "MUST: Store data in Postgres.",
-            &[],
-            false,
-        );
-        let mut server = mockito::Server::new();
-        connected(&mut server);
-        let first_read = read(&mut server, &[]);
-        let first = import(&mut server, root, &a, 200, &saved(NEW_A, false));
-        publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        first.assert();
-        first_read.remove();
-        assert_eq!(
-            recorded(tmp.path())["docs/adr/a.md"].outcome,
-            Outcome::WaitsForMerge
-        );
-
-        // The review changed the policy before the merge; the local file
-        // still has the old text.
-        let local = std::fs::read_to_string(&a).unwrap();
-        let reviewed = local.replace("Store data in Postgres.", "Store all data in Postgres.");
-        std::fs::write(&a, &reviewed).unwrap();
-        git_in(root, &["add", "docs/adr/a.md"]);
-        git_in(root, &["commit", "-q", "-m", "decide"]);
-        git_in(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        std::fs::write(&a, &local).unwrap();
-
-        read(
-            &mut server,
-            &[web_json(
-                NEW_A,
-                "Use Postgres for storage",
-                "draft",
-                "Store data in Postgres.",
-            )],
-        );
-        let merged_text = files::decision_file_from_text(&a, &reviewed).body;
-        let resent = server
-            .mock("POST", IMPORT)
-            .match_body(Matcher::PartialJson(json!({
-                "markdown": merged_text,
-                "source_path": "docs/adr/a.md",
-            })))
-            .with_status(200)
-            .with_body(saved(NEW_A, true))
-            .expect(1)
-            .create();
-        let accept = published(&mut server, NEW_A);
-        let mut progress = Vec::new();
-        let (report, stop) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut progress,
-        )
-        .unwrap();
-        resent.assert();
-        accept.assert();
-        assert!(stop.is_none());
-        assert_eq!(report.merged.len(), 1, "{report:?}");
-        assert_eq!(report.merged[0].outcome.created.status, "accepted");
-        assert!(report.saved.is_empty(), "{report:?}");
-        assert!(a.exists(), "the sync replaces the file, not the run");
-        assert_eq!(
-            String::from_utf8(progress).unwrap(),
-            format!("docs/adr/a.md: on the default branch, saved as accepted, {NEW_A}\n")
-        );
-        assert_eq!(
-            recorded(tmp.path())["docs/adr/a.md"].outcome,
-            Outcome::Accepted
-        );
-        let text = render(&report);
-        assert!(
-            text.contains(&format!(
-                "On the default branch now (1):\n  docs/adr/a.md: saved as accepted, {NEW_A}"
-            )),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn create_all_takes_a_draft_accepted_elsewhere_as_settled() {
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempdir().unwrap();
-        let _guards = sign_in(tmp.path());
-        let repo = tempdir().unwrap();
-        let root = repo.path();
-        git_repo(root, Some(ORIGIN));
-        let a = pair(
-            root,
-            "a.md",
-            "Use Postgres",
-            "MUST: Use Postgres.",
-            &[],
-            false,
-        );
-        let mut server = mockito::Server::new();
-        connected(&mut server);
-        let first_read = read(&mut server, &[]);
-        import(&mut server, root, &a, 200, &saved(NEW_A, false));
-        publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        first_read.remove();
-        git_in(root, &["add", "docs/adr/a.md"]);
-        git_in(root, &["commit", "-q", "-m", "decide"]);
-        git_in(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-
-        // Someone accepted it in the web app first, so nothing is sent.
-        read(
-            &mut server,
-            &[web_json(NEW_A, "Use Postgres", "accepted", "Use Postgres.")],
-        );
-        let never = server.mock("POST", Matcher::Any).expect(0).create();
-        let (report, _) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        never.assert();
-        assert_eq!(
-            report.skipped[0].reason,
-            format!("already decision {NEW_A} in Actual AI (active)")
-        );
-        assert_eq!(
-            recorded(tmp.path())["docs/adr/a.md"].outcome,
-            Outcome::Accepted
-        );
     }
 
     #[test]
@@ -2622,13 +2012,8 @@ mod tests {
             import(&mut server, root, &b, 200, &saved(NEW_B, true)),
         ];
         let never = server.mock("POST", PUBLISH).expect(0).create();
-        let (report, _) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
+        let (report, _) =
+            publish(&all_args(&server), root, create_all(false), &mut Vec::new()).unwrap();
         for mock in &sent {
             mock.assert();
         }
@@ -2678,13 +2063,8 @@ mod tests {
             &[web_json(SYNCED, "Cache with Redis", "draft", "x")],
         );
         let sent = import(&mut server, root, &a, 200, &saved(NEW_A, false));
-        let (report, _) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
+        let (report, _) =
+            publish(&all_args(&server), root, create_all(false), &mut Vec::new()).unwrap();
         sent.assert();
         assert_eq!(report.saved.len(), 1);
         assert_eq!(
@@ -2692,288 +2072,6 @@ mod tests {
             format!("already decision {SYNCED} in Actual AI (draft)")
         );
     }
-    #[test]
-    fn create_all_merge_check_meets_each_answer() {
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempdir().unwrap();
-        let _guards = sign_in(tmp.path());
-        let repo = tempdir().unwrap();
-        let root = repo.path();
-        git_repo(root, Some(ORIGIN));
-        // Five accepted files an earlier run saved as drafts, which wait for
-        // the default branch; the checkout no longer holds them.
-        let decided = [
-            (
-                "a",
-                NEW_A,
-                "Use Postgres for storage",
-                "MUST: Store data in Postgres.",
-            ),
-            (
-                "b",
-                NEW_B,
-                "Publish events to Kafka",
-                "MUST: Send domain events to Kafka.",
-            ),
-            (
-                "c",
-                NEW_I,
-                "Write structured logs",
-                "SHOULD: Log lines as JSON objects.",
-            ),
-            (
-                "d",
-                SYNCED,
-                "Cache reads in Redis",
-                "MUST: Cache hot reads in Redis.",
-            ),
-            (
-                "e",
-                KAFKA,
-                "Serve the API over HTTP",
-                "MUST: Serve the API over HTTPS.",
-            ),
-        ];
-        let dir = tmp.path().join("adr-create-all");
-        let mut texts = Vec::new();
-        for (name, id, title, policy) in decided {
-            let path = pair(root, &format!("{name}.md"), title, policy, &[], false);
-            let text = std::fs::read_to_string(&path).unwrap();
-            let entry = Entry::new(&text, Outcome::WaitsForMerge, Some(id));
-            assert!(record::save(
-                &dir,
-                &key(),
-                &format!("docs/adr/{name}.md"),
-                entry
-            ));
-            std::fs::remove_file(&path).unwrap();
-            texts.push(text);
-        }
-        // A file of another status, which the run lists without a request.
-        doc(root, "x.md", "local-x", "superseded", DECISION);
-
-        // Each file but e.md reaches the default branch; d.md arrives there
-        // as a draft.
-        let as_draft = texts[3].replace("status: accepted", "status: draft");
-        assert_ne!(as_draft, texts[3]);
-        merge(
-            root,
-            &[
-                ("docs/adr/a.md", &texts[0]),
-                ("docs/adr/b.md", &texts[1]),
-                ("docs/adr/c.md", &texts[2]),
-                ("docs/adr/d.md", &as_draft),
-            ],
-        );
-        let mut server = mockito::Server::new();
-        connected(&mut server);
-        read(
-            &mut server,
-            &[
-                web_json(NEW_A, "Use Postgres for storage", "draft", "x"),
-                web_json(NEW_B, "Publish events to Kafka", "archived-draft", "y"),
-                web_json(NEW_I, "Write structured logs", "draft", "z"),
-            ],
-        );
-        let copy = |name: &str, text: &str| {
-            files::decision_file_from_text(&root.join("docs/adr").join(name), text).body
-        };
-        let resent = [
-            (
-                copy("a.md", &texts[0]),
-                "docs/adr/a.md",
-                200,
-                saved(NEW_A, true),
-            ),
-            (
-                copy("c.md", &texts[2]),
-                "docs/adr/c.md",
-                400,
-                r#"{"message":"The title is too short."}"#.to_string(),
-            ),
-        ]
-        .map(|(markdown, path, status, body)| {
-            server
-                .mock("POST", IMPORT)
-                .match_body(Matcher::PartialJson(json!({
-                    "markdown": markdown,
-                    "source_path": path,
-                })))
-                .with_status(status)
-                .with_body(body)
-                .expect(1)
-                .create()
-        });
-        let failing_publish = server
-            .mock("POST", PUBLISH)
-            .with_status(500)
-            .with_body(r#"{"message":"down"}"#)
-            .expect(1)
-            .create();
-        let (report, stop) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        for mock in &resent {
-            mock.assert();
-        }
-        failing_publish.assert();
-        assert!(stop.is_none());
-        // a.md's publish failed, so it waits for the next run.
-        assert_eq!(report.merged.len(), 1, "{report:?}");
-        assert!(report.merged[0].waits_for_merge);
-        assert!(report.merged[0].outcome.publish_problem.is_some());
-        // b.md's draft was archived; c.md's copy was refused; x.md doesn't
-        // govern.
-        assert_eq!(
-            report.skipped[0].reason,
-            format!("already decision {NEW_B} in Actual AI (archived)")
-        );
-        assert!(report.skipped[1]
-            .reason
-            .starts_with("its status is superseded"));
-        assert_eq!(
-            report.not_saved[0].reason,
-            "Actual AI refused it: The title is too short."
-        );
-        let record = recorded(tmp.path());
-        assert_eq!(record["docs/adr/a.md"].outcome, Outcome::WaitsForMerge);
-        assert_eq!(record["docs/adr/b.md"].outcome, Outcome::Skipped);
-        assert_eq!(record["docs/adr/c.md"].outcome, Outcome::Skipped);
-        // d.md is a draft on the default branch, and e.md isn't there yet.
-        assert_eq!(record["docs/adr/d.md"].outcome, Outcome::WaitsForMerge);
-        assert_eq!(record["docs/adr/e.md"].outcome, Outcome::WaitsForMerge);
-    }
-    #[test]
-    fn create_all_merge_check_stops_as_a_save_does() {
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempdir().unwrap();
-        let _guards = sign_in(tmp.path());
-        let repo = tempdir().unwrap();
-        let root = repo.path();
-        git_repo(root, Some(ORIGIN));
-        let a = pair(
-            root,
-            "a.md",
-            "Use Postgres",
-            "MUST: Use Postgres.",
-            &[],
-            false,
-        );
-        let mut server = mockito::Server::new();
-        connected(&mut server);
-        read(&mut server, &[]);
-        import(&mut server, root, &a, 200, &saved(NEW_A, false));
-        publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        let text = std::fs::read_to_string(&a).unwrap();
-        merge(root, &[("docs/adr/a.md", &text)]);
-        // A second file, new to the record, waits behind the merged one.
-        let b = pair(
-            root,
-            "b.md",
-            "Write structured logs",
-            "MUST: Log JSON.",
-            &[],
-            true,
-        );
-
-        let failing = import(&mut server, root, &a, 502, r#"{"message":"Bad gateway"}"#);
-        let (report, stop) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        failing.assert();
-        assert_eq!(stop.map(|e| e.exit_code()), Some(3));
-        assert_eq!(
-            report.stopped.as_ref().map(|s| s.file.as_str()),
-            Some("docs/adr/a.md")
-        );
-        assert_eq!(report.not_sent, ["docs/adr/b.md"]);
-        let record = recorded(tmp.path());
-        assert_eq!(record["docs/adr/a.md"].outcome, Outcome::WaitsForMerge);
-        assert!(!record.contains_key("docs/adr/b.md"));
-        assert!(b.exists());
-    }
-
-    #[test]
-    fn create_all_accepts_a_merged_draft_and_sends_its_file_once() {
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempdir().unwrap();
-        let _guards = sign_in(tmp.path());
-        let repo = tempdir().unwrap();
-        let root = repo.path();
-        git_repo(root, Some(ORIGIN));
-        let a = pair(
-            root,
-            "a.md",
-            "Use Postgres",
-            "MUST: Use Postgres.",
-            &[],
-            false,
-        );
-        let mut server = mockito::Server::new();
-        connected(&mut server);
-        let first_read = read(&mut server, &[]);
-        let first = import(&mut server, root, &a, 200, &saved(NEW_A, false));
-        publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        first.assert();
-        first_read.remove();
-        first.remove();
-        let text = std::fs::read_to_string(&a).unwrap();
-        merge(root, &[("docs/adr/a.md", &text)]);
-
-        read(
-            &mut server,
-            &[web_json(NEW_A, "Use Postgres", "draft", "Use Postgres.")],
-        );
-        let once = import(&mut server, root, &a, 200, &saved(NEW_A, true));
-        let accept = published(&mut server, NEW_A);
-        let mut progress = Vec::new();
-        let (report, stop) = publish(
-            &all_args(&server),
-            root,
-            create_all(false, false),
-            &mut progress,
-        )
-        .unwrap();
-        once.assert();
-        accept.assert();
-        assert!(stop.is_none());
-        assert!(
-            report.saved.is_empty() && report.skipped.is_empty(),
-            "{report:?}"
-        );
-        let progress = String::from_utf8(progress).unwrap();
-        assert_eq!(progress.lines().count(), 1, "{progress}");
-        let text = render(&report);
-        assert!(text.contains("Saved 0 of 1 decision file in"), "{text}");
-        assert!(text.contains("opens a pull request"), "{text}");
-        assert!(
-            text.contains(&format!(
-                "\nOn the default branch now (1):\n  docs/adr/a.md: saved as accepted, {NEW_A}\n"
-            )),
-            "{text}"
-        );
-    }
-
     #[test]
     fn a_sign_in_that_cannot_be_read_stops_create_all() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -2992,13 +2090,7 @@ mod tests {
             true,
         );
         let (quiet, mocks) = quiet_server();
-        let err = publish(
-            &all_args(&quiet),
-            root,
-            create_all(true, false),
-            &mut Vec::new(),
-        )
-        .err();
+        let err = publish(&all_args(&quiet), root, create_all(false), &mut Vec::new()).err();
         assert!(err.is_some(), "{err:?}");
         for mock in &mocks {
             mock.assert();
@@ -3029,8 +2121,7 @@ mod tests {
             repo: Some("actual-software/actual-cli".to_string()),
             ..all_args(&server)
         };
-        let (report, stop) =
-            publish(&args, root, create_all(false, false), &mut Vec::new()).unwrap();
+        let (report, stop) = publish(&args, root, create_all(false), &mut Vec::new()).unwrap();
         sent.assert();
         assert!(stop.is_none() && report.saved.len() == 1, "{report:?}");
         assert_eq!(
@@ -3044,39 +2135,6 @@ mod tests {
         assert!(record::load(&tmp.path().join("adr-create-all"), &origin)
             .files
             .is_empty());
-    }
-
-    #[test]
-    fn default_branch_reads_origin_head_then_main_then_master() {
-        let repo = tempdir().unwrap();
-        let root = repo.path();
-        git_repo(root, Some(ORIGIN));
-        assert_eq!(block(default_branch(root)), None);
-        std::fs::write(root.join("f"), "x").unwrap();
-        git_in(root, &["add", "f"]);
-        git_in(root, &["commit", "-q", "-m", "one"]);
-        git_in(root, &["update-ref", "refs/remotes/origin/master", "HEAD"]);
-        assert_eq!(
-            block(default_branch(root)).as_deref(),
-            Some("origin/master")
-        );
-        git_in(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        assert_eq!(block(default_branch(root)).as_deref(), Some("origin/main"));
-        git_in(root, &["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
-        git_in(
-            root,
-            &[
-                "symbolic-ref",
-                "refs/remotes/origin/HEAD",
-                "refs/remotes/origin/trunk",
-            ],
-        );
-        assert_eq!(block(default_branch(root)).as_deref(), Some("origin/trunk"));
-        assert_eq!(
-            block(git(root, &["show", "origin/trunk:./f"])).as_deref(),
-            Some("x")
-        );
-        assert_eq!(block(git(root, &["show", "origin/trunk:./missing"])), None);
     }
 
     #[test]
@@ -3140,7 +2198,6 @@ mod tests {
                      problems: Vec<String>| Saved {
             file: "docs/adr/x.md".to_string(),
             already_saved: false,
-            waits_for_merge: false,
             outcome: CreateOutcome {
                 created: Created {
                     adr_id: "id-1".to_string(),
@@ -3204,21 +2261,6 @@ mod tests {
             ..report
         };
         assert!(render(&one).contains("Saved 1 of 1 decision file in o/r: 1 accepted, 0 drafts."));
-        let waiting = BatchReport {
-            saved: vec![
-                Saved {
-                    waits_for_merge: true,
-                    ..saved("draft", None, None, Vec::new())
-                },
-                Saved {
-                    waits_for_merge: true,
-                    ..saved("draft", None, None, Vec::new())
-                },
-            ],
-            ..one
-        };
-        assert!(render(&waiting)
-            .contains("2 files marked accepted are a draft until each is on the default branch"));
         let unheaded = BatchReport {
             other_files: vec![
                 "docs/adr/README.md".to_string(),
@@ -3229,23 +2271,6 @@ mod tests {
         assert!(render(&unheaded).contains(
             "2 markdown files under docs/adr/ have no ADR header, which `create --all` needs"
         ));
-    }
-
-    #[test]
-    fn merged_copies_need_a_default_branch() {
-        let repo = tempdir().unwrap();
-        let root = repo.path();
-        git_repo(root, None);
-        let records = tempdir().unwrap();
-        let entry = Entry::new("text", Outcome::WaitsForMerge, Some(NEW_A));
-        assert!(record::save(records.path(), &key(), "docs/adr/a.md", entry));
-        let book = Book::at(
-            Some(records.path().to_path_buf()),
-            ORG,
-            Some("actual-software/actual-cli".to_string()),
-        );
-        assert_eq!(book.record.files.len(), 1);
-        assert!(block(merged_copies(&book, root, TODAY)).is_empty());
     }
 
     #[test]
@@ -3340,6 +2365,14 @@ mod tests {
         );
         doc(root, "f.md", "local-f", "superseded", DECISION);
         doc(root, "drafts/g.md", "local-g", "accepted", DECISION);
+        let h = pair(
+            root,
+            "h.md",
+            "Version the API in its path",
+            "MUST: Put the API version in the path.",
+            &[],
+            false,
+        );
         let save = |path: &Path, outcome: Outcome, id: &str| {
             let text = std::fs::read_to_string(path).unwrap();
             let entry = Entry::new(&text, outcome, Some(id));
@@ -3354,7 +2387,23 @@ mod tests {
         // up, c.md's decision a draft still and d.md's accepted since.
         save(&b, Outcome::Draft, NEW_B);
         save(&c, Outcome::Draft, NEW_I);
-        save(&d, Outcome::WaitsForMerge, KAFKA);
+        // d.md and h.md went up as drafts an earlier build left waiting for
+        // the default branch; h.md is unchanged, and its draft is listed
+        // though it looks just like the file.
+        save(&d, Outcome::Unconfirmed, KAFKA);
+        save(&h, Outcome::Unconfirmed, NEW_H);
+        let file = std::fs::read_dir(records.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.matches("\"unconfirmed\"").count(), 2, "{text}");
+        std::fs::write(
+            &file,
+            text.replace("\"unconfirmed\"", "\"waits-for-merge\""),
+        )
+        .unwrap();
         for path in [&c, &d] {
             let text = std::fs::read_to_string(path).unwrap();
             std::fs::write(path, text.replace("Why.", "Why, now.")).unwrap();
@@ -3365,11 +2414,12 @@ mod tests {
             decision(KAFKA, "Serve the API over HTTP", "active"),
             decision(SYNCED, "Cache with Redis", "draft"),
             decision(NEW_A, "Keep a changelog", "active"),
+            decision(NEW_H, "Version the API in its path", "draft"),
         ];
         let listed = unsent_paths(root, &decisions, ORG, ORIGIN, TODAY, Some(records.path()));
         // e.md looks like decision NEW_A, the Redis file is named for one,
         // f.md doesn't govern, and drafts/ is left out.
-        assert_eq!(listed, ["docs/adr/a.md", "docs/adr/c.md"]);
+        assert_eq!(listed, ["docs/adr/a.md", "docs/adr/c.md", "docs/adr/h.md"]);
         assert!(e.exists() && a.exists());
 
         // A skip holds nothing back: once the decision e.md looked like is
@@ -3385,7 +2435,15 @@ mod tests {
         let mut lapsed = decisions.to_vec();
         lapsed[4] = decision(NEW_A, "Keep a changelog", "archived");
         let listed = unsent_paths(root, &lapsed, ORG, ORIGIN, TODAY, Some(records.path()));
-        assert_eq!(listed, ["docs/adr/a.md", "docs/adr/c.md", "docs/adr/e.md"]);
+        assert_eq!(
+            listed,
+            [
+                "docs/adr/a.md",
+                "docs/adr/c.md",
+                "docs/adr/e.md",
+                "docs/adr/h.md"
+            ]
+        );
 
         // With no record, for a remote that names no repository or in an
         // empty config directory, each file sent before looks like the
