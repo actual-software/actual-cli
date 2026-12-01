@@ -346,8 +346,14 @@ async fn run_check(args: &AdrCheckArgs, root: &Path, today: &str) -> CheckReport
         doc: None,
     }));
 
-    let (cloud, cloud_decisions) =
-        cloud_decisions(args.no_cloud, args.repo.as_deref(), &args.api, root).await;
+    let (cloud, cloud_decisions) = cloud_decisions(
+        args.no_cloud,
+        args.repo.as_deref(),
+        Unconnected::FilesOnly,
+        &args.api,
+        root,
+    )
+    .await;
     // Every other decision doc the repository holds, those with no ADR
     // header included, read as `discover` reads them: the same comparison
     // `discover` makes, so the two commands find the same duplicates.
@@ -398,12 +404,23 @@ fn display_path(root: &Path, path: &Path) -> String {
         .to_string()
 }
 
-/// The organization's decisions to compare with, for the repository when
-/// one is known, and a note when the comparison was skipped or failed. Never
-/// an error: the local check stands on its own.
+/// What a checkout with no single connected repository compares with.
+pub(super) enum Unconnected {
+    /// Every decision in the organization. Right when decisions are matched
+    /// by id, as `discover` does: another repository's decisions can't match.
+    Organization,
+    /// None, so only the files are compared. Right for `check`'s look-alike
+    /// pairs, which other repositories' decisions would only add noise to.
+    FilesOnly,
+}
+
+/// The decisions in Actual AI to compare with, the connected repository's
+/// when one is known, and a note when the comparison was skipped or failed.
+/// Never an error: the local check stands on its own.
 pub(super) async fn cloud_decisions(
     no_cloud: bool,
     repo_flag: Option<&str>,
+    unconnected: Unconnected,
     api: &AdrApiOptions,
     root: &Path,
 ) -> (CloudComparison, Vec<ExistingDecision>) {
@@ -430,14 +447,20 @@ pub(super) async fn cloud_decisions(
         }
         Err(e) => return skipped(format!("Couldn't read your decisions in Actual AI: {e}")),
     };
-    let (repo, scope, note) = match pick_repo(&session, repo_flag, root).await {
-        Ok(RepoPick::Chosen(repo)) => (Some(repo.id), sanitize_server_text(&repo.label), None),
-        Ok(RepoPick::Unresolved(reason)) => (
+    let (repo, scope, note) = match (pick_repo(&session, repo_flag, root).await, unconnected) {
+        (Ok(RepoPick::Chosen(repo)), _) => (Some(repo.id), sanitize_server_text(&repo.label), None),
+        (Ok(RepoPick::Unresolved(reason)), Unconnected::Organization) => (
             None,
             "the whole organization".to_string(),
             Some(format!("Compared with the whole organization: {reason}.")),
         ),
-        Err(e) => return skipped(format!("Couldn't read your decisions in Actual AI: {e}")),
+        (Ok(RepoPick::Unresolved(reason)), Unconnected::FilesOnly) => {
+            return skipped(format!(
+                "Only this repository's files were compared, since {reason}. \
+                 `--repo` compares with a connected repository's decisions in Actual AI."
+            ))
+        }
+        (Err(e), _) => return skipped(format!("Couldn't read your decisions in Actual AI: {e}")),
     };
     match super::cloud::decisions(&session, repo.as_deref()).await {
         Ok(decisions) => {
@@ -1118,34 +1141,86 @@ mod tests {
     }
 
     #[test]
-    fn check_compares_with_the_organization_when_no_repository_is_known() {
+    fn check_compares_only_the_files_when_no_repository_is_known() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let config = tempdir().unwrap();
         let _guards = sign_in(config.path());
-        let tmp = tempdir().unwrap();
         let mut server = mockito::Server::new();
+        server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
         let org = server
             .mock("GET", "/v1/gcp/product/decisions")
             .match_query(Matcher::Any)
             .with_status(200)
-            .with_body(r#"{"adrs":[{"id":"c1","title":"T","status":"accepted"}],"suggestions":[]}"#)
+            .with_body(r#"{"adrs":[{"id":"c1","title":"Use Postgres for storage","status":"accepted"}],"suggestions":[]}"#)
+            .expect(0)
             .create();
-        let mut args = check_args(&[]);
-        args.no_cloud = false;
-        args.api = api(&server);
-        let report = block(run_check(&args, tmp.path(), TODAY));
+
+        let unconnected = tempdir().unwrap();
+        git_repo(
+            unconnected.path(),
+            Some("https://github.com/someone/elsewhere.git"),
+        );
+        let ambiguous = tempdir().unwrap();
+        git_repo(ambiguous.path(), Some("https://github.com/third/web.git"));
+        for (dir, reason) in [
+            (tempdir().unwrap(), "this directory has no origin remote"),
+            (
+                unconnected,
+                "someone/elsewhere is not a connected repository",
+            ),
+            (ambiguous, "third/web matches 2 connected repositories"),
+        ] {
+            let written: Vec<PathBuf> =
+                ["Use Postgres for storage", "Use Postgres for data storage"]
+                    .into_iter()
+                    .map(|title| {
+                        write_new(
+                            &new_args(title, &["MUST: Store relational data in Postgres."], &[]),
+                            dir.path(),
+                            TODAY,
+                            None,
+                        )
+                        .unwrap()
+                        .decision_file
+                    })
+                    .collect();
+            // A file named alone is still compared with the docs it wasn't given.
+            let mut alone = check_args(std::slice::from_ref(&written[0]));
+            alone.no_cloud = false;
+            alone.api = api(&server);
+            let report = block(run_check(&alone, dir.path(), TODAY));
+            assert!(!report.cloud.compared, "{reason}");
+            assert_eq!(report.duplicates.len(), 1, "{reason}");
+            assert_eq!(
+                report.duplicates[0].other_file,
+                Some(discovery::relative(dir.path(), &written[1]))
+            );
+            let mut args = check_args(&[]);
+            args.no_cloud = false;
+            args.api = api(&server);
+            let report = block(run_check(&args, dir.path(), TODAY));
+            assert!(!report.cloud.compared, "{reason}");
+            assert_eq!(report.cloud.scope, None);
+            assert_eq!(report.cloud.decisions, 0);
+            // The files are still compared with each other.
+            assert_eq!(report.duplicates.len(), 1, "{reason}");
+            assert_eq!(report.duplicates[0].other_decision, None);
+            let text = render_report(&report);
+            assert!(!text.contains("Compared with"), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "Only this repository's files were compared, since {reason}. \
+                     `--repo` compares with a connected repository's decisions in Actual AI."
+                )),
+                "{text}"
+            );
+        }
         org.assert();
-        assert!(report.cloud.compared);
-        assert_eq!(
-            report.cloud.scope.as_deref(),
-            Some("the whole organization")
-        );
-        let text = render_report(&report);
-        assert!(
-            text.contains("Compared with 1 decision in the whole organization."),
-            "{text}"
-        );
-        assert!(text.contains("no origin remote"), "{text}");
     }
 
     #[test]

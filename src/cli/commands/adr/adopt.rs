@@ -14,7 +14,7 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::local::{cloud_decisions, CloudComparison};
+use super::local::{cloud_decisions, CloudComparison, Unconnected};
 use super::telemetry::{self, NormalizeCounts, SurveyCounts};
 use super::{interactive, json_text, runtime, today};
 use crate::adr::context_file::{js_trim, ContextFile};
@@ -106,7 +106,7 @@ async fn run_discover(
     mark_uncommitted(root, &mut entries);
     let any_synced = entries.iter().any(|entry| entry.state == State::Synced);
     let (cloud, decisions) = if any_synced {
-        cloud_decisions(no_cloud, repo, api, root).await
+        cloud_decisions(no_cloud, repo, Unconnected::Organization, api, root).await
     } else {
         (
             CloudComparison {

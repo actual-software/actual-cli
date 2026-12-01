@@ -949,7 +949,8 @@ pub struct AdrCheckArgs {
     pub no_cloud: bool,
 
     /// Connected repository to compare with: its name, owner/name or id.
-    /// Defaults to the one the working tree's origin remote names.
+    /// Defaults to the one the working tree's origin remote names; with no
+    /// such repository, only this repository's files are compared.
     #[arg(long, value_name = "REPO")]
     pub repo: Option<String>,
 
