@@ -7,7 +7,8 @@
 //! line, validate `state`, and show the user a "you can close this tab" page.
 //!
 //! The pages carry the Actual AI brand (actual.ai's black page, Inter and
-//! white pill button, and the logo the actual-plugin repository uses) and load
+//! white pill button, and the logo the actual-plugin repository uses), inverted
+//! to a white page when the system is set to light, and load
 //! nothing from the network: the logo is embedded and the
 //! styles are inline, under a Content-Security-Policy that allows only those.
 //! The success page also offers a button to the app the user signed in to.
@@ -286,7 +287,12 @@ fn percent_decode(s: &str) -> String {
 /// from the network.
 const LOGO_PNG: &[u8] = include_bytes!("assets/actual-logo.png");
 
-/// actual.ai's look: black page, white text, Inter, white pill button, green focus ring.
+/// The same logo with its black wordmark (actual-plugin's `assets/logo-black-text.png`, same size), for the
+/// light page.
+const LOGO_LIGHT_PNG: &[u8] = include_bytes!("assets/actual-logo-light.png");
+
+/// actual.ai's look: black page, white text, Inter, white pill button, green focus ring. A system set to light
+/// gets the same page inverted: white page, black text and button, and the black-wordmark logo.
 const PAGE_STYLE: &str = "body{margin:0;min-height:100vh;display:flex;align-items:center;\
 justify-content:center;background:#000;color:#fff;\
 font-family:Inter,-apple-system,BlinkMacSystemFont,\"Segoe UI\",system-ui,sans-serif;\
@@ -297,7 +303,9 @@ p{margin:0;font-size:16px;line-height:1.5;color:rgba(255,255,255,.75)}\
 a{display:inline-flex;margin-top:32px;padding:12px 24px;border-radius:9999px;background:#fff;\
 color:#000;font-size:16px;font-weight:500;line-height:1.5;text-decoration:none}\
 a:hover{background:rgba(255,255,255,.9)}\
-a:focus-visible{outline:2px solid #4ade80;outline-offset:2px}";
+a:focus-visible{outline:2px solid #4ade80;outline-offset:2px}\
+@media (prefers-color-scheme:light){body{background:#fff;color:#000}\
+p{color:rgba(0,0,0,.65)}a{background:#000;color:#fff}a:hover{background:rgba(0,0,0,.85)}}";
 
 /// Only the inline styles and the embedded logo may load.
 const PAGE_CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
@@ -337,11 +345,14 @@ fn render_page(title: &str, message: &str, app_url: Option<&str>) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta name=\"color-scheme\" content=\"dark light\">\
          <title>Actual AI · {title}</title><style>{PAGE_STYLE}</style></head>\
-         <body><main><img alt=\"Actual AI\" width=\"240\" height=\"68\" src=\"data:image/png;base64,{logo}\">\
+         <body><main><picture><source media=\"(prefers-color-scheme: light)\" srcset=\"data:image/png;base64,{logo_light}\">\
+         <img alt=\"Actual AI\" width=\"240\" height=\"68\" src=\"data:image/png;base64,{logo}\"></picture>\
          <h1>{title}</h1>{message}{button}</main></body></html>",
         title = html_escape(title),
         logo = BASE64.encode(LOGO_PNG),
+        logo_light = BASE64.encode(LOGO_LIGHT_PNG),
     )
 }
 
@@ -513,6 +524,41 @@ mod tests {
             assert!(page.contains("background:#000"), "black page: {page}");
             assert!(page.contains("font-family:Inter,"), "Inter: {page}");
             assert!(page.contains("<title>Actual AI · "), "title: {page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pages_follow_the_system_light_or_dark_setting() {
+        for state in ["s", "WRONG"] {
+            let page = callback_page(|s| s.with_app_url("https://app.actual.ai"), state).await;
+            assert!(
+                page.contains(r#"<meta name="color-scheme" content="dark light">"#),
+                "both schemes: {page}"
+            );
+            // Light: a white page, black text and button, and the black-wordmark logo.
+            let light = page
+                .split_once("@media (prefers-color-scheme:light){")
+                .map(|(_, rest)| rest)
+                .unwrap_or_else(|| panic!("no light rules: {page}"));
+            assert!(
+                light.contains("body{background:#fff;color:#000}"),
+                "{light}"
+            );
+            assert!(light.contains("a{background:#000;color:#fff}"), "{light}");
+            let source = format!(
+                r#"<source media="(prefers-color-scheme: light)" srcset="data:image/png;base64,{}">"#,
+                BASE64.encode(LOGO_LIGHT_PNG)
+            );
+            assert!(page.contains(&source), "light logo: {page}");
+            // Dark (and a browser without the setting): the white-wordmark logo.
+            assert!(
+                page.contains(&format!(
+                    r#"src="data:image/png;base64,{}""#,
+                    BASE64.encode(LOGO_PNG)
+                )),
+                "dark logo: {page}"
+            );
+            assert_ne!(LOGO_PNG, LOGO_LIGHT_PNG);
         }
     }
 
