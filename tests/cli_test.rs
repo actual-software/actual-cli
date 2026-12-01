@@ -409,8 +409,11 @@ fn test_whoami_check_signed_out_exits_2() {
         .env_remove("ACTUAL_CONFIG")
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("Not signed in to Actual AI"))
-        .stderr(predicate::str::contains("actual login"));
+        .stdout(predicate::str::contains(
+            "Not signed in to Actual AI. Signed out,",
+        ))
+        .stdout(predicate::str::contains("`actual login` signs in."))
+        .stderr(predicate::str::is_empty());
 }
 
 #[test]

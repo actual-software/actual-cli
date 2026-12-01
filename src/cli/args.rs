@@ -432,7 +432,8 @@ pub enum Command {
     Login(LoginArgs),
     /// Sign out of your Actual AI account and clear local credentials
     Logout,
-    /// Show the signed-in Actual AI account and organization
+    /// Show the signed-in Actual AI account and organization, or that you're
+    /// signed out (exit 2)
     Whoami(WhoamiArgs),
     /// Write and check ADRs in this repository, and manage your decisions in
     /// Actual AI

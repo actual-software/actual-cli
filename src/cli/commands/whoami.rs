@@ -1,7 +1,8 @@
 //! `actual whoami` — show the signed-in Actual AI platform identity.
 //!
 //! Reads the locally cached credentials (resolved at `login` time); makes no
-//! network call. Errors with [`ActualError::NotLoggedIn`] when signed out.
+//! network call. Signed out, it says so as a status, since that's a mode the
+//! CLI supports, and exits 2 so a script can tell.
 //!
 //! `whoami --check` also asks the auth server whether the sign-in still
 //! works, renewing the access token first when it is about to expire, and
@@ -16,7 +17,10 @@ use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
 
 pub fn exec(args: &WhoamiArgs) -> Result<(), ActualError> {
-    let creds = store::load()?.ok_or(ActualError::NotLoggedIn)?;
+    let Some(creds) = store::load()? else {
+        print!("{SIGNED_OUT}");
+        return Err(ActualError::Reported(2));
+    };
     if args.check {
         let creds = build_runtime()?.block_on(check(creds))?;
         print!("{}", format_checked(&creds, Utc::now()));
@@ -25,6 +29,10 @@ pub fn exec(args: &WhoamiArgs) -> Result<(), ActualError> {
     }
     Ok(())
 }
+
+/// What `whoami` prints signed out: a mode, not a failure.
+const SIGNED_OUT: &str = "Not signed in to Actual AI. Signed out, `actual adr` works on the \
+decision files under docs/adr/ and the checks run as usual; `actual login` signs in.\n";
 
 /// Single-threaded tokio runtime so the sync CLI dispatch path can drive the
 /// async check (mirrors `commands::create_token`).
@@ -124,14 +132,18 @@ mod tests {
     }
 
     #[test]
-    fn test_whoami_logged_out_errors() {
+    fn test_whoami_signed_out_is_a_status_with_exit_2() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let _g1 = EnvGuard::remove("ACTUAL_CONFIG");
         let tmp = tempdir().unwrap();
         let _g2 = EnvGuard::set("ACTUAL_CONFIG_DIR", tmp.path().to_str().unwrap());
 
-        let err = exec(&WhoamiArgs { check: false }).unwrap_err();
-        assert!(matches!(err, ActualError::NotLoggedIn));
+        for check in [false, true] {
+            let err = exec(&WhoamiArgs { check }).unwrap_err();
+            assert!(matches!(err, ActualError::Reported(2)), "{err:?}");
+            assert_eq!(crate::cli::commands::handle_result(Err(err)), 2);
+        }
+        assert!(SIGNED_OUT.starts_with("Not signed in to Actual AI. Signed out, `actual adr`"));
     }
 
     #[test]
@@ -259,12 +271,13 @@ mod tests {
     }
 
     #[test]
-    fn test_whoami_check_logged_out_errors() {
+    fn test_whoami_check_signed_out_reports_the_status() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let (_home, _env) = isolated();
 
+        // No sign-in at all is a mode; one the server turns down is an error.
         let err = exec(&CHECK).unwrap_err();
-        assert!(matches!(err, ActualError::NotLoggedIn), "got: {err:?}");
+        assert!(matches!(err, ActualError::Reported(2)), "got: {err:?}");
     }
 
     /// A token that isn't due for renewal goes to the server that issued it,
