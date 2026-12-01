@@ -109,6 +109,8 @@ pub(super) struct Report {
     /// none governs, and that's news: `normalize` when files under
     /// `docs/adr/` aren't normalized, so they're converted rather than
     /// drafted again, and otherwise the skill that drafts the first ones.
+    /// Signed in with no connected repository, the files under `docs/adr/`
+    /// are all there is to read, and only `normalize` is recommended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) recommendation: Option<&'static str>,
     pub(super) message: Option<String>,
@@ -148,6 +150,8 @@ pub(super) fn refresh(
     // time, which a background read may have set meanwhile.
     let mut repo_learned = false;
     let mut create_all = None;
+    // Signed in, why no connected repository is the checkout's.
+    let mut no_repo: Option<String> = None;
     // What this refresh learned of the changed-since point, applied to the
     // record as it is at save time: a background read may have saved a
     // newer one meanwhile.
@@ -235,10 +239,19 @@ pub(super) fn refresh(
                             lookup.reason
                         ));
                     }
+                    // No decision in Actual AI can be read, so the files
+                    // under `docs/adr/` say whether none governs, and only
+                    // their conversion is worth recommending: `--push` and
+                    // `create` need the connected repository.
+                    let governing = (!scan.unnormalized.is_empty()).then(|| Governing {
+                        origin: Origin::DocsAdr,
+                        any: scan.decisions.iter().any(|doc| doc.governs),
+                    });
+                    no_repo = Some(lookup.reason.clone());
                     repo = None;
                     unresolved = Some(lookup);
                     repo_learned = true;
-                    (Mode::SignedIn, None, None)
+                    (Mode::SignedIn, None, governing)
                 }
                 Err(Unread::Waiting(connected)) => {
                     repo = Some(connected);
@@ -400,6 +413,7 @@ pub(super) fn refresh(
         unnormalized_changed.then_some(scan.unnormalized.as_slice()),
         create_all.as_deref().filter(|_| create_all_changed),
         recommendation.map(|next| (next, scan.unnormalized.len())),
+        no_repo.as_deref(),
     );
     Report {
         mode,
@@ -989,6 +1003,7 @@ fn message(
     unnormalized: Option<&[Unnormalized]>,
     create_all: Option<&[String]>,
     recommend: Option<(&str, usize)>,
+    no_repo: Option<&str>,
 ) -> Option<String> {
     let mut lines = Vec::new();
     if applied.changed() > 0 {
@@ -1077,15 +1092,24 @@ fn message(
         } else {
             (format!("{count} files"), "record", "them", "they don't")
         };
-        lines.push(match mode {
-            Mode::SignedOut => format!(
+        lines.push(match (mode, no_repo) {
+            (Mode::SignedOut, _) => format!(
                 "No decision under {DECISION_DIR}/ governs yet, and {files} there {record} \
                  decisions in another format. Convert {them} before drafting new ones: \
                  `actual adr normalize --all --dry-run` shows what it would write, and the \
                  same command without `--dry-run` writes it. The plugin's \
                  `{BOOTSTRAP_SKILL}` skill can then draft ADRs for what {they_dont} cover."
             ),
-            Mode::SignedIn => format!(
+            (Mode::SignedIn, Some(reason)) => format!(
+                "Signed in, rule files come from a connected repository's decisions in Actual \
+                 AI, and none is this checkout's: {reason}. No decision under \
+                 {DECISION_DIR}/ governs yet, and {files} there {record} decisions in another \
+                 format. Convert {them} before drafting new ones: `actual adr normalize --all \
+                 --dry-run` shows what it would write, and the same command without \
+                 `--dry-run` writes it under {DECISION_DIR}/. Saving {them} to Actual AI with \
+                 `--push` needs an origin remote that names a connected repository."
+            ),
+            (Mode::SignedIn, None) => format!(
                 "None of this repository's decisions in Actual AI governs yet, and {files} \
                  under {DECISION_DIR}/ {record} decisions in another format. Convert {them} \
                  before drafting new ones: `actual adr normalize --all --dry-run` shows what \
@@ -2205,6 +2229,7 @@ mod tests {
             None,
             Some(&paths),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -2877,6 +2902,58 @@ mod tests {
     }
 
     #[test]
+    fn signed_in_with_no_connected_repository_recommends_normalizing_the_local_files() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, None);
+        let mut server = mockito::Server::new();
+        let reads = server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .expect(0)
+            .create();
+        let records = config.path().join(DIR_NAME);
+        let dir = Some(records.as_path());
+        let plain = write(root, "docs/adr/0001-use-kafka.md", "# Use Kafka\n");
+        write(root, "docs/adr/0002-use-redis.md", "# Use Redis\n");
+
+        let first = refresh(root, &args(Some(&server)), TODAY, dir);
+        assert!(first.kept, "{first:?}");
+        assert_eq!(first.recommendation, Some(NORMALIZE), "{first:?}");
+        assert!(
+            first.message.as_deref().unwrap().ends_with(
+                "Signed in, rule files come from a connected repository's decisions in Actual \
+                 AI, and none is this checkout's: this directory has no origin remote. No \
+                 decision under docs/adr/ governs yet, and 2 files there record decisions in \
+                 another format. Convert them before drafting new ones: `actual adr normalize \
+                 --all --dry-run` shows what it would write, and the same command without \
+                 `--dry-run` writes it under docs/adr/. Saving them to Actual AI with `--push` \
+                 needs an origin remote that names a connected repository."
+            ),
+            "{first:?}"
+        );
+        assert!(json_text(&first).contains("\"recommendation\": \"normalize\""));
+
+        // Said once: the next refresh finds the same and says nothing.
+        let second = refresh(root, &args(Some(&server)), TODAY, dir);
+        assert_eq!(second.recommendation, None, "{second:?}");
+        assert_eq!(second.message, None, "{second:?}");
+
+        // With every file normalized and none accepted, nothing is recommended:
+        // drafting new ones needs the connected repository too.
+        std::fs::remove_file(plain).unwrap();
+        std::fs::remove_file(root.join("docs/adr/0002-use-redis.md")).unwrap();
+        let draft = decision_file(OTHER, "draft", "Use Redis", "MUST: Use Redis.");
+        write(root, "docs/adr/b.md", &draft);
+        let normalized = refresh(root, &args(Some(&server)), TODAY, dir);
+        assert_eq!(normalized.recommendation, None, "{normalized:?}");
+        reads.assert();
+    }
+
+    #[test]
     fn signed_in_refresh_recommends_the_skill_for_its_own_decisions_and_never_when_kept() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempdir().unwrap();
@@ -2955,6 +3032,7 @@ mod tests {
             Some(&list),
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(
@@ -2980,6 +3058,7 @@ mod tests {
             Some(&list),
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(
@@ -3001,6 +3080,7 @@ mod tests {
             Mode::SignedOut,
             &Applied::default(),
             Some(&list[..10]),
+            None,
             None,
             None,
         )
