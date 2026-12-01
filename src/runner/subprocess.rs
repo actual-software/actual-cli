@@ -896,7 +896,7 @@ mod tests {
     ///
     /// The flags are asserted here because the profile is the security-relevant
     /// half: a ranker runs with permissions bypassed, so it must reach the
-    /// subprocess with one turn and no tools.
+    /// subprocess with no tools.
     #[tokio::test]
     #[cfg(unix)]
     async fn test_cli_runner_run_structured_json_uses_the_selection_profile() {
@@ -933,9 +933,10 @@ mod tests {
         let args: Vec<&str> = captured.lines().collect();
         assert!(args.contains(&"rank these"));
         assert!(args.contains(&r#"{"type":"object"}"#));
-        // One turn, no tools: the ranker has everything it needs in the prompt.
+        // No tools: the ranker has everything it needs in the prompt. The
+        // second turn only resends an answer the schema rejected.
         let turns = args.iter().position(|a| *a == "--max-turns").unwrap();
-        assert_eq!(args[turns + 1], "1");
+        assert_eq!(args[turns + 1], "2");
         let tools = args.iter().position(|a| *a == "--tools").unwrap();
         assert_eq!(args[tools + 1], "");
         assert!(!args.contains(&"--allowedTools"));
