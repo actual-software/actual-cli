@@ -134,13 +134,9 @@ cargo build --release   # Must compile
 
 If any gate fails, fix it. Do NOT commit or push broken code.
 
-## Coverage Requirement
+## Coverage
 
-This project enforces **100% per-file line coverage** via CI. Every source file (except `main.rs` and a few excluded files) must have 100% test coverage. When adding new code:
-
-1. Write tests for every code path, including error branches
-2. Check coverage locally with the [coverage command in CONTRIBUTING.md](CONTRIBUTING.md#coverage). It uses the test selection and exclusions defined in the [coverage workflow](.github/workflows/coverage.yml).
-3. If a line is uncovered, add a test that exercises it
+CI does not measure coverage. Test the behavior callers rely on; don't add tests only to cover lines. To check coverage locally, use the [coverage command in CONTRIBUTING.md](CONTRIBUTING.md#coverage).
 
 ## Git Workflow
 

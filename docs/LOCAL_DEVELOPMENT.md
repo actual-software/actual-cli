@@ -95,11 +95,11 @@ Integration tests spin up a mock HTTP server (via `mockito`) and exercise the
 full CLI pipeline end-to-end without hitting the real API. They are gated
 behind `--features integration` to keep the default `cargo test` cycle fast.
 
-### 4. Coverage (optional but useful before PRs)
+### 4. Coverage (optional)
 
-CI enforces 100% per-file line coverage. Run the [local coverage command in CONTRIBUTING.md](../CONTRIBUTING.md#coverage) from the repository root to use CI's test selection and exclusions, as defined in the [coverage workflow](../.github/workflows/coverage.yml).
+CI does not measure coverage. To measure it locally, run the [coverage command in CONTRIBUTING.md](../CONTRIBUTING.md#coverage) from the repository root.
 
-After that run, generate an HTML report from the collected coverage data using the workflow's exclusions:
+After that run, generate an HTML report from the collected coverage data with the same exclusions:
 
 ```bash
 cargo llvm-cov report \
@@ -107,8 +107,7 @@ cargo llvm-cov report \
   --html --open
 ```
 
-Any file that drops below 100% will be highlighted. Add tests to cover the
-missing lines before submitting.
+Uncovered lines are highlighted.
 
 ## Run the full check suite in one shot
 
