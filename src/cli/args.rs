@@ -994,7 +994,9 @@ pub struct AdrNormalizeArgs {
     pub all: bool,
 
     /// Show what would be written, and write nothing: each converted doc as a
-    /// diff, and which rule files would be written or re-indexed.
+    /// diff, and which rule files would be written or re-indexed. With
+    /// `--json`, each file also lists the policies and scope it would be
+    /// written with.
     #[arg(long)]
     pub dry_run: bool,
 
