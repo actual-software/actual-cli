@@ -126,12 +126,17 @@ pub(super) fn refresh(
     let mut problems = Vec::new();
     let mut repo = record.connected_repo.clone();
     let mut unresolved = record.unresolved.clone();
+    // Whether this refresh learned which repository the checkout is, so it
+    // writes `repo` and `unresolved` back. One that learned nothing (a read
+    // cut off before the lookup) leaves them as the record has them at save
+    // time, which a background read may have set meanwhile.
+    let mut repo_learned = false;
     let mut create_all = None;
     // What this refresh learned of the changed-since point, applied to the
     // record as it is at save time: a background read may have saved a
     // newer one meanwhile.
     let mut since = Since::Keep;
-    let (mode, plan, governing) = match store::load() {
+    let (mode, plan, mut governing) = match store::load() {
         Ok(None) => (
             Mode::SignedOut,
             Some(core::plan_from_docs(root, &scan, &on_disk, &record)),
@@ -173,15 +178,18 @@ pub(super) fn refresh(
                     let sources = rule_sources(&read.decisions);
                     let plan =
                         core::plan_from_cloud(root, &sources, &on_disk, &record, read.complete);
-                    since = Since::Set(read.as_of.map(|as_of| ChangedSince {
-                        repo_id: read.connected.repo_id.clone(),
-                        as_of,
-                        full_read_at: match (&record.changed_since, read.complete) {
-                            (Some(last), false) => last.full_read_at,
-                            _ => Utc::now(),
+                    since = match (read.as_of, read.complete) {
+                        (Some(as_of), false) => Since::Advanced {
+                            repo_id: read.connected.repo_id.clone(),
+                            as_of,
                         },
-                        last_read_failed: false,
-                    }));
+                        (as_of, _) => Since::Set(as_of.map(|as_of| ChangedSince {
+                            repo_id: read.connected.repo_id.clone(),
+                            as_of,
+                            full_read_at: Utc::now(),
+                            last_read_failed: false,
+                        })),
+                    };
                     // What every decision says, only a full read knows.
                     let governing = read.complete.then(|| Governing {
                         origin: Origin::ActualAi,
@@ -201,6 +209,7 @@ pub(super) fn refresh(
                     }
                     repo = Some(read.connected);
                     unresolved = None;
+                    repo_learned = true;
                     (Mode::SignedIn, Some(plan), governing)
                 }
                 Err(Unread::NoRepo(lookup)) => {
@@ -214,40 +223,51 @@ pub(super) fn refresh(
                     }
                     repo = None;
                     unresolved = Some(lookup);
+                    repo_learned = true;
                     (Mode::SignedIn, None, None)
                 }
                 Err(Unread::Failed {
                     problem,
                     found,
-                    full_cut_off,
+                    full_read,
+                    cut_off,
                 }) => {
+                    let full_cut_off = full_read && cut_off;
                     // A read of every decision that never fits the time box
                     // finishes in the background instead, so the repository
                     // gets the as_of its next refresh reads changes from.
                     // The slot is claimed under the record's lock first, so
                     // refreshes cut off together (Codex runs a Stop's hooks at
                     // once) start one between them.
-                    if full_cut_off
-                        && !args.full
-                        && dir.is_some_and(|dir| claim_background_read(dir, root))
+                    // While a background read can still be running, a cut-off
+                    // refresh says what it will bring rather than that this
+                    // one timed out.
+                    match (full_cut_off && !args.full)
+                        .then(|| dir.map(|dir| claim_background_read(dir, root)))
+                        .flatten()
                     {
-                        spawn_background_read(root, &args.api);
-                        problems.push(format!("{problem} {BACKGROUND_READ_STARTED}"));
-                    } else {
-                        problems.push(problem);
+                        Some(Claim::Claimed) => {
+                            spawn_background_read(root, &args.api);
+                            problems.push(BACKGROUND_READ_STARTED.to_string());
+                        }
+                        Some(Claim::Running) => problems.push(BACKGROUND_READ_STARTED.to_string()),
+                        _ => problems.push(problem),
                     }
-                    // Alternate: after a failed read the next asks only for
-                    // what changed, and after that a due full read again.
-                    since = Since::ReadFailed;
+                    // After a full read fails or is cut off, the next asks
+                    // only for what changed; after a changed-since read
+                    // fails, the next reads every decision.
+                    since = Since::ReadFailed { full: full_read };
                     if found.is_some() {
                         repo = found;
                         unresolved = None;
+                        repo_learned = true;
                     }
                     (Mode::SignedIn, None, None)
                 }
                 Err(Unread::Refused(problem)) => {
                     problems.push(problem);
                     repo = None;
+                    repo_learned = true;
                     since = Since::Set(None);
                     (Mode::SignedIn, None, None)
                 }
@@ -260,6 +280,13 @@ pub(super) fn refresh(
             (Mode::SignedIn, None, None)
         }
     };
+    // A background read (`--full`) reports to no one, so it leaves the
+    // notices' record as it is, and the next foreground refresh says what's
+    // news.
+    if args.full {
+        governing = None;
+        create_all = None;
+    }
     let kept = plan.is_none();
     let (applied, set, drop) = core::apply(root, plan.unwrap_or_default());
     let list = core::list_fingerprint(&scan.unnormalized);
@@ -278,16 +305,33 @@ pub(super) fn refresh(
         .then_some(BOOTSTRAP_SKILL);
     let unrecorded = keep(dir, root, |record| {
         record.apply_edits(&set, &drop);
-        record.unnormalized = Some(list);
-        record.connected_repo = repo;
-        record.unresolved = unresolved;
+        if !args.full {
+            record.unnormalized = Some(list);
+        }
+        if repo_learned {
+            record.connected_repo = repo;
+            record.unresolved = unresolved;
+        }
         record.governing = governing.or(record.governing);
         match since {
             Since::Keep => {}
             Since::Set(changed_since) => record.changed_since = changed_since,
-            Since::ReadFailed => {
+            Since::Advanced { repo_id, as_of } => {
+                if let Some(last) = record
+                    .changed_since
+                    .as_mut()
+                    .filter(|last| last.repo_id == repo_id)
+                {
+                    // ISO times in UTC compare as text; keep the later.
+                    if as_of > last.as_of {
+                        last.as_of = as_of;
+                    }
+                    last.last_read_failed = false;
+                }
+            }
+            Since::ReadFailed { full } => {
                 if let Some(last) = record.changed_since.as_mut() {
-                    last.last_read_failed = !last.last_read_failed;
+                    last.last_read_failed = full;
                 }
             }
         }
@@ -384,18 +428,27 @@ const BACKGROUND_TIMEOUT_MS: u64 = 60_000;
 /// starts another, longer than one can take, so at most one runs.
 const BACKGROUND_READ_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
 
-/// What a refresh that started a background read adds to its problem.
-const BACKGROUND_READ_STARTED: &str =
-    "Reading every decision in the background instead, which updates the rule files when it \
-     finishes.";
+/// What a refresh cut off while a background read brings the rule files up
+/// to date reports instead of the time-out.
+const BACKGROUND_READ_STARTED: &str = "Your rule files will be up to date within a minute.";
 
 /// How a refresh changes the record's changed-since point.
 enum Since {
     Keep,
     Set(Option<ChangedSince>),
-    /// Alternate: after a failed read the next asks only for what changed,
-    /// and after that a due full read again.
-    ReadFailed,
+    /// A read failed or was cut off; `full` says it was of every decision.
+    /// Set rather than flipped, so a background read that fails can't undo
+    /// the foreground's choice of a changed-since read next.
+    ReadFailed {
+        full: bool,
+    },
+    /// A changed-since read: the as_of it got, applied to the record as it is
+    /// at save time, so a newer full read a background refresh saved
+    /// meanwhile keeps its as_of and when it was.
+    Advanced {
+        repo_id: String,
+        as_of: String,
+    },
 }
 
 /// What the record remembers of the last signed-in read.
@@ -431,8 +484,10 @@ enum Unread {
     Failed {
         problem: String,
         found: Option<ConnectedRepo>,
-        /// The time box cut off a read of every decision.
-        full_cut_off: bool,
+        /// The read was of every decision.
+        full_read: bool,
+        /// The time box cut it off.
+        cut_off: bool,
     },
     /// Actual AI turned the read down, as it would for a repository no
     /// longer connected, so the next refresh looks the repository up again.
@@ -444,7 +499,8 @@ impl Unread {
         Self::Failed {
             problem,
             found: None,
-            full_cut_off: false,
+            full_read: false,
+            cut_off: false,
         }
     }
 }
@@ -471,20 +527,18 @@ fn read_cloud(
         Some(Err(Unread::Failed { problem, found, .. })) => Err(Unread::Failed {
             problem: format!("{problem}, {KEPT}."),
             found,
-            full_cut_off: false,
+            full_read: full.get(),
+            cut_off: false,
         }),
         Some(Err(Unread::Refused(problem))) => Err(Unread::Refused(format!("{problem}, {KEPT}."))),
         Some(Err(no_repo)) => Err(no_repo),
         None => {
             let problem = format!("Actual AI didn't answer within {timeout_ms} ms, {KEPT}.");
-            Err(if full.get() {
-                Unread::Failed {
-                    problem,
-                    found: None,
-                    full_cut_off: true,
-                }
-            } else {
-                Unread::failed(problem)
+            Err(Unread::Failed {
+                problem,
+                found: None,
+                full_read: full.get(),
+                cut_off: true,
             })
         }
     }
@@ -572,7 +626,7 @@ async fn read_decisions(
     if let Some(since) = since {
         if let Ok(response) = session
             .client
-            .read_decisions_changed(&session.org_id, Some(&connected.repo_id), Some(since))
+            .read_decisions(&session.org_id, Some(&connected.repo_id), Some(since))
             .await
         {
             // An api-service that ignores `updated_since` answers with every
@@ -589,7 +643,7 @@ async fn read_decisions(
     full.set(true);
     match session
         .client
-        .read_decisions_changed(&session.org_id, Some(&connected.repo_id), None)
+        .read_decisions(&session.org_id, Some(&connected.repo_id), None)
         .await
     {
         Ok(response) => {
@@ -605,7 +659,8 @@ async fn read_decisions(
         Err(e) => Err(Unread::Failed {
             problem: unread(e),
             found: Some(connected),
-            full_cut_off: false,
+            full_read: true,
+            cut_off: false,
         }),
     }
 }
@@ -634,19 +689,38 @@ fn refused(e: &ActualError) -> bool {
 /// last [`BACKGROUND_READ_EVERY`], checked and recorded under the record's
 /// lock. A record that can't be saved starts none, since the read couldn't
 /// keep what it read either.
-fn claim_background_read(dir: &Path, root: &Path) -> bool {
-    let mut claimed = false;
+fn claim_background_read(dir: &Path, root: &Path) -> Claim {
+    let mut claim = Claim::Idle;
     let saved = save(dir, root, |record| {
         let now = Utc::now();
-        if record
-            .background_read_at
-            .is_none_or(|at| now - at >= BACKGROUND_READ_EVERY)
-        {
-            record.background_read_at = Some(now);
-            claimed = true;
+        match record.background_read_at {
+            Some(at) if now - at < BACKGROUND_READ_EVERY => {
+                if now - at < chrono::TimeDelta::milliseconds(BACKGROUND_TIMEOUT_MS as i64) {
+                    claim = Claim::Running;
+                }
+            }
+            _ => {
+                record.background_read_at = Some(now);
+                claim = Claim::Claimed;
+            }
         }
     });
-    claimed && saved.is_ok()
+    if saved.is_err() {
+        return Claim::Idle;
+    }
+    claim
+}
+
+/// What [`claim_background_read`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Claim {
+    /// This refresh starts the background read.
+    Claimed,
+    /// One started within its time box can still be running.
+    Running,
+    /// None is running and none may start yet, or the record couldn't be
+    /// saved, so none starts.
+    Idle,
 }
 
 /// Run `actual` with `args` detached, in its own process group as the
@@ -692,8 +766,11 @@ fn spawn_background_read(root: &Path, api: &AdrApiOptions) {
         "--full".into(),
         "--timeout-ms".into(),
         BACKGROUND_TIMEOUT_MS.to_string().into(),
-        "--root".into(),
-        root.into(),
+        {
+            let mut root_arg = std::ffi::OsString::from("--root=");
+            root_arg.push(root);
+            root_arg
+        },
     ];
     args.extend(
         api.api_url
@@ -983,13 +1060,6 @@ mod tests {
                 api_url: server.map(mockito::Server::url),
                 json: true,
             },
-        }
-    }
-
-    fn args_timed(server: &mockito::Server, timeout_ms: u64) -> AdrRefreshArgs {
-        AdrRefreshArgs {
-            timeout_ms,
-            ..args(Some(server))
         }
     }
 
@@ -1288,7 +1358,9 @@ mod tests {
         let mut full_args = args(Some(&server));
         full_args.full = true;
         let again = refresh(root, &full_args, TODAY, dir);
-        assert!(again.create_all.is_some(), "{again:?}");
+        // It reports to no one, so it leaves the notices for a foreground
+        // refresh to give.
+        assert!(again.create_all.is_none(), "{again:?}");
         forced.assert();
         forced.remove();
         let since = load(&records, root).changed_since.unwrap();
@@ -1470,6 +1542,129 @@ mod tests {
             Utc::now() - load(&records, root).changed_since.unwrap().full_read_at < FULL_READ_EVERY
         );
         due.assert();
+    }
+
+    #[test]
+    fn a_background_read_leaves_its_notices_to_the_next_refresh_and_failures_set_the_flag() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, Some("git@github.com:actual-software/actual-cli.git"));
+        let mut server = mockito::Server::new();
+        server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        // No decision governs: the bootstrap recommendation is news.
+        let none = r#"{"adrs":[],"suggestions":[],"as_of":"2026-11-25T10:00:00.000Z"}"#;
+        let full_query =
+            format!("organization_id={ORG}&repository_id={REPO}&include_summaries=false");
+        let full = server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Exact(full_query.clone()))
+            .with_status(200)
+            .with_body(none)
+            .create();
+        let records = config.path().join(DIR_NAME);
+        let dir = Some(records.as_path());
+        // The background read finds it, and says nothing.
+        let mut background = args(Some(&server));
+        background.full = true;
+        let quiet = refresh(root, &background, TODAY, dir);
+        assert_eq!(quiet.recommendation, None, "{quiet:?}");
+        // The next foreground refresh that reads every decision says it.
+        let mut forced = args(Some(&server));
+        forced.full = false;
+        save(&records, root, |record| {
+            record.changed_since.as_mut().unwrap().full_read_at =
+                Utc::now() - FULL_READ_EVERY - chrono::TimeDelta::seconds(1);
+        })
+        .unwrap();
+        let told = refresh(root, &forced, TODAY, dir);
+        assert_eq!(told.recommendation, Some(BOOTSTRAP_SKILL), "{told:?}");
+        full.remove();
+
+        // A failed full read sets the flag, so the next asks only for what
+        // changed, however many failures save after it (a background read's
+        // too).
+        server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Exact(full_query))
+            .with_status(500)
+            .create();
+        save(&records, root, |record| {
+            record.changed_since.as_mut().unwrap().full_read_at =
+                Utc::now() - FULL_READ_EVERY - chrono::TimeDelta::seconds(1);
+        })
+        .unwrap();
+        refresh(root, &args(Some(&server)), TODAY, dir);
+        refresh(root, &background, TODAY, dir);
+        assert!(load(&records, root).changed_since.unwrap().last_read_failed);
+    }
+
+    #[test]
+    fn an_updated_decision_without_a_rule_file_doesnt_force_every_read_to_be_full() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, Some("git@github.com:actual-software/actual-cli.git"));
+        let mut server = mockito::Server::new();
+        server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        let full_query =
+            format!("organization_id={ORG}&repository_id={REPO}&include_summaries=false");
+        let active = DECISIONS.replacen(
+            "\"suggestions\":[]",
+            "\"suggestions\":[],\"as_of\":\"2026-11-25T10:00:00.000Z\"",
+            1,
+        );
+        let first = server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Exact(full_query.clone()))
+            .with_status(200)
+            .with_body(active.clone())
+            .create();
+        let records = config.path().join(DIR_NAME);
+        let dir = Some(records.as_path());
+        let wrote = refresh(root, &args(Some(&server)), TODAY, dir);
+        assert_eq!(wrote.written.len(), 1, "{wrote:?}");
+        first.remove();
+        // Its rule file goes, and the decision is updated, waiting in Actual AI.
+        std::fs::remove_file(root.join(&wrote.written[0])).unwrap();
+        let pending = active.replacen("\"status\":\"accepted\"", "\"status\":\"updated\"", 1);
+        let full = server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Exact(full_query))
+            .with_status(200)
+            .with_body(pending)
+            .expect(1)
+            .create();
+        let delta = server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::UrlEncoded(
+                "updated_since".into(),
+                "2026-11-25T10:00:00.000Z".into(),
+            ))
+            .with_status(200)
+            .with_body(r#"{"adrs":[],"suggestions":[],"as_of":"2026-11-25T10:00:00.000Z"}"#)
+            .expect(2)
+            .create();
+        // One full read for the missing file, then changed-since reads.
+        for _ in 0..3 {
+            refresh(root, &args(Some(&server)), TODAY, dir);
+        }
+        full.assert();
+        delta.assert();
     }
 
     #[test]
@@ -1699,24 +1894,25 @@ mod tests {
         // A read of every decision cut off before the repository's first
         // as_of finishes in the background, so a repository whose full read
         // never fits the time box still gets one.
-        assert_eq!(
-            report.problems,
-            [format!(
-                "Actual AI didn't answer within 50 ms, so the rule files were left as they \
-                 are. {BACKGROUND_READ_STARTED}"
-            )]
-        );
+        assert_eq!(report.problems, [BACKGROUND_READ_STARTED]);
         assert_eq!(spawned("adr"), started + 1);
         assert!(kept.exists());
         // A refresh cut off by the time box keeps the repository too.
         assert_eq!(load(&records, root).connected_repo, Some(found));
         no_lookup.assert();
         // While that read can still be running, a cut-off refresh starts no
-        // other; once it can't be, one starts again.
+        // other and says the same; once its time box is over, it says this
+        // one timed out, and a while later one starts again.
         let report = refresh(root, &hurried, TODAY, dir);
-        assert_eq!(report.problems.len(), 1, "{report:?}");
+        assert_eq!(report.problems, [BACKGROUND_READ_STARTED], "{report:?}");
+        assert_eq!(spawned("adr"), started + 1);
+        save(&records, root, |record| {
+            record.background_read_at = Some(Utc::now() - chrono::TimeDelta::seconds(61));
+        })
+        .unwrap();
+        let report = refresh(root, &hurried, TODAY, dir);
         assert!(
-            !report.problems[0].contains(BACKGROUND_READ_STARTED),
+            report.problems[0].contains("so the rule files were left as they are"),
             "{report:?}"
         );
         assert_eq!(spawned("adr"), started + 1);
@@ -1734,17 +1930,11 @@ mod tests {
         // It reads every decision of this checkout, for at most 60 s.
         let last = SPAWNED.with(|s| s.borrow().last().cloned().unwrap());
         assert_eq!(
-            last[..6],
-            [
-                "adr",
-                "refresh",
-                "--full",
-                "--timeout-ms",
-                "60000",
-                "--root"
-            ]
+            last[..5],
+            ["adr", "refresh", "--full", "--timeout-ms", "60000"]
         );
-        assert_eq!(last[6], root.to_string_lossy());
+        // One argument, so a root that starts with `-` isn't read as a flag.
+        assert_eq!(last[5], format!("--root={}", root.to_string_lossy()));
         // A background read's own refresh (`--full`), cut off too, starts no
         // other.
         save(&records, root, |record| record.background_read_at = None).unwrap();
@@ -1755,7 +1945,7 @@ mod tests {
         assert!(report.kept && !report.problems[0].contains(BACKGROUND_READ_STARTED));
         assert_eq!(spawned("adr"), started + 2);
         // An as_of a background read saves while a refresh is reading isn't
-        // lost when that refresh is cut off.
+        // lost when that refresh fails.
         save(&records, root, |record| {
             record.background_read_at = Some(Utc::now());
             record.changed_since = None;
@@ -1766,8 +1956,8 @@ mod tests {
         racing
             .mock("GET", "/v1/gcp/product/decisions")
             .match_query(Matcher::Any)
-            .with_status(200)
-            .with_chunked_body(move |w| {
+            .with_status(500)
+            .with_chunked_body(move |_| {
                 save(&meanwhile, &checkout, |record| {
                     record.changed_since = Some(ChangedSince {
                         repo_id: REPO.to_string(),
@@ -1777,11 +1967,11 @@ mod tests {
                     });
                 })
                 .unwrap();
-                std::thread::sleep(Duration::from_millis(400));
-                w.write_all(DECISIONS.as_bytes())
+                Ok(())
             })
+            .expect(1)
             .create();
-        let report = refresh(root, &args_timed(&racing, 50), TODAY, dir);
+        let report = refresh(root, &args(Some(&racing)), TODAY, dir);
         assert!(report.kept, "{report:?}");
         let kept_since = load(&records, root).changed_since.unwrap();
         assert_eq!(kept_since.as_of, "2026-11-25T10:09:00.000Z");
@@ -1794,6 +1984,28 @@ mod tests {
             "{report:?}"
         );
         assert_eq!(spawned("adr"), started + 2);
+        // A read of only the changes doesn't bring back an as_of that a
+        // refresh of another repository dropped meanwhile: it has no full
+        // read behind it.
+        let mut dropping = mockito::Server::new();
+        let (meanwhile, checkout) = (records.clone(), root.to_path_buf());
+        let delta = dropping
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::UrlEncoded(
+                "updated_since".into(),
+                "2026-11-25T10:09:00.000Z".into(),
+            ))
+            .with_status(200)
+            .with_chunked_body(move |w| {
+                save(&meanwhile, &checkout, |record| record.changed_since = None).unwrap();
+                w.write_all(br#"{"adrs":[],"suggestions":[],"as_of":"2026-11-25T10:10:00.000Z"}"#)
+            })
+            .expect(1)
+            .create();
+        let report = refresh(root, &args(Some(&dropping)), TODAY, dir);
+        assert!(!report.kept, "{report:?}");
+        delta.assert();
+        assert!(load(&records, root).changed_since.is_none());
         save(&records, root, |record| record.changed_since = None).unwrap();
 
         // A read Actual AI turns down, as for a repository no longer

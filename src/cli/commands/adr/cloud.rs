@@ -34,7 +34,10 @@ use crate::rules::types::RuleLevel;
 /// The organization's decisions in the web app's lists, for one repository
 /// when `repo` is given.
 async fn read(session: &Session, repo: Option<&str>) -> Result<Vec<Listed>, ActualError> {
-    let response = session.client.read_decisions(&session.org_id, repo).await?;
+    let response = session
+        .client
+        .read_decisions(&session.org_id, repo, None)
+        .await?;
     Ok(workflow::listed(response))
 }
 

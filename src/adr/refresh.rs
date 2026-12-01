@@ -708,7 +708,14 @@ pub fn plan_from_cloud(
                 planner.decision(id, Some(source), Origin::ActualAi, false)
             }
             CloudRule::Retired => planner.decision(id, None, Origin::ActualAi, false),
-            CloudRule::Pending => {}
+            // An updated decision keeps whatever rule file it has; with
+            // none, the record forgets it, so its missing file doesn't make
+            // every refresh read every decision until the update is settled.
+            CloudRule::Pending => {
+                if !on_disk.contains_key(id.as_str()) && record.rules.contains_key(id.as_str()) {
+                    planner.plan.drop.push(id.clone());
+                }
+            }
         }
     }
     if complete {
@@ -1310,28 +1317,32 @@ mod tests {
                 path: None,
             },
         );
-        let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record);
+        let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record, true);
         let (applied, set, drop) = apply(root, plan);
         record.apply_edits(&set, &drop);
         assert!(applied.rewritten.is_empty(), "{applied:?}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), sync_text);
         assert_eq!(record.rules[ID].fingerprint, fingerprint(&active));
-        assert!(plan_from_cloud(root, &decisions, &on_disk(root), &record)
-            .changes
-            .is_empty());
+        assert!(
+            plan_from_cloud(root, &decisions, &on_disk(root), &record, true)
+                .changes
+                .is_empty()
+        );
 
         // The CLI's own four-digit file in a checkout whose record never met it
         // (a fresh clone): renamed once.
         std::fs::write(&path, &four).unwrap();
         let mut record = Record::default();
-        let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record);
+        let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record, true);
         let (applied, set, drop) = apply(root, plan);
         record.apply_edits(&set, &drop);
         assert_eq!(applied.rewritten.len(), 1);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), eight);
-        assert!(plan_from_cloud(root, &decisions, &on_disk(root), &record)
-            .changes
-            .is_empty());
+        assert!(
+            plan_from_cloud(root, &decisions, &on_disk(root), &record, true)
+                .changes
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1346,7 +1357,7 @@ mod tests {
         write(root, &format!("{RULES_DIR}/{name}"), &text);
         let mut record = Record::default();
         for _ in 0..3 {
-            let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record);
+            let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record, true);
             let (applied, set, drop) = apply(root, plan);
             record.apply_edits(&set, &drop);
             assert!(applied.rewritten.is_empty(), "{applied:?}");
