@@ -4,7 +4,9 @@ name: Tag Release
 # v<version>, and the tag starts release.yml. The tag is created with the
 # release GitHub App's token because only that app may create v* tags (the
 # "Release Tags" ruleset), and because a tag created with GITHUB_TOKEN would not
-# start another workflow.
+# start another workflow. The app's key lives only in the release-tag
+# environment, which runs on main alone, so a workflow on another branch can't
+# read it and tag a commit of its choosing.
 on:
   push:
     branches: [main]
@@ -21,6 +23,7 @@ jobs:
   tag:
     name: Tag Release
     runs-on: ubuntu-latest
+    environment: release-tag
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
