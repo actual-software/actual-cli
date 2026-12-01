@@ -274,7 +274,9 @@ pub struct DocumentSignals {
     /// for v1 documents.
     pub excludes: Vec<PathGlob>,
     /// The subset of `globs` that came from the v2 header rather than being
-    /// derived from Verify or prose. Empty when the header declares none.
+    /// derived from Verify or prose, including the `<root>/**` a header with no
+    /// include paths stands for when nothing else gives a glob. Empty when the
+    /// header declares none.
     pub declared_globs: Vec<PathGlob>,
     /// The repository-relative root the header's paths were written against,
     /// normalized: `.` for the whole repository.
@@ -808,9 +810,10 @@ pub fn normalize_root(root: Option<&str>) -> String {
 
 /// The root a document's declared paths are written against, normalized, or
 /// `None` when the root does not apply: a v1 document, or a v2 header that
-/// declares no usable include path. A header without declared paths leaves its
-/// globs derived from Verify, which are repository-relative, so enforcing the
-/// root would shut the document out of its own globs. `.` is the whole
+/// declares no usable include path. A header without declared paths has
+/// repository-relative globs: derived from Verify or prose, which enforcing the
+/// root would shut the document out of, or else `<root>/**` (see [`extract`]),
+/// which already keeps to the root. `.` is the whole
 /// repository. The index and every output that shows a root use this, so they
 /// cannot disagree.
 pub fn declared_root(doc: &crate::rules::RuleDocument) -> Option<String> {
@@ -882,7 +885,7 @@ pub fn extract(doc: &crate::rules::RuleDocument) -> DocumentSignals {
     }
 
     let scope_text = doc.scope.as_deref().unwrap_or_default();
-    let declared_globs = declared.clone();
+    let mut declared_globs = declared.clone();
     if has_declared {
         for glob in declared {
             if !globs.contains(&glob) {
@@ -898,6 +901,14 @@ pub fn extract(doc: &crate::rules::RuleDocument) -> DocumentSignals {
                 globs.push(glob);
             }
         }
+    }
+    // A header that declares no include paths, and leaves nothing else to
+    // derive a glob from, declares its whole root, as the sync reads it.
+    // Without this, `root: .` with no paths, which `actual adr create` writes
+    // when no `--scope` is given, would govern no file at all.
+    if meta.is_some() && globs.is_empty() {
+        globs.extend(rebase("**"));
+        declared_globs.clone_from(&globs);
     }
 
     // Path segments become terms so a plan phrased in words ("OAuth token
@@ -1597,7 +1608,9 @@ grep -r "jwt.sign" services/auth/jwks/ --include="*.ts"
         let head = "---\nversion: 2\nmetadata:\n  scope:\n    root: .\n    paths:\n      - \"!src/finance/**/*.test.ts\"\n---\n\n";
         let body = "# Finance\n\nScope: excludes `!src/finance/**/*.test.ts`.\n\n### Rules\n\n- **R-F-001** MUST: x.\n";
         let signals = extract(&doc_from(&format!("{head}{body}")));
-        assert!(signals.globs.is_empty(), "{:?}", signals.globs);
+        // No include paths, so the header stands for its whole root.
+        let globs: Vec<&str> = signals.globs.iter().map(|g| g.pattern.as_str()).collect();
+        assert_eq!(globs, vec!["**"]);
         assert_eq!(signals.excludes.len(), 1);
     }
 

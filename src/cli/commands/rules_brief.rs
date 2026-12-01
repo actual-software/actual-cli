@@ -926,8 +926,8 @@ fn min_score(args: &RulesBriefArgs, root: &Path) -> f64 {
 /// planned path and a read one are judged alike.
 ///
 /// A glob in a `verify` block is the evidence a rule governs a path, so the
-/// path alone is searched first. Only when no rule claims it is the path
-/// retried as query text, so the title and scope fields can match the terms
+/// path alone is searched first. Only when no rule claims it, or only rules
+/// governing the whole repository do, is the path retried as query text, so the title and scope fields can match the terms
 /// it spells. That keeps a rule set whose `verify` blocks name no paths from
 /// being briefed on nothing, without letting a word match displace a glob
 /// match under `--limit`. The retry also needs more than one shared word; see
@@ -954,13 +954,28 @@ fn governing_tallied(
         .with_paths([relative.to_string()])
         .with_min_score(floor);
     let (decisions, tally) = index.search_adrs_tallied(&by_path, index.len());
-    if !decisions.is_empty() {
+    // A decision governing the whole repository matches every path, so it
+    // says nothing about this file: the retry still runs, and what it finds
+    // ranks first.
+    let whole_repository_only = decisions.iter().all(|decision| {
+        decision
+            .documents
+            .iter()
+            .all(|hit| hit.matched_globs.iter().all(|glob| glob.segments == 0))
+    });
+    if !whole_repository_only {
         return (decisions, tally);
     }
     let by_text = Query::new(relative.replace('/', " "))
         .with_paths([relative.to_string()])
         .with_min_score(floor);
-    retry_by_text(index, &by_text)
+    let (mut retried, retry_tally) = retry_by_text(index, &by_text);
+    if decisions.is_empty() {
+        return (retried, retry_tally);
+    }
+    retried.retain(|found| decisions.iter().all(|whole| whole.key != found.key));
+    retried.extend(decisions);
+    (retried, tally)
 }
 
 /// Distinct words a document must share with the path before the text retry
@@ -2920,6 +2935,38 @@ mod tests {
         assert!(hook_reply(&raw, &a).is_some(), "briefed with no floor");
         a.min_score = Some(1.0);
         assert_eq!(hook_reply(&raw, &a), None);
+    }
+
+    /// A decision for the whole repository, as `adr create` without `--scope`
+    /// writes it, matches every path, so it does not stop the text retry from
+    /// briefing a rule that names the file only in words, which ranks first.
+    #[test]
+    fn test_a_whole_repository_decision_does_not_hide_a_rule_found_by_words() {
+        let root = tempdir().unwrap();
+        let dir = crate::rules::rules_dir(root.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("payment-refunds.md"),
+            "# Payment Refunds: Idempotency\n\n### Rules\n\n- **R-P-001** MUST: Refunds carry an idempotency key.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("postgres.md"),
+            "---\nversion: 2\nname: postgres\nmetadata:\n  actual:\n    adr_id: id-postgres\n    status: accepted\n  scope:\n    root: .\n---\n\n# Use Postgres for storage\n\n### Rules\n\n- **R-A-001** MUST: Services store relational data in Postgres.\n",
+        )
+        .unwrap();
+        let file = root
+            .path()
+            .join("src/payment/refunds.ts")
+            .to_string_lossy()
+            .to_string();
+        let raw = envelope(root.path(), "PostToolUse", "Read", &file);
+
+        let out = hook_reply(&raw, &args(root.path())).expect("a brief");
+
+        let refunds = out.find("Refunds carry").expect(&out);
+        let postgres = out.find("Services store").expect(&out);
+        assert!(refunds < postgres, "{out}");
     }
 
     /// Hook mode with no pipe attached — a terminal, or the `/dev/null` a

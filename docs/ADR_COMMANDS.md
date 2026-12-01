@@ -60,7 +60,7 @@ Signed out, `create` writes the accepted decision file under `docs/adr/` and its
 | `--context POINT` | Why the decision is needed, one point per flag. Optional |
 | `--policy "LEVEL: statement"` | One policy per flag. LEVEL is `MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT` or `MAY` |
 | `--deciders NAMES` | The decision's Deciders line. Signed out only: a decision in Actual AI has none |
-| `--scope GLOB` | A path the decision applies to, relative to the repository root, one per flag. A leading `!` excludes. Leave it out for the whole repository |
+| `--scope GLOB` | A path the decision applies to, relative to the repository root, one per flag. A leading `!` excludes. Leave it out, or give only excludes, for the whole repository (minus those excludes) |
 | `--status accepted\|draft` | See [Accepted or draft](#accepted-or-draft). Signed out, only `accepted` |
 | `--root PATH` | Repository root to write into. Defaults to the current directory |
 | `--json` | Print the files written as JSON |

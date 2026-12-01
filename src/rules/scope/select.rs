@@ -694,6 +694,14 @@ pub fn prefilter_reason(hit: &Match) -> String {
         ));
     }
 
+    if parts.is_empty()
+        && hit
+            .contributions
+            .iter()
+            .any(|c| c.field == crate::rules::scope::index::Field::Path)
+    {
+        return "governs the whole repository".to_string();
+    }
     if parts.is_empty() {
         return "ranked by the scope index; no single signal carried it".to_string();
     }
@@ -731,16 +739,19 @@ mod tests {
         (root, index)
     }
 
-    /// A v2 rule file: `paths` declared when given, none when empty.
+    /// A v2 rule file declaring `paths`, or with none, a v1 file with no path
+    /// at all, found only by its words. (A v2 header with no paths governs its
+    /// whole root, so it would cover every diff.)
     fn v2_file(slug: &str, word: &str, paths: &[&str]) -> String {
-        let declared = if paths.is_empty() {
-            String::new()
-        } else {
-            let list: String = paths.iter().map(|p| format!("      - \"{p}\"\n")).collect();
-            format!("    paths:\n{list}")
-        };
+        let body = format!(
+            "# {word} {slug}: Rules\n\nScope: applies to {word}.\n\n### Rules\n\n- **R-A-001** MUST: a rule.\n"
+        );
+        if paths.is_empty() {
+            return body;
+        }
+        let list: String = paths.iter().map(|p| format!("      - \"{p}\"\n")).collect();
         format!(
-            "---\nversion: 2\nname: {slug}\nmetadata:\n  actual:\n    adr_id: id-{slug}\n  scope:\n    root: .\n{declared}---\n\n# {word} {slug}: Rules\n\nScope: applies to {word}.\n\n### Rules\n\n- **R-A-001** MUST: a rule.\n"
+            "---\nversion: 2\nname: {slug}\nmetadata:\n  actual:\n    adr_id: id-{slug}\n  scope:\n    root: .\n    paths:\n{list}---\n\n{body}"
         )
     }
 
