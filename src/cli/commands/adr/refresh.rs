@@ -67,6 +67,11 @@ const LOCK_WAIT: Duration = Duration::from_millis(500);
 /// The plugin skill that drafts a repository's first decisions.
 pub(super) const BOOTSTRAP_SKILL: &str = "adr-bootstrap";
 
+/// The recommendation when no decision governs but files under `docs/adr/`
+/// record decisions in another format: convert them with `actual adr
+/// normalize` before drafting new ones, so the new ones don't repeat them.
+pub(super) const NORMALIZE: &str = "normalize";
+
 /// Which decisions the refresh followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -95,8 +100,10 @@ pub(super) struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) create_all: Option<Vec<String>>,
     pub(super) create_all_changed: bool,
-    /// The skill to draft the repository's first decisions with, when the
-    /// refresh read its decisions, none governs, and that's news.
+    /// What to do next when the refresh read the repository's decisions,
+    /// none governs, and that's news: `normalize` when files under
+    /// `docs/adr/` aren't normalized, so they're converted rather than
+    /// drafted again, and otherwise the skill that drafts the first ones.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) recommendation: Option<&'static str>,
     pub(super) message: Option<String>,
@@ -317,7 +324,11 @@ pub(super) fn refresh(
     };
     let recommendation = governing
         .is_some_and(|found| found.none_is_news(record.governing))
-        .then_some(BOOTSTRAP_SKILL);
+        .then_some(if scan.unnormalized.is_empty() {
+            BOOTSTRAP_SKILL
+        } else {
+            NORMALIZE
+        });
     let unrecorded = keep(dir, root, |record| {
         record.apply_edits(&set, &drop);
         if !args.full {
@@ -383,7 +394,7 @@ pub(super) fn refresh(
         &applied,
         unnormalized_changed.then_some(scan.unnormalized.as_slice()),
         create_all.as_deref().filter(|_| create_all_changed),
-        recommendation.is_some(),
+        recommendation.map(|next| (next, scan.unnormalized.len())),
     );
     Report {
         mode,
@@ -964,14 +975,15 @@ fn save(dir: &Path, root: &Path, change: impl FnOnce(&mut Record)) -> Result<(),
 
 /// What a person should hear about a refresh: the rule files it changed;
 /// the files that aren't normalized and the files `create --all` would send,
-/// each list when it changed; and, when `recommend`, that no decision
-/// governs and which skill drafts the first.
+/// each list when it changed; and, when `recommend` names what to do next
+/// (with the count of files that aren't normalized), that no decision
+/// governs and how to get the first.
 fn message(
     mode: Mode,
     applied: &Applied,
     unnormalized: Option<&[Unnormalized]>,
     create_all: Option<&[String]>,
-    recommend: bool,
+    recommend: Option<(&str, usize)>,
 ) -> Option<String> {
     let mut lines = Vec::new();
     if applied.changed() > 0 {
@@ -1048,7 +1060,30 @@ fn message(
         }
         None => {}
     }
-    if recommend {
+    if let Some((NORMALIZE, count)) = recommend {
+        let (files, record, them, they_dont) = if count == 1 {
+            ("1 file".to_string(), "records", "it", "it doesn't")
+        } else {
+            (format!("{count} files"), "record", "them", "they don't")
+        };
+        lines.push(match mode {
+            Mode::SignedOut => format!(
+                "No decision under {DECISION_DIR}/ governs yet, and {files} there {record} \
+                 decisions in another format. Convert {them} before drafting new ones: \
+                 `actual adr normalize --all --dry-run` shows what it would write, and the \
+                 same command without `--dry-run` writes it. The plugin's \
+                 `{BOOTSTRAP_SKILL}` skill can then draft ADRs for what {they_dont} cover."
+            ),
+            Mode::SignedIn => format!(
+                "None of this repository's decisions in Actual AI governs yet, and {files} \
+                 under {DECISION_DIR}/ {record} decisions in another format. Convert {them} \
+                 before drafting new ones: `actual adr normalize --all --dry-run` shows what \
+                 it would write, and the same command with `--push` in place of `--dry-run` \
+                 writes it and saves each to Actual AI. The plugin's \
+                 `{BOOTSTRAP_SKILL}` skill can then draft ADRs for what {they_dont} cover."
+            ),
+        });
+    } else if recommend.is_some() {
         lines.push(match mode {
             Mode::SignedOut => format!(
                 "No decision under {DECISION_DIR}/ governs yet. To draft this repository's \
@@ -2120,7 +2155,7 @@ mod tests {
             &Applied::default(),
             None,
             Some(&paths),
-            false,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -2680,26 +2715,26 @@ mod tests {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
         let records = config.path().join(DIR_NAME);
-        // A file that isn't normalized isn't a decision yet, so both show.
+        // A file that isn't normalized isn't a decision yet, so both show, and
+        // the recommendation is to convert it rather than draft it again.
         let plain = write(root, "docs/adr/plain.md", "# Use Kafka\n");
 
         let first = refresh(root, &args(None), TODAY, Some(&records));
-        assert_eq!(first.recommendation, Some(BOOTSTRAP_SKILL));
+        assert_eq!(first.recommendation, Some(NORMALIZE));
         let message = first.message.clone().unwrap();
         assert!(message.contains("isn't normalized"), "{message}");
         assert!(
             message.ends_with(
-                "No decision under docs/adr/ governs yet. To draft this repository's first \
-                 ADRs, run the plugin's `adr-bootstrap` skill: `actual adr create` writes each \
-                 one you pick into docs/adr/."
+                "No decision under docs/adr/ governs yet, and 1 file there records decisions \
+                 in another format. Convert it before drafting new ones: `actual adr \
+                 normalize --all --dry-run` shows what it would write, and the same command \
+                 without `--dry-run` writes it. The plugin's `adr-bootstrap` skill can then \
+                 draft ADRs for what it doesn't cover."
             ),
             "{message}"
         );
         let json = json_text(&first);
-        assert!(
-            json.contains("\"recommendation\": \"adr-bootstrap\""),
-            "{json}"
-        );
+        assert!(json.contains("\"recommendation\": \"normalize\""), "{json}");
 
         // Still none governs, since a draft doesn't: nothing new to say.
         std::fs::remove_file(plain).unwrap();
@@ -2722,9 +2757,74 @@ mod tests {
                 any: true
             })
         );
+        // With every file normalized, the recommendation is the skill.
         std::fs::remove_file(accepted).unwrap();
         let again = refresh(root, &args(None), TODAY, Some(&records));
         assert_eq!(again.recommendation, Some(BOOTSTRAP_SKILL), "{again:?}");
+        assert!(
+            again.message.as_deref().unwrap().ends_with(
+                "No decision under docs/adr/ governs yet. To draft this repository's first \
+                 ADRs, run the plugin's `adr-bootstrap` skill: `actual adr create` writes each \
+                 one you pick into docs/adr/."
+            ),
+            "{again:?}"
+        );
+        assert!(
+            json_text(&again).contains("\"recommendation\": \"adr-bootstrap\""),
+            "{again:?}"
+        );
+    }
+
+    #[test]
+    fn decisions_in_another_format_are_recommended_for_normalizing_in_both_modes() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, Some("git@github.com:actual-software/actual-cli.git"));
+        let records = tmp.path().join("records");
+        write(root, "docs/adr/0001-use-kafka.md", "# Use Kafka\n");
+        write(root, "docs/adr/0002-use-redis.md", "# Use Redis\n");
+        {
+            let config = tempdir().unwrap();
+            let _guards = signed_out(config.path());
+            let out = refresh(root, &args(None), TODAY, Some(&records));
+            assert_eq!(out.recommendation, Some(NORMALIZE), "{out:?}");
+            let message = out.message.unwrap();
+            assert!(
+                message
+                    .contains("governs yet, and 2 files there record decisions in another format."),
+                "{message}"
+            );
+            assert!(!message.contains("--push"), "{message}");
+        }
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let mut server = mockito::Server::new();
+        server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(r#"{"adrs":[],"suggestions":[]}"#)
+            .create();
+        let signed_in = refresh(root, &args(Some(&server)), TODAY, Some(&records));
+        assert_eq!(signed_in.recommendation, Some(NORMALIZE), "{signed_in:?}");
+        assert!(
+            signed_in.message.as_deref().unwrap().ends_with(
+                "None of this repository's decisions in Actual AI governs yet, and 2 files \
+                 under docs/adr/ record decisions in another format. Convert them before \
+                 drafting new ones: `actual adr normalize --all --dry-run` shows what it would \
+                 write, and the same command with `--push` in place of `--dry-run` writes it \
+                 and saves each to Actual AI. The plugin's `adr-bootstrap` skill can then draft \
+                 ADRs for what they don't cover."
+            ),
+            "{signed_in:?}"
+        );
     }
 
     #[test]
@@ -2805,7 +2905,7 @@ mod tests {
             &Applied::default(),
             Some(&list),
             None,
-            false,
+            None,
         )
         .unwrap();
         assert!(
