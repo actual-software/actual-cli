@@ -486,6 +486,7 @@ fn exec_hook_with(args: &PlanCheckArgs, host: HookHost, raw: &str) {
             rules_dir: &rules_dir,
             max_rounds: args.max_rounds,
             ask: None,
+            note: None,
             codex_ask: args.codex_ask,
             picker: args.codex_picker && picker_available,
             #[cfg(feature = "telemetry")]

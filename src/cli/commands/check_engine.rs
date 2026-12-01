@@ -1110,13 +1110,8 @@ pub(super) struct CheckJson {
     unjudged_covering: scope::UnjudgedCovering,
 }
 
-pub(super) fn render_json(outcome: &Outcome, kind: check::ArtifactKind) -> String {
-    serde_json::to_string_pretty(&check_json(outcome, kind))
-        .expect("plan check report is serializable — this is a programmer error")
-}
-
-/// [`render_json`]'s report, for a caller that prints fields of its own
-/// beside it.
+/// A direct run's `--json` report, which each command prints with fields of
+/// its own beside it.
 pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJson {
     let copy = artifact_copy(kind);
     match outcome {
@@ -2885,6 +2880,17 @@ fn reply(run: &HookRun<'_>, reply: Reply) {
             super::adr_report::mark(session_id, run.rules_dir, ask, on_block)
         })
         .map(|(ask, _)| ask.text(on_block));
+    let reply = match (reply, run.note) {
+        (Reply::Silent, Some(note)) => Reply::Notice(note.to_string()),
+        (Reply::Status(message) | Reply::Notice(message), Some(note)) => {
+            Reply::Notice(format!("{message}\n\n{note}"))
+        }
+        (reply, _) => reply,
+    };
+    let deny = |reason: &str| match run.note {
+        Some(note) => run.host.deny_with_notice(reason, note),
+        None => run.host.deny(reason),
+    };
     let json = match (reply, question) {
         (Reply::Silent, None) => return,
         (Reply::Status(message), None) => match run.host.status(&message) {
@@ -2892,12 +2898,12 @@ fn reply(run: &HookRun<'_>, reply: Reply) {
             None => return,
         },
         (Reply::Notice(message), None) => run.host.notice(&message),
-        (Reply::Deny(reason), None) => run.host.deny(&reason),
+        (Reply::Deny(reason), None) => deny(&reason),
         (Reply::Silent, Some(question)) => run.host.deny(question),
         (Reply::Status(message) | Reply::Notice(message), Some(question)) => {
             run.host.deny_with_notice(question, &message)
         }
-        (Reply::Deny(reason), Some(question)) => run.host.deny(&format!("{reason}\n\n{question}")),
+        (Reply::Deny(reason), Some(question)) => deny(&format!("{reason}\n\n{question}")),
     };
     emit(json);
 }
@@ -2932,6 +2938,9 @@ pub(super) struct HookRun<'a> {
     pub max_rounds: u32,
     /// The ADR question, when this round may be the turn's first to ask it.
     pub ask: Option<&'a super::adr_report::PreparedAsk>,
+    /// A notice the user sees with whatever this round answers, such as the
+    /// files left out of a diff because they were too large to check.
+    pub note: Option<&'a str>,
     /// `--codex-ask`: on Codex, a conflict ends the turn for the user to
     /// answer (see [`HookHost::stop`]) instead of sending the agent back.
     pub codex_ask: bool,
@@ -3561,6 +3570,10 @@ fn truncate_line(text: &str, width: usize) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    fn render_json(outcome: &Outcome, kind: check::ArtifactKind) -> String {
+        serde_json::to_string_pretty(&check_json(outcome, kind)).unwrap()
+    }
 
     use crate::cli::args::DEFAULT_MAX_ROUNDS;
     use std::path::PathBuf;
@@ -6014,6 +6027,7 @@ pub(crate) mod tests {
             rules_dir,
             max_rounds,
             ask: None,
+            note: None,
             codex_ask: false,
             picker: false,
             #[cfg(feature = "telemetry")]
