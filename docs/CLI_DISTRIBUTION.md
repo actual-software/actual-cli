@@ -8,7 +8,7 @@ How the `actual` binary is built and published to Homebrew, npm, and GitHub Rele
 
 A release is triggered by merging a version bump to `main`: `.github/workflows/tag-release.yml` tags the merged commit `v<version>`, and the tag starts the release. Pre-release tags (suffixed with `-alpha`, `-beta`, `-rc`, or `-test`) are detected and skipped by the release workflow — only clean semver tags (e.g. `v0.2.0`) produce published artifacts.
 
-One workflow, `.github/workflows/release.yml`, builds the binaries once per tag and feeds every channel from that build: the two GitHub Releases, the Homebrew tap and the five npm packages. It also writes `SHA256SUMS` for the four tarballs, which a member of the signing group signs after the release (see [RELEASE_SIGNING.md](RELEASE_SIGNING.md)).
+One workflow, `.github/workflows/release.yml`, builds the binaries once per tag and feeds every channel from that build: the two GitHub Releases, the Homebrew tap and the five npm packages. It also writes `SHA256SUMS` for the four tarballs and signs it once both GitHub Releases are up (see [RELEASE_SIGNING.md](RELEASE_SIGNING.md)).
 
 A pull request that changes `release.yml`, the signing tool in `crates/release-sign` or the public keys in `release-keys/` runs the workflow as a dry run: the same build, `SHA256SUMS` and npm packages, all checked, with every publishing job skipped.
 
@@ -18,7 +18,7 @@ A pull request that changes `release.yml`, the signing tool in `crates/release-s
 
 Open a pull request that bumps `version` in `Cargo.toml`, with the matching `Cargo.lock` change, and adds the release's `CHANGELOG.md` entry, the way `chore: release v0.8.0` did. [`.github/CODEOWNERS`](../.github/CODEOWNERS) owns `Cargo.toml` and the release pipeline, so the bump needs an approving review from a teammate; other pull requests can merge without one.
 
-Merging it is the release. `Tag Release` (`.github/workflows/tag-release.yml`) runs on every push to `main` that changes `Cargo.toml`. When the `Cargo.toml` version has no tag yet, it creates `v<version>` on the merged commit, and the release workflow fires on that tag. A `Cargo.toml` change that leaves the version alone, such as a dependency update, finds its tag already there and does nothing. A version lower than the latest release fails `Tag Release` and publishes nothing. Once the release workflow has published both GitHub Releases, a member of the signing group signs the release's `SHA256SUMS` with `cargo run -p release-sign -- release <tag> --kms-key <key version>`, as [RELEASE_SIGNING.md](RELEASE_SIGNING.md) describes.
+Merging it is the release. `Tag Release` (`.github/workflows/tag-release.yml`) runs on every push to `main` that changes `Cargo.toml`. When the `Cargo.toml` version has no tag yet, it creates `v<version>` on the merged commit, and the release workflow fires on that tag. A `Cargo.toml` change that leaves the version alone, such as a dependency update, finds its tag already there and does nothing. A version lower than the latest release fails `Tag Release` and publishes nothing. Once both GitHub Releases are up, the workflow's `Sign Release` job signs the release's `SHA256SUMS` and uploads `SHA256SUMS.minisig` to both. If that job fails, re-run it or sign by hand, as [RELEASE_SIGNING.md](RELEASE_SIGNING.md#signing-by-hand) describes.
 
 Nobody pushes `v*` tags by hand: the "Release Tags" ruleset lets only the release GitHub App create, move or delete them, and `Tag Release` creates the tag with that app's token (`RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY`). A tag created with the workflow's own `GITHUB_TOKEN` would not start the release workflow. The release workflow still stops before it builds anything unless the tag is on `main`, matches the `Cargo.toml` version and is newer than the latest release.
 
@@ -94,7 +94,7 @@ SHA256SUMS
 SHA256SUMS.minisig
 ```
 
-`SHA256SUMS` lists the four tarballs in `sha256sum` format and ships with the release. `SHA256SUMS.minisig` appears once a member of the signing group has signed the release; [RELEASE_SIGNING.md](RELEASE_SIGNING.md) covers checking a download against it.
+`SHA256SUMS` lists the four tarballs in `sha256sum` format and ships with the release. `SHA256SUMS.minisig` appears a few minutes later, once the workflow's `Sign Release` job has signed it; [RELEASE_SIGNING.md](RELEASE_SIGNING.md) covers checking a download against it.
 
 ---
 
@@ -161,4 +161,4 @@ To undo a bad minimum, remove the tag or point it at an older release. A refused
 | 3 | Tarballs contain a single `actual` binary at root (no subdirectory) | Simplifies Homebrew formula and manual install — `tar xzf` drops the binary directly into the current directory |
 | 4 | Release assets mirrored to `actual-software/actual-releases` | Gave Homebrew, manual installs, and the npm scaffolding a public home while this repo was private. This repo is public now and its releases carry the same assets, but the formula and the README still download from `actual-releases` |
 | 5 | Signing conditional on `APPLE_CERTIFICATE_P12` presence | Forks and contributors can still build and test release artifacts without Apple credentials. No release run has had the secret, so no release has been Developer ID signed yet |
-| 6 | `SHA256SUMS` signed with minisign, by an org key in Google Cloud KMS, by hand after each release | Anyone can check a download with stock `minisign -V`, the key can't be exported, and nothing in GitHub can make a signature. See [RELEASE_SIGNING.md](RELEASE_SIGNING.md) |
+| 6 | `SHA256SUMS` signed with minisign, by an org key in Google Cloud KMS, by the release workflow (by hand through v0.18.0) | Anyone can check a download with stock `minisign -V` and the key can't be exported. Until v0.18.0 nothing in GitHub could make a signature, but once merging a version bump released automatically (#989), nobody was prompted to sign and 0.18.0 shipped unsigned. The workflow now signs through Workload Identity Federation, trusted only for `release.yml`'s signing job on a `v*` tag, so the signature vouches for that workflow rather than for a person's check, and write access to this repository is enough to get a release signed. See [RELEASE_SIGNING.md](RELEASE_SIGNING.md#who-can-sign) |

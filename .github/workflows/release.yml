@@ -424,6 +424,82 @@ jobs:
             --notes "Release assets for actual-cli $GITHUB_REF_NAME. Source: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             dist/*.tar.gz dist/SHA256SUMS
 
+  # Signs the release's SHA256SUMS with the primary key in Cloud KMS and adds
+  # SHA256SUMS.minisig to both release pages. Google trusts this job through
+  # Workload Identity Federation only for release.yml pushed as a v* tag of
+  # this repository and only in the release-signing environment, so the npm
+  # publish job's OIDC token can't sign. The service account it becomes can
+  # sign with release-signing-primary and nothing else (on-prem gcp-staging
+  # stage-1-core, actual-cli-release-signing.tf). If it fails, the release
+  # stays published and unsigned, and the job opens an issue saying so.
+  sign-release:
+    name: Sign Release
+    needs: [check-stable, github-release]
+    if: needs.check-stable.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: write        # upload SHA256SUMS.minisig to this repository's release
+      actions: read          # release-sign reads this run's release-assets artifact
+      issues: write          # report a failed signing
+      id-token: write        # exchanged for the signer service account through WIF
+    env:
+      RELEASE_SIGN_KMS_KEY: projects/august-tower-507115-i7/locations/us/keyRings/actual-cli-release/cryptoKeys/release-signing-primary/cryptoKeyVersions/1
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7  # stable
+        with:
+          toolchain: "1.99.1"  # pinned until clippy and coverage pass on 1.100
+
+      # No cargo cache here: this job can sign, so it builds only from the
+      # locked sources. Build scripts still run where the job can mint an
+      # OIDC token, as they would on a signer's laptop.
+      - name: Build release-sign
+        run: cargo build --locked -p release-sign
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093  # v3
+        with:
+          workload_identity_provider: projects/841840365424/locations/global/workloadIdentityPools/github-actual-cli-release/providers/actual-cli-release
+          service_account: actual-cli-release-signer@august-tower-507115-i7.iam.gserviceaccount.com
+
+      # The same checks a person's run makes: this run's release-assets
+      # artifact, then both release pages against it, before anything is signed.
+      - name: Check both release pages and sign SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          target/debug/release-sign release "$GITHUB_REF_NAME" \
+            --run "$GITHUB_RUN_ID" --no-upload --out-dir "$RUNNER_TEMP/signature"
+
+      - name: Upload the signature to this repository's release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/signature/SHA256SUMS.minisig" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Upload the signature to the public releases repo
+        env:
+          GH_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/signature/SHA256SUMS.minisig" \
+            --repo actual-software/actual-releases --clobber
+
+      - name: Report an unsigned release
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME is published but not signed" \
+            --body "The Sign Release job failed in $RUN_URL, so $GITHUB_REF_NAME has no SHA256SUMS.minisig and hand-downloaded copies can't self-update to it. Re-run the failed job, or have a member of the signing group sign it by hand (docs/RELEASE_SIGNING.md#signing-by-hand)."
+
   update-homebrew-tap:
     name: Update Homebrew Tap
     needs: [check-stable, github-release]
