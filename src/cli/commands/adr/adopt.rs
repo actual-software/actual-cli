@@ -573,6 +573,9 @@ const PROBE_FAILED: &str = "probing the runners failed";
 
 fn model_from(resolved: rules_rank::ResolvedRunner) -> Model<rules_rank::SelectionRunner> {
     Model {
+        cache: crate::config::paths::config_dir()
+            .ok()
+            .map(|dir| dir.join(EXTRACTION_CACHE)),
         label: resolved.label(),
         model: resolved.model.clone(),
         max_budget_usd: resolved.max_budget_usd,
@@ -587,6 +590,29 @@ struct Model<R> {
     /// The configured cap on each call, which only the Claude CLI enforces.
     max_budget_usd: Option<f64>,
     label: String,
+    /// Where a dry run keeps each model answer for the real run to use.
+    cache: Option<PathBuf>,
+}
+
+/// The folder, in the config directory, of the model's answers a dry run
+/// kept, so the run that writes uses the policies the dry run showed rather
+/// than asking the model again.
+const EXTRACTION_CACHE: &str = "normalize-extractions";
+
+/// A kept answer's file: named from the doc's path and its exact text, so an
+/// edit to the doc asks the model again.
+fn cached_extraction_path(dir: &Path, rel: &str, text: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(rel.as_bytes());
+    hash.update([0]);
+    hash.update(text.as_bytes());
+    let hex: String = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    dir.join(format!("{hex}.json"))
 }
 
 /// Per-file JSON from `--extracted` or `--answers`, keyed by each doc's path
@@ -816,19 +842,45 @@ async fn run_normalize<R: StructuredRunner>(
                 progress.reading(prose, &model.label);
                 for prepared in converting.iter_mut().filter(|p| wants_model(p)) {
                     progress.file(&prepared.rel);
-                    let prompt = normalize::model_prompt(&prepared.rel, &prepared.text, &dirs);
-                    let answer = model
-                        .runner
-                        .run_structured_json(
-                            &prompt,
-                            normalize::MODEL_SCHEMA,
-                            model.model.as_deref(),
-                            model.max_budget_usd,
-                            crate::runner::structured::Tuning::default(),
-                        )
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(normalize::from_model);
+                    let kept = model
+                        .cache
+                        .as_deref()
+                        .map(|dir| cached_extraction_path(dir, &prepared.rel, &prepared.text));
+                    let cached = kept
+                        .as_deref()
+                        .and_then(|path| std::fs::read(path).ok())
+                        .and_then(|bytes| serde_json::from_slice::<Extraction>(&bytes).ok());
+                    let reused = cached.is_some();
+                    let answer = match cached {
+                        Some(extraction) => Ok(extraction),
+                        None => {
+                            let prompt =
+                                normalize::model_prompt(&prepared.rel, &prepared.text, &dirs);
+                            model
+                                .runner
+                                .run_structured_json(
+                                    &prompt,
+                                    normalize::MODEL_SCHEMA,
+                                    model.model.as_deref(),
+                                    model.max_budget_usd,
+                                    crate::runner::structured::Tuning::default(),
+                                )
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(normalize::from_model)
+                        }
+                    };
+                    // A dry run keeps the answer it showed; the run that
+                    // writes uses it once and lets it go.
+                    if let (Ok(extraction), Some(path)) = (&answer, kept.as_deref()) {
+                        if args.dry_run && !reused {
+                            let _ = path.parent().map(std::fs::create_dir_all);
+                            let _ = serde_json::to_vec(extraction)
+                                .map(|bytes| crate::config::paths::write_secure(path, &bytes));
+                        } else if !args.dry_run && reused {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
                     match answer {
                         Ok(mut extraction) => {
                             let found = &prepared.read.found;
@@ -1448,6 +1500,7 @@ mod tests {
                     model: None,
                     max_budget_usd: Some(BUDGET),
                     label: "fake".to_string(),
+                    cache: None,
                 }),
                 None => Err("no runner here".to_string()),
             },
@@ -1934,6 +1987,61 @@ mod tests {
             err.to_string().contains("isn't a markdown file under"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn the_run_that_writes_uses_the_answer_its_dry_run_showed() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("src/lib.rs"), "");
+        let doc = adr(root, "0008-cache.md", PROSE);
+        let cache = dir.path().join("cache");
+        let with = |args: &AdrNormalizeArgs, policy: &str| {
+            let mut answer = model_answer();
+            answer["policies"] = serde_json::json!([policy]);
+            let cache = cache.clone();
+            block(run_normalize(
+                args,
+                root,
+                TODAY,
+                None,
+                &Progress::new(true),
+                move || {
+                    Ok(Model {
+                        runner: Fake {
+                            answer: Ok(answer),
+                            calls: AtomicUsize::new(0),
+                        },
+                        model: None,
+                        max_budget_usd: Some(BUDGET),
+                        label: "fake".to_string(),
+                        cache: Some(cache),
+                    })
+                },
+            ))
+            .unwrap()
+        };
+        let mut dry = args(&[]);
+        dry.dry_run = true;
+        let shown = with(&dry, "MUST: Sessions are cached in Redis.");
+        let diff = file(&shown, "0008-cache.md").diff.clone().unwrap();
+        assert!(
+            diff.contains("MUST: Sessions are cached in Redis."),
+            "{diff}"
+        );
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+
+        // The model would answer differently now; the dry run's answer wins,
+        // and is let go once written.
+        let written = with(&args(&[]), "SHOULD: Sessions live in memory.");
+        assert_eq!(file(&written, "0008-cache.md").outcome, Outcome::Written);
+        let text = std::fs::read_to_string(&doc).unwrap();
+        assert!(
+            text.contains("MUST: Sessions are cached in Redis."),
+            "{text}"
+        );
+        assert!(!text.contains("Sessions live in memory"), "{text}");
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
     }
 
     #[test]

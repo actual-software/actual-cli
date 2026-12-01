@@ -835,6 +835,10 @@ The log holds no plan, diff, rule text or judge's reasoning, and no override rea
 
 The telemetry setting doesn't change it. The log is written with telemetry off and in a build without telemetry. Set `ACTUAL_ENFORCEMENT_LOG=off` (in any case) in the environment the checks run in to stop new lines. The lines already written stay until you delete the file, and `actual stats` says the log is off.
 
+### Normalize's kept model answers (stay on your machine)
+
+When `actual adr normalize --dry-run` asks a model for the policies of a decision written as prose, it keeps the answer (the decision's title, status, context, policies and scope as the model read them) in `normalize-extractions/` in the user config directory (by default `~/.actualai/actual/`), readable only by you (`0600`), in a file named by a hash of the doc's path and text. The run that writes uses that answer, so it writes what the dry run showed, and then deletes the file; an edit to the doc asks the model again. A dry run that's never followed by a run that writes leaves its files there. The CLI never uploads them and no telemetry event reads them.
+
 ### Update check (sent to the npm registry)
 
 At most once a day, after a command run at a terminal, the CLI asks the npm
