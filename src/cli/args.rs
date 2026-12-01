@@ -1051,6 +1051,13 @@ pub struct AdrNormalizeArgs {
     #[arg(long, value_name = "REPO", requires = "push")]
     pub repo: Option<String>,
 
+    /// How --push saves an accepted doc, as `create --status` does:
+    /// `accepted` governs at once, `draft` waits for a publish. Defaults to
+    /// accepted at a terminal and draft when no person is at one. A doc
+    /// normalized as a draft is saved as one either way.
+    #[arg(long, value_enum, requires = "push")]
+    pub status: Option<crate::api::adr_types::SaveStatus>,
+
     /// Repository root to read. Defaults to the current directory.
     #[arg(long, value_name = "PATH")]
     pub root: Option<std::path::PathBuf>,
