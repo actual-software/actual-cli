@@ -321,7 +321,7 @@ pub(super) fn run_pipeline_filtered(
     // — `resolve` only probes local binary/API-key availability, no
     // network call — so there is no reason to thread two different caps
     // through one cached runner instead.
-    let resolved_runner = match rules_rank::resolve_with_defaults(
+    let resolved_runner = match rules_rank::resolve_for_judge(
         knobs.runner,
         knobs.model,
         &cfg,

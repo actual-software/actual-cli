@@ -71,8 +71,10 @@ pub const RANK_CODEX_MODEL: &str = "gpt-6.2-sol";
 /// listed; the others keep theirs.
 #[derive(Debug, Clone, Copy)]
 struct ModelDefaults {
-    /// For `claude-cli` and `anthropic-api`.
+    /// For `claude-cli`.
     claude: &'static str,
+    /// For `anthropic-api`.
+    anthropic: &'static str,
     /// For `codex-cli`. `None` lets Codex choose.
     codex: Option<&'static str>,
 }
@@ -80,13 +82,35 @@ struct ModelDefaults {
 /// What every call but a rank falls back to.
 const GENERAL_MODELS: ModelDefaults = ModelDefaults {
     claude: DEFAULT_MODEL,
+    anthropic: DEFAULT_MODEL,
     codex: None,
 };
 
 /// What a stage-2 rank falls back to.
 const RANK_MODELS: ModelDefaults = ModelDefaults {
     claude: RANK_CLAUDE_MODEL,
+    anthropic: RANK_CLAUDE_MODEL,
     codex: Some(RANK_CODEX_MODEL),
+};
+
+/// The model the conformance judge behind `plan-check` and `impl-check` uses
+/// on `claude-cli` when neither `--model` nor the config names one.
+///
+/// `claude-sonnet-4-6` often sent the judge's answer as JSON that did not
+/// parse when it quoted code full of quotes, backslashes or a closing `);`,
+/// and the check then did not run. This model's answer follows the schema's
+/// field order, as a schema-constrained answer does, and parsed every time it
+/// was measured, on those same quotes.
+pub const JUDGE_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
+
+/// What the conformance judge falls back to. anthropic-api keeps
+/// [`DEFAULT_MODEL`]: its runner forces the answer tool with `tool_choice`,
+/// which Anthropic documents Sonnet 5.5 as rejecting with a 400. Codex keeps
+/// its own choice.
+const JUDGE_MODELS: ModelDefaults = ModelDefaults {
+    claude: JUDGE_CLAUDE_MODEL,
+    anthropic: DEFAULT_MODEL,
+    codex: None,
 };
 
 /// One of the five backends, chosen at run time.
@@ -285,7 +309,7 @@ fn build(
         }
         RunnerChoice::AnthropicApi => {
             let key = api_key("ANTHROPIC_API_KEY", cfg.anthropic_api_key.as_deref())?;
-            let model = configured.unwrap_or(defaults.claude).to_string();
+            let model = configured.unwrap_or(defaults.anthropic).to_string();
             let runner = AnthropicApiRunner::with_max_tokens(
                 key,
                 model.clone(),
@@ -392,8 +416,8 @@ pub fn resolve_with_defaults(
 /// [`RANK_CODEX_MODEL`] when neither `model` nor the config names one.
 ///
 /// Its own entry point, rather than a model default inside `resolve`, because
-/// the conformance judge and `adr adopt` resolve through `resolve` too and
-/// keep their own defaults.
+/// `adr adopt` resolves through `resolve` and keeps its own default, as the
+/// conformance judge does through [`resolve_for_judge`].
 pub fn resolve_for_rank(
     explicit: Option<&RunnerChoice>,
     model: Option<&str>,
@@ -407,6 +431,25 @@ pub fn resolve_for_rank(
         RANK_TIMEOUT_SECS,
         defaults,
         &RANK_MODELS,
+    )
+}
+
+/// [`resolve_with_defaults`] for the conformance judge, falling back to
+/// [`JUDGE_CLAUDE_MODEL`] when neither `model` nor the config names one.
+pub fn resolve_for_judge(
+    explicit: Option<&RunnerChoice>,
+    model: Option<&str>,
+    cfg: &Config,
+    timeout_cap_secs: u64,
+    defaults: &[RunnerChoice],
+) -> Result<ResolvedRunner, String> {
+    resolve_inner(
+        explicit,
+        model,
+        cfg,
+        timeout_cap_secs,
+        defaults,
+        &JUDGE_MODELS,
     )
 }
 
@@ -1054,6 +1097,56 @@ mod tests {
             resolved.label(),
             format!("claude-cli ({RANK_CLAUDE_MODEL})")
         );
+    }
+
+    /// The judge falls back to its own model on claude-cli, not the general
+    /// default, while a named model still wins, anthropic-api keeps the general
+    /// default (its forced tool use is refused by the judge's claude-cli
+    /// model) and Codex keeps its own choice.
+    #[test]
+    #[cfg(unix)]
+    fn test_resolve_for_judge_uses_the_judge_model() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let claude = fake_backend(dir.path(), "claude", "{}");
+        let codex = fake_backend(dir.path(), "codex", "{}");
+        let _claude = EnvGuard::set("CLAUDE_BINARY", claude.to_str().unwrap());
+        let _codex = EnvGuard::set("CODEX_BINARY", codex.to_str().unwrap());
+        let judge = |model| {
+            resolve_for_judge(
+                Some(&RunnerChoice::ClaudeCli),
+                model,
+                &config(),
+                150,
+                DEFAULT_RUNNERS,
+            )
+            .unwrap()
+            .model
+        };
+
+        assert_eq!(judge(None).as_deref(), Some(JUDGE_CLAUDE_MODEL));
+        assert_ne!(JUDGE_CLAUDE_MODEL, DEFAULT_MODEL);
+        assert_eq!(
+            judge(Some("claude-sonnet-4-6")).as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        let codex = build(
+            &RunnerChoice::CodexCli,
+            None,
+            &config(),
+            Duration::from_secs(1),
+            &JUDGE_MODELS,
+        );
+        assert_eq!(codex.unwrap().model, None);
+        let _key = EnvGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let anthropic = build(
+            &RunnerChoice::AnthropicApi,
+            None,
+            &config(),
+            Duration::from_secs(1),
+            &JUDGE_MODELS,
+        );
+        assert_eq!(anthropic.unwrap().model.as_deref(), Some(DEFAULT_MODEL));
     }
 
     /// A backend that picks its own model has no model to display, and the
