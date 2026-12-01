@@ -319,6 +319,7 @@ async fn run_subprocess<T: DeserializeOwned>(
     cmd.env_remove("CLAUDECODE");
     cmd.env_remove("CLAUDE_CODE_ENTRYPOINT");
     cmd.env(SUBPROCESS_MARKER_ENV, "1");
+    crate::runner::binary::pass_hook_oauth_token(&mut cmd);
 
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
@@ -471,6 +472,7 @@ async fn run_subprocess_streaming<T: DeserializeOwned>(
     cmd.env_remove("CLAUDECODE");
     cmd.env_remove("CLAUDE_CODE_ENTRYPOINT");
     cmd.env(SUBPROCESS_MARKER_ENV, "1");
+    crate::runner::binary::pass_hook_oauth_token(&mut cmd);
 
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
@@ -1241,6 +1243,79 @@ mod tests {
                 "1",
                 "{label} did not set {SUBPROCESS_MARKER_ENV}"
             );
+        }
+    }
+
+    /// Runs [`every_claude_spawn_gets_the_hook_session_token`] the way a Claude
+    /// Code hook runs the CLI: a parent holding `CLAUDE_CODE_OAUTH_TOKEN`, named
+    /// in `CLAUDE_PID`, starts this test binary without it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_claude_spawns_get_the_token_claude_code_withholds_from_hooks() {
+        // Without the marker the child test checks nothing, so `--ignored` runs pass.
+        every_claude_spawn_gets_the_hook_session_token();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(r#"env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_PID=$$ "$0" "$@"; exit $?"#)
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "runner::subprocess::tests::every_claude_spawn_gets_the_hook_session_token",
+                "--exact",
+                "--ignored",
+            ])
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "fake-hook-session-token")
+            .env("ACTUAL_TEST_HOOK_TOKEN_CHILD", "1")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{stderr}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by test_claude_spawns_get_the_token_claude_code_withholds_from_hooks"]
+    #[cfg(target_os = "linux")]
+    fn every_claude_spawn_gets_the_hook_session_token() {
+        use std::os::unix::fs::PermissionsExt;
+        // Only under its parent test, which sets up the hook's process tree.
+        if std::env::var_os("ACTUAL_TEST_HOOK_TOKEN_CHILD").is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("calls.log");
+            let script = dir.path().join("fake-claude.sh");
+            // Logs each call's arguments and token. `auth status --json` fails as
+            // an older claude does, so each probe's fallback spawn runs too.
+            let write_script = |stdout: &str| {
+                let content = format!(
+                    "#!/bin/sh\necho \"$*:${{CLAUDE_CODE_OAUTH_TOKEN:-none}}\" >> \"{}\"\n\
+                     if [ \"$3\" = --json ]; then echo 'unknown option --json' >&2; exit 1; fi\n\
+                     echo '{stdout}'\n",
+                    log.display()
+                );
+                std::fs::write(&script, content).unwrap();
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            let timeout = Duration::from_secs(10);
+            let rt = tokio::runtime::Runtime::new().unwrap();
+
+            write_script(r#"{"ok":true}"#);
+            let _: serde_json::Value = rt.block_on(run_subprocess(&script, timeout, &[])).unwrap();
+            write_script(&stream_result_line(serde_json::json!({"ok": true})));
+            let _: serde_json::Value = rt
+                .block_on(run_subprocess_streaming(&script, timeout, &[], None))
+                .unwrap();
+            write_script(r#"{"loggedIn":true}"#);
+            crate::runner::probe::probe_claude_auth(&script, timeout).unwrap();
+            crate::cli::commands::auth::check_auth_with_timeout(&script, timeout).unwrap();
+
+            let calls = std::fs::read_to_string(&log).unwrap();
+            let tokens: Vec<_> = calls.lines().map(|l| l.rsplit(':').next()).collect();
+            assert_eq!(tokens, [Some("fake-hook-session-token"); 6], "{calls}");
+            assert!(std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_none());
         }
     }
 
