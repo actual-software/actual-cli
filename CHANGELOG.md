@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Signed in, in a checkout with no connected repository (no `origin` remote, or one Actual AI doesn't know), `actual adr create` with no `--repo`, and `actual adr publish` and `actual adr update` of an id a file under `docs/adr/` carries, work on the files as they do signed out, so a draft `actual adr normalize` wrote can be published. Each prints one line on stderr saying the decisions stay in `docs/adr/` and how to save them in Actual AI. Before, `create` exited 2 asking for `--repo`, and `publish` looked only in Actual AI and said no decision had the id. `create --file`, `--all`, `--status draft` and `--allow-duplicate` still need a connected repository and exit 2 saying what to do instead; a remote that matches several connected repositories still asks for `--repo`. See [Write and draft decisions](https://docs.actual.ai/guides/write-and-draft-decisions#signed-in-with-no-connected-repository)
+
 ## [0.19.1] - 2026-12-01
 
 ### Changed

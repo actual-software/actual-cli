@@ -44,6 +44,17 @@ pub(super) struct Written {
 
 pub(super) fn exec_create(args: &AdrCreateArgs) -> Result<(), ActualError> {
     refuse_signed_in_flags(args)?;
+    create_and_report(args)
+}
+
+/// `create` signed in when the checkout has no connected repository: the
+/// signed-out create, refusing what only a connected repository can take.
+pub(super) fn exec_create_unconnected(args: &AdrCreateArgs) -> Result<(), ActualError> {
+    refuse_unconnected_flags(args)?;
+    create_and_report(args)
+}
+
+fn create_and_report(args: &AdrCreateArgs) -> Result<(), ActualError> {
     let run = super::telemetry::Run::start();
     let mut creation = Creation::local();
     let result = create_and_print(args, &mut creation);
@@ -86,6 +97,34 @@ fn refuse_signed_in_flags(args: &AdrCreateArgs) -> Result<(), ActualError> {
         "`--allow-duplicate` lets Actual AI save a decision that looks like one it holds, \
          which needs `actual login`. Signed out, `create` compares with nothing; \
          `actual adr check` lists likely duplicates."
+    } else {
+        return Ok(());
+    };
+    Err(ActualError::AdrPathway(refusal.to_string()))
+}
+
+/// Refuse the flags that need a connected repository, signed in in a
+/// checkout that has none, each with what to do instead. `--repo` never gets
+/// here: it picks the repository.
+fn refuse_unconnected_flags(args: &AdrCreateArgs) -> Result<(), ActualError> {
+    let refusal = if args.file.is_some() {
+        "`--file` sends a decision file to this checkout's repository in Actual AI, and it \
+         has none, so the file stays in docs/adr/, where it needs no sending: `actual adr \
+         publish <id>` accepts a draft, and `actual adr refresh` writes an accepted file's \
+         rule file. Pass `--repo` to send it to a connected repository."
+    } else if args.all {
+        "`--all` sends the decision files under docs/adr/ to this checkout's repository in \
+         Actual AI, and it has none, so they stay in docs/adr/, where they need no sending: \
+         `actual adr check` checks them, and `actual adr refresh` writes the rule file of \
+         each accepted one. Pass `--repo` to send them to a connected repository."
+    } else if args.status == Some(SaveStatus::Draft) {
+        "`--status draft` saves a draft in this checkout's repository in Actual AI, and it \
+         has none. In docs/adr/ `create` writes an accepted decision, so leave `--status` \
+         out, or pass `--repo` to save a draft in a connected repository."
+    } else if args.allow_duplicate {
+        "`--allow-duplicate` lets Actual AI save a decision that looks like one it holds, and \
+         this checkout has no repository there. In docs/adr/ `create` compares with nothing, \
+         so leave it out; `actual adr check` lists likely duplicates."
     } else {
         return Ok(());
     };
@@ -432,7 +471,7 @@ pub(super) async fn cloud_decisions(
     };
     let (repo, scope, note) = match pick_repo(&session, repo_flag, root).await {
         Ok(RepoPick::Chosen(repo)) => (Some(repo.id), sanitize_server_text(&repo.label), None),
-        Ok(RepoPick::Unresolved(reason)) => (
+        Ok(RepoPick::Unresolved(reason) | RepoPick::Ambiguous(reason)) => (
             None,
             "the whole organization".to_string(),
             Some(format!("Compared with the whole organization: {reason}.")),
@@ -822,6 +861,54 @@ mod tests {
             .collect();
         assert_eq!(docs.len(), 2);
         assert!(exec_create(&new_args("", &[], &[])).is_err());
+    }
+
+    #[test]
+    fn unconnected_create_refuses_each_flag_only_a_connected_repository_takes() {
+        let tmp = tempdir().unwrap();
+        let root = Some(tmp.path().to_path_buf());
+        let file = AdrCreateArgs {
+            file: Some(PathBuf::from("docs/adr/a.md")),
+            root: root.clone(),
+            ..AdrCreateArgs::default()
+        };
+        let all = AdrCreateArgs {
+            all: true,
+            root: root.clone(),
+            ..AdrCreateArgs::default()
+        };
+        let draft = AdrCreateArgs {
+            status: Some(SaveStatus::Draft),
+            root: root.clone(),
+            ..new_args("T", &["MUST: x"], &[])
+        };
+        let duplicate = AdrCreateArgs {
+            allow_duplicate: true,
+            root: root.clone(),
+            ..new_args("T", &["MUST: x"], &[])
+        };
+        for (args, flag) in [
+            (file, "`--file`"),
+            (all, "`--all`"),
+            (draft, "`--status draft`"),
+            (duplicate, "`--allow-duplicate`"),
+        ] {
+            let err = exec_create_unconnected(&args).unwrap_err();
+            assert!(
+                matches!(&err, ActualError::AdrPathway(m)
+                    if m.starts_with(flag) && !m.contains("actual login")),
+                "{err:?}"
+            );
+            assert_eq!(err.exit_code(), 2);
+        }
+        // Nothing was written.
+        assert!(!tmp.path().join(DECISION_DIR).exists());
+        // `--status accepted` is what a file under docs/adr/ is anyway.
+        let accepted = AdrCreateArgs {
+            status: Some(SaveStatus::Accepted),
+            ..new_args("T", &["MUST: x"], &[])
+        };
+        refuse_unconnected_flags(&accepted).unwrap();
     }
 
     #[test]

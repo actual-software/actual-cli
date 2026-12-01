@@ -1151,7 +1151,8 @@ pub struct AdrCreateArgs {
     pub root: Option<std::path::PathBuf>,
 
     /// Signed in: the connected repository, by its name, owner/name or id.
-    /// Defaults to the one the working tree's origin remote names.
+    /// Defaults to the one the working tree's origin remote names; with none,
+    /// `create` writes into docs/adr/ as it does signed out.
     #[arg(long, value_name = "REPO")]
     pub repo: Option<String>,
 

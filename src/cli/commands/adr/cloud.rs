@@ -81,7 +81,7 @@ async fn run_list(args: &AdrListArgs, dir: &Path) -> Result<String, ActualError>
             let label = sanitize_server_text(&repo.label);
             (Some(repo.id), label)
         }
-        RepoPick::Unresolved(reason) => {
+        RepoPick::Unresolved(reason) | RepoPick::Ambiguous(reason) => {
             if !args.api.json {
                 eprintln!(
                     "{} Listing the whole organization: {reason}.",
@@ -351,7 +351,7 @@ async fn run_create_noting(
     let session = session(&args.api).await?;
     let repo = match pick_repo(&session, args.repo.as_deref(), &root).await? {
         RepoPick::Chosen(repo) => repo,
-        RepoPick::Unresolved(reason) => {
+        RepoPick::Unresolved(reason) | RepoPick::Ambiguous(reason) => {
             return Err(ActualError::AdrRepoRequired(format!(
                 "Couldn't tell which connected repository the decision belongs to: {reason}."
             )))

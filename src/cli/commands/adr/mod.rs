@@ -10,6 +10,11 @@
 //! ([`batch`]). `check`, `discover`, `normalize` and `refresh` read the files
 //! either way; for `discover` and `normalize` ([`adopt`]) a sign-in adds a
 //! comparison with Actual AI, and `normalize --push`.
+//!
+//! Signed in, a checkout with no connected repository has nowhere in Actual
+//! AI to keep its decisions, so `create` with no `--repo`, and `update` or
+//! `publish` of an id a file under `docs/adr/` carries, take the files'
+//! pathway there and say so.
 
 mod adopt;
 mod batch;
@@ -26,6 +31,7 @@ use std::path::Path;
 use uuid::Uuid;
 
 use crate::adr::context_file::{ContextFile, Policy};
+use crate::adr::files::{self, DECISION_DIR};
 use crate::adr::pair::rule_spelling;
 use crate::api::adr_types::{LifecycleAction, SaveStatus};
 use crate::api::{resolve_api_url, ActualApiClient};
@@ -36,6 +42,8 @@ use crate::cli::commands::advisor::{
     match_remote_to_repos, origin_remote_url, parse_git_remote_url, qualified_name,
     resolve_repo_name,
 };
+use crate::cli::commands::sync::resolve_cwd;
+use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
 use crate::rules::types::RuleLevel;
 
@@ -58,6 +66,18 @@ fn signed_in() -> bool {
 }
 
 fn exec_signed_in(action: &AdrAction) -> Result<(), ActualError> {
+    exec_signed_in_at(action, &resolve_cwd())
+}
+
+/// [`exec_signed_in`] from the checkout at `cwd`.
+fn exec_signed_in_at(action: &AdrAction, cwd: &Path) -> Result<(), ActualError> {
+    if let Some((command, reason)) = unconnected(action, cwd)? {
+        eprintln!("{}", unconnected_note(command, &reason));
+        return match action {
+            AdrAction::Create(a) => local::exec_create_unconnected(a),
+            _ => signed_out::exec_at(action, cwd),
+        };
+    }
     match action {
         AdrAction::Create(a) => cloud::exec_create(a),
         AdrAction::List(a) => cloud::exec_list(a),
@@ -74,6 +94,62 @@ fn exec_signed_in(action: &AdrAction) -> Result<(), ActualError> {
         AdrAction::Normalize(a) => adopt::exec_normalize(a),
         AdrAction::Refresh(a) => refresh::exec_refresh(a),
     }
+}
+
+/// The command and why its checkout has no connected repository, when a
+/// signed-in `action` should take the files' pathway: `create` with no
+/// `--repo`, and `update` or `publish` of an id that a decision file under
+/// `docs/adr/` in `cwd` carries. Any other id is left to Actual AI, and so is
+/// a remote that matches several connected repositories, where `--repo`
+/// picks one.
+fn unconnected(
+    action: &AdrAction,
+    cwd: &Path,
+) -> Result<Option<(&'static str, String)>, ActualError> {
+    let (command, api, dir) = match action {
+        AdrAction::Create(a) if a.repo.is_none() => {
+            let dir = a.root.clone().unwrap_or_else(|| cwd.to_path_buf());
+            let dir = match &a.file {
+                Some(path) => files::root_of(&dir.join(path)).unwrap_or(dir),
+                None => dir,
+            };
+            ("create", &a.api, dir)
+        }
+        AdrAction::Update(a) if has_file(cwd, &a.id) => ("update", &a.api, cwd.to_path_buf()),
+        AdrAction::Publish(a) if has_file(cwd, &a.id) => ("publish", &a.api, cwd.to_path_buf()),
+        _ => return Ok(None),
+    };
+    runtime()?.block_on(async {
+        let session = session(api).await?;
+        Ok(match pick_repo(&session, None, &dir).await? {
+            RepoPick::Unresolved(reason) => Some((command, reason)),
+            RepoPick::Chosen(_) | RepoPick::Ambiguous(_) => None,
+        })
+    })
+}
+
+/// Whether a decision file under `docs/adr/` in `root` has the id `id`.
+fn has_file(root: &Path, id: &str) -> bool {
+    files::discover(root)
+        .decisions
+        .iter()
+        .any(|file| file.adr_id() == Some(id))
+}
+
+/// The line that says a signed-in `command` works on the files, and why.
+fn unconnected_note(command: &str, reason: &str) -> String {
+    let repo_flag = if command == "create" {
+        " or pass `--repo`"
+    } else {
+        ""
+    };
+    format!(
+        "{} No connected repository in Actual AI for this checkout: {}. `actual adr {command}` \
+         works on the files under {DECISION_DIR}/, as it does signed out, and decisions stay \
+         there; connect the repository in Actual AI{repo_flag} to save them there.",
+        theme::hint("adr"),
+        sanitize_server_text(reason)
+    )
 }
 
 /// Whether a person is at the terminal, read from standard input. A coding
@@ -142,13 +218,17 @@ struct Repo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RepoPick {
     Chosen(Repo),
+    /// No connected repository is the checkout's.
     Unresolved(String),
+    /// The origin remote matches more than one connected repository.
+    Ambiguous(String),
 }
 
 /// `--repo` (an id, a name or `owner/name`) when given, else the connected
 /// repository the origin remote of `dir` names. A `--repo` value that
-/// matches nothing is an error; a remote that matches no single repository
-/// is `Unresolved`, with the reason.
+/// matches nothing is an error; a remote that matches no connected
+/// repository is `Unresolved`, and one that matches several is `Ambiguous`,
+/// with the reason.
 async fn pick_repo(
     session: &Session,
     flag: Option<&str>,
@@ -187,7 +267,7 @@ async fn pick_repo(
             label: qualified_name(one),
         }),
         [] => RepoPick::Unresolved(format!("{} is not a connected repository", remote.slug())),
-        many => RepoPick::Unresolved(format!(
+        many => RepoPick::Ambiguous(format!(
             "{} matches {} connected repositories",
             remote.slug(),
             many.len()
@@ -240,6 +320,7 @@ fn content_from_flags(title: &str, content: &AdrContentArgs) -> Result<ContextFi
 mod tests {
     use super::*;
     use crate::auth::store::StoredCredentials;
+    use crate::cli::args::AdrCreateArgs;
     use crate::testutil::{EnvGuard, ENV_MUTEX};
     use tempfile::tempdir;
 
@@ -356,6 +437,10 @@ mod tests {
         );
     }
 
+    fn action(args: &[&str]) -> AdrAction {
+        parse(args).action
+    }
+
     fn parse(args: &[&str]) -> AdrArgs {
         use clap::Parser;
         let mut argv = vec!["adr"];
@@ -440,6 +525,8 @@ mod tests {
             "MUST: x",
             "--deciders",
             "Ana",
+            "--repo",
+            REPO,
         ]));
         assert!(matches!(err, Err(ActualError::AdrPathway(_))), "{err:?}");
         // `check`, `discover`, `normalize` and `refresh` read the files signed
@@ -527,7 +614,7 @@ mod tests {
         git_repo(shared.path(), Some("https://github.com/third/web.git"));
         assert_eq!(
             pick(None, shared.path()).unwrap(),
-            RepoPick::Unresolved("third/web matches 2 connected repositories".to_string())
+            RepoPick::Ambiguous("third/web matches 2 connected repositories".to_string())
         );
         let odd = tempdir().unwrap();
         git_repo(odd.path(), Some("odd"));
@@ -535,6 +622,220 @@ mod tests {
             pick(None, odd.path()).unwrap(),
             RepoPick::Unresolved("its origin remote (odd) doesn't name a repository".to_string())
         );
+    }
+
+    #[test]
+    fn unconnected_note_names_the_reason_and_how_to_sync() {
+        let create = unconnected_note("create", "this directory has no origin remote");
+        assert!(create.contains(
+            "No connected repository in Actual AI for this checkout: this directory has no \
+             origin remote. `actual adr create` works on the files under docs/adr/, as it does \
+             signed out, and decisions stay there; connect the repository in Actual AI or pass \
+             `--repo` to save them there."
+        ));
+        let publish = unconnected_note("publish", "a/b is not a connected repository");
+        assert!(publish.contains("`actual adr publish` works on the files"));
+        assert!(publish.contains("connect the repository in Actual AI to save them there."));
+        assert!(!publish.contains("--repo"));
+        assert!(!create.contains('\n'));
+    }
+
+    /// An accepted decision file under `root`'s docs/adr/, with its id.
+    fn accepted_file(root: &Path) -> String {
+        let args = AdrCreateArgs {
+            title: Some("Use Postgres".to_string()),
+            content: AdrContentArgs {
+                context: vec!["We need one relational store.".to_string()],
+                policies: vec!["MUST: Use Postgres.".to_string()],
+            },
+            ..AdrCreateArgs::default()
+        };
+        local::write_new(&args, root, &today(), None)
+            .unwrap()
+            .adr_id
+    }
+
+    #[test]
+    fn unconnected_picks_create_and_the_ids_this_checkout_has_files_for() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let mut server = mockito::Server::new();
+        let _repos = server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        let _api = EnvGuard::set("ACTUAL_API_URL", &server.url());
+        let none = tempdir().unwrap();
+        let no_remote = ("create", "this directory has no origin remote".to_string());
+
+        // `create` with no `--repo`, from `--root` or the working directory.
+        let root = none.path().to_str().unwrap();
+        assert_eq!(
+            unconnected(&action(&["create", "T", "--root", root]), Path::new("/")).unwrap(),
+            Some(no_remote.clone())
+        );
+        assert_eq!(
+            unconnected(&action(&["create", "T"]), none.path()).unwrap(),
+            Some(no_remote.clone())
+        );
+        // `--file` names its own checkout.
+        let file = none.path().join("docs/adr/a.md");
+        assert_eq!(
+            unconnected(
+                &action(&["create", "--file", file.to_str().unwrap()]),
+                Path::new("/")
+            )
+            .unwrap(),
+            Some(no_remote)
+        );
+        // `--repo` picks the repository, and nothing is looked up.
+        assert_eq!(
+            unconnected(&action(&["create", "T", "--repo", REPO]), none.path()).unwrap(),
+            None
+        );
+
+        // A connected checkout, and one whose remote matches two, go to Actual AI.
+        let connected = tempdir().unwrap();
+        git_repo(
+            connected.path(),
+            Some("git@github.com:actual-software/actual-cli.git"),
+        );
+        assert_eq!(
+            unconnected(&action(&["create", "T"]), connected.path()).unwrap(),
+            None
+        );
+        let shared = tempdir().unwrap();
+        git_repo(shared.path(), Some("https://github.com/third/web.git"));
+        assert_eq!(
+            unconnected(&action(&["create", "T"]), shared.path()).unwrap(),
+            None
+        );
+        let elsewhere = tempdir().unwrap();
+        git_repo(
+            elsewhere.path(),
+            Some("https://github.com/someone/elsewhere.git"),
+        );
+        assert_eq!(
+            unconnected(&action(&["create", "T"]), elsewhere.path()).unwrap(),
+            Some((
+                "create",
+                "someone/elsewhere is not a connected repository".to_string()
+            ))
+        );
+
+        // `update` and `publish` only for an id a file here carries.
+        let id = accepted_file(none.path());
+        for (args, command) in [
+            (vec!["update", id.as_str(), "--title", "T"], "update"),
+            (vec!["publish", id.as_str()], "publish"),
+        ] {
+            assert_eq!(
+                unconnected(&action(&args), none.path()).unwrap(),
+                Some((command, "this directory has no origin remote".to_string())),
+                "{args:?}"
+            );
+        }
+        for args in [
+            vec!["update", "cloud-id", "--title", "T"],
+            vec!["publish", "cloud-id"],
+            vec!["delete", id.as_str()],
+            vec!["list"],
+        ] {
+            assert_eq!(
+                unconnected(&action(&args), none.path()).unwrap(),
+                None,
+                "{args:?}"
+            );
+        }
+        // A file in a connected checkout goes to Actual AI as before.
+        let synced = accepted_file(connected.path());
+        assert_eq!(
+            unconnected(&action(&["publish", synced.as_str()]), connected.path()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn signed_in_with_no_connected_repository_works_on_the_files() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        // A server with no routes: nothing here reaches it.
+        let server = mockito::Server::new();
+        let _api = EnvGuard::set("ACTUAL_API_URL", &server.url());
+        let repo = tempdir().unwrap();
+        let root = repo.path();
+
+        // `create` writes an accepted file and its rule file, as signed out,
+        // `--deciders` included.
+        exec_signed_in_at(
+            &action(&[
+                "create",
+                "Use Redis",
+                "--policy",
+                "MUST: Use Redis for caching.",
+                "--deciders",
+                "Ana",
+                "--root",
+                root.to_str().unwrap(),
+            ]),
+            root,
+        )
+        .unwrap();
+        let written: Vec<_> = files::discover(root).decisions;
+        assert_eq!(written.len(), 1);
+        assert_eq!(
+            written[0].meta.as_ref().unwrap().status.as_deref(),
+            Some("accepted")
+        );
+        assert!(written[0].body.contains("Deciders: Ana"));
+        assert_eq!(
+            std::fs::read_dir(root.join(".actual/rules"))
+                .unwrap()
+                .count(),
+            1
+        );
+        // A flag only a connected repository takes is refused, with no login hint.
+        let err = exec_signed_in_at(
+            &action(&["create", "T", "--policy", "MUST: x", "--status", "draft"]),
+            root,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, ActualError::AdrPathway(m) if !m.contains("actual login")),
+            "{err:?}"
+        );
+
+        // `publish` accepts a draft file `normalize` left, by its id.
+        let id = accepted_file(root);
+        let path = files::discover(root)
+            .decisions
+            .into_iter()
+            .find(|file| file.adr_id() == Some(id.as_str()))
+            .unwrap()
+            .path;
+        let text = std::fs::read_to_string(&path).unwrap();
+        let draft = text
+            .replacen("status: accepted", "status: draft", 1)
+            .replacen("Status: accepted", "Status: proposed", 1);
+        assert_ne!(draft, text);
+        std::fs::write(&path, draft).unwrap();
+        exec_signed_in_at(&action(&["publish", id.as_str()]), root).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("Status: accepted"), "{text}");
+        // `update` changes it on the files too.
+        exec_signed_in_at(
+            &action(&["update", id.as_str(), "--title", "Use Valkey"]),
+            root,
+        )
+        .unwrap();
+        assert!(files::discover(root)
+            .decisions
+            .iter()
+            .any(|file| file.body.contains("# Use Valkey")));
     }
 
     #[test]

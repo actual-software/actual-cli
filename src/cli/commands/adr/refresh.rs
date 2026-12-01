@@ -692,7 +692,7 @@ async fn read_decisions(
                 .map_err(|e| Unread::failed(unread(e)))?
             {
                 RepoPick::Chosen(repo) => repo.id,
-                RepoPick::Unresolved(reason) => {
+                RepoPick::Unresolved(reason) | RepoPick::Ambiguous(reason) => {
                     return Err(Unread::NoRepo(Unresolved {
                         org_id: session.org_id,
                         remote,
