@@ -482,7 +482,7 @@ pub fn diff_sections(diff: &str) -> Vec<(String, Vec<String>)> {
 /// The file a `diff --git a/X b/X` line names, when both sides are the same
 /// `X`: the line's middle is the space between the two. Quoted names are
 /// decoded first. Two different names, or one that does not decode, give `None`.
-fn same_name_both_sides(names: &str) -> Option<String> {
+pub(crate) fn same_name_both_sides(names: &str) -> Option<String> {
     if let Some(rest) = names.strip_prefix('"') {
         // Both names are quoted, git quotes by content. The two are split at
         // the `" "` between them, and each is decoded like a header name.

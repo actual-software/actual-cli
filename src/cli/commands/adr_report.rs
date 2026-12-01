@@ -614,7 +614,7 @@ fn exec_with(args: &RulesReportUseArgs, stdin: Option<&str>) -> Result<String, A
         )));
     };
     let base = impl_check::turn_base(&session, &root);
-    let diff = impl_check::working_tree_diff_from(&root, base.as_deref().unwrap_or("HEAD"))?;
+    let diff = impl_check::working_tree_diff_from(&root, base.as_deref().unwrap_or("HEAD"))?.text;
     let changed = changed_lines(&diff);
     let plan = session
         .turn_plan
@@ -1771,7 +1771,9 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
         std::fs::write(repo.join("src/My Orders.rs"), "fn a() {}\nfn b() {}\n").unwrap();
         std::fs::create_dir(repo.join("docs")).unwrap();
         std::fs::write(repo.join("docs/café notes.md"), "# Notes\n").unwrap();
-        let diff = impl_check::working_tree_diff_from(repo, "HEAD").unwrap();
+        let diff = impl_check::working_tree_diff_from(repo, "HEAD")
+            .unwrap()
+            .text;
         assert!(diff.contains("+++ b/src/My Orders.rs\t\n"), "{diff}");
         assert!(
             diff.contains("+++ \"b/docs/caf\\303\\251 notes.md\"\t\n"),

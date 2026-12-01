@@ -74,9 +74,8 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::args::ImplCheckArgs;
 use crate::cli::commands::check_engine::{
-    self, capped_read, deny_summary, direct_decision, emit, emit_status, finish_hook,
-    record_direct_round, render_json, render_panel, run_pipeline, run_pipeline_filtered, HookRun,
-    Outcome,
+    self, capped_read, check_json, deny_summary, direct_decision, emit, emit_status, finish_hook,
+    record_direct_round, render_panel, run_pipeline, run_pipeline_filtered, HookRun, Outcome,
 };
 use crate::cli::commands::codex_rollout;
 use crate::cli::commands::governance_session::{self, GovernanceSession, TurnStart};
@@ -121,10 +120,13 @@ pub fn exec(args: &ImplCheckArgs) -> Result<(), ActualError> {
 
 fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     let root = repo_root(args.repo.as_ref());
-    let Some(diff_text) = resolve_direct_diff(args, &root)? else {
-        print_nothing_to_check(args.json);
+    let diff = resolve_direct_diff(args, &root)?;
+    if diff.text.trim().is_empty() {
+        print_nothing_to_check(args.json, &diff.skipped);
         return Ok(());
-    };
+    }
+    let note = skipped_note(&diff.skipped);
+    let diff_text = diff.text;
     let rules_dir = args
         .rules_dir
         .clone()
@@ -140,6 +142,9 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
             !args.no_rank,
         )?;
         println!("{report}");
+        if let Some(note) = &note {
+            println!("{note}");
+        }
         return Ok(());
     }
 
@@ -158,12 +163,23 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
 
     let width = term_size::terminal_width();
     if args.json {
-        println!("{}", render_json(&outcome, ArtifactKind::Diff));
+        let report = ImplJson {
+            check: check_json(&outcome, ArtifactKind::Diff),
+            skipped_files: &diff.skipped,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .expect("impl check report is serializable — this is a programmer error")
+        );
     } else {
         println!(
             "{}",
             render_panel(&outcome, &diff_text, &rules_dir, width, ArtifactKind::Diff)
         );
+        if let Some(note) = &note {
+            println!("{note}");
+        }
     }
 
     let result = if let Outcome::Verdicts { verdicts, .. } = &outcome {
@@ -235,24 +251,40 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
 /// the module doc), just a clean, exit-0 report distinct from
 /// `Outcome::NothingApplies` (which means "rules exist, but none apply to
 /// this material" — a different fact than "there is no material at all").
-fn print_nothing_to_check(json: bool) {
+fn print_nothing_to_check(json: bool, skipped: &[String]) {
     if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "status": "not_checked",
-                "detail": "the diff is empty -- nothing to check",
-                "documents_selected": 0,
-            })
-        );
+        let mut report = serde_json::json!({
+            "status": "not_checked",
+            "detail": if skipped.is_empty() {
+                "the diff is empty -- nothing to check"
+            } else {
+                "every changed file is too large to check"
+            },
+            "documents_selected": 0,
+        });
+        if !skipped.is_empty() {
+            report["skipped_files"] = serde_json::json!(skipped);
+        }
+        println!("{report}");
         return;
     }
     let width = term_size::terminal_width();
-    let panel = crate::cli::ui::panel::Panel::titled("Implementation check")
-        .separator()
-        .line("Nothing to check: the diff is empty.")
-        .render(width);
-    println!("{panel}");
+    let panel = crate::cli::ui::panel::Panel::titled("Implementation check").separator();
+    let panel = match skipped_note(skipped) {
+        Some(note) => panel.wrapped(&note),
+        None => panel.line("Nothing to check: the diff is empty."),
+    };
+    println!("{}", panel.render(width));
+}
+
+/// Direct mode's `--json`: the check, and beside it the files left out of the
+/// diff because their changes were too large to check.
+#[derive(serde::Serialize)]
+struct ImplJson<'a> {
+    #[serde(flatten)]
+    check: check_engine::CheckJson,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    skipped_files: &'a [String],
 }
 
 /// The diff text for direct-mode use: `--diff-file`, then an explicit stdin
@@ -269,20 +301,18 @@ fn print_nothing_to_check(json: bool) {
 /// so an interactive run does not block waiting for a keyboard that will
 /// never supply a diff.
 ///
-/// Returns `None` when the resolved diff is empty — see the module doc for
-/// why that is "nothing to check," not an error, unlike
-/// `plan_check::resolve_direct_plan`'s treatment of an empty plan.
-fn resolve_direct_diff(args: &ImplCheckArgs, root: &Path) -> Result<Option<String>, ActualError> {
+/// An empty result is "nothing to check," not an error — see the module doc
+/// for why, unlike `plan_check::resolve_direct_plan`'s treatment of an empty
+/// plan.
+fn resolve_direct_diff(args: &ImplCheckArgs, root: &Path) -> Result<Diff, ActualError> {
     if let Some(path) = &args.diff_file {
         let file = std::fs::File::open(path).map_err(ActualError::IoError)?;
-        let text = capped_read(file, &path.display().to_string())?;
-        return Ok(non_empty(text));
+        return read_diff(file, &path.display().to_string());
     }
     if stdin_is_explicit_diff_source() {
-        let text = capped_read(std::io::stdin(), "stdin")?;
-        return Ok(non_empty(text));
+        return read_diff(std::io::stdin(), "stdin");
     }
-    Ok(non_empty(working_tree_diff(root)?))
+    working_tree_diff(root)
 }
 
 /// True when stdin is a pipe or redirected file the caller supplied as the
@@ -322,14 +352,6 @@ fn stdin_is_char_device() -> bool {
     }
 }
 
-fn non_empty(text: String) -> Option<String> {
-    if text.trim().is_empty() {
-        None
-    } else {
-        Some(text)
-    }
-}
-
 /// The default diff: working tree vs `HEAD`, including untracked files that
 /// gitignore would not hide.
 ///
@@ -340,19 +362,162 @@ fn non_empty(text: String) -> Option<String> {
 /// as new-file hunks without touching the user's real index (a crash here
 /// must not leave `git add -N` entries behind in the repo they are checking).
 ///
-/// Capped at the same size limit every other diff source is capped at
-/// ([`plan_check_hook::MAX_READ_BYTES`], via [`capped_read`] on the child's
-/// own piped stdout). Synchronous, deliberately: this is a local git
-/// operation with no network involved, unlike this repo's async git-remote
-/// calls in `advisor.rs` / `sync/cache.rs`.
-fn working_tree_diff(root: &Path) -> Result<String, ActualError> {
+/// Read through [`read_diff`], so files too large to check are left out and
+/// named rather than failing the whole diff. Synchronous, deliberately: this
+/// is a local git operation with no network involved, unlike this repo's
+/// async git-remote calls in `advisor.rs` / `sync/cache.rs`.
+fn working_tree_diff(root: &Path) -> Result<Diff, ActualError> {
     working_tree_diff_from(root, "HEAD")
+}
+
+/// A diff to judge, and the files left out of it because their changes were
+/// too large to check.
+#[derive(Debug)]
+pub(super) struct Diff {
+    pub text: String,
+    /// Paths from the left-out files' `diff --git` headers, in diff order.
+    pub skipped: Vec<String>,
+}
+
+/// The most diff one check judges. The claude CLI runner hands the judge its
+/// whole prompt as one argument, which Linux caps at 128 KiB, and the prompt
+/// wraps the diff in instructions and rule text, so the diff gets 96 KiB.
+const MAX_DIFF_BYTES: usize = 96 * 1024;
+
+/// Read a diff, keeping it within [`MAX_DIFF_BYTES`] by leaving out whole
+/// files instead of refusing it: one lockfile or generated file must not stop
+/// the rest of the change from being checked. A file over the limit by itself
+/// goes as soon as it is; otherwise, as each file ends, the largest files go
+/// until the rest fits. Streamed, so no more than about twice the limit is
+/// held at once. Text before the first `diff --git` header belongs to no
+/// file; when it alone is over the limit, this errors.
+fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
+    use std::collections::BinaryHeap;
+    use std::io::BufRead;
+    const HEADER: &[u8] = b"diff --git ";
+    let cap = MAX_DIFF_BYTES;
+    let over = || ActualError::ConfigError(format!("{source} exceeds the {cap}-byte check limit"));
+    let mut reader = std::io::BufReader::new(reader);
+    let mut preamble = Vec::new();
+    // Each file section's path and bytes; `None` bytes once it is left out.
+    let mut files: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+    // The kept sections read in full, largest on top.
+    let mut finished = BinaryHeap::new();
+    // Bytes kept in the preamble and finished sections.
+    let mut kept = 0usize;
+    // Drop the largest finished sections until what is kept fits.
+    let settle = |files: &mut Vec<(String, Option<Vec<u8>>)>,
+                  finished: &mut BinaryHeap<(usize, usize)>,
+                  kept: &mut usize|
+     -> Result<(), ActualError> {
+        if let Some((_, Some(bytes))) = files.last() {
+            finished.push((bytes.len(), files.len() - 1));
+            *kept += bytes.len();
+        }
+        while *kept > cap {
+            let (len, i) = finished.pop().ok_or_else(over)?;
+            files[i].1 = None;
+            *kept -= len;
+        }
+        Ok(())
+    };
+    let mut chunk = Vec::new();
+    let mut line_start = true;
+    loop {
+        chunk.clear();
+        // A bounded chunk, so one enormous line is never buffered whole.
+        let n = (&mut reader)
+            .take(64 * 1024)
+            .read_until(b'\n', &mut chunk)
+            .map_err(ActualError::IoError)?;
+        if n == 0 {
+            break;
+        }
+        if line_start && chunk.starts_with(HEADER) {
+            if files.is_empty() {
+                kept = preamble.len();
+            }
+            settle(&mut files, &mut finished, &mut kept)?;
+            files.push((header_path(&chunk), Some(Vec::new())));
+        }
+        line_start = chunk.ends_with(b"\n");
+        match files.last_mut() {
+            None if preamble.len() + n > cap => return Err(over()),
+            None => preamble.extend_from_slice(&chunk),
+            Some((_, slot)) => {
+                if let Some(bytes) = slot {
+                    bytes.extend_from_slice(&chunk);
+                    if bytes.len() > cap {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        kept = preamble.len();
+    }
+    settle(&mut files, &mut finished, &mut kept)?;
+    let mut text = preamble;
+    let mut skipped = Vec::new();
+    for (path, bytes) in files {
+        match bytes {
+            Some(bytes) => text.extend(bytes),
+            None => skipped.push(path),
+        }
+    }
+    let text = String::from_utf8(text)
+        .map_err(|_| ActualError::ConfigError(format!("{source} is not valid UTF-8")))?;
+    Ok(Diff { text, skipped })
+}
+
+/// The file a `diff --git` line names: the one name both sides share, read
+/// the way rule selection reads it, or a rename's new side.
+fn header_path(line: &[u8]) -> String {
+    let line = String::from_utf8_lossy(line);
+    let names = line
+        .trim_end_matches(['\n', '\r'])
+        .trim_start_matches("diff --git ");
+    if let Some(path) = crate::rules::scope::index::same_name_both_sides(names) {
+        return path;
+    }
+    let new = match (names.rfind(" \"b/"), names.rfind(" b/")) {
+        (Some(i), _) | (None, Some(i)) => &names[i + 1..],
+        (None, None) => names,
+    };
+    let path = crate::rules::git_path::unquote(new).unwrap_or_else(|| new.to_string());
+    path.strip_prefix("b/").unwrap_or(&path).to_string()
+}
+
+/// What to tell the user about files [`read_diff`] left out, if any.
+fn skipped_note(skipped: &[String]) -> Option<String> {
+    const SHOWN: usize = 10;
+    if skipped.is_empty() {
+        return None;
+    }
+    let mut names = skipped
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if skipped.len() > SHOWN {
+        names.push_str(&format!(", and {} more", skipped.len() - SHOWN));
+    }
+    let (left_out, pronoun) = if skipped.len() == 1 {
+        ("this file was", "it")
+    } else {
+        ("these files were", "them")
+    };
+    Some(format!(
+        "This change is too large to check in full against your rules, so {left_out} left out. Review {pronoun} yourself: {names}"
+    ))
 }
 
 /// [`working_tree_diff`] against `base` instead of `HEAD`. The throwaway
 /// index still starts from `HEAD`, so a file committed since `base` is
 /// tracked there and shows up as added, and one deleted since as deleted.
-pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<String, ActualError> {
+pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<Diff, ActualError> {
     let tmp = tempfile::tempdir().map_err(ActualError::IoError)?;
     let index = tmp.path().join("index");
     for (args, what) in [
@@ -381,11 +546,11 @@ pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<String, 
         .spawn()
         .map_err(ActualError::IoError)?;
     let stdout = child.stdout.take().expect("stdout was piped");
-    let text = match capped_read(stdout, "working-tree diff") {
-        Ok(text) => text,
+    let diff = match read_diff(stdout, "working-tree diff") {
+        Ok(diff) => diff,
         Err(e) => {
-            // Over the cap (or unreadable): git may still be writing. Stop it
-            // and reap it rather than leaving a zombie behind the error.
+            // Unreadable: git may still be writing. Stop it and reap it
+            // rather than leaving a zombie behind the error.
             let _ = child.kill();
             let _ = child.wait();
             return Err(e);
@@ -403,7 +568,7 @@ pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<String, 
             stderr.trim()
         )));
     }
-    Ok(text)
+    Ok(diff)
 }
 
 /// `--no-pager` and `color.ui=never` keep the captured text free of a pager
@@ -539,8 +704,8 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     // the working-tree diff in the resolved repo, against the commit this
     // turn started from when the session recorded one. See the module doc.
     let base = turn_base(&session, &root);
-    let diff_text = match working_tree_diff_from(&root, base.as_deref().unwrap_or("HEAD")) {
-        Ok(text) => text,
+    let diff = match working_tree_diff_from(&root, base.as_deref().unwrap_or("HEAD")) {
+        Ok(diff) => diff,
         Err(e) => {
             emit(host.notice(&format!(
                 "impl-check could not read the working-tree diff in {}: {e}",
@@ -549,7 +714,13 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
             return;
         }
     };
+    let note = skipped_note(&diff.skipped);
+    let diff_text = diff.text;
     if diff_text.trim().is_empty() {
+        if let Some(note) = &note {
+            emit(host.notice(note));
+            return;
+        }
         emit_status(
             host,
             if base.is_some() {
@@ -641,6 +812,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
             rules_dir: &rules_dir,
             max_rounds: args.max_rounds,
             ask: ask.as_ref(),
+            note: note.as_deref(),
             codex_ask: args.codex_ask,
             picker: args.codex_picker && facts.picker == Some(true),
             #[cfg(feature = "telemetry")]
@@ -745,7 +917,7 @@ fn turn_start_digest(root: &Path, head: &str) -> Option<String> {
     let diff = if clean {
         String::new()
     } else {
-        working_tree_diff_from(root, head).ok()?
+        working_tree_diff_from(root, head).ok()?.text
     };
     Some(governance_session::content_digest(&diff))
 }
@@ -990,7 +1162,7 @@ mod tests {
         args.diff_file = Some(file);
         let repo = tempdir().unwrap();
         let diff = resolve_direct_diff(&args, repo.path()).unwrap();
-        assert_eq!(diff.as_deref(), Some("diff --git a/x b/x\n+hello\n"));
+        assert_eq!(diff.text, "diff --git a/x b/x\n+hello\n");
     }
 
     #[test]
@@ -1001,7 +1173,10 @@ mod tests {
         let mut args = base_args();
         args.diff_file = Some(file);
         let repo = tempdir().unwrap();
-        assert_eq!(resolve_direct_diff(&args, repo.path()).unwrap(), None);
+        assert_eq!(
+            resolve_direct_diff(&args, repo.path()).unwrap().text.trim(),
+            ""
+        );
     }
 
     #[test]
@@ -1013,25 +1188,125 @@ mod tests {
         assert!(matches!(err, ActualError::IoError(_)));
     }
 
+    /// A file section over the limit is left out and named; the rest of the
+    /// diff is kept, in order. Text with no `diff --git` header belongs to no
+    /// file, so over the limit it still fails.
     #[test]
-    fn test_resolve_direct_diff_errors_when_the_diff_file_exceeds_the_size_limit() {
+    fn test_resolve_direct_diff_leaves_out_a_file_over_the_size_limit() {
+        let cap = MAX_DIFF_BYTES;
         let dir = tempdir().unwrap();
-        let file = dir.path().join("huge.diff");
-        let oversized = vec![b'x'; (super::super::plan_check_hook::MAX_READ_BYTES + 1) as usize];
-        std::fs::write(&file, &oversized).unwrap();
+        let file = dir.path().join("big.diff");
+        let small_a = "diff --git a/src/a.rs b/src/a.rs\n+fn a() {}\n";
+        let big = format!(
+            "diff --git a/package-lock.json b/package-lock.json\n+{}\n",
+            "x".repeat(cap)
+        );
+        let small_b = "diff --git a/src/b.rs b/src/b.rs\n+fn b() {}\n";
+        std::fs::write(&file, format!("{small_a}{big}{small_b}")).unwrap();
         let mut args = base_args();
-        args.diff_file = Some(file);
+        args.diff_file = Some(file.clone());
         let repo = tempdir().unwrap();
+
+        let diff = resolve_direct_diff(&args, repo.path()).unwrap();
+        assert_eq!(diff.skipped, vec!["package-lock.json"]);
+        assert_eq!(diff.text, format!("{small_a}{small_b}"));
+
+        std::fs::write(&file, "x".repeat(cap + 1)).unwrap();
         let err = resolve_direct_diff(&args, repo.path()).unwrap_err();
-        assert!(matches!(err, ActualError::ConfigError(_)));
-        assert!(err.to_string().contains("exceeds"));
+        assert!(err.to_string().contains("exceeds"), "{err}");
+    }
+
+    /// Files that fit on their own but not together: the largest goes, not
+    /// the one being read when the total went over, so as much of the change
+    /// as possible is still checked.
+    #[test]
+    fn test_read_diff_leaves_out_the_largest_file_when_the_total_is_over() {
+        let cap = MAX_DIFF_BYTES;
+        let section = |path: &str, len: usize| {
+            format!("diff --git a/{path} b/{path}\n+{}\n", "x".repeat(len))
+        };
+        let medium = section("medium.rs", cap / 3);
+        let large = section("dir with space/large.rs", cap / 2);
+        let small = section("small.rs", 10);
+        let last = section("last.rs", cap / 3);
+        let input = format!("{medium}{large}{small}{last}");
+
+        let diff = read_diff(input.as_bytes(), "test").unwrap();
+
+        assert_eq!(diff.skipped, vec!["dir with space/large.rs"]);
+        assert!(
+            diff.text == format!("{medium}{small}{last}"),
+            "kept the wrong sections"
+        );
+    }
+
+    /// The judge's whole prompt goes to the claude CLI as one argument, which
+    /// Linux caps at 128 KiB, so a 200 KB lockfile, well under the 1 MiB
+    /// read cap, must still be left out rather than sent.
+    #[test]
+    fn test_read_diff_leaves_out_a_file_the_judge_prompt_could_not_carry() {
+        let small = "diff --git a/src/a.rs b/src/a.rs\n+fn a() {}\n";
+        let lock = format!(
+            "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\n+{}\n",
+            "x".repeat(200_000)
+        );
+        let diff = read_diff(format!("{lock}{small}").as_bytes(), "test").unwrap();
+        assert_eq!(diff.skipped, vec!["pnpm-lock.yaml"]);
+        assert_eq!(diff.text, small);
+    }
+
+    /// A file that fits stays even when a larger one follows it: the
+    /// lockfile goes, not the source file read before it.
+    #[test]
+    fn test_read_diff_keeps_a_file_that_fits_when_a_larger_one_follows() {
+        let section = |path: &str, len: usize| {
+            format!("diff --git a/{path} b/{path}\n+{}\n", "x".repeat(len))
+        };
+        let handler = section("apps/api/src/handler.ts", 70_000);
+        let lock = section("pnpm-lock.yaml", 200_000);
+        let small = section("src/small.ts", 100);
+        let diff = read_diff(format!("{handler}{lock}{small}").as_bytes(), "test").unwrap();
+        assert_eq!(diff.skipped, vec!["pnpm-lock.yaml"]);
+        assert!(
+            diff.text == format!("{handler}{small}"),
+            "kept the wrong sections"
+        );
+    }
+
+    /// Text before the first header is never left out, but a file is left out
+    /// to make room for it; only a preamble over the limit by itself fails.
+    #[test]
+    fn test_read_diff_keeps_a_preamble_and_leaves_out_a_file_instead() {
+        let cap = MAX_DIFF_BYTES;
+        let preamble = format!("{}\n", "p".repeat(cap * 6 / 10));
+        let file = format!("diff --git a/a.rs b/a.rs\n+{}\n", "x".repeat(cap / 2));
+        let diff = read_diff(format!("{preamble}{file}").as_bytes(), "test").unwrap();
+        assert_eq!(diff.skipped, vec!["a.rs"]);
+        assert!(diff.text == preamble, "kept the wrong text");
+    }
+
+    /// The note names the real file: a path holding ` b/` stays whole, and a
+    /// name git C-quotes comes back unquoted.
+    #[test]
+    fn test_read_diff_names_paths_with_spaces_and_quoted_bytes() {
+        let big = "x".repeat(MAX_DIFF_BYTES);
+        let input = format!(
+            "diff --git a/docs b/big.json b/docs b/big.json\n+{big}\n\
+             diff --git \"a/donn\\303\\251es/caf\\303\\251.json\" \"b/donn\\303\\251es/caf\\303\\251.json\"\n+{big}\n\
+             diff --git a/old name.rs b/new name.rs\n+{big}\n"
+        );
+        let diff = read_diff(input.as_bytes(), "test").unwrap();
+        assert_eq!(
+            diff.skipped,
+            vec!["docs b/big.json", "données/café.json", "new name.rs"]
+        );
     }
 
     #[test]
     fn test_working_tree_diff_reads_a_real_working_tree_change() {
         let repo = git_repo_with_baseline();
         std::fs::write(repo.path().join("service.rs"), "fn handler() { todo!() }\n").unwrap();
-        let diff = working_tree_diff(repo.path()).unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap().text;
         assert!(diff.contains("service.rs"));
         assert!(diff.contains("todo!()"));
     }
@@ -1044,7 +1319,7 @@ mod tests {
             let repo = git_repo_with_baseline();
             run_git(repo.path(), &["config", key, "true"]);
             std::fs::write(repo.path().join("service.rs"), "fn handler() { 1 }\n").unwrap();
-            let diff = working_tree_diff(repo.path()).unwrap();
+            let diff = working_tree_diff(repo.path()).unwrap().text;
             assert!(
                 diff.contains("--- a/service.rs\n+++ b/service.rs\n"),
                 "{key}: {diff}"
@@ -1060,7 +1335,7 @@ mod tests {
             "fn freshly_created() {}\n",
         )
         .unwrap();
-        let diff = working_tree_diff(repo.path()).unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap().text;
         assert!(
             diff.contains("brand_new.rs"),
             "untracked files must appear in the default diff, got: {diff}"
@@ -1074,7 +1349,7 @@ mod tests {
         std::fs::write(repo.path().join(".gitignore"), "ignored.rs\n").unwrap();
         std::fs::write(repo.path().join("ignored.rs"), "fn secret() {}\n").unwrap();
         std::fs::write(repo.path().join("visible.rs"), "fn ok() {}\n").unwrap();
-        let diff = working_tree_diff(repo.path()).unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap().text;
         assert!(diff.contains("visible.rs"));
         assert!(
             !diff.contains("+++ b/ignored.rs"),
@@ -1101,7 +1376,7 @@ mod tests {
             "precondition: the real index must hold the staged edit"
         );
 
-        let diff = working_tree_diff(repo.path()).unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap().text;
         assert!(diff.contains("brand_new.rs"));
         assert!(diff.contains("staged()"));
 
@@ -1125,7 +1400,7 @@ mod tests {
     #[test]
     fn test_working_tree_diff_empty_when_nothing_changed() {
         let repo = git_repo_with_baseline();
-        let diff = working_tree_diff(repo.path()).unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap().text;
         assert_eq!(diff.trim(), "");
     }
 
@@ -1136,22 +1411,23 @@ mod tests {
         assert!(matches!(err, ActualError::ConfigError(_)));
     }
 
-    /// The cap is on the diff, not just on `--diff-file`/stdin: a working tree
-    /// whose diff exceeds it must error rather than buffer it whole. This also
-    /// exercises the kill-and-reap path, so a regression that left `git`
-    /// blocked writing into a pipe nobody reads would hang this test.
+    /// The working-tree diff leaves out a file too large to check instead of
+    /// failing, and the hook still judges the rest and names the file. This
+    /// also reads past the left-out file to the end, so a regression that
+    /// stopped reading and left `git` blocked on a full pipe would hang here.
     #[test]
-    fn test_working_tree_diff_errors_when_the_diff_exceeds_the_size_limit() {
+    fn test_working_tree_diff_leaves_out_a_file_over_the_size_limit() {
         let repo = git_repo_with_baseline();
-        let oversized = "x".repeat(super::super::plan_check_hook::MAX_READ_BYTES as usize + 1);
+        let oversized = "x".repeat(MAX_DIFF_BYTES + 1);
         std::fs::write(repo.path().join("huge.txt"), oversized).unwrap();
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 7 }\n").unwrap();
 
-        let err = working_tree_diff(repo.path()).unwrap_err();
+        let diff = working_tree_diff(repo.path()).unwrap();
 
-        assert!(matches!(err, ActualError::ConfigError(_)), "{err:?}");
-        let msg = err.to_string();
-        assert!(msg.contains("working-tree diff"), "{msg}");
-        assert!(msg.contains("exceeds"), "{msg}");
+        assert_eq!(diff.skipped, vec!["huge.txt"]);
+        assert!(diff.text.contains("fn handler() { 7 }"), "{}", diff.text);
+        assert!(!diff.text.contains("huge.txt"), "{}", diff.text);
+        assert!(diff.text.len() < 1000, "the left-out file's lines are gone");
     }
 
     /// `git diff` itself exiting non-zero (here: HEAD's copy of a modified
@@ -1221,7 +1497,7 @@ mod tests {
         // *is* controllable there.
         let repo = git_repo_with_baseline();
         std::fs::write(repo.path().join("service.rs"), "fn handler() { 1 }\n").unwrap();
-        let diff = working_tree_diff(repo.path()).unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap().text;
         assert!(!diff.trim().is_empty());
     }
 
@@ -1620,7 +1896,7 @@ mod tests {
         );
         std::fs::write(repo.path().join("service.rs"), "fn handler() { 4 }\n").unwrap();
 
-        let diff = working_tree_diff(repo.path()).unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap().text;
 
         assert!(
             diff.contains("diff --git a/service.rs b/service.rs"),
@@ -1777,6 +2053,107 @@ mod tests {
         args.max_rules = 40;
         exec_hook_with(&args, HookHost::Claude, &raw);
         assert!(!saved.exists());
+    }
+
+    /// A file too large to check no longer turns the whole check off: the
+    /// rest of the diff is still judged and denied, and the user is told
+    /// which file was left out.
+    #[cfg(all(unix, feature = "telemetry"))]
+    #[test]
+    fn test_exec_hook_with_judges_the_rest_and_names_a_file_too_large_to_check() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); log_signing_key(); }\n",
+        )
+        .unwrap();
+        let oversized = "x".repeat(MAX_DIFF_BYTES + 1);
+        std::fs::write(repo.path().join("bundle.min.js"), oversized).unwrap();
+
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "followed", "span": "Sign every access token with RS256.", "reason": "uses RS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "conflicting", "span": "logs the key", "reason": "forbidden"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+
+        let out = stop(&args, "sess-impl-big");
+
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(deny_reason(&out[0]).contains("R-A-002"), "{out:?}");
+        let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
+        assert!(
+            notice.contains("too large to check") && notice.contains("bundle.min.js"),
+            "{out:?}"
+        );
+    }
+
+    /// A clean pass usually answers nothing; with a file left out it must
+    /// still tell the user which one. So must a change whose every file was
+    /// left out, where nothing is judged at all.
+    #[cfg(all(unix, feature = "telemetry"))]
+    #[test]
+    fn test_exec_hook_with_names_a_left_out_file_on_a_clean_pass_and_when_nothing_is_left() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.path().join("bundle.min.js"),
+            "x".repeat(MAX_DIFF_BYTES + 1),
+        )
+        .unwrap();
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "followed", "span": "sign_with_rs256()", "reason": "uses RS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "not_applicable", "span": "", "reason": ""},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+
+        let out = stop(&args, "sess-impl-big-pass");
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(
+            out[0]["hookSpecificOutput"]["permissionDecision"].is_null(),
+            "{out:?}"
+        );
+        let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
+        assert!(notice.contains("bundle.min.js"), "{out:?}");
+
+        std::fs::remove_file(repo.path().join("oauth.rs")).unwrap();
+        let out = stop(&args, "sess-impl-big-only");
+        assert_eq!(out.len(), 1, "{out:?}");
+        let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
+        assert!(
+            notice.starts_with("This change is too large to check")
+                && notice.contains("bundle.min.js"),
+            "{out:?}"
+        );
     }
 
     /// The implementation gate ranks before it judges, and `--no-rank` leaves
@@ -2295,13 +2672,13 @@ mod tests {
         );
         std::fs::write(repo.path().join("untracked.rs"), "fn not_yet_added() {}\n").unwrap();
 
-        let diff = working_tree_diff_from(repo.path(), &base).unwrap();
+        let diff = working_tree_diff_from(repo.path(), &base).unwrap().text;
         assert!(diff.contains("committed()"), "{diff}");
         assert!(diff.contains("added_and_committed"), "{diff}");
         assert!(diff.contains("deleted file mode"), "{diff}");
         assert!(diff.contains("not_yet_added"), "{diff}");
 
-        let against_head = working_tree_diff(repo.path()).unwrap();
+        let against_head = working_tree_diff(repo.path()).unwrap().text;
         assert!(!against_head.contains("committed()"), "{against_head}");
         assert!(against_head.contains("not_yet_added"), "{against_head}");
     }
@@ -2311,7 +2688,7 @@ mod tests {
     fn test_working_tree_diff_is_not_confused_by_a_file_named_head() {
         let repo = git_repo_with_baseline();
         std::fs::write(repo.path().join("HEAD"), "not a revision\n").unwrap();
-        let diff = working_tree_diff(repo.path()).unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap().text;
         assert!(diff.contains("not a revision"), "{diff}");
     }
 
@@ -2379,7 +2756,7 @@ mod tests {
         // Work an earlier turn left uncommitted is in the recorded digest.
         std::fs::write(repo.path().join("service.rs"), "fn handler() { 8 }\n").unwrap();
         exec_hook_with(&turn_start_args(repo.path()), HookHost::Claude, &raw);
-        let dirty = working_tree_diff_from(repo.path(), &second).unwrap();
+        let dirty = working_tree_diff_from(repo.path(), &second).unwrap().text;
         assert_eq!(
             governance_session::load("sess-turn-1", &rules)
                 .turn_start
