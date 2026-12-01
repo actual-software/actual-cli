@@ -36,6 +36,9 @@ const LOCK_FILENAME: &str = "auto-update.lock";
 /// The copies of the Codex plugin, under the config directory.
 const COPIES: &str = "codex-plugin";
 const CURRENT: &str = "current";
+/// The file that marks a directory in Codex's cache as actual's copy for
+/// threads still running a removed version, not a version Codex installed.
+const BRIDGE_MARK: &str = ".actual-bridge";
 /// Where Codex keeps each installed version of the plugin, under
 /// `$CODEX_HOME`.
 const CODEX_CACHE: &str = "plugins/cache/actual-cli-skills/actual-cli";
@@ -298,7 +301,7 @@ fn run(context: &Context, agent: Option<PluginAgent>, err: &mut dyn Write) {
 }
 
 /// The Codex plugin version in Codex's cache, read without starting Codex:
-/// the newest version directory there (not one of actual's links), or none
+/// the newest version directory there (not one of actual's bridges), or none
 /// once Codex removed the plugin or `config.toml` turns it off.
 fn cached_codex_plugin(codex_home: &Path) -> Installed {
     let turned_off = std::fs::read_to_string(codex_home.join("config.toml"))
@@ -319,6 +322,7 @@ fn cached_codex_plugin(codex_home: &Path) -> Installed {
         .flatten()
         .filter(|_| !turned_off)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| !entry.path().join(BRIDGE_MARK).exists())
         .filter_map(|entry| semver::Version::parse(&entry.file_name().to_string_lossy()).ok())
         .max()
         .map_or(Installed::No, |version| Installed::Yes(version.to_string()))
@@ -420,8 +424,8 @@ fn remove_codex_hooks(codex_home: &Path) -> Result<(), String> {
 
 /// Copy the installed Codex plugin `version` and point `current` at the
 /// copy. When the plugin was just upgraded from `old`, whose hooks a running
-/// thread may still call, leave Codex's removed directory for `old` pointing
-/// at `current`. Then declare the copy's hooks in `hooks.json`, or remove
+/// thread may still call, fill Codex's removed directory for `old` with the
+/// new copy ([`bridge`]). Then declare the copy's hooks in `hooks.json`, or remove
 /// actual's entries there while the installed plugin declares its own, so no
 /// hook runs twice.
 fn codex_hooks(
@@ -447,7 +451,7 @@ fn codex_hooks(
     if let Some(old) = old {
         let gone = cache.join(old);
         if std::fs::symlink_metadata(&gone).is_err() {
-            let _ = symlink(&current, &gone);
+            let _ = bridge(&copy, &gone);
         }
     }
     // Under the home directory, never a shared one such as /tmp, where
@@ -464,6 +468,20 @@ fn codex_hooks(
         template(&copy, marker)?
     };
     reconcile(&codex_home.join("hooks.json"), &wanted)
+}
+
+/// Fill Codex's removed directory `gone` with a copy of `copy`, marked as
+/// actual's, so a thread still running the old plugin's hooks finds its
+/// scripts there. A real directory, since Codex's app server refuses a
+/// plugin root that is a symlink.
+fn bridge(copy: &Path, gone: &Path) -> std::io::Result<()> {
+    let mut staging = gone.as_os_str().to_owned();
+    staging.push(format!(".tmp-{}", std::process::id()));
+    let staging = PathBuf::from(staging);
+    let _ = std::fs::remove_dir_all(&staging);
+    copy_tree(copy, &staging)?;
+    std::fs::write(staging.join(BRIDGE_MARK), "")?;
+    std::fs::rename(&staging, gone)
 }
 
 /// Copy `from` to `copies/<version>` unless that is there, then swap the
@@ -1012,14 +1030,34 @@ mod tests {
             !copies.join("1.9.0.tmp-1").exists(),
             "a stale leftover goes"
         );
+        // Codex's old directory holds the new copy as a real directory, which
+        // Codex's app server accepts as a plugin root where it refuses a
+        // symlink, and it never counts as an installed version.
         let bridge = m.codex().join(CODEX_CACHE).join("1.15.0");
-        assert_eq!(std::fs::read_link(&bridge).unwrap(), copies.join(CURRENT));
+        assert!(!std::fs::symlink_metadata(&bridge)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert!(bridge.join("hooks/preflight.sh").is_file());
+        assert_eq!(
+            std::fs::read_to_string(bridge.join(".codex-plugin/plugin.json")).unwrap(),
+            std::fs::read_to_string(copies.join("1.16.0/.codex-plugin/plugin.json")).unwrap()
+        );
         // An old version Codex kept isn't touched.
         m.plugin("1.17.0", false, 200);
         set_up(&m, "1.17.0", Some("1.16.0")).unwrap();
-        let kept = std::fs::symlink_metadata(m.codex().join(CODEX_CACHE).join("1.16.0")).unwrap();
-        assert!(!kept.file_type().is_symlink());
+        assert!(!m
+            .codex()
+            .join(CODEX_CACHE)
+            .join("1.16.0")
+            .join(BRIDGE_MARK)
+            .exists());
+        // Once Codex removes the plugin, the bridge left in its cache doesn't
+        // count as installed, so the next run removes actual's entries.
+        for v in ["1.16.0", "1.17.0"] {
+            std::fs::remove_dir_all(m.codex().join(CODEX_CACHE).join(v)).unwrap();
+        }
+        assert_eq!(cached_codex_plugin(&m.codex()), Installed::No);
 
         // More than a day later, the retired copy goes.
         install_copy(
@@ -1177,10 +1215,7 @@ exit 0
             .as_str()
             .unwrap()
             .contains(&m.marker()));
-        assert_eq!(
-            std::fs::read_link(cache.join("1.14.1")).unwrap(),
-            m.dir().join("codex-plugin/current")
-        );
+        assert!(cache.join("1.14.1").join(BRIDGE_MARK).is_file());
 
         // The same day: no agent is asked anything, and the hooks stay as
         // they are.
