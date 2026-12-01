@@ -524,35 +524,15 @@ async fn create_from_file(
             source_path: None,
         })
         .await?;
-    Ok(finish_file_save(
-        session,
-        repo,
-        root,
-        file,
-        doc,
-        status,
-        &imported.adr_id,
-        Rename::IfAccepted,
-    )
-    .await)
-}
-
-/// Which saves give a file's pair the names the repository sync gives the
-/// saved decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Rename {
-    /// A save that ends accepted. A draft keeps its files as they were: a
-    /// file under `docs/adr/` stays accepted, and the sync deletes a merged
-    /// file named for a draft.
-    IfAccepted,
-    /// None, because the sync replaces the file once the decision governs.
-    Never,
+    Ok(finish_file_save(session, repo, root, file, doc, status, &imported.adr_id).await)
 }
 
 /// After a file's import as `adr_id`: set the scope its header names, and
 /// publish it for an accepted save. A step that fails leaves a draft and
-/// says how to finish. The pair is then renamed as `rename` says.
-#[allow(clippy::too_many_arguments)]
+/// says how to finish. A save that ends accepted then gives the pair the
+/// names the repository sync gives the decision. A draft keeps its files as
+/// they were: a file under `docs/adr/` stays accepted, and the sync deletes
+/// a merged file named for a draft.
 pub(super) async fn finish_file_save(
     session: &Session,
     repo: &Repo,
@@ -561,7 +541,6 @@ pub(super) async fn finish_file_save(
     doc: &ContextFile,
     status: SaveStatus,
     adr_id: &str,
-    rename: Rename,
 ) -> CreateOutcome {
     let paths = file
         .meta
@@ -578,7 +557,7 @@ pub(super) async fn finish_file_save(
     .await;
     let saved = finished.saved;
     let title = stored_title(doc);
-    let files = (rename == Rename::IfAccepted && saved == SaveStatus::Accepted)
+    let files = (saved == SaveStatus::Accepted)
         .then(|| files::rename_pair(root, file, adr_id, &title, saved.as_str()));
     let local_status_was = file
         .meta

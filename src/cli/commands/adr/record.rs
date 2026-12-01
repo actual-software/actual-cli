@@ -4,14 +4,13 @@
 //! One record per organization and repository lives under the user's config
 //! directory, so every checkout of the repository on this machine shares it.
 //! It keeps a file's own draft from reading as its duplicate, remembers the
-//! accepted files saved as drafts until they reach the default branch and
-//! the save that had no answer, and lets the signed-in refresh leave out of
-//! its list a file a run already sent.
+//! saves that didn't finish, such as an accepted file whose publish failed,
+//! and lets the signed-in refresh leave out of its list a file a run
+//! already sent.
 //!
 //! A missing, damaged or other-version record reads as empty, as a
 //! teammate's machine does: a file an earlier save made a draft from reads
-//! as that draft's look-alike and is skipped, and a draft waiting for the
-//! default branch is never accepted from here, until `create --all
+//! as that draft's look-alike and is skipped, until `create --all
 //! --allow-duplicate` sends the file and its path key returns that draft.
 //!
 //! Each change is one entry, written under the directory's lock from its
@@ -44,16 +43,16 @@ const LOCK_WAIT: Duration = Duration::from_millis(500);
 pub(super) enum Outcome {
     /// Saved as a cloud draft.
     Draft,
-    /// Marked accepted and saved as a cloud draft, which a run accepts once
-    /// the file is on the default branch.
-    WaitsForMerge,
     /// Accepted, so Actual AI owns the decision now.
     Accepted,
-    /// Sent, and the run ended before it knew how the save finished: no
-    /// answer came back, or the run was cut off before the scope and publish
-    /// steps were done. The next run sends the file again, with no
-    /// look-alike check, and the path key returns the draft the earlier send
-    /// made, if it made one.
+    /// Sent, and the save didn't finish as the file asked: no answer came
+    /// back, the run was cut off before the scope and publish steps were
+    /// done, or a file marked accepted wasn't published. Earlier builds
+    /// recorded an accepted file saved as a draft with no person at the
+    /// terminal as `waits-for-merge`, which reads as this. The next run
+    /// sends the file again, with no look-alike check, and the path key
+    /// returns the draft the earlier send made, if it made one.
+    #[serde(alias = "waits-for-merge")]
     Unconfirmed,
     /// Left alone this time: its id or a look-alike in Actual AI, a status
     /// that doesn't govern, the check, or a refusal. Any of those can lapse
@@ -91,9 +90,9 @@ impl Entry {
             && self.text == text_hash(text)
     }
 
-    /// Whether the run that last sent the file ended before its save
-    /// finished, so the next send skips the look-alike check that its own
-    /// draft would fail.
+    /// Whether the last send of the file didn't finish as the file asked
+    /// (see [`Outcome::Unconfirmed`]), so the next send skips the look-alike
+    /// check that its own draft would fail.
     pub(super) fn unconfirmed(&self) -> bool {
         self.outcome == Outcome::Unconfirmed
     }
@@ -222,6 +221,33 @@ mod tests {
             Entry::new("t", Outcome::Accepted, Some("id"))
         ));
         assert_eq!(load(dir.path(), &key("o/r")).files.len(), 1);
+    }
+
+    #[test]
+    fn an_earlier_builds_waiting_draft_reads_as_unconfirmed() {
+        let dir = tempdir().unwrap();
+        let path = record_path(dir.path(), &key("o/r"));
+        let at = "2026-11-30T10:00:00Z";
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"format_version":1,"files":{{
+                    "docs/adr/a.md":{{"text":"{}","outcome":"waits-for-merge","adr_id":"id-a","at":"{at}"}},
+                    "docs/adr/b.md":{{"text":"{}","outcome":"draft","adr_id":"id-b","at":"{at}"}}}}}}"#,
+                text_hash("a"),
+                text_hash("b")
+            ),
+        )
+        .unwrap();
+        let record = load(dir.path(), &key("o/r"));
+        let a = &record.files["docs/adr/a.md"];
+        assert_eq!(
+            (a.outcome, a.adr_id.as_deref()),
+            (Outcome::Unconfirmed, Some("id-a"))
+        );
+        // So the next run sends it again, while the draft beside it stays sent.
+        assert!(!a.sent("a"));
+        assert!(record.files["docs/adr/b.md"].sent("b"));
     }
 
     #[test]
