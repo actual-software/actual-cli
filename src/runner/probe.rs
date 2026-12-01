@@ -64,6 +64,7 @@ pub(crate) async fn probe_claude_auth_async(
 ) -> Result<ClaudeAuthStatus, ActualError> {
     let mut cmd = tokio::process::Command::new(binary_path);
     cmd.args(["auth", "status", "--json"]);
+    crate::runner::binary::pass_hook_oauth_token(&mut cmd);
     cmd.stdin(std::process::Stdio::null());
     cmd.kill_on_drop(true);
     cmd.stdout(std::process::Stdio::piped());
@@ -135,6 +136,7 @@ async fn probe_claude_auth_async_no_json(
 ) -> Result<ClaudeAuthStatus, ActualError> {
     let mut cmd = tokio::process::Command::new(binary_path);
     cmd.args(["auth", "status"]);
+    crate::runner::binary::pass_hook_oauth_token(&mut cmd);
     cmd.stdin(std::process::Stdio::null());
     cmd.kill_on_drop(true);
     cmd.stdout(std::process::Stdio::piped());

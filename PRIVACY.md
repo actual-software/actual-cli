@@ -807,6 +807,17 @@ whole-diff prompt would not have sent.
 goes out when no rule applies or no runner is available. Turning telemetry off
 doesn't stop any of these calls.
 
+When the CLI starts `claude` inside a Claude Code session on Linux (from a hook
+such as `plan-check`, `impl-check` or `rules select`, or from any command run in
+the session, such as `actual status` or `actual sync`) without
+`CLAUDE_CODE_OAUTH_TOKEN` (Claude Code withholds a
+`claude setup-token` sign-in from its hooks), the CLI reads that one variable
+from the environment of the Claude Code process named in `CLAUDE_PID`,
+and only when that process started the CLI. It passes the token to the `claude`
+it starts and nowhere else: it doesn't store, log or send it.
+It reads nothing when `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is on, or in GitHub
+Actions unless that variable turns it off, as Claude Code decides it.
+
 `actual check-override` keeps the reason you give, and its code, in two files on your machine:
 the session's record under `~/.actualai/actual/plan-check-sessions/` and
 `~/.actualai/actual/plan-check-overrides.log`. The reason stays out of every

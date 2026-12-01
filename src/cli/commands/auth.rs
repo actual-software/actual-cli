@@ -70,6 +70,7 @@ async fn check_auth_async(
 ) -> Result<ClaudeAuthStatus, ActualError> {
     let mut cmd = tokio::process::Command::new(binary_path);
     cmd.args(["auth", "status", "--json"]);
+    crate::runner::binary::pass_hook_oauth_token(&mut cmd);
     cmd.stdin(std::process::Stdio::null());
     // When the timeout future is dropped, the Child is dropped. With
     // kill_on_drop(true) tokio sends SIGKILL, preventing orphaned processes.
@@ -141,6 +142,7 @@ async fn check_auth_async_no_json(
 ) -> Result<ClaudeAuthStatus, ActualError> {
     let mut cmd = tokio::process::Command::new(binary_path);
     cmd.args(["auth", "status"]);
+    crate::runner::binary::pass_hook_oauth_token(&mut cmd);
     cmd.stdin(std::process::Stdio::null());
     cmd.kill_on_drop(true);
 
