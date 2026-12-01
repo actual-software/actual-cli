@@ -180,6 +180,8 @@ Sign in with `actual login`. The default sign-in can read and change decisions; 
 
 Commands that work on one repository use the connected repository your checkout's `origin` remote names. `--repo` picks another by its name, `owner/name` or id. `adr list` with neither lists the whole organization.
 
+A checkout with no connected repository (no `origin` remote, or one Actual AI doesn't know) has nowhere in Actual AI to keep its decisions, so signed in there, `create` with no `--repo`, and `publish` and `update` of an id a file under `docs/adr/` carries, work on the files as they do signed out and print one line on stderr saying so. That is how a draft `normalize` wrote gets published before the repository is connected. Any other id still goes to Actual AI. `create --file`, `--all`, `--status draft` and `--allow-duplicate` need a connected repository and exit 2 saying what to do instead, and a remote that matches several connected repositories still asks for `--repo`.
+
 | Command | Action |
 |---------|--------|
 | `actual adr list` | List decisions. `--state active\|draft\|suggested\|updated\|archived` matches the lists on the web app's decisions page; `--limit` (1 to 200, default 50) and `--offset` page through them |

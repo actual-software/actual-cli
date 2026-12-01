@@ -40,7 +40,11 @@ use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
 
 pub(super) fn exec(action: &AdrAction) -> Result<(), ActualError> {
-    let root = resolve_cwd();
+    exec_at(action, &resolve_cwd())
+}
+
+/// [`exec`] on the files of the checkout at `root`.
+pub(super) fn exec_at(action: &AdrAction, root: &Path) -> Result<(), ActualError> {
     let record = record_dir();
     let record = record.as_deref();
     let text = match action {
@@ -49,22 +53,22 @@ pub(super) fn exec(action: &AdrAction) -> Result<(), ActualError> {
         AdrAction::Discover(a) => return exec_discover(a),
         AdrAction::Normalize(a) => return exec_normalize(a),
         AdrAction::Refresh(a) => return exec_refresh(a),
-        AdrAction::List(a) => run_list(a, &root),
-        AdrAction::Show(a) => run_show(a, &root),
+        AdrAction::List(a) => run_list(a, root),
+        AdrAction::Show(a) => run_show(a, root),
         AdrAction::Update(a) => {
             return review("update", |found| {
-                run_update(a, &root, &today(), record, found)
+                run_update(a, root, &today(), record, found)
             })
         }
         AdrAction::Publish(a) => {
             return review(telemetry::command(LifecycleAction::Publish), |found| {
-                run_publish(a, &root, &today(), record, found)
+                run_publish(a, root, &today(), record, found)
             })
         }
         AdrAction::Unpublish(_) => return needs_sign_in(LifecycleAction::Unpublish),
         AdrAction::Delete(a) => {
             return review(telemetry::command(LifecycleAction::Archive), |found| {
-                run_delete(a, &root, &today(), record, found)
+                run_delete(a, root, &today(), record, found)
             })
         }
         AdrAction::Restore(_) => return needs_sign_in(LifecycleAction::Restore),

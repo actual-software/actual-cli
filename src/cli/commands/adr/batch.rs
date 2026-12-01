@@ -728,7 +728,7 @@ async fn open_cloud(target: &Target<'_>, root: &Path) -> Result<Cloud, ActualErr
     let session = session(target.api).await?;
     let repo = match pick_repo(&session, target.repo, root).await? {
         RepoPick::Chosen(repo) => repo,
-        RepoPick::Unresolved(reason) => {
+        RepoPick::Unresolved(reason) | RepoPick::Ambiguous(reason) => {
             return Err(ActualError::AdrRepoRequired(format!(
                 "Couldn't tell which connected repository the decisions belong to: {reason}."
             )))
