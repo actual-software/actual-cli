@@ -250,7 +250,8 @@ fn role(command: &Command) -> Role {
         | Command::Update(_)
         | Command::TelemetryFlush
         | Command::SessionEnded
-        | Command::UpdateCheck => Role::Exempt,
+        | Command::UpdateCheck
+        | Command::RankPrompt => Role::Exempt,
     }
 }
 
@@ -334,6 +335,7 @@ mod tests {
             (&["__update-check"], Role::Exempt),
             (&["__telemetry-flush"], Role::Exempt),
             (&["__session-ended"], Role::Exempt),
+            (&["__rank-prompt"], Role::Exempt),
         ];
         for (args, expected) in cases {
             assert_eq!(role(&command(args)), *expected, "{args:?}");
