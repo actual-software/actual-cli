@@ -2046,7 +2046,10 @@ pub struct ImplCheckArgs {
 
     /// Most individual rules one check judges, in calls of at most 10 sent at
     /// once. When the selected documents hold more, a prioritized window of
-    /// this many is judged and the rest are reported as not checked.
+    /// this many is judged and the rest are reported as not checked. A diff
+    /// over 160 KiB is judged in parts of up to 160 KiB, fewer with more
+    /// rules: 4 at 60, one at 200; past those, the largest files are left out
+    /// and named.
     #[arg(
         long,
         default_value_t = crate::cli::commands::check_engine::IMPL_MAX_RULES as u64,

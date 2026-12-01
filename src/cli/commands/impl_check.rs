@@ -86,11 +86,20 @@ use crate::cli::commands::plan_check::repo_root;
 use crate::cli::ui::term_size;
 use crate::error::ActualError;
 use crate::rules::check::{ArtifactKind, CheckedRule};
+use crate::rules::scope::DIFF_PART_BYTES;
 
 #[cfg(feature = "telemetry")]
 use crate::cli::commands::check_engine::send_governance_events;
 
 impl ImplCheckArgs {
+    /// How many parts this check may judge a diff in: see
+    /// [`crate::rules::check::diff_parts_allowed`].
+    fn parts_allowed(&self) -> usize {
+        crate::rules::check::diff_parts_allowed(
+            usize::try_from(self.max_rules).unwrap_or(usize::MAX),
+        )
+    }
+
     /// Project this command's own scalar fields into the shape
     /// [`run_pipeline`] actually consumes — see
     /// `check_engine::CheckKnobs`'s own doc for why this exists instead of
@@ -124,10 +133,10 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     let root = repo_root(args.repo.as_ref());
     let diff = resolve_direct_diff(args, &root)?;
     if diff.text.trim().is_empty() {
-        print_nothing_to_check(args.json, &diff.skipped);
+        print_nothing_to_check(args.json, &diff);
         return Ok(());
     }
-    let note = skipped_note(&diff.skipped);
+    let note = skipped_note(&diff);
     let diff_text = diff.text;
     let rules_dir = args
         .rules_dir
@@ -257,7 +266,8 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
 /// the module doc), just a clean, exit-0 report distinct from
 /// `Outcome::NothingApplies` (which means "rules exist, but none apply to
 /// this material" — a different fact than "there is no material at all").
-fn print_nothing_to_check(json: bool, skipped: &[String]) {
+fn print_nothing_to_check(json: bool, diff: &Diff) {
+    let skipped = &diff.skipped;
     if json {
         let mut report = serde_json::json!({
             "status": "not_checked",
@@ -276,7 +286,7 @@ fn print_nothing_to_check(json: bool, skipped: &[String]) {
     }
     let width = term_size::terminal_width();
     let panel = crate::cli::ui::panel::Panel::titled("Implementation check").separator();
-    let panel = match skipped_note(skipped) {
+    let panel = match skipped_note(diff) {
         Some(note) => panel.wrapped(&note),
         None => panel.line("Nothing to check: the diff is empty."),
     };
@@ -311,14 +321,15 @@ struct ImplJson<'a> {
 /// for why, unlike `plan_check::resolve_direct_plan`'s treatment of an empty
 /// plan.
 fn resolve_direct_diff(args: &ImplCheckArgs, root: &Path) -> Result<Diff, ActualError> {
-    if let Some(path) = &args.diff_file {
+    let diff = if let Some(path) = &args.diff_file {
         let file = std::fs::File::open(path).map_err(ActualError::IoError)?;
-        return read_diff(file, &path.display().to_string());
-    }
-    if stdin_is_explicit_diff_source() {
-        return read_diff(std::io::stdin(), "stdin");
-    }
-    working_tree_diff(root)
+        read_diff(file, &path.display().to_string())?
+    } else if stdin_is_explicit_diff_source() {
+        read_diff(std::io::stdin(), "stdin")?
+    } else {
+        working_tree_diff(root)?
+    };
+    Ok(diff.fit_parts(args.parts_allowed()))
 }
 
 /// True when stdin is a pipe or redirected file the caller supplied as the
@@ -383,29 +394,58 @@ pub(super) struct Diff {
     pub text: String,
     /// Paths from the left-out files' `diff --git` headers, in diff order.
     pub skipped: Vec<String>,
+    /// Whether a file was left out for the size of the whole diff, rather
+    /// than only for its own.
+    pub too_large: bool,
 }
 
-/// The most diff one check judges, set by the smallest context window a
-/// judge runs in (200K tokens), not by any limit on how the prompt is sent:
-/// the CLI runners read it on stdin. Dense text such as a lockfile's hashes
-/// or encoded data takes about one token per byte, so 160 KiB of it, with
-/// the rules and the runner's own instructions, still fits; a larger budget
-/// let such a diff overflow the window, fail the call, and check nothing.
-const MAX_DIFF_BYTES: usize = 160 * 1024;
+impl Diff {
+    /// Leave out the largest files until the diff is judged in at most
+    /// `max_parts` [`DIFF_PART_BYTES`] parts, which keeps the judge's calls
+    /// within its deadline (see [`crate::rules::check::diff_parts_allowed`]).
+    pub(super) fn fit_parts(self, max_parts: usize) -> Diff {
+        use crate::rules::scope::{leave_out_largest, part_count};
+        let (text, left_out) = leave_out_largest(&self.text, |lens| {
+            part_count(lens, DIFF_PART_BYTES) <= max_parts
+        });
+        let too_large = self.too_large || !left_out.is_empty();
+        let mut skipped = self.skipped;
+        skipped.extend(left_out.iter().map(|line| header_path(line.as_bytes())));
+        Diff {
+            text,
+            skipped,
+            too_large,
+        }
+    }
+}
+
+/// The most diff `impl-check` holds in memory while it reads; past it, the
+/// largest files are left out as it reads. How much it judges is set after
+/// reading: at most [`crate::rules::check::diff_parts_allowed`] parts of
+/// [`DIFF_PART_BYTES`], which [`Diff::fit_parts`] enforces.
+const MAX_DIFF_BYTES: usize = 1024 * 1024;
 
 /// Read a diff, keeping it within [`MAX_DIFF_BYTES`] by leaving out whole
 /// files instead of refusing it: one lockfile or generated file must not stop
-/// the rest of the change from being checked. A file over the limit by itself
-/// goes as soon as it is; otherwise, as each file ends, the largest files go
-/// until the rest fits. Streamed, so no more than about twice the limit is
-/// held at once. Text before the first `diff --git` header belongs to no
-/// file; when it alone is over the limit, this errors.
+/// the rest of the change from being checked. A file over [`DIFF_PART_BYTES`]
+/// by itself, too large for one judge call, goes as soon as it is; otherwise,
+/// as each file ends, the largest files go until the rest fits. Streamed, so
+/// no more than about twice the limit is held at once. Text before the first
+/// `diff --git` header belongs to no file; when it alone is over
+/// [`DIFF_PART_BYTES`], this errors.
 fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
     use std::collections::BinaryHeap;
     use std::io::BufRead;
     const HEADER: &[u8] = b"diff --git ";
     let cap = MAX_DIFF_BYTES;
-    let over = || ActualError::ConfigError(format!("{source} exceeds the {cap}-byte check limit"));
+    let part = DIFF_PART_BYTES;
+    let over = || {
+        ActualError::ConfigError(format!(
+            "{source} can't be checked: it has over {} KiB of text before its first `diff --git` line. Pass the output of `git diff`, or a smaller diff",
+            part / 1024
+        ))
+    };
+    let mut too_large = false;
     let mut reader = std::io::BufReader::new(reader);
     let mut preamble = Vec::new();
     // Each file section's path and bytes; `None` bytes once it is left out.
@@ -417,7 +457,8 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
     // Drop the largest finished sections until what is kept fits.
     let settle = |files: &mut Vec<(String, Option<Vec<u8>>)>,
                   finished: &mut BinaryHeap<(usize, usize)>,
-                  kept: &mut usize|
+                  kept: &mut usize,
+                  too_large: &mut bool|
      -> Result<(), ActualError> {
         if let Some((_, Some(bytes))) = files.last() {
             finished.push((bytes.len(), files.len() - 1));
@@ -427,6 +468,7 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
             let (len, i) = finished.pop().ok_or_else(over)?;
             files[i].1 = None;
             *kept -= len;
+            *too_large = true;
         }
         Ok(())
     };
@@ -446,17 +488,17 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
             if files.is_empty() {
                 kept = preamble.len();
             }
-            settle(&mut files, &mut finished, &mut kept)?;
+            settle(&mut files, &mut finished, &mut kept, &mut too_large)?;
             files.push((header_path(&chunk), Some(Vec::new())));
         }
         line_start = chunk.ends_with(b"\n");
         match files.last_mut() {
-            None if preamble.len() + n > cap => return Err(over()),
+            None if preamble.len() + n > part => return Err(over()),
             None => preamble.extend_from_slice(&chunk),
             Some((_, slot)) => {
                 if let Some(bytes) = slot {
                     bytes.extend_from_slice(&chunk);
-                    if bytes.len() > cap {
+                    if bytes.len() > part {
                         *slot = None;
                     }
                 }
@@ -466,7 +508,7 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
     if files.is_empty() {
         kept = preamble.len();
     }
-    settle(&mut files, &mut finished, &mut kept)?;
+    settle(&mut files, &mut finished, &mut kept, &mut too_large)?;
     let mut text = preamble;
     let mut skipped = Vec::new();
     for (path, bytes) in files {
@@ -477,7 +519,11 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
     }
     let text = String::from_utf8(text)
         .map_err(|_| ActualError::ConfigError(format!("{source} is not valid UTF-8")))?;
-    Ok(Diff { text, skipped })
+    Ok(Diff {
+        text,
+        skipped,
+        too_large,
+    })
 }
 
 /// The file a `diff --git` line names: the one name both sides share, read
@@ -498,8 +544,10 @@ fn header_path(line: &[u8]) -> String {
     path.strip_prefix("b/").unwrap_or(&path).to_string()
 }
 
-/// What to tell the user about files [`read_diff`] left out, if any.
-fn skipped_note(skipped: &[String]) -> Option<String> {
+/// What to tell the user about files [`read_diff`] or [`Diff::fit_parts`]
+/// left out, if any: for the size of the whole change, or only for their own.
+fn skipped_note(diff: &Diff) -> Option<String> {
+    let skipped = &diff.skipped;
     const SHOWN: usize = 10;
     if skipped.is_empty() {
         return None;
@@ -513,13 +561,25 @@ fn skipped_note(skipped: &[String]) -> Option<String> {
     if skipped.len() > SHOWN {
         names.push_str(&format!(", and {} more", skipped.len() - SHOWN));
     }
-    let (left_out, pronoun) = if skipped.len() == 1 {
-        ("this file was", "it")
+    let one = skipped.len() == 1;
+    let pronoun = if one { "it" } else { "them" };
+    if diff.too_large {
+        let left_out = if one {
+            "this file was"
+        } else {
+            "these files were"
+        };
+        return Some(format!(
+            "This change is too large to check in full against your rules, so {left_out} left out. Review {pronoun} yourself: {names}"
+        ));
+    }
+    let (changes, left_out) = if one {
+        ("The changes to this file are", "it was")
     } else {
-        ("these files were", "them")
+        ("The changes to these files are", "they were")
     };
     Some(format!(
-        "This change is too large to check in full against your rules, so {left_out} left out. Review {pronoun} yourself: {names}"
+        "{changes} too large to check against your rules, so {left_out} left out. Review {pronoun} yourself: {names}"
     ))
 }
 
@@ -721,7 +781,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     // turn started from when the session recorded one. See the module doc.
     let base = turn_base(&session, &root);
     let diff = match working_tree_diff_from(&root, base.as_deref().unwrap_or("HEAD")) {
-        Ok(diff) => diff,
+        Ok(diff) => diff.fit_parts(args.parts_allowed()),
         Err(e) => {
             emit(host.notice(&format!(
                 "impl-check could not read the working-tree diff in {}: {e}",
@@ -730,7 +790,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
             return;
         }
     };
-    let note = skipped_note(&diff.skipped);
+    let note = skipped_note(&diff);
     let diff_text = diff.text;
     if diff_text.trim().is_empty() {
         if let Some(note) = &note {
@@ -1271,7 +1331,7 @@ mod tests {
     /// file, so over the limit it still fails.
     #[test]
     fn test_resolve_direct_diff_leaves_out_a_file_over_the_size_limit() {
-        let cap = MAX_DIFF_BYTES;
+        let cap = DIFF_PART_BYTES;
         let dir = tempdir().unwrap();
         let file = dir.path().join("big.diff");
         let small_a = "diff --git a/src/a.rs b/src/a.rs\n+fn a() {}\n";
@@ -1291,31 +1351,72 @@ mod tests {
 
         std::fs::write(&file, "x".repeat(cap + 1)).unwrap();
         let err = resolve_direct_diff(&args, repo.path()).unwrap_err();
-        assert!(err.to_string().contains("exceeds"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("KiB of text before its first `diff --git` line"),
+            "{err}"
+        );
     }
 
-    /// Files that fit on their own but not together: the largest goes, not
-    /// the one being read when the total went over, so as much of the change
-    /// as possible is still checked.
+    /// Files that each fit a judge call but not, together, the most a check
+    /// reads: the largest goes, not the one being read when the total went
+    /// over, so as much of the change as possible is still checked.
     #[test]
     fn test_read_diff_leaves_out_the_largest_file_when_the_total_is_over() {
-        let cap = MAX_DIFF_BYTES;
+        let part = DIFF_PART_BYTES;
         let section = |path: &str, len: usize| {
             format!("diff --git a/{path} b/{path}\n+{}\n", "x".repeat(len))
         };
-        let medium = section("medium.rs", cap / 3);
-        let large = section("dir with space/large.rs", cap / 2);
+        let mediums: String = (1..=6)
+            .map(|i| section(&format!("medium{i}.rs"), part * 19 / 20))
+            .collect();
+        let large = section("dir with space/large.rs", part * 39 / 40);
         let small = section("small.rs", 10);
-        let last = section("last.rs", cap / 3);
-        let input = format!("{medium}{large}{small}{last}");
+        let input = format!("{large}{mediums}{small}");
+        assert!(input.len() > MAX_DIFF_BYTES && input.len() - large.len() <= MAX_DIFF_BYTES);
 
         let diff = read_diff(input.as_bytes(), "test").unwrap();
 
         assert_eq!(diff.skipped, vec!["dir with space/large.rs"]);
+        assert!(diff.too_large);
         assert!(
-            diff.text == format!("{medium}{small}{last}"),
+            diff.text == format!("{mediums}{small}"),
             "kept the wrong sections"
         );
+    }
+
+    /// A diff over the parts one check may judge loses its largest files,
+    /// named after any file left out for its own size, until the rest fits;
+    /// one that fits is kept whole. `--max-rules 100` allows 3 parts.
+    #[test]
+    fn test_a_diff_file_over_the_parts_allowed_loses_its_largest_files() {
+        let part = DIFF_PART_BYTES;
+        let section = |path: &str, len: usize| {
+            format!("diff --git a/{path} b/{path}\n+{}\n", "x".repeat(len))
+        };
+        // Five files of just over half a part: no two share one, so five parts.
+        let files: Vec<String> = (1..=5)
+            .map(|i| section(&format!("f{i}.rs"), part / 2 + i))
+            .collect();
+        let lock = section("huge.lock", part + 1);
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("change.diff");
+        std::fs::write(&file, format!("{lock}{}", files.concat())).unwrap();
+        let mut args = base_args();
+        args.diff_file = Some(file);
+        args.max_rules = 100;
+        assert_eq!(args.parts_allowed(), 3);
+
+        let fitted = resolve_direct_diff(&args, dir.path()).unwrap();
+        assert_eq!(fitted.skipped, vec!["huge.lock", "f4.rs", "f5.rs"]);
+        assert_eq!(fitted.text, files[..3].concat());
+        assert!(fitted.too_large);
+
+        args.max_rules = 10;
+        let whole = resolve_direct_diff(&args, dir.path()).unwrap();
+        assert_eq!(whole.text, files.concat());
+        assert_eq!(whole.skipped, vec!["huge.lock"]);
+        assert!(!whole.too_large);
     }
 
     /// A lockfile larger than the budget, though well under the 1 MiB read
@@ -1325,31 +1426,52 @@ mod tests {
         let small = "diff --git a/src/a.rs b/src/a.rs\n+fn a() {}\n";
         let lock = format!(
             "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\n+{}\n",
-            "x".repeat(MAX_DIFF_BYTES + 1)
+            "x".repeat(DIFF_PART_BYTES + 1)
         );
         let diff = read_diff(format!("{lock}{small}").as_bytes(), "test").unwrap();
         assert_eq!(diff.skipped, vec!["pnpm-lock.yaml"]);
         assert_eq!(diff.text, small);
     }
 
-    /// The note names at most ten files, then counts the rest.
+    /// The note names at most ten files, then counts the rest, and says
+    /// whether the whole change or only the files' own changes were too large.
     #[test]
     fn test_skipped_note_names_ten_files_and_counts_the_rest() {
+        let diff = |skipped: Vec<String>, too_large| Diff {
+            text: String::new(),
+            skipped,
+            too_large,
+        };
         let skipped: Vec<String> = (1..=12).map(|i| format!("gen{i:02}.txt")).collect();
-        let note = skipped_note(&skipped).unwrap();
+        let note = skipped_note(&diff(skipped.clone(), true)).unwrap();
         assert!(
-            note.contains("these files were left out. Review them yourself"),
+            note.starts_with("This change is too large to check in full against your rules, so these files were left out. Review them yourself"),
             "{note}"
         );
         assert!(note.ends_with("gen09.txt, gen10.txt, and 2 more"), "{note}");
-        assert_eq!(skipped_note(&[]), None);
+        let note = skipped_note(&diff(skipped[..1].to_vec(), true)).unwrap();
+        assert_eq!(
+            note,
+            "This change is too large to check in full against your rules, so this file was left out. Review it yourself: gen01.txt"
+        );
+        let note = skipped_note(&diff(skipped[..2].to_vec(), false)).unwrap();
+        assert_eq!(
+            note,
+            "The changes to these files are too large to check against your rules, so they were left out. Review them yourself: gen01.txt, gen02.txt"
+        );
+        let note = skipped_note(&diff(vec!["pnpm-lock.yaml".into()], false)).unwrap();
+        assert_eq!(
+            note,
+            "The changes to this file are too large to check against your rules, so it was left out. Review it yourself: pnpm-lock.yaml"
+        );
+        assert_eq!(skipped_note(&diff(Vec::new(), false)), None);
     }
 
     /// A header without `a/` and `b/` prefixes is named as written, and a
     /// diff that is not UTF-8 is refused rather than misread.
     #[test]
     fn test_read_diff_names_an_unprefixed_header_and_refuses_non_utf8() {
-        let input = format!("diff --git old new\n+{}\n", "x".repeat(MAX_DIFF_BYTES));
+        let input = format!("diff --git old new\n+{}\n", "x".repeat(DIFF_PART_BYTES));
         let diff = read_diff(input.as_bytes(), "test").unwrap();
         assert_eq!(diff.skipped, vec!["old new"]);
 
@@ -1368,7 +1490,7 @@ mod tests {
         let root = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
         let big = format!(
             "diff --git a/package-lock.json b/package-lock.json\n+{}\n",
-            "x".repeat(MAX_DIFF_BYTES)
+            "x".repeat(DIFF_PART_BYTES)
         );
         let small = "diff --git a/services/auth/oauth/sign.rs b/services/auth/oauth/sign.rs\n--- a/services/auth/oauth/sign.rs\n+++ b/services/auth/oauth/sign.rs\n@@ -1 +1 @@\n+sign_rs256();\n";
         let diff_dir = tempdir().unwrap();
@@ -1415,8 +1537,8 @@ mod tests {
         let section = |path: &str, len: usize| {
             format!("diff --git a/{path} b/{path}\n+{}\n", "x".repeat(len))
         };
-        let handler = section("apps/api/src/handler.ts", MAX_DIFF_BYTES / 2);
-        let lock = section("pnpm-lock.yaml", MAX_DIFF_BYTES);
+        let handler = section("apps/api/src/handler.ts", DIFF_PART_BYTES / 2);
+        let lock = section("pnpm-lock.yaml", DIFF_PART_BYTES);
         let small = section("src/small.ts", 100);
         let diff = read_diff(format!("{handler}{lock}{small}").as_bytes(), "test").unwrap();
         assert_eq!(diff.skipped, vec!["pnpm-lock.yaml"]);
@@ -1427,22 +1549,32 @@ mod tests {
     }
 
     /// Text before the first header is never left out, but a file is left out
-    /// to make room for it; only a preamble over the limit by itself fails.
+    /// to make room for it; only a preamble over a part by itself fails.
     #[test]
     fn test_read_diff_keeps_a_preamble_and_leaves_out_a_file_instead() {
-        let cap = MAX_DIFF_BYTES;
-        let preamble = format!("{}\n", "p".repeat(cap * 6 / 10));
-        let file = format!("diff --git a/a.rs b/a.rs\n+{}\n", "x".repeat(cap / 2));
-        let diff = read_diff(format!("{preamble}{file}").as_bytes(), "test").unwrap();
-        assert_eq!(diff.skipped, vec!["a.rs"]);
-        assert!(diff.text == preamble, "kept the wrong text");
+        let part = DIFF_PART_BYTES;
+        let preamble = format!("{}\n", "p".repeat(part * 6 / 10));
+        let files: Vec<String> = (1..=7)
+            .map(|i| {
+                format!(
+                    "diff --git a/f{i}.rs b/f{i}.rs\n+{}\n",
+                    "x".repeat(part * 9 / 10)
+                )
+            })
+            .collect();
+        let diff = read_diff(format!("{preamble}{}", files.concat()).as_bytes(), "test").unwrap();
+        assert_eq!(diff.skipped, vec!["f7.rs"]);
+        assert!(
+            diff.text == format!("{preamble}{}", files[..6].concat()),
+            "kept the wrong text"
+        );
     }
 
     /// The note names the real file: a path holding ` b/` stays whole, and a
     /// name git C-quotes comes back unquoted.
     #[test]
     fn test_read_diff_names_paths_with_spaces_and_quoted_bytes() {
-        let big = "x".repeat(MAX_DIFF_BYTES);
+        let big = "x".repeat(DIFF_PART_BYTES);
         let input = format!(
             "diff --git a/docs b/big.json b/docs b/big.json\n+{big}\n\
              diff --git \"a/donn\\303\\251es/caf\\303\\251.json\" \"b/donn\\303\\251es/caf\\303\\251.json\"\n+{big}\n\
@@ -1612,7 +1744,7 @@ mod tests {
     #[test]
     fn test_working_tree_diff_leaves_out_a_file_over_the_size_limit() {
         let repo = git_repo_with_baseline();
-        let oversized = "x".repeat(MAX_DIFF_BYTES + 1);
+        let oversized = "x".repeat(DIFF_PART_BYTES + 1);
         std::fs::write(repo.path().join("huge.txt"), oversized).unwrap();
         std::fs::write(repo.path().join("service.rs"), "fn handler() { 7 }\n").unwrap();
 
@@ -2267,7 +2399,7 @@ mod tests {
             "fn sign() { sign_with_rs256(); log_signing_key(); }\n",
         )
         .unwrap();
-        let oversized = "x".repeat(MAX_DIFF_BYTES + 1);
+        let oversized = "x".repeat(DIFF_PART_BYTES + 1);
         std::fs::write(repo.path().join("bundle.min.js"), oversized).unwrap();
 
         let bin = tempdir().unwrap();
@@ -2314,7 +2446,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             repo.path().join("bundle.min.js"),
-            "x".repeat(MAX_DIFF_BYTES + 1),
+            "x".repeat(DIFF_PART_BYTES + 1),
         )
         .unwrap();
         let bin = tempdir().unwrap();
@@ -2343,7 +2475,7 @@ mod tests {
         let bare = git_repo_with_baseline();
         std::fs::write(
             bare.path().join("bundle.min.js"),
-            "x".repeat(MAX_DIFF_BYTES + 1),
+            "x".repeat(DIFF_PART_BYTES + 1),
         )
         .unwrap();
         args.repo = Some(bare.path().to_path_buf());
@@ -2352,7 +2484,7 @@ mod tests {
         let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
         assert_eq!(
             notice,
-            "This change is too large to check in full against your rules, so this file was left out. Review it yourself: bundle.min.js",
+            "The changes to this file are too large to check against your rules, so it was left out. Review it yourself: bundle.min.js",
             "{out:?}"
         );
 

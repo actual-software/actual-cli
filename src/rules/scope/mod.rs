@@ -55,7 +55,8 @@ use crate::rules::{
 
 pub use eval::{CaseResult, EvaluationReport, GoldenCase, Scores};
 pub use index::{
-    diff_sections, Field, GlobMatch, IndexedDocument, Match, Query, ScopeIndex, Weights,
+    diff_parts, diff_sections, leave_out_largest, part_count, Field, GlobMatch, IndexedDocument,
+    Match, Query, ScopeIndex, Weights, DIFF_PART_BYTES,
 };
 pub use rank::{Candidate, RankedVerdict, Verdict};
 pub use select::{

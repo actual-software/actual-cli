@@ -465,6 +465,93 @@ fn diff_header_paths(diff: &str) -> Vec<String> {
     paths
 }
 
+/// The most diff one judge or rank call reads, set by the smallest context
+/// window a judge runs in (200K tokens). Dense text such as a lockfile's
+/// hashes or encoded data takes about one token per byte, so 160 KiB of it,
+/// with the rules and the runner's own instructions, still fits; more let
+/// such a call overflow the window and fail. A larger diff is judged in
+/// [`diff_parts`] of at most this many bytes.
+pub const DIFF_PART_BYTES: usize = 160 * 1024;
+
+/// `diff` packed into parts of at most `max` bytes, its [`diff_sections`] in
+/// order and never cut. A section over `max` by itself is a part of its own,
+/// so the parts always join back to `diff`.
+pub fn diff_parts(diff: &str, max: usize) -> Vec<String> {
+    let sections = diff_sections(diff);
+    let lens: Vec<usize> = sections.iter().map(|(text, _)| text.len()).collect();
+    pack(&lens, max)
+        .into_iter()
+        .map(|run| {
+            sections[run]
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect()
+        })
+        .collect()
+}
+
+/// How many [`diff_parts`] sections of these lengths, in order, pack into.
+pub fn part_count(lens: &[usize], max: usize) -> usize {
+    pack(lens, max).len()
+}
+
+/// The runs of consecutive sections [`diff_parts`] puts in each part.
+fn pack(lens: &[usize], max: usize) -> Vec<std::ops::Range<usize>> {
+    let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut size = 0;
+    for (i, &len) in lens.iter().enumerate() {
+        match parts.last_mut() {
+            Some(part) if size + len <= max => {
+                part.end = i + 1;
+                size += len;
+            }
+            _ => {
+                parts.push(i..i + 1);
+                size = len;
+            }
+        }
+    }
+    parts
+}
+
+/// `diff` with its largest file sections left out, of two equal ones the
+/// later first, until `fits` accepts the lengths of the sections kept, in
+/// order. The preamble is kept. Returns the text kept and the header line of
+/// each section left out, in diff order. This is how `impl-check` cuts a diff
+/// too large to check, and how the rank cuts one to a single call.
+pub fn leave_out_largest(diff: &str, fits: impl Fn(&[usize]) -> bool) -> (String, Vec<String>) {
+    let sections = diff_sections(diff);
+    let mut largest: Vec<usize> = (0..sections.len())
+        .filter(|&i| sections[i].0.starts_with("diff --git "))
+        .collect();
+    largest.sort_by_key(|&i| std::cmp::Reverse((sections[i].0.len(), i)));
+    let mut kept = vec![true; sections.len()];
+    let kept_lens = |kept: &[bool]| -> Vec<usize> {
+        sections
+            .iter()
+            .zip(kept)
+            .filter(|(_, keep)| **keep)
+            .map(|((text, _), _)| text.len())
+            .collect()
+    };
+    for i in largest {
+        if fits(&kept_lens(&kept)) {
+            break;
+        }
+        kept[i] = false;
+    }
+    let mut text = String::new();
+    let mut left_out = Vec::new();
+    for ((section, _), keep) in sections.iter().zip(&kept) {
+        if *keep {
+            text.push_str(section);
+        } else {
+            left_out.push(section.lines().next().unwrap_or_default().to_string());
+        }
+    }
+    (text, left_out)
+}
+
 /// A unified diff cut into one section per file, each with the paths its own
 /// header names. A section starts at a `diff --git ` line in column 0 and runs
 /// to the next one, so an added line that merely reads `diff --git` (it starts

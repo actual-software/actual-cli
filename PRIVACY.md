@@ -782,7 +782,7 @@ text goes out as you work, without anyone typing a command.
 | Command | What the prompt holds |
 |---------|-----------------------|
 | `plan-check` | The plan's full text, and each judged rule's document slug, id, level and statement |
-| `impl-check` | The diff's text, including the whole of any new file git doesn't ignore, and the same rule fields. Rules whose declared paths match a changed file see only the part of the diff for the files they govern (see below); every other rule sees the whole diff. A diff over 160 KiB has whole files left out, the largest first, until the rest fits: no prompt holds their content, and their paths appear only in the report and the hook's notice |
+| `impl-check` | The diff's text, including the whole of any new file git doesn't ignore, and the same rule fields. Rules whose declared paths match a changed file see only the part of the diff for the files they govern (see below); every other rule sees the whole diff. A diff over 160 KiB is sent in parts of up to 160 KiB, whole files kept together, each part in its own prompts (see below). A file whose own changes are over 160 KiB is left out, and so are the largest files of a diff past the most one check judges (4 parts with the default 60 rules, fewer with a larger `--max-rules`, more with a smaller one, and never more than 1 MiB): no prompt holds their content, and their paths appear only in the report and the hook's notice |
 | `rules select` | The plan, the paths it names or `--file` adds, and each candidate rule's title (its slug when it has none), scope and up to four path patterns. Sent only when the first pass finds more rules than `--limit` keeps |
 
 `claude-cli` runs these calls with no tools, and the API runners have no file
@@ -793,8 +793,8 @@ doesn't stop them, and anything they read goes to their provider.
 
 A `plan-check` or `impl-check` can make that `rules select` call first, with
 the diff standing in for the plan on `impl-check`, whether you run it yourself
-or a hook does. That rank prompt holds the whole plan or diff,
-and the candidate rules' titles, scopes and path patterns. `--no-rank` skips
+or a hook does. That rank prompt holds the whole plan, or at most 160 KiB of
+the diff (see below), and the candidate rules' titles, scopes and path patterns. `--no-rank` skips
 it (the plugin passes it when `ACTUAL_GATE_RANK=off`), and so does
 `rules select --by-adr`. A check with more than 10 rules to judge sends the
 plan or diff in several prompts at once, each with up to 10 of the rules, and
@@ -803,8 +803,13 @@ longer than 75 seconds. For a plan, every one holds the same plan. For a diff,
 the rules whose declared paths match a changed file are grouped by the files
 they govern (at most six groups), and a group's prompts hold only the diff
 sections of those files; the rules that name no file are judged against the
-whole diff. A rank prompt still holds the whole diff, after any files left out
-above. No file is sent that a whole-diff prompt would not have sent. The
+whole diff. When the diff a prompt would hold is over 160 KiB, it is cut into
+parts of up to 160 KiB of whole files, and each part goes in its own prompts
+with the same rules, told which files the other parts change; one check then
+sends up to 640 KiB of the diff with the default 60 rules (up to 1 MiB with a
+smaller `--max-rules`), each part once per 10 rules. A rank prompt holds at
+most 160 KiB of the diff, its largest files left out, and names only the files
+it holds. No file is sent that a whole-diff prompt would not have sent. The
 claude-cli, codex-cli and cursor-cli runners get each prompt on stdin, so it
 doesn't show in the process list.
 `rules eval --rank` can make it for each case in the file you give it. No prompt
