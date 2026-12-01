@@ -422,13 +422,31 @@ struct NormalizeReport {
 }
 
 pub(super) fn exec_normalize(args: &AdrNormalizeArgs) -> Result<(), ActualError> {
+    normalize_and_report(args, args)
+}
+
+/// `normalize --push` with nowhere to save the files: the run skips the push,
+/// and its event still says it had `--push`.
+pub(super) fn exec_normalize_unpushed(args: &AdrNormalizeArgs) -> Result<(), ActualError> {
+    let run_args = AdrNormalizeArgs {
+        push: false,
+        ..args.clone()
+    };
+    normalize_and_report(args, &run_args)
+}
+
+/// Run `normalize` with `run_args` and send its event with the flags `asked`.
+fn normalize_and_report(
+    asked: &AdrNormalizeArgs,
+    run_args: &AdrNormalizeArgs,
+) -> Result<(), ActualError> {
     let run = telemetry::Run::start();
     let mut counts = NormalizeCounts {
-        dry_run: args.dry_run,
-        push: args.push,
+        dry_run: asked.dry_run,
+        push: asked.push,
         ..NormalizeCounts::default()
     };
-    let result = normalize_and_print(args, &mut counts);
+    let result = normalize_and_print(run_args, &mut counts);
     telemetry::report_normalize(&run, counts, &result);
     result
 }
@@ -3163,6 +3181,36 @@ mod tests {
         });
         result.unwrap();
         assert_eq!(counts(&own), [1, 1, 0, 0, 0, 0, 1, 0]);
+        assert_eq!(own["actual.adr.command.outcome"], "succeeded");
+    }
+
+    /// A `--push` run with nowhere to save the files still reports `--push`,
+    /// and that it saved nothing and failed nothing.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn an_unpushed_run_reports_push_and_saves_nothing() {
+        use super::super::telemetry::tests::sending_to_a_file;
+        use crate::cli::commands::brief_telemetry::tests::take_captured;
+        use crate::telemetry::otlp::ADR_NORMALIZED;
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _dir = EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap());
+        let _telemetry = sending_to_a_file(home.path());
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        adr(root, "0007-use-postgres.md", NYGARD);
+        let mut a = args(&["docs/adr/0007-use-postgres.md"]);
+        a.root = Some(root.to_path_buf());
+        a.no_model = true;
+        a.api.json = true;
+        a.push = true;
+
+        exec_normalize_unpushed(&a).unwrap();
+        let own = the_event(&take_captured(), ADR_NORMALIZED, &["postgres", "docs/adr"]);
+        assert_eq!(own["actual.adr.normalize.push"], true);
+        assert_eq!(own["actual.adr.normalize.converted"], 1);
+        assert_eq!(own["actual.adr.normalize.pushed"], 0);
+        assert_eq!(own["actual.adr.normalize.push_failed"], 0);
         assert_eq!(own["actual.adr.command.outcome"], "succeeded");
     }
 }

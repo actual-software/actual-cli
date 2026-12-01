@@ -12,9 +12,10 @@
 //! comparison with Actual AI, and `normalize --push`.
 //!
 //! Signed in, a checkout with no connected repository has nowhere in Actual
-//! AI to keep its decisions, so `create` with no `--repo`, and `update` or
-//! `publish` of an id a file under `docs/adr/` carries, take the files'
-//! pathway there and say so.
+//! AI to keep its decisions, so `create` with no `--repo`, and `show`,
+//! `update`, `publish` or `delete` of an id a file under `docs/adr/` carries,
+//! take the files' pathway there and say so. `normalize --push` with no
+//! `--repo` writes the files and skips the push.
 
 mod adopt;
 mod batch;
@@ -75,6 +76,7 @@ fn exec_signed_in_at(action: &AdrAction, cwd: &Path) -> Result<(), ActualError> 
         eprintln!("{}", unconnected_note(command, &reason));
         return match action {
             AdrAction::Create(a) => local::exec_create_unconnected(a),
+            AdrAction::Normalize(a) => adopt::exec_normalize_unpushed(a),
             _ => signed_out::exec_at(action, cwd),
         };
     }
@@ -97,11 +99,11 @@ fn exec_signed_in_at(action: &AdrAction, cwd: &Path) -> Result<(), ActualError> 
 }
 
 /// The command and why its checkout has no connected repository, when a
-/// signed-in `action` should take the files' pathway: `create` with no
-/// `--repo`, and `update` or `publish` of an id that a decision file under
-/// `docs/adr/` in `cwd` carries. Any other id is left to Actual AI, and so is
-/// a remote that matches several connected repositories, where `--repo`
-/// picks one.
+/// signed-in `action` should take the files' pathway: `create` and
+/// `normalize --push` with no `--repo`, and `show`, `update`, `publish` or
+/// `delete` of an id that a decision file under `docs/adr/` in `cwd`
+/// carries. Any other id is left to Actual AI, and so is a remote that
+/// matches several connected repositories, where `--repo` picks one.
 fn unconnected(
     action: &AdrAction,
     cwd: &Path,
@@ -115,8 +117,14 @@ fn unconnected(
             };
             ("create", &a.api, dir)
         }
+        AdrAction::Normalize(a) if a.push && !a.dry_run && a.repo.is_none() => {
+            let dir = a.root.clone().unwrap_or_else(|| cwd.to_path_buf());
+            ("normalize --push", &a.api, dir)
+        }
+        AdrAction::Show(a) if has_file(cwd, &a.id) => ("show", &a.api, cwd.to_path_buf()),
         AdrAction::Update(a) if has_file(cwd, &a.id) => ("update", &a.api, cwd.to_path_buf()),
         AdrAction::Publish(a) if has_file(cwd, &a.id) => ("publish", &a.api, cwd.to_path_buf()),
+        AdrAction::Delete(a) if has_file(cwd, &a.id) => ("delete", &a.api, cwd.to_path_buf()),
         _ => return Ok(None),
     };
     runtime()?.block_on(async {
@@ -138,15 +146,30 @@ fn has_file(root: &Path, id: &str) -> bool {
 
 /// The line that says a signed-in `command` works on the files, and why.
 fn unconnected_note(command: &str, reason: &str) -> String {
-    let repo_flag = if command == "create" {
-        " or pass `--repo`"
-    } else {
-        ""
+    let does = match command {
+        "normalize --push" => format!(
+            "writes the files under {DECISION_DIR}/ and skips the push; connect the repository \
+             in Actual AI or pass `--repo` to save them there"
+        ),
+        "delete" => format!(
+            "deletes the file under {DECISION_DIR}/, as it does signed out, and changes nothing \
+             in Actual AI"
+        ),
+        _ => {
+            let repo_flag = if command == "create" {
+                " or pass `--repo`"
+            } else {
+                ""
+            };
+            format!(
+                "works on the files under {DECISION_DIR}/, as it does signed out, and decisions \
+                 stay there; connect the repository in Actual AI{repo_flag} to save them there"
+            )
+        }
     };
     format!(
         "{} No connected repository in Actual AI for this checkout: {}. `actual adr {command}` \
-         works on the files under {DECISION_DIR}/, as it does signed out, and decisions stay \
-         there; connect the repository in Actual AI{repo_flag} to save them there.",
+         {does}.",
         theme::hint("adr"),
         sanitize_server_text(reason)
     )
@@ -638,6 +661,16 @@ mod tests {
         assert!(publish.contains("connect the repository in Actual AI to save them there."));
         assert!(!publish.contains("--repo"));
         assert!(!create.contains('\n'));
+        let push = unconnected_note("normalize --push", "a/b is not a connected repository");
+        assert!(push.contains(
+            "`actual adr normalize --push` writes the files under docs/adr/ and skips the push; \
+             connect the repository in Actual AI or pass `--repo` to save them there."
+        ));
+        let delete = unconnected_note("delete", "a/b is not a connected repository");
+        assert!(delete.contains(
+            "`actual adr delete` deletes the file under docs/adr/, as it does signed out, and \
+             changes nothing in Actual AI."
+        ));
     }
 
     /// An accepted decision file under `root`'s docs/adr/, with its id.
@@ -726,11 +759,42 @@ mod tests {
             ))
         );
 
-        // `update` and `publish` only for an id a file here carries.
+        // `normalize --push` with no `--repo`. A dry run, or a run without
+        // `--push`, saves nothing anyway.
+        assert_eq!(
+            unconnected(
+                &action(&["normalize", "--all", "--push", "--root", root]),
+                Path::new("/")
+            )
+            .unwrap(),
+            Some((
+                "normalize --push",
+                "this directory has no origin remote".to_string()
+            ))
+        );
+        for args in [
+            vec!["normalize", "--all", "--push", "--repo", REPO],
+            vec!["normalize", "--all", "--push", "--dry-run"],
+            vec!["normalize", "--all"],
+        ] {
+            assert_eq!(
+                unconnected(&action(&args), none.path()).unwrap(),
+                None,
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            unconnected(&action(&["normalize", "--all", "--push"]), connected.path()).unwrap(),
+            None
+        );
+
+        // `show`, `update`, `publish` and `delete` only for an id a file here carries.
         let id = accepted_file(none.path());
         for (args, command) in [
+            (vec!["show", id.as_str()], "show"),
             (vec!["update", id.as_str(), "--title", "T"], "update"),
             (vec!["publish", id.as_str()], "publish"),
+            (vec!["delete", id.as_str()], "delete"),
         ] {
             assert_eq!(
                 unconnected(&action(&args), none.path()).unwrap(),
@@ -740,8 +804,9 @@ mod tests {
         }
         for args in [
             vec!["update", "cloud-id", "--title", "T"],
+            vec!["show", "cloud-id"],
             vec!["publish", "cloud-id"],
-            vec!["delete", id.as_str()],
+            vec!["delete", "cloud-id"],
             vec!["list"],
         ] {
             assert_eq!(
@@ -836,6 +901,43 @@ mod tests {
             .decisions
             .iter()
             .any(|file| file.body.contains("# Use Valkey")));
+        // `show` reads it from the file, and `delete` removes the file and its rule file.
+        exec_signed_in_at(&action(&["show", id.as_str()]), root).unwrap();
+        exec_signed_in_at(&action(&["delete", id.as_str()]), root).unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read_dir(root.join(".actual/rules"))
+                .unwrap()
+                .count(),
+            1
+        );
+
+        // `normalize --push` writes the doc and saves nothing, so the run succeeds.
+        std::fs::write(
+            root.join("docs/adr/0007-use-postgres.md"),
+            "# 7. Use Postgres\n\n## Status\n\nAccepted\n\n## Context\n\nOne store.\n\n\
+             ## Decision\n\n- Services MUST store relational data in Postgres.\n",
+        )
+        .unwrap();
+        exec_signed_in_at(
+            &action(&[
+                "normalize",
+                "docs/adr/0007-use-postgres.md",
+                "--push",
+                "--no-model",
+                "--yes",
+                "--root",
+                root.to_str().unwrap(),
+            ]),
+            root,
+        )
+        .unwrap();
+        assert!(files::discover(root)
+            .decisions
+            .iter()
+            .any(
+                |file| file.body.contains("relational data in Postgres") && file.adr_id().is_some()
+            ));
     }
 
     #[test]
