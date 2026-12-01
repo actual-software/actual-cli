@@ -169,6 +169,83 @@ pub struct LoopState {
     /// nothing blocking, and once overrides leave nothing blocking.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<Pending>,
+    /// Where in the changed files each blocking rule's conflict is, by
+    /// `"{doc_slug}::{rule_id}"`: what the dialog and the deny text name.
+    /// Only the judge round knows it, so it is kept beside
+    /// [`blocking`](Self::blocking) and replaced or emptied with it. A key
+    /// with no entry was not located (a plan, or a quote not in the diff).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub locations: BTreeMap<String, Location>,
+}
+
+/// Where a conflict is: a changed file and the new-side line the judge's
+/// quote is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Location {
+    /// Repository-relative path, cleaned for display (no control characters).
+    pub file: String,
+    pub line: u64,
+    /// The file's part of the diff is unchanged since the turn started: an
+    /// earlier turn left this conflict, and this turn didn't touch it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier_turn: bool,
+}
+
+/// How one check round ended, as the session row and the end-of-turn line
+/// name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckOutcome {
+    /// Nothing blocked, and nothing that blocked before was judged followed.
+    Passed,
+    /// A rule that was blocking is now judged followed.
+    Fixed,
+    /// A conflict blocked the plan or the turn.
+    Blocked,
+    /// Every conflict is in a file this turn didn't change.
+    StillBlocked,
+    /// The round limit let the turn end over a conflict.
+    LetThrough,
+    /// The check couldn't run, so nothing was checked or blocked.
+    NotChecked,
+}
+
+/// How many of this session's check rounds ended each way that the session
+/// row counts. Exceptions are not counted here: they are the session's
+/// [`GovernanceSession::overrides`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckCounts {
+    pub passed: u32,
+    pub fixed: u32,
+    pub let_through: u32,
+    pub not_checked: u32,
+}
+
+impl CheckCounts {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The session's latest check round, for the line the plugin shows after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastCheck {
+    /// One counter across both gates, so two rounds never share a number.
+    pub seq: u64,
+    /// The session's [`GovernanceSession::turn`] when the round ran.
+    pub turn: u64,
+    /// `plan` or `impl`.
+    pub gate: String,
+    pub outcome: CheckOutcome,
+    /// The titles of the decisions the round blocked on, cleaned for display.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adrs: Vec<String>,
+    /// Rules judged this round, and how many applied.
+    #[serde(default)]
+    pub rules_checked: usize,
+    #[serde(default)]
+    pub rules_total: usize,
 }
 
 /// How a block ended, as `actual.gate.resolution` names it. Ordered from most
@@ -291,7 +368,8 @@ pub struct PickerAsk {
     /// An unanswered question over unchanged work ends the turn with the
     /// text choices instead of judging the same work again.
     pub digest: String,
-    /// The override option's exact label, such as `Override all 2 rules`.
+    /// The override option's exact label, such as `Keep my changes: record
+    /// an exception for this session`.
     pub override_label: String,
 }
 
@@ -313,6 +391,7 @@ impl LoopState {
     pub fn begin_round(&mut self) {
         self.rounds += 1;
         self.blocking.clear();
+        self.locations.clear();
         self.pending = None;
     }
 
@@ -445,6 +524,12 @@ pub struct GovernanceSession {
     /// claim to one of its lines.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_plan: Option<super::adr_report::TurnPlan>,
+    /// How this session's check rounds ended (see [`record_check`]).
+    #[serde(skip_serializing_if = "CheckCounts::is_empty")]
+    pub checks: CheckCounts,
+    /// The latest check round (see [`record_check`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_check: Option<LastCheck>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -465,6 +550,11 @@ pub struct TurnStart {
     /// turn changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_digest: Option<String>,
+    /// Each changed file's [`content_digest`] of its part of that diff, by
+    /// path. A conflict in a file whose part is the same at the end of the
+    /// turn came from an earlier turn.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_digests: BTreeMap<String, String>,
 }
 
 /// One explicit override: a human, outside the agent's control, telling this
@@ -493,6 +583,21 @@ pub struct Override {
     /// the typed text too. `None` when no reason was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<OverrideReasonCode>,
+    /// The session's [`GovernanceSession::turn`] when it was recorded. An
+    /// override from a terminal is announced once, on the first check of a
+    /// later turn; one made in the session was seen where it was made.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turn: u64,
+    /// The user has been told about it: where it was made, for one made in
+    /// the session, or by the reminder on the first check of a later turn,
+    /// for one made from a terminal. An override written before this field
+    /// existed was shown on every round, so it reads as told.
+    #[serde(default = "told", skip_serializing_if = "Clone::clone")]
+    pub announced: bool,
+}
+
+fn told() -> bool {
+    true
 }
 
 /// Why a human overrode a rule. The first four say the block was wrong,
@@ -1117,6 +1222,55 @@ pub fn record_override_ending(
     (gates, ended)
 }
 
+/// Mark the overrides of `keys` as told, under the session lock.
+pub fn mark_announced(session_id: &str, rules_dir: &std::path::Path, keys: &[String]) {
+    update(session_id, rules_dir, |session| {
+        for o in &mut session.overrides {
+            if keys.contains(&o.key) {
+                o.announced = true;
+            }
+        }
+    });
+}
+
+/// Record how a check round ended, under the session lock on a fresh copy:
+/// a check holds its session across a judge call, and a count or sequence
+/// number taken from that held copy would lose one written meanwhile.
+/// `Blocked` and `StillBlocked` rounds are not counted, only remembered as
+/// the latest round: a block ends as fixed, let through or overridden.
+pub fn record_check(
+    session_id: &str,
+    rules_dir: &std::path::Path,
+    kind: ArtifactKind,
+    outcome: CheckOutcome,
+    adrs: Vec<String>,
+    (rules_checked, rules_total): (usize, usize),
+) {
+    update(session_id, rules_dir, |session| {
+        match outcome {
+            CheckOutcome::Passed => session.checks.passed += 1,
+            CheckOutcome::Fixed => session.checks.fixed += 1,
+            CheckOutcome::LetThrough => session.checks.let_through += 1,
+            CheckOutcome::NotChecked => session.checks.not_checked += 1,
+            CheckOutcome::Blocked | CheckOutcome::StillBlocked => {}
+        }
+        let seq = session.last_check.as_ref().map_or(0, |last| last.seq) + 1;
+        session.last_check = Some(LastCheck {
+            seq,
+            turn: session.turn,
+            gate: match kind {
+                ArtifactKind::Plan => "plan",
+                ArtifactKind::Diff => "impl",
+            }
+            .to_string(),
+            outcome,
+            adrs,
+            rules_checked,
+            rules_total,
+        });
+    });
+}
+
 /// End every block still open in `(session_id, rules_dir)` as
 /// [`Resolution::StillOpen`] and return the episodes, for the session's end.
 /// With `store` false, the session file is read and left as it was, for a
@@ -1162,6 +1316,8 @@ fn record_overrides_in(
             source,
             gate,
             reason_code,
+            turn: session.turn,
+            announced: source != OverrideSource::Terminal,
         });
         append_audit(&AuditEntry {
             at,
@@ -1514,6 +1670,8 @@ mod tests {
             source: OverrideSource::Terminal,
             gate: None,
             reason_code: None,
+            turn: 0,
+            announced: true,
         });
 
         assert!(session.excludes(ArtifactKind::Plan, &key("doc", "R-clear"), "digest-v1"));
@@ -1545,6 +1703,8 @@ mod tests {
             source: OverrideSource::Terminal,
             gate: None,
             reason_code: None,
+            turn: 0,
+            announced: true,
         });
 
         assert!(!session.excludes(ArtifactKind::Plan, &key("doc", "R-clear"), "digest-v2"));
@@ -1566,6 +1726,7 @@ mod tests {
             root: PathBuf::from("/repo"),
             head: "a".repeat(40),
             diff_digest: None,
+            file_digests: Default::default(),
         };
         update("session-race", &rd(), |s| s.turn_start = Some(turn.clone()));
         update("session-race", &rd(), |s| {
@@ -1596,6 +1757,7 @@ mod tests {
                 root: PathBuf::from("/repo"),
                 head: "b".repeat(40),
                 diff_digest: None,
+                file_digests: Default::default(),
             });
         });
         let loaded = load("session-turn-race", &rd());
@@ -1807,6 +1969,8 @@ mod tests {
             source: OverrideSource::Terminal,
             gate: None,
             reason_code: None,
+            turn: 0,
+            announced: true,
         });
         assert!(session.excludes(ArtifactKind::Plan, &key, "other-plan"));
         assert!(session.excludes(ArtifactKind::Diff, &key, "other-diff"));
@@ -1901,6 +2065,7 @@ mod tests {
             root: PathBuf::from("/repo"),
             head: "a".repeat(40),
             diff_digest: None,
+            file_digests: Default::default(),
         };
         let session = GovernanceSession {
             turn_start: Some(turn.clone()),
@@ -1967,6 +2132,8 @@ mod tests {
             source: OverrideSource::Terminal,
             gate: None,
             reason_code: None,
+            turn: 0,
+            announced: true,
         };
         let raw = serde_json::to_value(&stored).unwrap();
         assert_eq!(raw["reason"], "reviewed");
@@ -1994,6 +2161,8 @@ mod tests {
                 source: OverrideSource::SessionDialog,
                 gate: None,
                 reason_code: Some(code),
+                turn: 0,
+                announced: true,
             };
             let raw = serde_json::to_value(&stored).unwrap();
             assert_eq!(raw["reason_code"], name);

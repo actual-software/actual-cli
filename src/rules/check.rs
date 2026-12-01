@@ -363,6 +363,10 @@ pub struct CheckedRule {
     /// [`Verdict::NotApplicable`].
     pub span: String,
     pub reason: String,
+    /// The changed files the rule governs, carried from [`RuleForJudging`]
+    /// so a conflict can be located in them first. Not part of the verdict.
+    #[serde(skip)]
+    pub files: Vec<String>,
 }
 
 /// The JSON schema the judge's structured output must satisfy, for `rules`
@@ -705,6 +709,7 @@ fn checked(candidate: &RuleForJudging, verdict: Verdict, span: &str, reason: &st
         verdict,
         span,
         reason,
+        files: candidate.files.clone(),
     }
 }
 

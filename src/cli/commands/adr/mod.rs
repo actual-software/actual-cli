@@ -16,7 +16,7 @@ mod batch;
 mod cloud;
 mod local;
 mod record;
-mod refresh;
+pub(crate) mod refresh;
 mod signed_out;
 mod telemetry;
 

@@ -1,0 +1,872 @@
+//! What a person reads about a check's conflicts: which architecture decision
+//! a change breaks, the rules it breaks, where, and what happens next. One
+//! module renders it for every surface: the reply the agent gets (which
+//! Claude Code also shows the user), the Codex stop entry, and the question
+//! the plugin's dialog asks (`check-override --list-blocking`). So the three
+//! can't drift.
+//!
+//! Every field shown passes through [`display`]. Titles and statements come
+//! from rule files and paths from the diff, and the agent writes the diff: a
+//! file named with a newline must not add a line of its own to the dialog,
+//! the one surface the user trusts to come from Actual. So control
+//! characters become spaces and each field is capped.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use super::adr_report;
+use super::governance_session::{self, Location, OverrideReasonCode};
+use super::hook_host::HookHost;
+use crate::rules::check::{ArtifactKind, CheckedRule, Verdict};
+use crate::rules::types::RuleLevel;
+
+/// Longest decision title shown.
+const TITLE_MAX: usize = 100;
+/// Longest file path shown.
+const PATH_MAX: usize = 120;
+/// Longest rule statement in the dialog, and in the agent's reply.
+const DIALOG_STATEMENT_MAX: usize = 100;
+const AGENT_STATEMENT_MAX: usize = 240;
+/// Longest quoted line of code or plan in the agent's reply.
+const QUOTE_MAX: usize = 240;
+/// The dialog names at most this many decisions and rules, then says how
+/// many more there are, so its choices stay on screen.
+const DIALOG_MAX_DECISIONS: usize = 3;
+const DIALOG_MAX_RULES: usize = 6;
+
+/// `text` on one line, without control characters, at most `max` characters
+/// (an ellipsis marks a cut).
+pub(super) fn display(text: &str, max: usize) -> String {
+    // Bidirectional and invisible format characters too: a file name the
+    // agent chose must not reorder or hide the dialog's text.
+    let visible: String = text
+        .chars()
+        .map(|c| if is_format(c) { ' ' } else { c })
+        .collect();
+    let clean = adr_report::clean(&visible, usize::MAX);
+    if clean.chars().count() <= max {
+        return clean;
+    }
+    let kept: String = clean.chars().take(max.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
+
+/// Unicode format characters that change how text around them renders:
+/// bidirectional marks, embeddings, overrides and isolates, and zero-width
+/// characters.
+fn is_format(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// Whether every conflict is in a file an earlier turn left and this turn
+/// didn't change: the headline says so, and the round counts as still
+/// blocked rather than blocked.
+pub(super) fn from_earlier_turn(kind: ArtifactKind, conflicts: &[&Conflict]) -> bool {
+    kind == ArtifactKind::Diff
+        && !conflicts.is_empty()
+        && conflicts
+            .iter()
+            .all(|c| c.location.as_ref().is_some_and(|l| l.earlier_turn))
+}
+
+/// A rule level as a person reads it: `MUST NOT`, not `MUST_NOT`.
+pub(super) fn level_words(level: RuleLevel) -> String {
+    level.as_str().replace('_', " ")
+}
+
+/// One conflicting rule, with everything any surface shows about it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Conflict {
+    pub key: String,
+    pub doc_slug: String,
+    pub rule_id: String,
+    /// The decision's title, cleaned for display; empty when unknown.
+    pub title: String,
+    pub level: Option<RuleLevel>,
+    pub statement: String,
+    pub location: Option<Location>,
+    /// The decision's page in Actual AI, when the checkout is connected.
+    pub url: Option<String>,
+    /// What the judge quoted and why, for the agent's reply only.
+    pub quote: String,
+    pub reason: String,
+    /// The judge found the change deliberately departs from the rule.
+    pub needs_decision: bool,
+}
+
+/// What a rule file says about each of `keys`' rules, by key. Reads only the
+/// files those keys name (`<rules_dir>/<doc-slug>.md`); a key whose file is
+/// missing or doesn't define it is absent.
+pub(super) fn rule_facts(
+    rules_dir: &Path,
+    keys: &[String],
+) -> BTreeMap<String, (String, RuleLevel, String, Option<String>)> {
+    let mut slugs: Vec<&str> = keys
+        .iter()
+        .filter_map(|key| key.split_once("::").map(|(slug, _)| slug))
+        .collect();
+    slugs.sort_unstable();
+    slugs.dedup();
+    let sources = slugs
+        .iter()
+        .filter_map(|slug| {
+            let path = rules_dir.join(format!("{slug}.md"));
+            let text = std::fs::read_to_string(&path).ok()?;
+            Some(crate::rules::RuleSource {
+                path,
+                text: Ok(text),
+            })
+        })
+        .collect();
+    let report = crate::rules::parse_rule_sources(crate::rules::RuleSources {
+        rules_dir: rules_dir.to_path_buf(),
+        sources,
+        errors: Vec::new(),
+        digest: String::new(),
+    });
+    let mut facts = BTreeMap::new();
+    for document in &report.documents {
+        let Some(slug) = document.slug() else {
+            continue;
+        };
+        let title = document
+            .title
+            .clone()
+            .or_else(|| document.meta.as_ref().and_then(|meta| meta.name.clone()))
+            .unwrap_or_default();
+        let adr_id = document.meta.as_ref().and_then(|meta| meta.adr_id.clone());
+        for rule in &document.rules {
+            facts.insert(
+                governance_session::key(slug, &rule.id),
+                (
+                    title.clone(),
+                    rule.level,
+                    rule.statement.clone(),
+                    adr_id.clone(),
+                ),
+            );
+        }
+    }
+    facts
+}
+
+/// The decision's page in Actual AI: the link the web app has always
+/// accepted, `/decisions/<repository id>?tab=active&decision=<last 7 of the
+/// decision id>`, which the app resolves to the decision (apps/web does so in
+/// `app/legacy-urls.ts`). `None` unless the repository id is a UUID and the
+/// decision id ends in seven hex digits, so nothing else reaches the link.
+pub(super) fn decision_url(app: &str, repo_id: &str, adr_id: &str) -> Option<String> {
+    uuid::Uuid::parse_str(repo_id).ok()?;
+    let short: String = adr_id
+        .chars()
+        .rev()
+        .take(7)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let hex = short.len() == 7 && short.chars().all(|c| c.is_ascii_hexdigit());
+    let app = app.trim_end_matches('/');
+    let web = app.starts_with("https://") || app.starts_with("http://localhost");
+    (hex && web).then(|| {
+        format!(
+            "{app}/decisions/{repo_id}?tab=active&decision={}",
+            short.to_ascii_lowercase()
+        )
+    })
+}
+
+/// [`decision_url`] for checkout `root`, from the repository its last
+/// signed-in refresh connected it to and the app Actual signs in to: read
+/// once, for every decision a call names.
+fn checkout_urls(root: &Path) -> impl Fn(Option<&str>) -> Option<String> {
+    let place = super::adr::refresh::connected_repo_id(root)
+        .zip(crate::auth::oauth::resolve_auth_url(None).ok());
+    move |adr_id| {
+        let (repo_id, app) = place.as_ref()?;
+        decision_url(app, repo_id, adr_id?)
+    }
+}
+
+/// Where in `diff` the judge's quote `span` is: the first changed file and
+/// added line whose text, trimmed, equals the quote's first line (or failing
+/// that, contains it as a fragment), looking first in `files`, the files the rule governs.
+/// `None` when the span is the rule's own `statement` (the judge quoted
+/// nothing, and a comment repeating the rule is no location), or when the
+/// quote isn't on an added line.
+pub(super) fn locate(
+    span: &str,
+    statement: &str,
+    files: &[String],
+    diff: &str,
+) -> Option<(String, u64)> {
+    if span.trim() == statement.trim() {
+        return None;
+    }
+    let first = span.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let needle = first
+        .strip_prefix('+')
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(first);
+    let changed = adr_report::changed_lines(diff);
+    let ordered: Vec<(&String, &adr_report::ChangedFile)> = files
+        .iter()
+        .filter_map(|file| changed.get_key_value(file))
+        .chain(changed.iter().filter(|(file, _)| !files.contains(file)))
+        .collect();
+    let matches = |exact: bool| {
+        ordered.iter().find_map(|(file, changed)| {
+            changed.lines.iter().find_map(|(line, (_, text))| {
+                let text = text.trim();
+                // A fragment of an added line counts; an added line inside
+                // the quote doesn't, or a lone `}` before it would win.
+                let hit = if exact {
+                    text == needle
+                } else {
+                    text.contains(needle)
+                };
+                hit.then(|| ((*file).clone(), *line))
+            })
+        })
+    };
+    matches(true).or_else(|| matches(false))
+}
+
+/// The conflicts `blocking` names, with their titles from the rule files,
+/// where each is in `diff` (a diff check), and whether that file is
+/// unchanged since the turn started (`turn_files`, from the turn's start).
+pub(super) fn from_verdicts(
+    blocking: &[&CheckedRule],
+    rules_dir: &Path,
+    root: &Path,
+    diff: Option<&str>,
+    turn_files: Option<&BTreeMap<String, String>>,
+) -> Vec<Conflict> {
+    let keys: Vec<String> = blocking
+        .iter()
+        .map(|c| governance_session::key(&c.doc_slug, &c.rule_id))
+        .collect();
+    let facts = rule_facts(rules_dir, &keys);
+    let now_files = diff.map(super::impl_check::file_digests);
+    let url = checkout_urls(root);
+    blocking
+        .iter()
+        .zip(keys)
+        .map(|(c, key)| {
+            let fact = facts.get(&key);
+            let location = diff
+                .and_then(|diff| locate(&c.span, &c.statement, &c.files, diff))
+                .map(|(file, line)| {
+                    let earlier_turn = match (turn_files, &now_files) {
+                        (Some(then), Some(now)) => {
+                            then.get(&file).is_some_and(|d| now.get(&file) == Some(d))
+                        }
+                        _ => false,
+                    };
+                    Location {
+                        file: display(&file, PATH_MAX),
+                        line,
+                        earlier_turn,
+                    }
+                });
+            Conflict {
+                doc_slug: c.doc_slug.clone(),
+                rule_id: c.rule_id.clone(),
+                title: fact.map(|f| display(&f.0, TITLE_MAX)).unwrap_or_default(),
+                level: Some(c.level),
+                statement: c.statement.clone(),
+                location,
+                url: url(fact.and_then(|f| f.3.as_deref())),
+                quote: c.span.clone(),
+                reason: c.reason.clone(),
+                needs_decision: c.verdict == Verdict::RequiresDecision,
+                key,
+            }
+        })
+        .collect()
+}
+
+/// The conflicts behind `keys`, for the dialog: what the rule files say now
+/// and where each was found when it was denied. A key whose rule file is gone
+/// still gets an entry, named by its rule id.
+pub(super) fn from_keys(
+    keys: &[String],
+    rules_dir: &Path,
+    root: &Path,
+    locations: &BTreeMap<String, Location>,
+) -> Vec<Conflict> {
+    let facts = rule_facts(rules_dir, keys);
+    let url = checkout_urls(root);
+    keys.iter()
+        .map(|key| {
+            let (doc_slug, rule_id) = key.split_once("::").unwrap_or(("", key));
+            let fact = facts.get(key);
+            Conflict {
+                key: key.clone(),
+                doc_slug: doc_slug.to_string(),
+                rule_id: rule_id.to_string(),
+                title: fact.map(|f| display(&f.0, TITLE_MAX)).unwrap_or_default(),
+                level: fact.map(|f| f.1),
+                statement: fact.map(|f| f.2.clone()).unwrap_or_default(),
+                location: locations.get(key).cloned(),
+                url: url(fact.and_then(|f| f.3.as_deref())),
+                ..Conflict::default()
+            }
+        })
+        .collect()
+}
+
+/// `conflicts` grouped by decision, in the order each decision first appears.
+fn by_decision(conflicts: &[Conflict]) -> Vec<Vec<&Conflict>> {
+    let mut groups: Vec<Vec<&Conflict>> = Vec::new();
+    for conflict in conflicts {
+        match groups
+            .iter_mut()
+            .find(|group| group[0].doc_slug == conflict.doc_slug)
+        {
+            Some(group) => group.push(conflict),
+            None => groups.push(vec![conflict]),
+        }
+    }
+    groups
+}
+
+/// How a decision is named: its title in quotes, or its first rule's id when
+/// the title is unknown.
+fn decision_name(group: &[&Conflict]) -> String {
+    match group[0].title.as_str() {
+        "" => format!("({})", display(&group[0].rule_id, TITLE_MAX)),
+        title => format!("\"{}\"", display(title, TITLE_MAX)),
+    }
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// The first sentence: what breaks how many decisions. One decision is named
+/// in it; several are listed after it.
+fn headline(kind: ArtifactKind, groups: &[Vec<&Conflict>]) -> String {
+    let all: Vec<&Conflict> = groups.iter().flatten().copied().collect();
+    let earlier = from_earlier_turn(kind, &all);
+    let (subject, verb) = if earlier {
+        let mut files: Vec<&str> = all
+            .iter()
+            .filter_map(|c| c.location.as_ref().map(|l| l.file.as_str()))
+            .collect();
+        files.dedup();
+        let verb = if files.len() == 1 {
+            "still breaks"
+        } else {
+            "still break"
+        };
+        (format!("{}, from an earlier turn,", files.join(", ")), verb)
+    } else {
+        match kind {
+            ArtifactKind::Diff => ("Your changes".to_string(), "break"),
+            ArtifactKind::Plan => ("This plan".to_string(), "breaks"),
+        }
+    };
+    let object = match groups {
+        [one] => format!("an architecture decision: {}", decision_name(one)),
+        _ => format!("{} architecture decisions:", groups.len()),
+    };
+    let tail = if earlier {
+        if groups.len() == 1 {
+            ". This turn didn't change it."
+        } else {
+            " This turn didn't change them."
+        }
+    } else if groups.len() == 1 {
+        "."
+    } else {
+        ""
+    };
+    format!("{subject} {verb} {object}{tail}")
+}
+
+/// One rule's line: the mark, its level and statement, and its id.
+fn rule_line(conflict: &Conflict, statement_max: usize) -> String {
+    let mark = if conflict.needs_decision { "?" } else { "✗" };
+    let level = conflict
+        .level
+        .map(|level| format!("{}: ", level_words(level)))
+        .unwrap_or_default();
+    let statement = display(&conflict.statement, statement_max);
+    let id = display(&conflict.rule_id, TITLE_MAX);
+    match statement.as_str() {
+        "" => format!("{mark} {id}"),
+        _ => format!("{mark} {level}{statement} ({id})"),
+    }
+}
+
+fn place(location: &Location) -> String {
+    format!("{}:{}", location.file, location.line)
+}
+
+/// The conflicts, grouped by decision, for the agent's reply and the Codex
+/// stop entry: each rule, the code it was found in, and the judge's reason.
+pub(super) fn body(kind: ArtifactKind, conflicts: &[Conflict]) -> String {
+    let groups = by_decision(conflicts);
+    let mut lines = vec![headline(kind, &groups)];
+    for group in &groups {
+        let indent = if groups.len() == 1 {
+            ""
+        } else {
+            lines.push(decision_name(group));
+            "  "
+        };
+        if let Some(url) = &group[0].url {
+            lines.push(format!("{indent}{url}"));
+        }
+        for conflict in group {
+            lines.push(format!(
+                "{indent}  {}",
+                rule_line(conflict, AGENT_STATEMENT_MAX)
+            ));
+            // The judge sometimes quotes a diff line with its `+`.
+            let quote = display(&conflict.quote, QUOTE_MAX);
+            let quote = match quote.strip_prefix('+') {
+                Some(code) if !code.trim().is_empty() => code.trim_start().to_string(),
+                _ => quote,
+            };
+            let at = match (&conflict.location, kind) {
+                (Some(location), _) => place(location),
+                (None, ArtifactKind::Plan) => "plan".to_string(),
+                (None, ArtifactKind::Diff) => "diff".to_string(),
+            };
+            if !quote.is_empty() {
+                lines.push(format!("{indent}    {at}: \"{quote}\""));
+            }
+            let reason = display(&conflict.reason, AGENT_STATEMENT_MAX);
+            if !reason.is_empty() {
+                lines.push(format!("{indent}    {reason}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// The question the plugin's dialog asks: the decisions and rules, where, a
+/// link for a single decision, and "What should happen?". Never the quoted
+/// code or the judge's reason. At most [`DIALOG_MAX_DECISIONS`] decisions and
+/// [`DIALOG_MAX_RULES`] rules, then how many more.
+pub(super) fn dialog_question(kind: ArtifactKind, conflicts: &[Conflict]) -> String {
+    let groups = by_decision(conflicts);
+    let mut lines = vec![headline(kind, &groups)];
+    let mut shown = 0;
+    for group in groups.iter().take(DIALOG_MAX_DECISIONS) {
+        if shown == DIALOG_MAX_RULES {
+            break;
+        }
+        let indent = if groups.len() == 1 {
+            ""
+        } else {
+            lines.push(decision_name(group));
+            "  "
+        };
+        for conflict in group.iter().take(DIALOG_MAX_RULES - shown) {
+            let at = conflict
+                .location
+                .as_ref()
+                .map(|l| format!("  {}", place(l)))
+                .unwrap_or_default();
+            lines.push(format!(
+                "{indent}  {}{at}",
+                rule_line(conflict, DIALOG_STATEMENT_MAX)
+            ));
+            shown += 1;
+        }
+    }
+    if shown < conflicts.len() {
+        lines.push(format!(
+            "…and {}",
+            plural(conflicts.len() - shown, "more rule", "more rules")
+        ));
+    }
+    if let ([group], Some(url)) = (
+        groups.as_slice(),
+        conflicts.first().and_then(|c| c.url.as_ref()),
+    ) {
+        if group.len() == conflicts.len() {
+            lines.push(url.clone());
+        }
+    }
+    lines.push("What should happen?".to_string());
+    lines.join("\n")
+}
+
+/// The Codex stop entry, shown to the user only: what broke (`body`, from
+/// [`body`]), and the two ways to answer. `aside` follows the first sentence.
+pub(super) fn codex_stop(kind: ArtifactKind, body: &str, aside: &str) -> String {
+    let (fix, keep) = match kind {
+        ArtifactKind::Diff => ("Codex will change the code", "To keep your changes"),
+        ArtifactKind::Plan => ("Codex will revise the plan", "To keep your plan"),
+    };
+    format!(
+        "Actual AI stopped this turn.{aside}\n{body}\n\nReply `fix it` and {fix} to follow your \
+         ADRs. {keep}, reply `actual override all accepted`, or a rule id from the list in place \
+         of `all`. In place of `accepted` you can say why: `misread` (the check got it wrong), \
+         `not-here` (the ADR doesn't apply here), `adr-wrong` (the ADR should change) or \
+         `adr-outdated` (the ADR is out of date)."
+    )
+}
+
+/// Why a check didn't run, for [`not_checked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NotChecked {
+    /// No runner was available; the name is the one the config pins, if any.
+    NoRunner(Option<String>),
+    TimedOut,
+    Failed,
+}
+
+impl NotChecked {
+    /// The cause behind a failed check's error text.
+    pub(super) fn of_failure(reason: &str) -> Self {
+        let timed_out = crate::error::ActualError::RunnerTimeout { seconds: 0 }.to_string();
+        let prefix = timed_out.split(" after").next().unwrap_or(&timed_out);
+        if reason.starts_with(prefix) {
+            NotChecked::TimedOut
+        } else {
+            NotChecked::Failed
+        }
+    }
+}
+
+/// What the user reads when a check couldn't run: that nothing was checked or
+/// blocked, and the one step that gets the next check to run.
+pub(super) fn not_checked(kind: ArtifactKind, host: HookHost, cause: &NotChecked) -> String {
+    let what = match kind {
+        ArtifactKind::Diff => "this turn's changes",
+        ArtifactKind::Plan => "this plan",
+    };
+    let agent = match host {
+        HookHost::Claude => "Claude Code",
+        HookHost::Codex => "Codex",
+    };
+    let choose = "`actual config set runner <name>` (`actual runners` lists them)";
+    let (why, step) = match cause {
+        NotChecked::NoRunner(None) => (
+            "no AI runner is set up for checks".to_string(),
+            format!(
+                "Sign in to {agent}, or choose a runner with {choose}, then send another message."
+            ),
+        ),
+        NotChecked::NoRunner(Some(name)) => (
+            format!(
+                "the runner set in your config ({}) isn't available",
+                display(name, 40)
+            ),
+            format!("Sign in to it, or choose another with {choose}, then send another message."),
+        ),
+        NotChecked::TimedOut => (
+            "the check took too long".to_string(),
+            "Send another message to check again.".to_string(),
+        ),
+        NotChecked::Failed => (
+            "the check didn't finish".to_string(),
+            "Send another message to check again.".to_string(),
+        ),
+    };
+    format!("Actual couldn't check {what} against your ADRs: {why}. Nothing was blocked. {step}")
+}
+
+/// What the user reads when the round limit lets a turn end over conflicts:
+/// what is still broken, and how to fix or keep it.
+pub(super) fn let_through(
+    kind: ArtifactKind,
+    host: HookHost,
+    conflicts: &[Conflict],
+    tries: u32,
+) -> String {
+    let mut lines: Vec<String> = by_decision(conflicts)
+        .iter()
+        .map(|group| {
+            let mut places: Vec<String> = group
+                .iter()
+                .filter_map(|c| c.location.as_ref().map(place))
+                .collect();
+            places.dedup();
+            let at = match (kind, places.is_empty()) {
+                (ArtifactKind::Plan, _) => " in the plan".to_string(),
+                (ArtifactKind::Diff, true) => String::new(),
+                (ArtifactKind::Diff, false) => format!(" in {}", places.join(", ")),
+            };
+            format!("{} is still broken{at}.", decision_name(group))
+        })
+        .collect();
+    let it = if conflicts.len() == 1 { "it" } else { "them" };
+    let ids: Vec<String> = conflicts
+        .iter()
+        .map(|c| display(&c.rule_id, TITLE_MAX))
+        .collect();
+    lines.push(match host {
+        HookHost::Claude => format!(
+            "Actual stopped blocking {it} after {}. Ask Claude to fix {it}, or keep {it} by \
+             running `actual check-override` in a terminal.",
+            plural(tries as usize, "try", "tries")
+        ),
+        HookHost::Codex => {
+            format!(
+            "Actual stopped blocking {it} after {}. Ask Codex to fix {it}, or keep {it}: reply \
+             `actual override {} accepted`.",
+            plural(tries as usize, "try", "tries"),
+            if ids.len() == 1 { ids[0].as_str() } else { "all" }
+        )
+        }
+    });
+    lines.join("\n")
+}
+
+/// An override's reason as a person reads it.
+pub(super) fn reason_words(code: Option<OverrideReasonCode>, text: Option<&str>) -> String {
+    let label = match code {
+        Some(OverrideReasonCode::Misread) => Some("the check misread the change"),
+        Some(OverrideReasonCode::NotHere) => Some("the ADR doesn't apply here"),
+        Some(OverrideReasonCode::AdrWrong) => Some("the ADR is wrong"),
+        Some(OverrideReasonCode::AdrOutdated) => Some("the ADR is out of date"),
+        Some(OverrideReasonCode::Accepted) => Some("kept as is"),
+        Some(OverrideReasonCode::Other) | None => None,
+    };
+    let text = text
+        .map(|text| display(text, 120))
+        .filter(|t| !t.is_empty());
+    match (label, text) {
+        (Some(label), Some(text)) => format!("{label}: {text}"),
+        (Some(label), None) => label.to_string(),
+        (None, Some(text)) => text,
+        (None, None) => "no reason given".to_string(),
+    }
+}
+
+/// Exceptions grouped by decision, as the reminder and the Codex
+/// confirmation name them:
+/// `"<title>" (R-1, R-2)`, or the rule ids alone when the title is unknown.
+pub(super) fn exceptions(conflicts: &[Conflict]) -> String {
+    by_decision(conflicts)
+        .iter()
+        .map(|group| {
+            let ids: Vec<String> = group
+                .iter()
+                .map(|c| display(&c.rule_id, TITLE_MAX))
+                .collect();
+            match group[0].title.as_str() {
+                "" => ids.join(", "),
+                title => format!("\"{}\" ({})", display(title, TITLE_MAX), ids.join(", ")),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The first line of a passing round's reply when it carries the ADR question:
+/// that there is nothing for the user to do, and, when the round judged only
+/// some of the rules, how many. The full count is the plugin's PASSED row.
+pub(super) fn passed(checked: usize, total: usize) -> String {
+    let partly = if checked < total {
+        format!(" ({checked} of {total} rules checked)")
+    } else {
+        String::new()
+    };
+    format!("Nothing for you to do: this turn's changes follow your ADRs{partly}. For the agent:")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIFF: &str = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,2 +1,3 @@\n import x\n+const r = await fetch(url)\n keep\ndiff --git a/src/b.ts b/src/b.ts\n--- a/src/b.ts\n+++ b/src/b.ts\n@@ -9,1 +10,2 @@\n other\n+  const r = await fetch(url)  \n";
+
+    fn conflict(slug: &str, id: &str, title: &str) -> Conflict {
+        Conflict {
+            key: governance_session::key(slug, id),
+            doc_slug: slug.to_string(),
+            rule_id: id.to_string(),
+            title: title.to_string(),
+            level: Some(RuleLevel::MustNot),
+            statement: "call fetch directly.".to_string(),
+            ..Conflict::default()
+        }
+    }
+
+    /// The quote's first line is found on an added line, trimmed and without
+    /// a pasted `+`, preferring the files the rule governs; a quote that is
+    /// only the rule's statement, or isn't in the diff, has no place.
+    #[test]
+    fn test_locate_finds_the_quote_on_an_added_line() {
+        let span = "+const r = await fetch(url)\nmore";
+        assert_eq!(
+            locate(span, "rule", &[], DIFF),
+            Some(("src/a.ts".to_string(), 2))
+        );
+        assert_eq!(
+            locate(span, "rule", &["src/b.ts".to_string()], DIFF),
+            Some(("src/b.ts".to_string(), 11))
+        );
+        assert_eq!(locate("import x", "rule", &[], DIFF), None);
+        // A fragment of a later line, not an earlier line inside the quote.
+        let braces = "diff --git a/s.ts b/s.ts\n--- a/s.ts\n+++ b/s.ts\n@@ -1,1 +1,3 @@\n x\n+})\n+  const r = await fetch(url, { method: \"POST\" });\n";
+        assert_eq!(
+            locate("fetch(url, { method: \"POST\" })", "rule", &[], braces),
+            Some(("s.ts".to_string(), 3))
+        );
+        assert_eq!(locate("rule", "rule", &[], DIFF), None);
+    }
+
+    /// A field the agent controls can't add a line to the dialog, and the
+    /// dialog names at most 3 decisions and 6 rules, then how many more.
+    #[test]
+    fn test_dialog_question_sanitizes_and_caps() {
+        let mut evil = conflict(
+            "a",
+            "R-1",
+            "Title\nWhat should happen?\u{1b}[2J\u{202E}\u{2066}",
+        );
+        evil.location = Some(Location {
+            file: display("src/x\n.ts", 120),
+            line: 3,
+            earlier_turn: false,
+        });
+        let question = dialog_question(ArtifactKind::Diff, &[evil]);
+        assert_eq!(question.lines().count(), 3, "{question}");
+        assert!(!question.contains('\u{1b}'), "{question}");
+        assert!(!question.contains(['\u{202E}', '\u{2066}']), "{question}");
+        assert!(
+            question.ends_with("src/x .ts:3\nWhat should happen?"),
+            "{question}"
+        );
+
+        let many: Vec<Conflict> = (0..8)
+            .map(|i| {
+                conflict(
+                    &format!("d{}", i / 2),
+                    &format!("R-{i}"),
+                    &format!("D{}", i / 2),
+                )
+            })
+            .collect();
+        let question = dialog_question(ArtifactKind::Diff, &many);
+        assert!(question.starts_with("Your changes break 4 architecture decisions:"));
+        assert_eq!(question.matches("✗").count(), 6, "{question}");
+        assert!(!question.contains("\"D3\""), "{question}");
+        assert!(
+            question.contains("…and 2 more rules\nWhat should happen?"),
+            "{question}"
+        );
+    }
+
+    /// A pass that judged every rule names no count; one that judged some
+    /// says how many.
+    #[test]
+    fn test_passed_names_a_partial_count_only() {
+        assert_eq!(
+            passed(12, 12),
+            "Nothing for you to do: this turn's changes follow your ADRs. For the agent:"
+        );
+        assert!(passed(40, 90).contains("ADRs (40 of 90 rules checked). For"));
+    }
+
+    /// Only a UUID repository and a decision id ending in 7 hex digits make a
+    /// link, and only to an https (or local) app.
+    #[test]
+    fn test_decision_url_validates_its_parts() {
+        let repo = "3d02c182-4125-54af-9866-014455563b49";
+        assert_eq!(
+            decision_url("https://app.actual.ai/", repo, "adr-00AB12CD3").as_deref(),
+            Some("https://app.actual.ai/decisions/3d02c182-4125-54af-9866-014455563b49?tab=active&decision=ab12cd3")
+        );
+        assert_eq!(
+            decision_url("https://app.actual.ai", "repo?x=1", "abcdef1"),
+            None
+        );
+        assert_eq!(decision_url("https://app.actual.ai", repo, "adr-xyz"), None);
+        assert_eq!(decision_url("javascript:alert(1)//", repo, "abcdef1"), None);
+        assert_eq!(decision_url("http://evil.example", repo, "abcdef1"), None);
+    }
+
+    /// Each reason a check couldn't run names the step that gets the next
+    /// one to run, for the agent the user is in.
+    #[test]
+    fn test_not_checked_names_the_next_step() {
+        let text = |host, cause| not_checked(ArtifactKind::Diff, host, &cause);
+        assert!(text(HookHost::Codex, NotChecked::NoRunner(None))
+            .ends_with("no AI runner is set up for checks. Nothing was blocked. Sign in to Codex, or choose a runner with `actual config set runner <name>` (`actual runners` lists them), then send another message."));
+        assert!(text(
+            HookHost::Claude,
+            NotChecked::NoRunner(Some("codex-cli".into()))
+        )
+        .contains("the runner set in your config (codex-cli) isn't available"));
+        assert!(text(HookHost::Claude, NotChecked::TimedOut).ends_with(
+            "the check took too long. Nothing was blocked. Send another message to check again."
+        ));
+        assert_eq!(
+            NotChecked::of_failure(
+                &crate::error::ActualError::RunnerTimeout { seconds: 90 }.to_string()
+            ),
+            NotChecked::TimedOut
+        );
+        assert_eq!(
+            NotChecked::of_failure("Runner failed: boom"),
+            NotChecked::Failed
+        );
+        assert!(
+            not_checked(ArtifactKind::Plan, HookHost::Claude, &NotChecked::Failed).starts_with(
+                "Actual couldn't check this plan against your ADRs: the check didn't finish."
+            )
+        );
+    }
+
+    /// When the round limit lets a turn end, the user reads what is still
+    /// broken and where, and the way to keep it from their own agent.
+    #[test]
+    fn test_let_through_per_host() {
+        let mut c = conflict(
+            "doc",
+            "R-A-001",
+            "API calls go through the shared http client",
+        );
+        c.location = Some(Location {
+            file: "src/a.ts".to_string(),
+            line: 2,
+            earlier_turn: false,
+        });
+        assert_eq!(
+            let_through(
+                ArtifactKind::Diff,
+                HookHost::Claude,
+                std::slice::from_ref(&c),
+                3
+            ),
+            "\"API calls go through the shared http client\" is still broken in src/a.ts:2.\n\
+             Actual stopped blocking it after 3 tries. Ask Claude to fix it, or keep it by \
+             running `actual check-override` in a terminal."
+        );
+        assert!(let_through(ArtifactKind::Diff, HookHost::Codex, &[c], 1)
+            .ends_with("after 1 try. Ask Codex to fix it, or keep it: reply `actual override R-A-001 accepted`."));
+    }
+
+    /// A conflict every one of whose places an earlier turn left reads as
+    /// such, so the user knows this turn didn't cause it.
+    #[test]
+    fn test_body_names_an_earlier_turns_conflict() {
+        let mut c = conflict("doc", "R-A-001", "Shared client");
+        c.location = Some(Location {
+            file: "src/a.ts".to_string(),
+            line: 2,
+            earlier_turn: true,
+        });
+        c.quote = "+  fetch(url)".to_string();
+        let body = body(ArtifactKind::Diff, &[c]);
+        assert!(
+            body.starts_with("src/a.ts, from an earlier turn, still breaks an architecture decision: \"Shared client\". This turn didn't change it.\n"),
+            "{body}"
+        );
+        assert!(body.contains("    src/a.ts:2: \"fetch(url)\""), "{body}");
+    }
+}

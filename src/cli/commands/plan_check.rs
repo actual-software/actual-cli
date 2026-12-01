@@ -121,9 +121,12 @@
 //!    session, by typing the plugin's override command or choosing an
 //!    override in the plugin's dialog, which the plugin records with `actual
 //!    check-override --claude-hook`. An overridden rule is excluded from
-//!    judging from that point on, exactly like a cleared rule, but every
-//!    subsequent round says so out loud in a non-blocking notice: an override
-//!    is deliberately visible, not a silent bypass. See
+//!    judging from that point on, exactly like a cleared rule, but it is
+//!    never a silent bypass: an override made in the session is confirmed to
+//!    the user when it is made, and one made from a terminal is shown once,
+//!    on the first check of a later turn (`check_engine::override_reminder`).
+//!    The session row counts the session's exceptions, and telemetry reports
+//!    every round with one active. See
 //!    [`governance_session::record_override_ending`].
 //! 4. **A bounded number of rounds, per rule.** [`DEFAULT_MAX_ROUNDS`] real
 //!    denials of the *same rule* (`--max-rounds` / `ACTUAL_PLAN_CHECK_MAX_ROUNDS`
@@ -226,7 +229,8 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
 
     let width = term_size::terminal_width();
     if args.json {
-        println!("{}", plan_json(&outcome, folders.as_ref()));
+        let check = check_json(&outcome, ArtifactKind::Plan).locate(&rules_dir, &root, None);
+        println!("{}", plan_json(check, folders.as_ref()));
     } else {
         println!(
             "{}",
@@ -487,6 +491,8 @@ fn exec_hook_with(args: &PlanCheckArgs, host: HookHost, raw: &str) {
             max_rounds: args.max_rounds,
             ask: None,
             note: None,
+            diff: None,
+            turn_files: None,
             codex_ask: args.codex_ask,
             picker: args.codex_picker && picker_available,
             #[cfg(feature = "telemetry")]
@@ -525,11 +531,8 @@ struct PlanJson<'a> {
     folders: Option<&'a FolderPass>,
 }
 
-fn plan_json(outcome: &Outcome, folders: Option<&FolderPass>) -> String {
-    let report = PlanJson {
-        check: check_json(outcome, ArtifactKind::Plan),
-        folders,
-    };
+fn plan_json(check: CheckJson, folders: Option<&FolderPass>) -> String {
+    let report = PlanJson { check, folders };
     serde_json::to_string_pretty(&report)
         .expect("plan check report is serializable — this is a programmer error")
 }
@@ -3079,10 +3082,16 @@ mod tests {
             ],
         };
 
-        let report: serde_json::Value =
-            serde_json::from_str(&plan_json(&Outcome::NothingApplies, Some(&pass))).unwrap();
-        let without: serde_json::Value =
-            serde_json::from_str(&plan_json(&Outcome::NothingApplies, None)).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&plan_json(
+            check_json(&Outcome::NothingApplies, ArtifactKind::Plan),
+            Some(&pass),
+        ))
+        .unwrap();
+        let without: serde_json::Value = serde_json::from_str(&plan_json(
+            check_json(&Outcome::NothingApplies, ArtifactKind::Plan),
+            None,
+        ))
+        .unwrap();
 
         assert_eq!(report["status"], "not_checked");
         assert_eq!(

@@ -2508,6 +2508,11 @@ fn test_session_summary_direct_mode_prints_the_current_counts() {
             "decisions": [],
             "gaps": 0,
             "areas_without_adr": [],
+            "checks": {"passed": 0, "fixed": 0, "let_through": 0, "not_checked": 0},
+            "exceptions": 0,
+            "exceptions_from_terminal": 0,
+            "turn": 0,
+            "last_check": null,
             "line": "Actual AI: 0 of 1 ADR added to context"
         })
     );
@@ -2646,7 +2651,9 @@ fn test_session_summary_counts_the_folders_a_plan_names() {
     .write_stdin(exit_plan_mode)
     .assert()
     .success()
-    .stdout(predicate::str::contains("no runner available"));
+    .stdout(predicate::str::contains(
+        "no AI runner is set up for checks",
+    ));
 
     let output = actual_in(
         repo.path(),
@@ -4186,10 +4193,10 @@ fn test_plan_check_claude_hook_deny_names_the_bare_override_command() {
         .unwrap();
     assert!(
         reason.contains(
-            "Session: sess-cli-deny-1. Only the user can override a rule \u{2014} the agent \
-             must not try. Tell the user they can type `/override <rule-id> [code] [reason]` \
-             (or `/override all`) as a message in this session, or run `actual \
-             check-override` from an ordinary terminal (see `actual check-override --help`)."
+            "Only the user can override a rule \u{2014} the agent must not try. Tell the user \
+             they can type `/override <rule-id> [code] [reason]` (or `/override all`) as a \
+             message in this session, or run `actual check-override` from an ordinary \
+             terminal (see `actual check-override --help`). Session: sess-cli-deny-1."
         ),
         "{reason}"
     );
@@ -4284,7 +4291,10 @@ fn test_impl_check_codex_ask_stops_hands_over_and_takes_an_override() {
     assert_eq!(value["continue"], false);
     let reason = value["stopReason"].as_str().unwrap();
     assert!(reason.contains("R-A-001"), "{reason}");
-    assert!(reason.contains("actual override all <code>"), "{reason}");
+    assert!(
+        reason.contains("reply `actual override all accepted`"),
+        "{reason}"
+    );
 
     let handed = run(&["--codex-hook"], prompt("revise it"));
     // The plugin forwards these only byte for byte, key order included.
@@ -4305,15 +4315,11 @@ fn test_impl_check_codex_ask_stops_hands_over_and_takes_an_override() {
     ));
     assert_eq!(keys, ["continue", "stopReason"]);
     let said = value["stopReason"].as_str().unwrap();
-    assert!(
-        said.contains("overrode R-A-001 (reason: accepted)"),
-        "{said}"
-    );
+    assert!(said.contains("(R-A-001) (reason: kept as is)"), "{said}");
 
-    // Overridden, so the next check lets the turn end, saying an override
-    // is in force rather than blocking.
-    let (keys, _) = codex_reply_keys(&run(&["--codex-hook", "--codex-ask"], stop()));
-    assert_eq!(keys, ["systemMessage"]);
+    // Overridden, so the next check lets the turn end. The user saw the
+    // exception confirmed when they typed it, so it isn't repeated.
+    assert!(run(&["--codex-hook", "--codex-ask"], stop()).is_empty());
 }
 
 /// `--codex-picker`, end to end: a conflict sends the agent back with the
@@ -4379,7 +4385,11 @@ fn test_impl_check_codex_picker_asks_and_records_the_answer() {
 
     let why = run(
         &["--codex-hook"],
-        answer("sess-picker", &choice, "Override R-A-001"),
+        answer(
+            "sess-picker",
+            &choice,
+            "Keep my changes: record an exception for this session",
+        ),
     );
     assert!(why.starts_with(
         r#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":""#
@@ -4402,8 +4412,11 @@ fn test_impl_check_codex_picker_asks_and_records_the_answer() {
         done.contains("overrode R-A-001 in the picker (reason: adr-wrong)"),
         "{done}"
     );
-    let (keys, _) = codex_reply_keys(run(&gate, stop("sess-picker")).as_bytes());
-    assert_eq!(keys, ["systemMessage"], "overridden, so the check passes");
+    assert_eq!(
+        run(&gate, stop("sess-picker")),
+        "",
+        "overridden, so the check passes"
+    );
 
     // Asked and never answered: the same diff ends the turn with the text.
     run(&gate, stop("sess-unanswered"));

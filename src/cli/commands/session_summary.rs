@@ -52,6 +52,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::args::{SessionAction, SessionArgs, SessionSummaryArgs};
 use crate::cli::commands::brief_ledger::{self, BriefLedger, LedgerKey, Reported};
+use crate::cli::commands::governance_session::{self, CheckCounts, GovernanceSession, LastCheck};
 use crate::cli::commands::rules_brief;
 use crate::error::ActualError;
 use crate::rules::scope;
@@ -74,6 +75,14 @@ struct SummaryJson<'a> {
     gaps: usize,
     /// The folders `gaps` counted, sorted.
     areas_without_adr: Vec<&'a str>,
+    /// How this session's check rounds ended, and its exceptions.
+    checks: CheckCounts,
+    exceptions: usize,
+    exceptions_from_terminal: usize,
+    /// The session's turn now, and its latest check round, so the plugin can
+    /// show that round's outcome once, in the turn it ran.
+    turn: u64,
+    last_check: Option<LastCheck>,
     /// What plain output prints, or `null` when it prints nothing.
     line: Option<String>,
 }
@@ -139,15 +148,19 @@ fn hook_line(raw: &str, args: &SessionSummaryArgs) -> Option<String> {
     // Most responses have nothing new to say, so that is settled before the
     // rule set is read or the lock is taken.
     let recorded = brief_ledger::load(&dir, &key);
-    if recorded.briefed.is_empty() && recorded.gaps().next().is_none() {
+    let session = governance_session::load(&session_id, &rules_dir);
+    if recorded.briefed.is_empty()
+        && recorded.gaps().next().is_none()
+        && checks_of(&session) == (CheckCounts::default(), 0, 0)
+    {
         return None;
     }
     let decisions = rule_set_decisions(&root, &rules_dir).ok()?;
-    due(&recorded, &decisions)?;
+    due(&recorded, &decisions, &session)?;
 
     let mut shown = None;
     brief_ledger::update(&dir, &key, |ledger| {
-        shown = due(ledger, &decisions);
+        shown = due(ledger, &decisions, &session);
         if shown.is_some() {
             ledger.last_reported = shown;
         }
@@ -175,7 +188,8 @@ fn direct_output(
             )
         })
         .unwrap_or_default();
-    let now = counts(&recorded, &decisions);
+    let session = governance_session::load(session_id, &rules_dir);
+    let now = counts(&recorded, &decisions, &session);
 
     if args.json {
         let counted: Vec<&str> = added(&recorded, &decisions).map(String::as_str).collect();
@@ -185,6 +199,11 @@ fn direct_output(
             decisions: counted,
             gaps: now.gaps,
             areas_without_adr: recorded.gaps().collect(),
+            checks: now.checks,
+            exceptions: now.exceptions,
+            exceptions_from_terminal: now.from_terminal,
+            turn: session.turn,
+            last_check: session.last_check.clone(),
             line: line(now),
         })
         .expect("session summary is serializable — this is a programmer error");
@@ -222,23 +241,57 @@ fn added<'a>(
     recorded.briefed.intersection(decisions)
 }
 
-/// X, Y, the gaps and the covered folders for one record against one rule
-/// set.
-fn counts(recorded: &BriefLedger, decisions: &BTreeSet<String>) -> Reported {
+/// How the session's check rounds ended, and how many decisions it kept an
+/// exception for (the overridden rules' documents, as the exception row names
+/// them).
+fn checks_of(session: &GovernanceSession) -> (CheckCounts, usize, usize) {
+    let decisions = |terminal_only: bool| {
+        let mut slugs: Vec<&str> = session
+            .overrides
+            .iter()
+            .filter(|o| !terminal_only || o.source == governance_session::OverrideSource::Terminal)
+            .map(|o| {
+                o.key
+                    .split_once("::")
+                    .map_or(o.key.as_str(), |(slug, _)| slug)
+            })
+            .collect();
+        slugs.sort_unstable();
+        slugs.dedup();
+        slugs.len()
+    };
+    (session.checks, decisions(false), decisions(true))
+}
+
+/// X, Y, the gaps, the covered folders and the checks for one record against
+/// one rule set.
+fn counts(
+    recorded: &BriefLedger,
+    decisions: &BTreeSet<String>,
+    session: &GovernanceSession,
+) -> Reported {
+    let (checks, exceptions, from_terminal) = checks_of(session);
     Reported {
         added: added(recorded, decisions).count(),
         available: decisions.len(),
         gaps: recorded.gaps().count(),
         covered: recorded.covered_folders.len(),
+        checks,
+        exceptions,
+        from_terminal,
     }
 }
 
-/// The counts to show, when they are worth showing: a decision was added or a
-/// gap found, and the line differs from the one built from the counts last
-/// shown.
-fn due(recorded: &BriefLedger, decisions: &BTreeSet<String>) -> Option<Reported> {
-    let now = counts(recorded, decisions);
-    if now.added == 0 && now.gaps == 0 {
+/// The counts to show, when they are worth showing: a decision was added, a
+/// gap found or a check counted, and the line differs from the one built from
+/// the counts last shown.
+fn due(
+    recorded: &BriefLedger,
+    decisions: &BTreeSet<String>,
+    session: &GovernanceSession,
+) -> Option<Reported> {
+    let now = counts(recorded, decisions, session);
+    if now.added == 0 && now.gaps == 0 && checks_clause(now).is_none() {
         return None;
     }
     let text = line(now)?;
@@ -251,12 +304,45 @@ fn line(counts: Reported) -> Option<String> {
     if counts.available == 0 {
         return None;
     }
+    let checks = checks_clause(counts);
     let clauses = match (counts.added, counts.gaps, counts.covered) {
-        (0, gaps, 0) if gaps > 0 => vec![uncovered_clause(gaps)],
-        (_, 0, _) => vec![added_clause(counts)],
-        (_, gaps, _) => vec![added_clause(counts), gaps_clause(gaps)],
+        (0, gaps, 0) if gaps > 0 && checks.is_none() => vec![Some(uncovered_clause(gaps))],
+        (_, 0, _) => vec![Some(added_clause(counts)), checks],
+        (_, gaps, _) => vec![Some(added_clause(counts)), checks, Some(gaps_clause(gaps))],
     };
+    let clauses: Vec<String> = clauses.into_iter().flatten().collect();
     Some(format!("Actual AI: {}", clauses.join(" · ")))
+}
+
+/// "checks: 1 let through · 1 exception · 2 passed": how the session's
+/// check rounds ended, most urgent first, without the empty ones. `None`
+/// before any check or exception.
+fn checks_clause(counts: Reported) -> Option<String> {
+    let c = counts.checks;
+    let parts: Vec<String> = [
+        (c.let_through as usize, "let through", "let through"),
+        (c.not_checked as usize, "not checked", "not checked"),
+        (counts.exceptions, "exception", "exceptions"),
+        (c.fixed as usize, "fixed", "fixed"),
+        (c.passed as usize, "passed", "passed"),
+    ]
+    .into_iter()
+    .filter(|(n, _, _)| *n > 0)
+    .map(|(n, one, many)| {
+        let part = format!("{n} {}", if n == 1 { one } else { many });
+        // An exception recorded outside the session is named apart: the
+        // session never asked the user about it.
+        if one == "exception" && counts.from_terminal > 0 {
+            format!("{part} ({} from a terminal)", counts.from_terminal)
+        } else {
+            part
+        }
+    })
+    .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("checks: {}", parts.join(" · ")))
 }
 
 /// "3 of 12 ADRs added to context", with "ADR" singular when Y is 1.
@@ -424,6 +510,9 @@ mod tests {
             available,
             gaps,
             covered: 0,
+            checks: Default::default(),
+            exceptions: 0,
+            from_terminal: 0,
         })
     }
 
@@ -482,6 +571,9 @@ mod tests {
                 available: 12,
                 gaps,
                 covered,
+                checks: Default::default(),
+                exceptions: 0,
+                from_terminal: 0,
             };
             assert_eq!(line(counts).as_deref(), Some(expected), "{counts:?}");
         }
@@ -504,6 +596,50 @@ mod tests {
         assert_eq!(
             shown(1, 2, 0).as_deref(),
             Some("Actual AI: 1 of 2 ADRs added to context")
+        );
+    }
+
+    /// The checks clause lists outcomes most urgent first, singular for one,
+    /// leaves out empty ones, and comes before the areas with no ADR. A
+    /// session that only checked (nothing added, no gap) still has a line.
+    #[test]
+    fn test_the_checks_clause_orders_by_urgency() {
+        let checks = |passed, fixed, let_through, not_checked| governance_session::CheckCounts {
+            passed,
+            fixed,
+            let_through,
+            not_checked,
+        };
+        let all = Reported {
+            added: 1,
+            available: 2,
+            gaps: 2,
+            covered: 1,
+            checks: checks(3, 1, 1, 2),
+            exceptions: 1,
+            from_terminal: 0,
+        };
+        assert_eq!(
+            line(all).as_deref(),
+            Some(
+                "Actual AI: 1 of 2 ADRs added to context · checks: 1 let through · \
+                 2 not checked · 1 exception · 1 fixed · 3 passed · 2 areas with no ADR"
+            )
+        );
+        let one = Reported {
+            available: 2,
+            gaps: 1,
+            checks: checks(1, 0, 0, 0),
+            exceptions: 2,
+            from_terminal: 1,
+            ..Reported::default()
+        };
+        assert_eq!(
+            line(one).as_deref(),
+            Some(
+                "Actual AI: 0 of 2 ADRs added to context · checks: 2 exceptions \
+                 (1 from a terminal) · 1 passed · 1 area with no ADR"
+            )
         );
     }
 
@@ -536,7 +672,10 @@ mod tests {
                     added: 1,
                     available: 2,
                     gaps: 0,
-                    covered: 0
+                    covered: 0,
+                    checks: Default::default(),
+                    exceptions: 0,
+                    from_terminal: 0,
                 })
             );
             assert_eq!(hook_line(&stop("s1"), &hook_args(root.path())), None);
@@ -617,7 +756,10 @@ mod tests {
                     added: 0,
                     available: 2,
                     gaps: 1,
-                    covered: 0
+                    covered: 0,
+                    checks: Default::default(),
+                    exceptions: 0,
+                    from_terminal: 0,
                 })
             );
             assert_eq!(hook_line(&stop("s1"), &hook_args(root.path())), None);
@@ -657,7 +799,10 @@ mod tests {
                     added: 0,
                     available: 2,
                     gaps: 1,
-                    covered: 1
+                    covered: 1,
+                    checks: Default::default(),
+                    exceptions: 0,
+                    from_terminal: 0,
                 })
             );
             assert_eq!(hook_line(&stop("s1"), &hook_args(root.path())), None);
@@ -769,7 +914,10 @@ mod tests {
                     added: 1,
                     available: 2,
                     gaps: 1,
-                    covered: 0
+                    covered: 0,
+                    checks: Default::default(),
+                    exceptions: 0,
+                    from_terminal: 0,
                 })
             );
         });
@@ -1002,6 +1150,11 @@ mod tests {
                     "decisions": [],
                     "gaps": 1,
                     "areas_without_adr": ["infra"],
+                    "checks": {"passed": 0, "fixed": 0, "let_through": 0, "not_checked": 0},
+                    "exceptions": 0,
+                    "exceptions_from_terminal": 0,
+                    "turn": 0,
+                    "last_check": null,
                     "line": null
                 })
             );
@@ -1038,6 +1191,11 @@ mod tests {
                     "decisions": ["id:adr-1"],
                     "gaps": 0,
                     "areas_without_adr": [],
+                    "checks": {"passed": 0, "fixed": 0, "let_through": 0, "not_checked": 0},
+                    "exceptions": 0,
+                    "exceptions_from_terminal": 0,
+                    "turn": 0,
+                    "last_check": null,
                     "line": "Actual AI: 1 of 2 ADRs added to context"
                 })
             );
@@ -1058,6 +1216,11 @@ mod tests {
                     "decisions": ["Adopt RS256"],
                     "gaps": 0,
                     "areas_without_adr": [],
+                    "checks": {"passed": 0, "fixed": 0, "let_through": 0, "not_checked": 0},
+                    "exceptions": 0,
+                    "exceptions_from_terminal": 0,
+                    "turn": 0,
+                    "last_check": null,
                     "line": "Actual AI: 1 of 2 ADRs added to context"
                 })
             );
@@ -1096,6 +1259,11 @@ mod tests {
                     "decisions": [],
                     "gaps": 2,
                     "areas_without_adr": ["infra", "web/app"],
+                    "checks": {"passed": 0, "fixed": 0, "let_through": 0, "not_checked": 0},
+                    "exceptions": 0,
+                    "exceptions_from_terminal": 0,
+                    "turn": 0,
+                    "last_check": null,
                     "line": line
                 })
             );

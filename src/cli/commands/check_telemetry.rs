@@ -499,6 +499,7 @@ pub(super) mod tests {
             verdict,
             span: String::new(),
             reason: String::new(),
+            files: Vec::new(),
         }
     }
 
@@ -545,6 +546,8 @@ pub(super) mod tests {
             codex_ask: false,
             picker: false,
             started: Started::now(),
+            diff: None,
+            turn_files: None,
         };
         let blocking: Vec<&CheckedRule> = verdicts
             .iter()
@@ -1182,6 +1185,8 @@ pub(super) mod tests {
                     time: std::time::UNIX_EPOCH + std::time::Duration::from_secs(7),
                     instant: Instant::now(),
                 },
+                diff: None,
+                turn_files: None,
             };
 
             report_round(
@@ -1314,6 +1319,8 @@ pub(super) mod tests {
             codex_ask: false,
             picker: false,
             started: Started::now(),
+            diff: None,
+            turn_files: None,
         }
     }
 

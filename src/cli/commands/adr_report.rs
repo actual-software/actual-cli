@@ -459,10 +459,9 @@ fn question(
          {}\n\n\
          {answer}\n\
          {command} --claim <adr>=<repo-relative-path>:<line>\n\n\
-         Repeat --claim for each ADR you used, naming the line you added or changed this turn that best shows its effect. \
-         For a line of the plan approved this turn, use --plan-claim <adr>=<line>. \
-         When no listed ADR shaped the change, run the command with --none in place of the claims. \
-         That is a normal, expected answer.",
+         One --claim per ADR you used, at the line you added or changed this turn that best shows it \
+         (--plan-claim <adr>=<line> for a line of the plan approved this turn).\n\
+         If no listed ADR shaped the change, run it with --none instead: a normal, expected answer.",
         list.join("\n")
     )
 }
@@ -833,9 +832,9 @@ fn repository_path(file: &str, checkout: &Path) -> Option<String> {
 
 /// One file's lines this turn added, and the new-side lines each hunk spans.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct ChangedFile {
+pub(super) struct ChangedFile {
     /// Each added line's text and the index of its hunk, by line number.
-    lines: BTreeMap<u64, (usize, String)>,
+    pub(super) lines: BTreeMap<u64, (usize, String)>,
     /// Each hunk's new-side lines, context included, as `first..end`.
     hunks: Vec<std::ops::Range<u64>>,
 }
@@ -859,7 +858,7 @@ impl ChangedFile {
 
 /// The lines a unified diff adds, by new-side file path and line number.
 /// A file that adds none, deleted or not, is absent.
-fn changed_lines(diff: &str) -> BTreeMap<String, ChangedFile> {
+pub(super) fn changed_lines(diff: &str) -> BTreeMap<String, ChangedFile> {
     let mut changed: BTreeMap<String, ChangedFile> = BTreeMap::new();
     let mut file: Option<String> = None;
     let mut next = 0u64;
@@ -1382,8 +1381,8 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
         assert_eq!(on_block.replace(ANSWER_ON_BLOCK, ANSWER), text);
         assert!(text.contains("An ADR counts only if it changed or decided what you wrote."));
         assert!(text.contains("merely complies with or happens to agree with"));
-        assert!(text.contains("the line you added or changed this turn that best shows its effect"));
-        assert!(text.contains("run the command with --none in place of the claims. That is a normal, expected answer."));
+        assert!(text.contains("the line you added or changed this turn that best shows it"));
+        assert!(text.contains("run it with --none instead: a normal, expected answer."));
         for line in [
             "- `api-errors-001`: Typed API Errors",
             "- `legacy-naming`: Legacy Naming",
@@ -1644,6 +1643,7 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
                 root: root.to_path_buf(),
                 head: head.clone(),
                 diff_digest: Some("d".to_string()),
+                file_digests: Default::default(),
             });
         });
         let state = governance_session::load("s1", &rules);

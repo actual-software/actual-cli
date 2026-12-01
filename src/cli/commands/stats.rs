@@ -354,6 +354,7 @@ mod tests {
             verdict,
             span: String::new(),
             reason: String::new(),
+            files: Vec::new(),
         }
     }
 

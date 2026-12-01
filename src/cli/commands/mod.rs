@@ -23,6 +23,7 @@ mod check_telemetry;
 mod codex_paths;
 mod codex_rollout;
 pub mod config;
+mod conflict_copy;
 pub mod create_token;
 pub mod enforcement_log;
 pub(crate) mod governance_session;
