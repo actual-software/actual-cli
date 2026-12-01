@@ -1257,7 +1257,9 @@ fn test_rules_select_sends_a_scope_event_to_the_configured_api() {
 // A pipe into `actual` reaches `codex` only if the child inherits stdin, and
 // a `--lib` test can't feed its own stdin, so this runs the compiled binary.
 // A fake `codex` records what it was given and accepts any flag, which is why
-// this pins what the CLI asks for and not that a real Codex accepts it.
+// this pins what the CLI asks for and not that a real Codex accepts it. The
+// prompt itself goes on the child's stdin, so that stdin must hold the prompt
+// and nothing piped into `actual`.
 
 #[cfg(unix)]
 #[test]
@@ -1339,7 +1341,11 @@ done
     assert_eq!(not_applicable["span"], "", "{report}");
     let args = std::fs::read_to_string(&argv).unwrap();
     assert!(args.starts_with("exec\n--sandbox\nread-only\n"), "{args}");
-    assert_eq!(std::fs::read_to_string(&stdin).unwrap(), "");
+    assert!(args.ends_with("\n-\n"), "{args}");
+    assert!(!args.contains(GovernedPlanCheck::PLAN), "{args}");
+    let stdin = std::fs::read_to_string(&stdin).unwrap();
+    assert!(stdin.contains(GovernedPlanCheck::PLAN), "{stdin}");
+    assert!(!stdin.contains("text piped to actual"), "{stdin}");
 }
 
 // ── plan-check-override: the interactive-terminal gate ──────────────────

@@ -868,7 +868,8 @@ mod tests {
         let script = dir.join("fake-claude.sh");
         let body = format!(
             "#!/bin/sh\nif [ \"$1\" = \"auth\" ]; then printf '%s' '{{\"loggedIn\":true}}'; exit 0; fi\n\
-             case \"$*\" in\n\
+             prompt=$(/bin/cat)\n\
+             case \"$prompt\" in\n\
              *'Score how strongly'*) echo rank >> '{log}'; printf '%s' '{rank}' ;;\n\
              *) echo judge >> '{log}'; printf '%s' '{judge}' ;;\n\
              esac\n"

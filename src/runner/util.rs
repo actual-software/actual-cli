@@ -105,6 +105,23 @@ where
     }
 }
 
+/// Write `prompt` to a runner's piped stdin and close it, from a background
+/// task so a runner that reads its output before its input cannot deadlock.
+///
+/// Every CLI runner takes its prompt on stdin, never as an argument: Linux
+/// caps one argument at 128 KiB, and an argument is visible to every local
+/// user in the process list. A write error is ignored, because a runner that
+/// exits without reading the prompt reports its own error through its exit
+/// status and output.
+pub(crate) fn send_prompt(child: &mut tokio::process::Child, prompt: &str) {
+    use tokio::io::AsyncWriteExt;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let prompt = prompt.as_bytes().to_vec();
+    tokio::spawn(async move {
+        let _ = stdin.write_all(&prompt).await;
+    });
+}
+
 /// `true` when an I/O error is `ETXTBSY` (text file busy — errno 26 on Linux and macOS).
 fn is_text_file_busy(e: &std::io::Error) -> bool {
     e.raw_os_error() == Some(26)

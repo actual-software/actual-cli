@@ -380,10 +380,13 @@ pub(super) struct Diff {
     pub skipped: Vec<String>,
 }
 
-/// The most diff one check judges. The claude CLI runner hands the judge its
-/// whole prompt as one argument, which Linux caps at 128 KiB, and the prompt
-/// wraps the diff in instructions and rule text, so the diff gets 96 KiB.
-const MAX_DIFF_BYTES: usize = 96 * 1024;
+/// The most diff one check judges, set by the smallest context window a
+/// judge runs in (200K tokens), not by any limit on how the prompt is sent:
+/// the CLI runners read it on stdin. Dense text such as a lockfile's hashes
+/// or encoded data takes about one token per byte, so 160 KiB of it, with
+/// the rules and the runner's own instructions, still fits; a larger budget
+/// let such a diff overflow the window, fail the call, and check nothing.
+const MAX_DIFF_BYTES: usize = 160 * 1024;
 
 /// Read a diff, keeping it within [`MAX_DIFF_BYTES`] by leaving out whole
 /// files instead of refusing it: one lockfile or generated file must not stop
@@ -1157,7 +1160,8 @@ mod tests {
         let script = dir.join("fake-claude.sh");
         let body = format!(
             "#!/bin/sh\nif [ \"$1\" = \"auth\" ]; then printf '%s' '{{\"loggedIn\":true}}'; exit 0; fi\n\
-             case \"$*\" in\n\
+             prompt=$(/bin/cat)\n\
+             case \"$prompt\" in\n\
              *'Score how strongly'*) echo rank >> '{log}'; printf '%s' '{rank}' ;;\n\
              *) echo judge >> '{log}'; printf '%s' '{judge}' ;;\n\
              esac\n"
@@ -1270,15 +1274,14 @@ mod tests {
         );
     }
 
-    /// The judge's whole prompt goes to the claude CLI as one argument, which
-    /// Linux caps at 128 KiB, so a 200 KB lockfile, well under the 1 MiB
-    /// read cap, must still be left out rather than sent.
+    /// A lockfile larger than the budget, though well under the 1 MiB read
+    /// cap, is left out rather than sent: the judge's context could not hold it.
     #[test]
     fn test_read_diff_leaves_out_a_file_the_judge_prompt_could_not_carry() {
         let small = "diff --git a/src/a.rs b/src/a.rs\n+fn a() {}\n";
         let lock = format!(
             "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\n+{}\n",
-            "x".repeat(200_000)
+            "x".repeat(MAX_DIFF_BYTES + 1)
         );
         let diff = read_diff(format!("{lock}{small}").as_bytes(), "test").unwrap();
         assert_eq!(diff.skipped, vec!["pnpm-lock.yaml"]);
@@ -1368,8 +1371,8 @@ mod tests {
         let section = |path: &str, len: usize| {
             format!("diff --git a/{path} b/{path}\n+{}\n", "x".repeat(len))
         };
-        let handler = section("apps/api/src/handler.ts", 70_000);
-        let lock = section("pnpm-lock.yaml", 200_000);
+        let handler = section("apps/api/src/handler.ts", MAX_DIFF_BYTES / 2);
+        let lock = section("pnpm-lock.yaml", MAX_DIFF_BYTES);
         let small = section("src/small.ts", 100);
         let diff = read_diff(format!("{handler}{lock}{small}").as_bytes(), "test").unwrap();
         assert_eq!(diff.skipped, vec!["pnpm-lock.yaml"]);

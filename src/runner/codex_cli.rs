@@ -170,14 +170,16 @@ impl CodexSandbox {
 ///
 /// Produces: `exec --sandbox <mode> [--skip-git-repo-check]
 /// -c features.hooks=false [-c model_reasoning_effort=<effort>] [--model <model>]
-/// --output-last-message <path> <prompt>`
+/// --output-last-message <path> -`
 ///
 /// The `exec` subcommand runs Codex in non-interactive mode, where it never
 /// stops for approval. `--sandbox` goes on every call so that a `sandbox_mode`
 /// in the user's Codex config can't widen it. `--skip-git-repo-check` goes on
 /// read-only calls only, so they run outside a git repository too.
 /// `--output-last-message <path>` writes the agent's final response to a file
-/// so we can read structured output after the process exits.
+/// so we can read structured output after the process exits. The final `-`
+/// tells `codex exec` to read the prompt from stdin, where
+/// [`run_codex_subprocess`] writes it.
 ///
 /// When `effort` is `None`, Codex runs at the reasoning effort the user's own
 /// config sets, which can be `high` — slow enough to push a stage-2 rank past
@@ -197,9 +199,7 @@ impl CodexSandbox {
 /// Returns `ActualError::ConfigError` if:
 /// - `model` is `Some` and does not match `^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,99}$`
 /// - `effort` is `Some` and is not a single lowercase word
-/// - `prompt` starts with `-` (would be interpreted as a flag by the CLI parser)
 fn build_codex_args(
-    prompt: &str,
     model: Option<&str>,
     effort: Option<&str>,
     output_path: &std::path::Path,
@@ -220,11 +220,6 @@ fn build_codex_args(
                 "Invalid reasoning effort: {e:?}. Must be a lowercase word such as \"low\""
             )));
         }
-    }
-    if prompt.starts_with('-') {
-        return Err(ActualError::ConfigError(
-            "Invalid prompt: must not start with '-'".to_string(),
-        ));
     }
     let mut args = vec![
         "exec".to_string(),
@@ -257,7 +252,7 @@ fn build_codex_args(
     }
     args.push("--output-last-message".to_string());
     args.push(output_path.to_string_lossy().to_string());
-    args.push(prompt.to_string());
+    args.push("-".to_string());
     Ok(args)
 }
 
@@ -279,6 +274,7 @@ async fn run_codex_subprocess<T: serde::de::DeserializeOwned>(
     binary_path: &std::path::Path,
     timeout: Duration,
     args: &[String],
+    prompt: &str,
     output_path: &std::path::Path,
     api_key: Option<&str>,
 ) -> Result<T, ActualError> {
@@ -299,8 +295,9 @@ async fn run_codex_subprocess<T: serde::de::DeserializeOwned>(
     // on drop, preventing orphaned processes.
     cmd.kill_on_drop(true);
 
-    // `codex exec` adds piped stdin to the prompt and waits for it to close.
-    cmd.stdin(std::process::Stdio::null())
+    // The prompt goes on stdin (see `send_prompt`), so it is never this
+    // process's own stdin that `codex exec` reads.
+    cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
@@ -308,9 +305,10 @@ async fn run_codex_subprocess<T: serde::de::DeserializeOwned>(
     // that is still being written — by an installer, an update, or a test that
     // just made its own fake executable — is busy for a few milliseconds, and
     // spawning it once turns that window into a hard failure.
-    let child = crate::runner::util::spawn_with_etxtbsy_retry(|| cmd.spawn())
+    let mut child = crate::runner::util::spawn_with_etxtbsy_retry(|| cmd.spawn())
         .await
         .map_err(|e| io_err("Failed to spawn Codex CLI", e))?;
+    crate::runner::util::send_prompt(&mut child, prompt);
 
     let result = tokio::time::timeout(timeout, child.wait_with_output()).await;
     let output = resolve_output(result, timeout)?;
@@ -492,11 +490,12 @@ impl CodexCliRunner {
              conforming to this JSON schema:\n{schema}"
         );
 
-        let args = build_codex_args(&augmented_prompt, model, effort, &output_path, sandbox)?;
+        let args = build_codex_args(model, effort, &output_path, sandbox)?;
         run_codex_subprocess(
             &self.binary_path,
             self.timeout,
             &args,
+            &augmented_prompt,
             &output_path,
             self.api_key.as_deref(),
         )
@@ -743,13 +742,14 @@ for arg in "$@"; do
     elif [ "$arg" = "--output-last-message" ]; then
         NEXT_IS_OUTPUT=true
     else
-        echo "$arg" >> "{}"
+        echo "$arg" >> "{captured}"
     fi
 done
-echo '{}' > "$OUTPUT_FILE"
+/bin/cat >> "{captured}"
+echo '{payload}' > "$OUTPUT_FILE"
 "#,
-            prompt_file.display(),
-            RANK_PAYLOAD
+            captured = prompt_file.display(),
+            payload = RANK_PAYLOAD
         );
         std::fs::write(&script, script_content).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -842,13 +842,65 @@ exit 3
             Some("gpt-5.2-codex".to_string()),
             Duration::from_secs(10),
         );
+        // The child exits without reading a prompt larger than the pipe's
+        // buffer: its own failure is reported, not the broken pipe.
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_tailoring(&"x".repeat(200_000), r#"{"type":"object"}"#, None, None)
             .await;
 
         let (message, stderr) = subprocess_failed(result.unwrap_err());
         assert!(message.contains("exited with code 1"), "message: {message}");
         assert!(stderr.contains("something went wrong"), "stderr: {stderr}");
+    }
+
+    /// The prompt reaches Codex whole on stdin, named by a final `-`, and in
+    /// no argument: Linux caps one argument at 128 KiB, and a prompt starting
+    /// with `-` would read as a flag.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn test_the_prompt_goes_on_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let args_file = dir.path().join("captured-args.txt");
+        let stdin_file = dir.path().join("captured-stdin.txt");
+        let script_content = format!(
+            r#"#!/bin/sh
+OUTPUT_FILE=""
+NEXT_IS_OUTPUT=false
+for arg in "$@"; do
+    echo "$arg" >> "{args}"
+    if $NEXT_IS_OUTPUT; then
+        OUTPUT_FILE="$arg"
+        NEXT_IS_OUTPUT=false
+    elif [ "$arg" = "--output-last-message" ]; then
+        NEXT_IS_OUTPUT=true
+    fi
+done
+/bin/cat > "{stdin}"
+echo '{json}' > "$OUTPUT_FILE"
+"#,
+            args = args_file.display(),
+            stdin = stdin_file.display(),
+            json = minimal_tailoring_json()
+        );
+        let script = dir.path().join("fake-codex.sh");
+        std::fs::write(&script, script_content).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prompt = format!("-{}", "Judge this diff. ".repeat(12_000));
+        let runner = CodexCliRunner::new(script, None, Duration::from_secs(10));
+        runner
+            .run_tailoring(&prompt, r#"{"title":"tailoring"}"#, None, None)
+            .await
+            .unwrap();
+
+        let stdin = std::fs::read_to_string(&stdin_file).unwrap();
+        assert!(stdin.starts_with(&prompt));
+        assert!(stdin.contains(r#"{"title":"tailoring"}"#));
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        assert!(args.ends_with("\n-\n"), "{args}");
+        assert!(!args.contains("Judge this diff"), "{args}");
     }
 
     // ---- Test 3: timeout fires correctly ----
@@ -868,8 +920,10 @@ exit 3
             Some("gpt-5.2-codex".to_string()),
             Duration::from_millis(100),
         );
+        // A prompt larger than the pipe's buffer, which the child never reads,
+        // must not hold the call past its timeout.
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_tailoring(&"x".repeat(200_000), r#"{"type":"object"}"#, None, None)
             .await;
 
         // 100ms timeout → 0 seconds when truncated
@@ -1031,15 +1085,9 @@ echo '{json}' > "$OUTPUT_FILE"
             "--output-last-message flag missing"
         );
 
-        // Verify the augmented prompt contains the original prompt and schema directive
-        assert!(
-            captured.contains("prompt"),
-            "prompt text missing from captured args"
-        );
-        assert!(
-            captured.contains("JSON schema"),
-            "schema directive missing from captured args"
-        );
+        // The prompt goes on stdin; `-` tells `codex exec` to read it there.
+        assert!(captured.ends_with("\n-\n"), "{captured}");
+        assert!(!captured.contains("JSON schema"), "{captured}");
     }
 
     // ---- Additional: runner omits --model when self.model is None ----
@@ -1096,7 +1144,6 @@ echo '{json}' > "$OUTPUT_FILE"
         use std::path::Path;
         let output_path = Path::new("/tmp/codex-output.txt");
         let args = build_codex_args(
-            "my prompt",
             Some("gpt-5"),
             None,
             output_path,
@@ -1112,15 +1159,14 @@ echo '{json}' > "$OUTPUT_FILE"
         assert_eq!(args[6], "gpt-5");
         assert_eq!(args[7], "--output-last-message");
         assert_eq!(args[8], "/tmp/codex-output.txt");
-        assert_eq!(args[9], "my prompt");
+        assert_eq!(args[9], "-");
     }
 
     #[test]
     fn test_build_codex_args_without_model_uses_codex_default() {
         use std::path::Path;
         let output_path = Path::new("/tmp/codex-output.txt");
-        let args =
-            build_codex_args("my prompt", None, None, output_path, CodexSandbox::ReadOnly).unwrap();
+        let args = build_codex_args(None, None, output_path, CodexSandbox::ReadOnly).unwrap();
         assert_eq!(args[0], "exec");
         assert_eq!(args[1], "--sandbox");
         assert_eq!(args[2], "read-only");
@@ -1129,7 +1175,7 @@ echo '{json}' > "$OUTPUT_FILE"
         assert_eq!(args[5], "features.hooks=false");
         assert_eq!(args[6], "--output-last-message");
         assert_eq!(args[7], "/tmp/codex-output.txt");
-        assert_eq!(args[8], "my prompt");
+        assert_eq!(args[8], "-");
         // No --model flag — Codex CLI uses its own default
         assert!(
             !args.iter().any(|a| a == "--model"),
@@ -1142,7 +1188,6 @@ echo '{json}' > "$OUTPUT_FILE"
         use std::path::Path;
         let output_path = Path::new("/tmp/codex-output.txt");
         let args = build_codex_args(
-            "my prompt",
             Some("gpt-5"),
             Some("low"),
             output_path,
@@ -1160,7 +1205,7 @@ echo '{json}' > "$OUTPUT_FILE"
         use std::path::Path;
         let p = Path::new("/tmp/out.txt");
         let skips = |sandbox| {
-            build_codex_args("prompt", None, None, p, sandbox)
+            build_codex_args(None, None, p, sandbox)
                 .unwrap()
                 .iter()
                 .any(|a| a == "--skip-git-repo-check")
@@ -1183,8 +1228,7 @@ echo '{json}' > "$OUTPUT_FILE"
             "low high",
             "-low",
         ] {
-            let err =
-                build_codex_args("prompt", None, Some(bad), p, CodexSandbox::ReadOnly).unwrap_err();
+            let err = build_codex_args(None, Some(bad), p, CodexSandbox::ReadOnly).unwrap_err();
             assert!(
                 matches!(err, ActualError::ConfigError(_)),
                 "effort {bad:?} should be refused, got: {err:?}"
@@ -1198,14 +1242,8 @@ echo '{json}' > "$OUTPUT_FILE"
     fn test_build_codex_args_rejects_flag_model() {
         use std::path::Path;
         let p = Path::new("/tmp/out.txt");
-        let err = build_codex_args(
-            "valid prompt",
-            Some("--dangerous-flag"),
-            None,
-            p,
-            CodexSandbox::ReadOnly,
-        )
-        .unwrap_err();
+        let err = build_codex_args(Some("--dangerous-flag"), None, p, CodexSandbox::ReadOnly)
+            .unwrap_err();
         assert!(
             matches!(err, ActualError::ConfigError(_)),
             "expected ConfigError, got: {err:?}"
@@ -1218,14 +1256,8 @@ echo '{json}' > "$OUTPUT_FILE"
     fn test_build_codex_args_rejects_model_with_spaces() {
         use std::path::Path;
         let p = Path::new("/tmp/out.txt");
-        let err = build_codex_args(
-            "valid prompt",
-            Some("model with spaces"),
-            None,
-            p,
-            CodexSandbox::ReadOnly,
-        )
-        .unwrap_err();
+        let err = build_codex_args(Some("model with spaces"), None, p, CodexSandbox::ReadOnly)
+            .unwrap_err();
         assert!(matches!(err, ActualError::ConfigError(_)));
     }
 
@@ -1234,33 +1266,13 @@ echo '{json}' > "$OUTPUT_FILE"
         use std::path::Path;
         let p = Path::new("/tmp/out.txt");
         for bad_model in &["model|cmd", "model;cmd", "model$var", "model`cmd`"] {
-            let err = build_codex_args(
-                "valid prompt",
-                Some(bad_model),
-                None,
-                p,
-                CodexSandbox::ReadOnly,
-            )
-            .unwrap_err();
+            let err =
+                build_codex_args(Some(bad_model), None, p, CodexSandbox::ReadOnly).unwrap_err();
             assert!(
                 matches!(err, ActualError::ConfigError(_)),
                 "expected ConfigError for model {bad_model:?}, got: {err:?}"
             );
         }
-    }
-
-    #[test]
-    fn test_build_codex_args_rejects_flag_prompt() {
-        use std::path::Path;
-        let p = Path::new("/tmp/out.txt");
-        let err = build_codex_args("--bad-flag", Some("gpt-5"), None, p, CodexSandbox::ReadOnly)
-            .unwrap_err();
-        assert!(
-            matches!(err, ActualError::ConfigError(_)),
-            "expected ConfigError, got: {err:?}"
-        );
-        let msg = err.to_string();
-        assert!(msg.contains("Invalid prompt"), "message: {msg}");
     }
 
     #[test]
@@ -1278,7 +1290,7 @@ echo '{json}' > "$OUTPUT_FILE"
         ];
         for model in &valid_models {
             assert!(
-                build_codex_args("prompt", Some(model), None, p, CodexSandbox::ReadOnly).is_ok(),
+                build_codex_args(Some(model), None, p, CodexSandbox::ReadOnly).is_ok(),
                 "expected Ok for model {model:?}"
             );
         }

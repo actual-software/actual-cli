@@ -463,6 +463,7 @@ async fn run_subprocess_streaming<T: DeserializeOwned>(
     binary_path: &std::path::Path,
     timeout: Duration,
     args: &[String],
+    prompt: &str,
     event_tx: Option<UnboundedSender<String>>,
 ) -> Result<T, ActualError> {
     let mut cmd = Command::new(binary_path);
@@ -474,13 +475,14 @@ async fn run_subprocess_streaming<T: DeserializeOwned>(
     cmd.env(SUBPROCESS_MARKER_ENV, "1");
     crate::runner::binary::pass_hook_oauth_token(&mut cmd);
 
-    cmd.stdin(std::process::Stdio::null());
+    cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
 
     let mut child = crate::runner::util::spawn_with_etxtbsy_retry(|| cmd.spawn())
         .await
         .map_err(|e| io_err("Failed to spawn Claude Code", e))?;
+    crate::runner::util::send_prompt(&mut child, prompt);
 
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
@@ -693,16 +695,13 @@ impl CliClaudeRunner {
         opts.json_schema = Some(schema.to_string());
         opts.max_budget_usd = max_budget_usd;
 
-        let mut args = opts.to_args();
-        args.push("-p".to_string());
-        args.push(prompt.to_string());
-
+        let args = opts.to_args();
         let event_tx = self
             .event_tx
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        run_subprocess_streaming(&self.binary_path, self.timeout, &args, event_tx).await
+        run_subprocess_streaming(&self.binary_path, self.timeout, &args, prompt, event_tx).await
     }
 }
 
@@ -848,9 +847,11 @@ mod tests {
             }
         });
         let result_line = stream_result_line(tailoring_json);
+        let stdin_file = dir.path().join("captured-stdin.txt");
         let script_content = format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do echo \"$arg\" >> \"{}\"; done\necho '{}'\n",
+            "#!/bin/sh\nfor arg in \"$@\"; do echo \"$arg\" >> \"{}\"; done\n/bin/cat > \"{}\"\necho '{}'\n",
             args_file.display(),
+            stdin_file.display(),
             result_line
         );
         let script = dir.path().join("fake-claude.sh");
@@ -858,10 +859,13 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let runner = CliClaudeRunner::new(script, Duration::from_secs(10));
-        let prompt = "My tailoring prompt";
+        // Larger than Linux's 128 KiB cap on one argument and than a pipe's
+        // buffer, and starting with `-`, which an argument parser would read
+        // as a flag.
+        let prompt = format!("-{}", "My tailoring prompt. ".repeat(10_000));
         let schema = r#"{"type":"object"}"#;
         let result = runner
-            .run_tailoring(prompt, schema, None, None)
+            .run_tailoring(&prompt, schema, None, None)
             .await
             .unwrap();
 
@@ -883,12 +887,10 @@ mod tests {
             .expect("--json-schema flag should be present");
         assert_eq!(lines[schema_pos + 1], schema);
 
-        // Should contain -p with our prompt
-        let prompt_pos = lines
-            .iter()
-            .position(|&l| l == "-p")
-            .expect("-p flag should be present");
-        assert_eq!(lines[prompt_pos + 1], prompt);
+        // The prompt arrives whole on stdin and in no argument.
+        assert_eq!(std::fs::read_to_string(&stdin_file).unwrap(), prompt);
+        assert!(!captured.contains("My tailoring prompt"), "{captured}");
+        assert!(!lines.contains(&"-p"), "{captured}");
     }
 
     /// The second caller of the same subprocess path: any schema, returned
@@ -931,7 +933,8 @@ mod tests {
 
         let captured = std::fs::read_to_string(&args_file).unwrap();
         let args: Vec<&str> = captured.lines().collect();
-        assert!(args.contains(&"rank these"));
+        // The prompt goes on stdin, not in an argument.
+        assert!(!args.contains(&"rank these"));
         assert!(args.contains(&r#"{"type":"object"}"#));
         // No tools: the ranker has everything it needs in the prompt. The
         // second turn only resends an answer the schema rejected.
@@ -1235,7 +1238,7 @@ mod tests {
             let result: serde_json::Value = if label == "run_subprocess" {
                 run_subprocess(&script, Duration::from_secs(10), &[]).await
             } else {
-                run_subprocess_streaming(&script, Duration::from_secs(10), &[], None).await
+                run_subprocess_streaming(&script, Duration::from_secs(10), &[], "", None).await
             }
             .unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_eq!(result["ok"], true, "{label}");
@@ -1307,7 +1310,7 @@ mod tests {
             let _: serde_json::Value = rt.block_on(run_subprocess(&script, timeout, &[])).unwrap();
             write_script(&stream_result_line(serde_json::json!({"ok": true})));
             let _: serde_json::Value = rt
-                .block_on(run_subprocess_streaming(&script, timeout, &[], None))
+                .block_on(run_subprocess_streaming(&script, timeout, &[], "", None))
                 .unwrap();
             write_script(r#"{"loggedIn":true}"#);
             crate::runner::probe::probe_claude_auth(&script, timeout).unwrap();
@@ -1933,17 +1936,26 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-claude.sh");
-        // Outputs something but no result event
-        std::fs::write(&script, "#!/bin/sh\necho 'hello world'\n").unwrap();
+        // Outputs something but no result event, and exits without reading a
+        // prompt larger than the pipe's buffer: the child's failure is what is
+        // reported, not the broken pipe.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'hello world'\necho boom >&2\nexit 3\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
+        let prompt = "x".repeat(200_000);
         let result: Result<serde_json::Value, _> =
-            run_subprocess_streaming(&script, Duration::from_secs(5), &[], None).await;
-        let (message, _) = subprocess_failed(result.unwrap_err());
+            run_subprocess_streaming(&script, Duration::from_secs(5), &[], &prompt, None).await;
+        let (message, stderr) = subprocess_failed(result.unwrap_err());
         assert!(
             message.contains("exited without producing a result"),
             "unexpected message: {message}"
         );
+        assert!(stderr.contains("boom"), "stderr: {stderr}");
+        assert!(!message.to_lowercase().contains("pipe"), "{message}");
     }
 
     /// Verify that run_subprocess_streaming times out correctly.
@@ -1956,8 +1968,11 @@ mod tests {
         std::fs::write(&script, "#!/bin/sh\nsleep 10\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
+        // A prompt larger than the pipe's buffer, which the child never reads,
+        // must not hold the call past its timeout.
+        let prompt = "x".repeat(200_000);
         let result: Result<serde_json::Value, _> =
-            run_subprocess_streaming(&script, Duration::from_millis(100), &[], None).await;
+            run_subprocess_streaming(&script, Duration::from_millis(100), &[], &prompt, None).await;
         assert_eq!(timeout_seconds(result.unwrap_err()), 0);
     }
 
@@ -1985,7 +2000,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let _result: crate::tailoring::types::TailoringOutput =
-            run_subprocess_streaming(&script, Duration::from_secs(10), &[], Some(tx))
+            run_subprocess_streaming(&script, Duration::from_secs(10), &[], "", Some(tx))
                 .await
                 .unwrap();
 
@@ -2016,7 +2031,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let result: Result<serde_json::Value, _> =
-            run_subprocess_streaming(&script, Duration::from_secs(5), &[], None).await;
+            run_subprocess_streaming(&script, Duration::from_secs(5), &[], "", None).await;
         let (message, _) = subprocess_failed(result.unwrap_err());
         assert!(message.contains("returned an error"));
         assert!(message.contains("Something went wrong"));
@@ -2043,7 +2058,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let result: Result<serde_json::Value, _> =
-            run_subprocess_streaming(&script, Duration::from_secs(5), &[], None).await;
+            run_subprocess_streaming(&script, Duration::from_secs(5), &[], "", None).await;
         let (message, _) = subprocess_failed(result.unwrap_err());
         assert!(message.contains("missing structured_output"));
     }
@@ -2161,7 +2176,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let result: Result<serde_json::Value, _> =
-            run_subprocess_streaming(&script, Duration::from_secs(10), &[], Some(tx)).await;
+            run_subprocess_streaming(&script, Duration::from_secs(10), &[], "", Some(tx)).await;
 
         let err = result.unwrap_err();
         assert!(
@@ -2213,7 +2228,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let _result: crate::tailoring::types::TailoringOutput =
-            run_subprocess_streaming(&script, Duration::from_secs(10), &[], Some(tx))
+            run_subprocess_streaming(&script, Duration::from_secs(10), &[], "", Some(tx))
                 .await
                 .unwrap();
 
@@ -2258,7 +2273,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let result: Result<serde_json::Value, _> =
-            run_subprocess_streaming(&script, Duration::from_secs(10), &[], Some(tx)).await;
+            run_subprocess_streaming(&script, Duration::from_secs(10), &[], "", Some(tx)).await;
 
         let err = result.unwrap_err();
         assert!(
@@ -2430,7 +2445,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let result: Result<serde_json::Value, _> =
-            run_subprocess_streaming(&script, Duration::from_secs(10), &[], Some(tx)).await;
+            run_subprocess_streaming(&script, Duration::from_secs(10), &[], "", Some(tx)).await;
 
         let err = result.unwrap_err();
         assert!(
