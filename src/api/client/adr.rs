@@ -24,21 +24,10 @@ impl ActualApiClient {
     /// (`GET /v1/gcp/product/decisions`), for one repository when
     /// `repository_id` is given. The read has no paging, so it returns every
     /// decision, and leaves out the per-repository counts `actual adr` never
-    /// shows.
+    /// shows. With `updated_since` (a previous read's `as_of`), only the
+    /// decisions that changed at or after that time come back, each whole;
+    /// one deleted outright doesn't.
     pub async fn read_decisions(
-        &self,
-        org_id: &str,
-        repository_id: Option<&str>,
-    ) -> Result<DecisionsResponse, ActualError> {
-        self.read_decisions_changed(org_id, repository_id, None)
-            .await
-    }
-
-    /// [`Self::read_decisions`], limited with `updated_since` to the
-    /// decisions that changed at or after that time (a previous read's
-    /// `as_of`). Each changed decision comes back whole; one that didn't
-    /// change doesn't come back, and neither does one deleted outright.
-    pub async fn read_decisions_changed(
         &self,
         org_id: &str,
         repository_id: Option<&str>,
@@ -291,7 +280,7 @@ mod tests {
             .create_async()
             .await;
         let read = client(&server)
-            .read_decisions(ORG, Some(REPO))
+            .read_decisions(ORG, Some(REPO), None)
             .await
             .unwrap();
         assert_eq!(read.adrs[0].id, "d1");
@@ -306,7 +295,10 @@ mod tests {
             .with_body(r#"{"adrs":[],"suggestions":[]}"#)
             .create_async()
             .await;
-        let read = client(&server).read_decisions(ORG, None).await.unwrap();
+        let read = client(&server)
+            .read_decisions(ORG, None, None)
+            .await
+            .unwrap();
         assert!(read.adrs.is_empty());
         org_wide.assert_async().await;
 
@@ -321,7 +313,7 @@ mod tests {
             .create_async()
             .await;
         let read = client(&server)
-            .read_decisions_changed(ORG, Some(REPO), Some("2026-11-25T10:00:00.000Z"))
+            .read_decisions(ORG, Some(REPO), Some("2026-11-25T10:00:00.000Z"))
             .await
             .unwrap();
         assert_eq!(read.as_of.as_deref(), Some("2026-11-25T10:01:00.000Z"));
@@ -541,7 +533,7 @@ mod tests {
         let client = ActualApiClient::new(&format!("http://{addr}"))
             .unwrap()
             .with_bearer("tok");
-        let read = client.read_decisions(ORG, None).await.unwrap_err();
+        let read = client.read_decisions(ORG, None, None).await.unwrap_err();
         assert!(matches!(read, ActualError::ApiError(_)), "{read:?}");
         let write = DecisionWrite {
             route: "adr-publish",
@@ -561,7 +553,10 @@ mod tests {
             .with_body("not json")
             .create_async()
             .await;
-        let err = client(&server).read_decisions(ORG, None).await.unwrap_err();
+        let err = client(&server)
+            .read_decisions(ORG, None, None)
+            .await
+            .unwrap_err();
         assert!(matches!(err, ActualError::ApiError(_)), "{err:?}");
 
         server
@@ -572,7 +567,7 @@ mod tests {
             .create_async()
             .await;
         let err = client(&server)
-            .read_decisions(ORG, Some(REPO))
+            .read_decisions(ORG, Some(REPO), None)
             .await
             .unwrap_err();
         assert!(matches!(err, ActualError::NotLoggedIn), "{err:?}");
