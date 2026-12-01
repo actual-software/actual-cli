@@ -2,36 +2,29 @@
 //! with their own plugin commands.
 //!
 //! Without `--agent`, it updates the plugin in each agent whose plugin list
-//! has it. With `--background`, which the plugin runs when a session starts,
-//! it starts that work as a detached child at most once a day and returns at
-//! once, printing nothing. The background run never updates Codex: Codex
-//! replaces the plugin's cached directory in place, so the session that started
-//! it loses its hooks for the rest of that session.
+//! has it. In Codex it also declares the plugin's hooks in
+//! `$CODEX_HOME/hooks.json`, as `actual update --auto` does.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use chrono::{DateTime, Utc};
-
 use crate::cli::args::{PluginAction, PluginAgent, PluginArgs, PluginUpdateArgs};
+use crate::cli::commands::auto_update;
 use crate::error::ActualError;
-use crate::update_check;
 
 /// The plugin's id in Claude Code and Codex.
 const PLUGIN_ID: &str = "actual-cli@actual-cli-skills";
-const MARKETPLACE: &str = "actual-cli-skills";
-const STAMP_FILENAME: &str = "plugin-update.stamp";
-const STAMP_LOCK_FILENAME: &str = "plugin-update.lock";
+pub(crate) const MARKETPLACE: &str = "actual-cli-skills";
 
 /// What `actual plugin update` reads from the machine it runs on.
-struct Setup {
+pub(crate) struct Setup {
     /// The `PATH` the agents' commands are found on.
-    path: OsString,
-    /// Where they run, and where the background stamp lives: the config
-    /// directory, never the repository a hook started in.
-    dir: PathBuf,
+    pub(crate) path: OsString,
+    /// Where they run: the config directory, never the repository a hook
+    /// started in.
+    pub(crate) dir: PathBuf,
 }
 
 pub fn exec(args: &PluginArgs) -> Result<(), ActualError> {
@@ -39,73 +32,18 @@ pub fn exec(args: &PluginArgs) -> Result<(), ActualError> {
         path: std::env::var_os("PATH").unwrap_or_default(),
         dir: crate::config::paths::config_dir()?,
     };
-    dispatch(
+    let PluginAction::Update(args) = &args.action;
+    // Wait for any `actual update --auto` running, which edits the same files.
+    let _lock = auto_update::lock(&setup.dir);
+    update(
         &setup,
         args,
-        std::env::current_exe().ok(),
+        auto_update::codex_home().as_deref(),
         &mut std::io::stdout(),
     )
 }
 
-/// [`exec`] with the running binary passed in, which `--background` starts.
-fn dispatch(
-    setup: &Setup,
-    args: &PluginArgs,
-    exe: Option<PathBuf>,
-    out: &mut dyn Write,
-) -> Result<(), ActualError> {
-    let PluginAction::Update(args) = &args.action;
-    if args.background {
-        background(setup, args.agent, Utc::now(), exe);
-        return Ok(());
-    }
-    update(setup, args, out)
-}
-
-/// Start `actual plugin update [--agent X]` as a detached child, unless one
-/// started within the day. The day is claimed under a lock before the child
-/// starts, so hooks starting together start one.
-fn background(setup: &Setup, agent: Option<PluginAgent>, now: DateTime<Utc>, exe: Option<PathBuf>) {
-    if agent == Some(PluginAgent::Codex) {
-        return;
-    }
-    let (Some(exe), true) = (exe, claim_day(&setup.dir, now)) else {
-        return;
-    };
-    let mut child = std::process::Command::new(exe);
-    // Claude Code only; see the module doc for Codex.
-    child.args([
-        "plugin",
-        "update",
-        "--agent",
-        agent_name(PluginAgent::Claude),
-    ]);
-    child
-        .current_dir(&setup.dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut child, 0);
-    let _ = child.spawn();
-}
-
-/// True once this run has recorded today's background update. False when one
-/// started within the day, or the stamp can't be locked or written.
-fn claim_day(dir: &Path, now: DateTime<Utc>) -> bool {
-    let Some(_lock) = update_check::lock_file(&dir.join(STAMP_LOCK_FILENAME)) else {
-        return false;
-    };
-    let stamp = dir.join(STAMP_FILENAME);
-    let last = std::fs::read_to_string(&stamp)
-        .ok()
-        .and_then(|text| DateTime::parse_from_rfc3339(text.trim()).ok())
-        .map(|at| at.with_timezone(&Utc));
-    !update_check::within_a_day(last, now)
-        && crate::config::paths::write_secure(&stamp, now.to_rfc3339().as_bytes()).is_ok()
-}
-
-fn agent_name(agent: PluginAgent) -> &'static str {
+pub(crate) fn agent_name(agent: PluginAgent) -> &'static str {
     match agent {
         PluginAgent::Claude => "claude",
         PluginAgent::Codex => "codex",
@@ -170,7 +108,12 @@ fn steps(agent: PluginAgent) -> Vec<Vec<&'static str>> {
 
 /// Update the plugin in the agent `--agent` names, or in each one that has
 /// it installed, and report each result.
-fn update(setup: &Setup, args: &PluginUpdateArgs, out: &mut dyn Write) -> Result<(), ActualError> {
+fn update(
+    setup: &Setup,
+    args: &PluginUpdateArgs,
+    codex_home: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<(), ActualError> {
     let agents: Vec<(PluginAgent, PathBuf, Installed)> = match args.agent {
         Some(agent) => {
             let bin =
@@ -214,61 +157,76 @@ fn update(setup: &Setup, args: &PluginUpdateArgs, out: &mut dyn Write) -> Result
         });
     }
     for (agent, bin, before) in agents {
-        let label = agent_label(agent);
-        let run = |step: &[&str]| {
-            std::process::Command::new(&bin)
-                .args(step)
-                .current_dir(&setup.dir)
-                .env("PATH", &setup.path)
-                .stdin(Stdio::null())
-                .status()
-                .map_err(|e| ActualError::PluginUpdate {
-                    message: format!("Couldn't run {}: {e}", bin.display()),
-                    hint: None,
-                    code: 1,
-                })
-        };
-        // A Codex marketplace added from a local directory has no Git
-        // snapshot to upgrade; adding the plugin again installs its new
-        // version.
-        let steps = if agent == PluginAgent::Codex && local_marketplace(setup, &bin) {
-            vec![CODEX_ADD.to_vec()]
-        } else {
-            steps(agent)
-        };
-        for step in steps {
-            let status = run(&step)?;
-            if !status.success() {
-                return Err(ActualError::PluginUpdate {
-                    message: format!(
-                        "{} {} failed, so the Actual plugin in {label} wasn't updated.",
-                        agent_name(agent),
-                        step.join(" ")
-                    ),
-                    hint: Some("Fix the problem it reported above, then try again.".to_string()),
-                    code: status.code().unwrap_or(1),
-                });
-            }
+        let after = update_agent(setup, agent, &bin, &before, out)?;
+        if agent == PluginAgent::Codex {
+            auto_update::codex_step(&setup.dir, codex_home, &before, &after, out);
         }
-        let after = installed(setup, agent, &bin);
-        let line = match (before.version(), after.version()) {
-            (Some(old), Some(new)) if old != new => {
-                format!(
-                    "Updated the Actual plugin in {label} from {old} to {new}. {}",
-                    applies(agent)
-                )
-            }
-            (_, Some(new)) => format!("The Actual plugin in {label} is up to date ({new})."),
-            _ => format!("Updated the Actual plugin in {label}. {}", applies(agent)),
-        };
-        writeln!(out, "{line}")?;
     }
     Ok(())
 }
 
+/// Run `agent`'s update steps for the plugin, at version `before`, report the
+/// result on `out`, and return what its plugin list says afterwards.
+pub(crate) fn update_agent(
+    setup: &Setup,
+    agent: PluginAgent,
+    bin: &Path,
+    before: &Installed,
+    out: &mut dyn Write,
+) -> Result<Installed, ActualError> {
+    let label = agent_label(agent);
+    let run = |step: &[&str]| {
+        std::process::Command::new(bin)
+            .args(step)
+            .current_dir(&setup.dir)
+            .env("PATH", &setup.path)
+            .stdin(Stdio::null())
+            .status()
+            .map_err(|e| ActualError::PluginUpdate {
+                message: format!("Couldn't run {}: {e}", bin.display()),
+                hint: None,
+                code: 1,
+            })
+    };
+    // A Codex marketplace added from a local directory has no Git snapshot
+    // to upgrade; adding the plugin again installs its new version.
+    let steps = if agent == PluginAgent::Codex && local_marketplace(setup, bin) {
+        vec![CODEX_ADD.to_vec()]
+    } else {
+        steps(agent)
+    };
+    for step in steps {
+        let status = run(&step)?;
+        if !status.success() {
+            return Err(ActualError::PluginUpdate {
+                message: format!(
+                    "{} {} failed, so the Actual plugin in {label} wasn't updated.",
+                    agent_name(agent),
+                    step.join(" ")
+                ),
+                hint: Some("Fix the problem it reported above, then try again.".to_string()),
+                code: status.code().unwrap_or(1),
+            });
+        }
+    }
+    let after = installed(setup, agent, bin);
+    let line = match (before.version(), after.version()) {
+        (Some(old), Some(new)) if old != new => {
+            format!(
+                "Updated the Actual plugin in {label} from {old} to {new}. {}",
+                applies(agent)
+            )
+        }
+        (_, Some(new)) => format!("The Actual plugin in {label} is up to date ({new})."),
+        _ => format!("Updated the Actual plugin in {label}. {}", applies(agent)),
+    };
+    writeln!(out, "{line}")?;
+    Ok(after)
+}
+
 /// Whether an agent has the plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Installed {
+pub(crate) enum Installed {
     No,
     /// Installed, at this version.
     Yes(String),
@@ -277,7 +235,7 @@ enum Installed {
 }
 
 impl Installed {
-    fn version(&self) -> Option<&str> {
+    pub(crate) fn version(&self) -> Option<&str> {
         match self {
             Installed::Yes(version) => Some(version),
             Installed::No | Installed::Unknown => None,
@@ -286,7 +244,7 @@ impl Installed {
 }
 
 /// Ask the agent's plugin list whether it has the plugin.
-fn installed(setup: &Setup, agent: PluginAgent, bin: &Path) -> Installed {
+pub(crate) fn installed(setup: &Setup, agent: PluginAgent, bin: &Path) -> Installed {
     let output = std::process::Command::new(bin)
         .args(["plugin", "list", "--json"])
         .current_dir(&setup.dir)
@@ -301,7 +259,8 @@ fn installed(setup: &Setup, agent: PluginAgent, bin: &Path) -> Installed {
 }
 
 /// Read a plugin list: Claude Code's is an array of `{id, version}`, Codex's
-/// an object whose `installed` array holds `{pluginId, version}`.
+/// an object whose `installed` array holds `{pluginId, version, enabled}`. A
+/// plugin turned off counts as not installed.
 fn parse_list(agent: PluginAgent, json: &[u8]) -> Installed {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(json) else {
         return Installed::Unknown;
@@ -316,8 +275,10 @@ fn parse_list(agent: PluginAgent, json: &[u8]) -> Installed {
     let Some(list) = list else {
         return Installed::Unknown;
     };
+    // Codex keeps a plugin you turned off installed; it runs none of it.
     list.iter()
         .find(|entry| entry.get(key).and_then(|v| v.as_str()) == Some(PLUGIN_ID))
+        .filter(|entry| entry.get("enabled") != Some(&serde_json::Value::Bool(false)))
         .map_or(Installed::No, |entry| {
             entry
                 .get("version")
@@ -329,7 +290,7 @@ fn parse_list(agent: PluginAgent, json: &[u8]) -> Installed {
 /// The executable `name` in the first absolute `PATH` entry that has it. A
 /// relative entry, such as `.`, would find a file in the repository a hook
 /// started in, so it is skipped.
-fn find(name: &str, path: &OsStr) -> Option<PathBuf> {
+pub(crate) fn find(name: &str, path: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
@@ -411,11 +372,8 @@ exit 0
 
         fn run(&self, agent: Option<PluginAgent>) -> (Result<(), ActualError>, String) {
             let mut out = Vec::new();
-            let args = PluginUpdateArgs {
-                agent,
-                background: false,
-            };
-            let result = update(&self.setup(), &args, &mut out);
+            let args = PluginUpdateArgs { agent };
+            let result = update(&self.setup(), &args, None, &mut out);
             (result, String::from_utf8(out).unwrap())
         }
     }
@@ -680,6 +638,13 @@ esac
             (PluginAgent::Codex, "[]".to_string(), Installed::Unknown),
             (
                 PluginAgent::Codex,
+                format!(
+                    r#"{{"installed":[{{"pluginId":"{PLUGIN_ID}","version":"1.2.3","enabled":false}}]}}"#
+                ),
+                Installed::No,
+            ),
+            (
+                PluginAgent::Codex,
                 "not json".to_string(),
                 Installed::Unknown,
             ),
@@ -704,88 +669,16 @@ esac
         assert_eq!(find("claude", OsStr::new(".")), None);
     }
 
-    /// Wait up to 10 s for a detached child to write `lines` lines to `log`.
-    /// Written without a loop body, so however fast the child is, every line
-    /// here runs.
-    fn wait_for_lines(log: &Path, lines: usize) {
-        let count = || std::fs::read_to_string(log).map_or(0, |text| text.lines().count());
-        // 500 tries of 20 ms; `any` stops at the first one that sees the lines.
-        let _ = (0..500).any(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            count() >= lines
-        });
-    }
-
     #[test]
-    fn background_updates_claude_code_once_a_day_and_never_codex() {
-        let fake = Fake::new();
-        let exe = fake.bin.path().join("actual");
-        let log = fake.bin.path().join("actual.log");
-        write_executable_script(
-            &exe,
-            format!("#!/bin/sh\necho \"$PWD $*\" >> {}\n", log.display()).as_bytes(),
-        );
-        let now = Utc::now();
-        let setup = fake.setup();
-        // Codex replaces the cached plugin under the running session, so it
-        // starts nothing and doesn't use up the day.
-        background(&setup, Some(PluginAgent::Codex), now, Some(exe.clone()));
-        assert!(!fake.home.path().join(STAMP_FILENAME).exists());
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| background(&setup, None, now, Some(exe.clone())));
-            }
-        });
-        background(
-            &setup,
-            Some(PluginAgent::Claude),
-            now + chrono::Duration::hours(23),
-            Some(exe.clone()),
-        );
-        background(&setup, None, now, None);
-        wait_for_lines(&log, 1);
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let home = fake.home.path().display();
-        let once = format!("{home} plugin update --agent claude\n");
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), once);
-
-        // A day later it starts again.
-        background(
-            &setup,
-            Some(PluginAgent::Claude),
-            now + chrono::Duration::hours(25),
-            Some(exe.clone()),
-        );
-        wait_for_lines(&log, 2);
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), once.repeat(2));
-    }
-
-    #[test]
-    fn background_starts_nothing_when_the_stamp_cannot_be_written() {
-        let fake = Fake::new();
-        let file = fake.home.path().join("not-a-dir");
-        std::fs::write(&file, "").unwrap();
-        assert!(!claim_day(&file, Utc::now()));
-    }
-
-    #[test]
-    fn exec_and_dispatch_pick_foreground_or_background() {
+    fn exec_reports_no_agent_on_path() {
         use crate::testutil::{EnvGuard, ENV_MUTEX};
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let fake = Fake::new();
         let _config = EnvGuard::set("ACTUAL_CONFIG_DIR", fake.home.path().to_str().unwrap());
         let _path = EnvGuard::set("PATH", "");
-        let update = |background| PluginArgs {
-            action: PluginAction::Update(PluginUpdateArgs {
-                agent: None,
-                background,
-            }),
+        let update = PluginArgs {
+            action: PluginAction::Update(PluginUpdateArgs { agent: None }),
         };
-        assert_eq!(exec(&update(false)).unwrap_err().exit_code(), 2);
-        // Without a binary to start, the background run only takes the day.
-        let mut out = Vec::new();
-        dispatch(&fake.setup(), &update(true), None, &mut out).unwrap();
-        assert!(out.is_empty());
-        assert!(fake.home.path().join(STAMP_FILENAME).exists());
+        assert_eq!(exec(&update).unwrap_err().exit_code(), 2);
     }
 }

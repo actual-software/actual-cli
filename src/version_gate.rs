@@ -12,7 +12,8 @@
 //! A hook mode also checks the plugin that started it: the Claude Code and
 //! Codex plugins export [`PLUGIN_VERSION_ENV`], and one older than
 //! [`MIN_PLUGIN_VERSION`] is refused the same way. A plugin from before the
-//! gate sets no version and treats [`EXIT_UNSUPPORTED`] as a check that didn't
+//! gate sets no version: its hooks run, and it is only refused with the CLI
+//! below the minimum. It treats [`EXIT_UNSUPPORTED`] as a check that didn't
 //! run, so it would say nothing; for that plugin the hook answers in the shape
 //! it already shows instead, then exits 0.
 //!
@@ -152,7 +153,10 @@ fn decide(
             )
         })
         .or_else(|| match role {
-            Role::Hook(host, _) if !plugin.is_some_and(plugin_supported) => {
+            // A plugin from before the check reports no version and runs:
+            // `actual update --auto` brings it up to date, and until the
+            // plugin that reports one is out, it has nothing to update to.
+            Role::Hook(host, _) if plugin.is_some_and(|v| !plugin_supported(v)) => {
                 Some(plugin_message(plugin, current, host))
             }
             _ => None,
@@ -243,6 +247,7 @@ fn role(command: &Command) -> Role {
         Command::Version(_)
         | Command::SelfUpdate(_)
         | Command::Plugin(_)
+        | Command::Update(_)
         | Command::TelemetryFlush
         | Command::SessionEnded
         | Command::UpdateCheck => Role::Exempt,
@@ -321,8 +326,9 @@ mod tests {
             (&["adr", "list"], Role::Command),
             (&["version"], Role::Exempt),
             (&["self-update"], Role::Exempt),
+            (&["plugin", "update", "--agent", "codex"], Role::Exempt),
             (
-                &["plugin", "update", "--background", "--agent", "codex"],
+                &["update", "--auto", "--agent", "codex", "--budget", "20"],
                 Role::Exempt,
             ),
             (&["__update-check"], Role::Exempt),
@@ -418,56 +424,59 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_that_sets_no_version_gets_an_answer_it_shows() {
-        let message = "Your Actual plugin is too old for actual 0.18.0. Run \"actual plugin update\", then restart Claude Code.";
-        let codex = "Your Actual plugin is too old for actual 0.18.0. Run \"actual plugin update\", then start a new Codex thread and choose \"Trust all and continue\".";
+    fn a_plugin_that_sets_no_version_runs_and_gets_a_refusal_it_shows() {
+        // Its hooks run: until the plugin that sets one is out, updating
+        // it would change nothing.
+        for plugin in [None, Some("")] {
+            assert_eq!(
+                decide(
+                    Role::Hook(HookHost::Claude, Reply::Deny),
+                    "0.18.0",
+                    true,
+                    plugin,
+                    || None
+                ),
+                Verdict::Run
+            );
+        }
+        // Below the CLI's minimum, it gets the refusal in a shape it shows.
         let cases = [
             (
                 HookHost::Claude,
                 Reply::Deny,
-                Some(HookHost::Claude.deny(message)),
+                Some(HookHost::Claude.deny(CLI_REFUSAL)),
             ),
             (HookHost::Codex, Reply::Deny, None),
             (
-                HookHost::Claude,
-                Reply::Notice,
-                Some(HookHost::Claude.notice(message)),
-            ),
-            (
                 HookHost::Codex,
                 Reply::Notice,
-                Some(HookHost::Codex.notice(codex)),
+                Some(HookHost::Codex.notice(CLI_REFUSAL)),
             ),
             (HookHost::Claude, Reply::Silent, None),
         ];
         for (host, reply, expected) in cases {
             for plugin in [None, Some("")] {
                 assert_eq!(
-                    decide(Role::Hook(host, reply), "0.18.0", true, plugin, || None),
+                    decide(
+                        Role::Hook(host, reply),
+                        "0.16.0",
+                        true,
+                        plugin,
+                        min("0.17.0")
+                    ),
                     Verdict::Answer(expected.clone()),
                     "{host:?} {reply:?} {plugin:?}"
                 );
             }
         }
-        // Below the minimum too: an old plugin can't show the refusal either.
-        assert_eq!(
-            decide(
-                Role::Hook(HookHost::Claude, Reply::Notice),
-                "0.16.0",
-                true,
-                None,
-                min("0.17.0"),
-            ),
-            Verdict::Answer(Some(HookHost::Claude.notice(CLI_REFUSAL)))
-        );
         // A build from source warns and runs the hook.
         assert!(matches!(
             decide(
                 Role::Hook(HookHost::Claude, Reply::Deny),
-                "0.18.0",
+                "0.16.0",
                 false,
                 None,
-                || None
+                min("0.17.0")
             ),
             Verdict::Warn(_)
         ));

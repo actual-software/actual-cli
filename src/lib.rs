@@ -60,6 +60,7 @@ pub fn run(cli: Cli) -> Result<(), ActualError> {
         Command::Version(args) => cli::commands::version::exec(args),
         Command::SelfUpdate(args) => cli::commands::self_update::exec(args),
         Command::Plugin(args) => cli::commands::plugin_update::exec(args),
+        Command::Update(args) => cli::commands::auto_update::exec(args),
         Command::UpdateCheck => cli::commands::version::exec_refresh(),
     }
 }
@@ -287,5 +288,10 @@ mod tests {
         let _path = EnvGuard::set("PATH", "");
         let result = run(Cli::parse_from(["actual", "plugin", "update"]));
         assert_eq!(result.map_err(|e| e.exit_code()), Err(2));
+        // Exercises the Command::Update arm: with update checks off it does
+        // nothing, and exits 0 as it always does.
+        let _off = EnvGuard::set(update_check::OPT_OUT_ENV, "1");
+        assert!(run(Cli::parse_from(["actual", "update", "--auto"])).is_ok());
+        assert!(Cli::try_parse_from(["actual", "update"]).is_err());
     }
 }

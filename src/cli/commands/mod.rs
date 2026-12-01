@@ -11,6 +11,7 @@ pub mod adr;
 mod adr_report;
 pub mod advisor;
 pub mod auth;
+pub mod auto_update;
 pub(crate) mod brief_ledger;
 pub(crate) mod brief_memory;
 #[cfg(feature = "telemetry")]

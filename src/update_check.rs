@@ -261,6 +261,7 @@ pub fn applies_to(command: &Command) -> bool {
         | Command::Version(_)
         | Command::SelfUpdate(_)
         | Command::Plugin(_)
+        | Command::Update(_)
         | Command::UpdateCheck
         | Command::TelemetryFlush
         | Command::SessionEnded => false,
@@ -289,9 +290,9 @@ fn someone_is_watching(stdout_is_terminal: bool, stderr_is_terminal: bool) -> bo
 }
 
 /// After a successful command [`should_run_after`] picked: print the notice
-/// the cache holds, at most once a day, and start a detached refresh when the
-/// last lookup is more than a day old. Never waits on the network, and never
-/// fails the command.
+/// the cache holds, at most once a day, and when the last lookup is more than
+/// a day old, start a detached refresh and a detached `actual update --auto`.
+/// Never waits on the network, and never fails the command.
 pub fn after_command() {
     let config = crate::config::paths::load().ok();
     let refresh = after_command_with(
@@ -370,14 +371,17 @@ fn notice(latest: &str, channel: Channel) -> String {
     )
 }
 
-/// Start `actual __update-check` as a detached child, or do nothing without an
-/// executable. Its stdio is null so it cannot touch the terminal, and nothing
+/// Start `actual __update-check` and `actual update --auto` as detached
+/// children, or do nothing without an executable. Its stdio is null so it cannot touch the terminal, and nothing
 /// waits for it: it outlives this command and records its answer in the cache
 /// for a later run.
 fn spawn_refresh_from(exe: Option<PathBuf>) {
     let Some(exe) = exe else {
         return;
     };
+    if let Ok(dir) = crate::config::paths::config_dir() {
+        crate::cli::commands::auto_update::spawn(&exe, &dir, None);
+    }
     let mut child = std::process::Command::new(exe);
     child
         .arg(REFRESH_COMMAND)
@@ -532,6 +536,32 @@ pub(crate) fn look_up_regardless(url: &str, cache_path: Option<&Path>) -> Latest
             Latest::Found(tags.latest)
         }
         None => Latest::Unavailable,
+    }
+}
+
+/// The latest release for `actual update --auto`: the cached one when a
+/// lookup started within the day, otherwise a new lookup, whose attempt is
+/// recorded first, so an offline machine asks once a day, as the daily notice
+/// does. `None` with update checks off, a configuration that couldn't load,
+/// or no answer.
+pub(crate) fn fresh_latest(
+    config: Option<&Config>,
+    url: &str,
+    cache_path: Option<&Path>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    if let Some(path) = cache_path {
+        let _lock = lock_cache(path)?;
+        let mut cache = load_cache(path);
+        if within_a_day(cache.checked_at, now) {
+            return cache.latest_version;
+        }
+        cache.checked_at = Some(now);
+        save_cache(path, &cache);
+    }
+    match look_up(true, config, url, cache_path) {
+        Latest::Found(version) => Some(version),
+        _ => None,
     }
 }
 
@@ -727,6 +757,41 @@ mod tests {
     }
 
     // ---- channel ----
+
+    #[test]
+    fn fresh_latest_reads_a_lookup_from_the_last_day_and_otherwise_asks() {
+        let dir = tempdir().unwrap();
+        let cache = dir.path().join(CACHE_FILENAME);
+        let now = Utc::now();
+        let tags = DistTags {
+            latest: "9.0.0".into(),
+            minimum: None,
+        };
+        record_tags(&cache, &tags, now - chrono::Duration::hours(2));
+        let config = Config::default();
+        // The cached answer, with no request: the URL goes nowhere.
+        assert_eq!(
+            fresh_latest(Some(&config), "http://127.0.0.1:9/", Some(&cache), now).as_deref(),
+            Some("9.0.0")
+        );
+        // A day later it asks, and no answer means none; the attempt holds
+        // the next ask off for a day, keeping the release it knew.
+        let later = now + chrono::Duration::hours(30);
+        assert_eq!(
+            fresh_latest(None, "http://127.0.0.1:9/", Some(&cache), later),
+            None
+        );
+        assert_eq!(
+            fresh_latest(None, "http://127.0.0.1:9/", Some(&cache), later).as_deref(),
+            Some("9.0.0")
+        );
+        let unlockable = dir.path().join("file");
+        std::fs::write(&unlockable, "").unwrap();
+        assert_eq!(
+            fresh_latest(None, "", Some(&unlockable.join("cache")), now),
+            None
+        );
+    }
 
     #[test]
     fn channel_from_path_reads_the_install_location() {

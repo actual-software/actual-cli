@@ -492,6 +492,16 @@ pub enum Command {
     /// Manage the Actual plugin in Claude Code and Codex
     Plugin(PluginArgs),
 
+    /// Bring actual and the Actual plugin to their latest releases, unattended
+    ///
+    /// Upgrades actual as `actual self-update --yes` would when a newer
+    /// release is out, then updates the plugin in Claude Code and Codex, and
+    /// keeps Codex's Actual hooks in `$CODEX_HOME/hooks.json`. The plugin runs
+    /// it when a session starts. It prints nothing on stdout and always exits
+    /// 0. See docs/UPDATE_CHECK.md.
+    #[command(hide = true)]
+    Update(UpdateArgs),
+
     /// Internal: look up the latest published version once, record it in the
     /// update-check cache, then exit.
     ///
@@ -2248,7 +2258,8 @@ pub enum PluginAction {
     ///
     /// Updates it in each coding agent that has it installed, or only in the
     /// one `--agent` names. The new version applies once you restart Claude
-    /// Code, or in a new Codex thread once you trust its hooks.
+    /// Code. In Codex, run it once after installing the plugin, then start a
+    /// new thread and trust the Actual hooks.
     Update(PluginUpdateArgs),
 }
 
@@ -2265,12 +2276,23 @@ pub struct PluginUpdateArgs {
     /// Update the plugin only in this coding agent.
     #[arg(long, value_enum)]
     pub agent: Option<PluginAgent>,
+}
 
-    /// Start the Claude Code update in the background and return at once, at
-    /// most once a day. Prints nothing, and never updates Codex. The plugin
-    /// runs this when a session starts.
-    #[arg(long)]
-    pub background: bool,
+/// Arguments for `actual update`
+#[derive(Parser, Debug)]
+pub struct UpdateArgs {
+    /// Update without asking, also with no terminal. Required.
+    #[arg(long, required = true)]
+    pub auto: bool,
+
+    /// Update the plugin only in this coding agent.
+    #[arg(long, value_enum)]
+    pub agent: Option<PluginAgent>,
+
+    /// Wait at most this many seconds, then return while the update carries
+    /// on in the background.
+    #[arg(long, value_name = "SECONDS")]
+    pub budget: Option<u64>,
 }
 
 /// Arguments for the `version` command
