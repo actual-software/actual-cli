@@ -64,6 +64,11 @@ const DIR_NAME: &str = "adr-refresh";
 /// How long a record write waits for another refresh's.
 const LOCK_WAIT: Duration = Duration::from_millis(500);
 
+/// How many files that aren't normalized the message names; `--json` lists
+/// them all. A repository of hundreds of generated ADRs otherwise put every
+/// path in the message, which the plugin hands to its agent.
+const LISTED: usize = 10;
+
 /// The plugin skill that drafts a repository's first decisions.
 pub(super) const BOOTSTRAP_SKILL: &str = "adr-bootstrap";
 
@@ -1027,8 +1032,14 @@ fn message(
                     "they get"
                 },
             ));
-            for file in list {
+            for file in list.iter().take(LISTED) {
                 lines.push(format!("  {}: {}", file.path, file.reasons.join(" ")));
+            }
+            if list.len() > LISTED {
+                lines.push(format!(
+                    "  and {} more; `actual adr discover` lists them all.",
+                    list.len() - LISTED
+                ));
             }
             lines.push(
                 "Normalize each one: a version 2 ADR header naming its id, and a body that \
@@ -2950,6 +2961,52 @@ mod tests {
             text.starts_with(
                 "2 files under docs/adr/ aren't normalized, so they get no rule file:"
             ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_unnormalized_message_names_ten_files_and_counts_the_rest() {
+        let list: Vec<Unnormalized> = (0..12)
+            .map(|n| Unnormalized {
+                path: format!("docs/adr/{n:02}.md"),
+                adr_id: None,
+                reasons: vec!["It has no ADR header.".to_string()],
+            })
+            .collect();
+        let text = message(
+            Mode::SignedOut,
+            &Applied::default(),
+            Some(&list),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            text.starts_with("12 files under docs/adr/ aren't normalized"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  docs/adr/09.md: It has no ADR header.\n"),
+            "{text}"
+        );
+        assert!(!text.contains("docs/adr/10.md"), "{text}");
+        assert!(
+            text.contains("\n  and 2 more; `actual adr discover` lists them all.\n"),
+            "{text}"
+        );
+
+        // Ten are named with nothing more to count.
+        let text = message(
+            Mode::SignedOut,
+            &Applied::default(),
+            Some(&list[..10]),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            text.contains("docs/adr/09.md") && !text.contains("more;"),
             "{text}"
         );
     }
