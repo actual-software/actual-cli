@@ -254,6 +254,57 @@ fn test_self_update_prints_the_homebrew_command_without_a_terminal() {
     assert!(!config.join("self-update.lock").exists());
 }
 
+/// `update --auto` prints nothing on stdout, even when the plugin step runs
+/// an agent that writes there: its output goes to stderr.
+#[cfg(unix)]
+#[test]
+fn test_update_auto_keeps_the_agents_output_off_stdout() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\n\
+         if [ \"$*\" = \"plugin list --json\" ]; then\n\
+           echo '[{\"id\":\"actual-cli@actual-cli-skills\",\"version\":\"2.0.1\"}]'; exit 0\n\
+         fi\n\
+         echo \"claude says: $*\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A process another test forks can hold the new file open for a moment,
+    // and running it then fails with "Text file busy".
+    for _ in 0..100 {
+        if std::process::Command::new(&claude).output().is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let config = root.path().join("config");
+    cmd()
+        .args(["update", "--auto", "--agent", "claude"])
+        .env("ACTUAL_CONFIG_DIR", &config)
+        .env("HOME", root.path())
+        .env("PATH", &bin)
+        .env("ACTUAL_UPDATE_REGISTRY_URL", "http://127.0.0.1:9/")
+        .env_remove("ACTUAL_CONFIG")
+        .env_remove("CI")
+        .env_remove("ACTUAL_CLI_SUBPROCESS")
+        .env_remove("ACTUAL_NO_UPDATE_CHECK")
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "claude says: plugin marketplace update actual-cli-skills",
+        ))
+        .stderr(predicate::str::contains(
+            "The Actual plugin in Claude Code is up to date (2.0.1).",
+        ));
+    assert!(config.join("plugin-update-claude.stamp").exists());
+}
+
 /// cargo builds the test binary without `ACTUAL_RELEASE_BUILD`.
 #[test]
 fn test_self_update_refuses_a_build_from_source() {

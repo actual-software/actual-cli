@@ -175,12 +175,15 @@ pub(crate) fn update_agent(
     out: &mut dyn Write,
 ) -> Result<Installed, ActualError> {
     let label = agent_label(agent);
+    // The agent's own output goes to stderr, so stdout carries only actual's
+    // line below, and `update --auto` prints nothing there.
     let run = |step: &[&str]| {
         std::process::Command::new(bin)
             .args(step)
             .current_dir(&setup.dir)
             .env("PATH", &setup.path)
             .stdin(Stdio::null())
+            .stdout(std::io::stderr())
             .status()
             .map_err(|e| ActualError::PluginUpdate {
                 message: format!("Couldn't run {}: {e}", bin.display()),
