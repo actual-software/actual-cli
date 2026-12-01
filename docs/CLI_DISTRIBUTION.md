@@ -22,6 +22,10 @@ Merging it is the release. `Tag Release` (`.github/workflows/tag-release.yml`) r
 
 Nobody pushes `v*` tags by hand: the "Release Tags" ruleset lets only the release GitHub App create, move or delete them, and `Tag Release` creates the tag with that app's token (`RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY`). A tag created with the workflow's own `GITHUB_TOKEN` would not start the release workflow. The release workflow still stops before it builds anything unless the tag is on `main`, matches the `Cargo.toml` version and is newer than the latest release.
 
+**With a plugin release.** When a release goes with an [actual-skill](https://github.com/actual-software/actual-skill) change that needs it, as 0.19.0 goes with the plugin that stops declaring its own Codex hooks, publish the CLI first, wait until it is on every channel (npm, both GitHub releases with the signed `SHA256SUMS`, the Homebrew tap), then merge the plugin change, the same day. A plugin that sets no `ACTUAL_PLUGIN_VERSION` keeps running on the new CLI, so the gap breaks no one, and `actual update --auto` moves both forward once the plugin is out. Don't raise the npm `minimum` tag in the same window. Sign the release promptly: until `SHA256SUMS.minisig` is on the release, hand-downloaded copies can't upgrade to it (0.18.0 shipped without one).
+
+**A bad release.** `actual update --auto` upgrades every install within about a day of a release reaching npm's `latest` tag. To stop it, point `latest` back at the previous release (`npm dist-tag add @actualai/actual@<previous> latest`); copies already upgraded stay there, so fix forward with a new release.
+
 **Pre-release** (does not publish): set the `Cargo.toml` version to one with a pre-release suffix, such as `0.2.0-beta.1`. `Tag Release` tags it like any other version, and the release workflow skips it.
 
 ---
@@ -136,7 +140,7 @@ npm install -g @actualai/actual
 
 ## Raising the supported minimum
 
-The npm dist-tag `minimum` names the oldest release still supported. A release build from 0.19.0 on that is older refuses every command except `version`, `help`, `self-update` and `plugin update`, with exit 78, including in CI and in every plugin hook, and has no override. Releases up to 0.18 ignore the tag. See [UPDATE_CHECK.md](UPDATE_CHECK.md#supported-versions).
+The npm dist-tag `minimum` names the oldest release still supported. A release build from 0.19.0 on that is older refuses every command except `version`, `help`, `self-update`, `plugin update` and `update --auto`, with exit 78, including in CI and in every plugin hook, and has no override. Releases up to 0.18 ignore the tag. See [UPDATE_CHECK.md](UPDATE_CHECK.md#supported-versions).
 
 Before raising it, make sure every channel has the release users will upgrade to: the npm packages, the GitHub release with its signed `SHA256SUMS` (a hand-downloaded `self-update` checks the signature), and the Homebrew tap formula (Homebrew's `self-update` exits 1 while the tap lags). The minimum must not be newer than `latest`; the CLI ignores one that is.
 

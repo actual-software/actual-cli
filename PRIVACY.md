@@ -873,8 +873,8 @@ settings, including Homebrew's analytics and npm's registry credentials;
 `actual` adds nothing to their requests.
 
 `actual update --auto` does both without asking: when the plugin's hooks start
-a Claude Code or Codex session, when a plugin started in an older release runs
-its session-start brief, and once a day after a command you run at a
+a Claude Code or Codex session, when a plugin from an older release runs its
+session-start brief or ADR refresh (at most once a day), and once a day after a command you run at a
 terminal. When a newer CLI release is out, it upgrades actual as `actual
 self-update --yes` does, at most once a day for each release, then updates the
 plugin at most once a day. It doesn't run under CI, inside a command `actual`
