@@ -938,8 +938,10 @@ async fn run_normalize<R: StructuredRunner>(
                     }
                     match answer {
                         Ok(mut extraction) => {
+                            // A prose In scope list leaves the scope uncertain
+                            // but unset, so the model's guess is the suggestion.
                             let found = &prepared.read.found;
-                            if found.scope.is_some() || found.is_uncertain("scope") {
+                            if found.scope.is_some() || declares_scope(prepared.entry.state) {
                                 extraction.scope = None;
                                 extraction.uncertain.retain(|field| field != "scope");
                             }
@@ -978,10 +980,16 @@ async fn run_normalize<R: StructuredRunner>(
     })
 }
 
+/// Whether a file in this state is a decision written again, whose scope
+/// comes from its own header or rule file and never from a model.
+fn declares_scope(state: State) -> bool {
+    matches!(state, State::Broken | State::MissingRule)
+}
+
 /// A decision written again keeps the scope it declares, and is asked about
 /// when that can't be read, rather than governing everything.
 fn keep_declared_scope(entry: &Entry, found: &mut Extraction) {
-    if !matches!(entry.state, State::Broken | State::MissingRule) {
+    if !declares_scope(entry.state) {
         return;
     }
     match declared_scope(entry) {
@@ -2484,6 +2492,37 @@ mod tests {
                 .any(|d| d.contains("scope was a guess")),
             "{written:#?}"
         );
+    }
+
+    #[test]
+    fn an_in_scope_list_naming_no_path_suggests_the_model_scope() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("src/sessions/cache.rs"), "");
+        write(&root.join("web/App.tsx"), "");
+        // Prose policies go to the model; the prose In scope list names no path.
+        let doc = adr(
+            root,
+            "0008-cache.md",
+            &format!("{PROSE}\nIn scope:\n- Every session handler\n"),
+        );
+        let mut answer = model_answer();
+        answer["scope"] = serde_json::json!(["src/sessions/**"]);
+        let report = run(&args(&[]), root, None, Some(Ok(answer.clone()))).unwrap();
+        let asked = file(&report, "0008-cache.md");
+        assert_eq!(asked.outcome, Outcome::NeedsInput, "{asked:#?}");
+        let scope = asked.questions.iter().find(|q| q.field == "scope").unwrap();
+        assert_eq!(scope.suggested, ["src/sessions/**"]);
+
+        // --yes takes the model's scope, as a draft.
+        let mut yes = args(&[]);
+        yes.yes = true;
+        let report = run(&yes, root, None, Some(Ok(answer))).unwrap();
+        let written = file(&report, "0008-cache.md");
+        assert_eq!(written.outcome, Outcome::Written, "{written:#?}");
+        assert_eq!(written.status.as_deref(), Some("draft"));
+        let text = std::fs::read_to_string(&doc).unwrap();
+        assert!(text.contains("- src/sessions/**"), "{text}");
     }
 
     #[test]
