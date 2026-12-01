@@ -729,9 +729,11 @@ mod tests {
 
     /// A home directory with the config directory, `CODEX_HOME`, a bin
     /// directory for fake agents, and Codex's cache of plugin versions.
+    /// `HOME` is restored before the lock is released, since a tuple drops
+    /// its first element first.
     struct Machine {
         home: TempDir,
-        _env: (std::sync::MutexGuard<'static, ()>, EnvGuard),
+        _env: (EnvGuard, std::sync::MutexGuard<'static, ()>),
     }
 
     impl Machine {
@@ -744,7 +746,7 @@ mod tests {
             }
             Machine {
                 home,
-                _env: (lock, guard),
+                _env: (guard, lock),
             }
         }
         fn dir(&self) -> PathBuf {
