@@ -25,6 +25,12 @@ pub enum ActualError {
     #[error("Not signed in to Actual AI")]
     NotLoggedIn,
 
+    /// A command that already printed what happened, as a status rather than
+    /// a failure, and exits with this code so a script can tell. No error
+    /// panel is shown for it.
+    #[error("exit status {0}")]
+    Reported(i32),
+
     #[error("Codex CLI is not authenticated. Set OPENAI_API_KEY or run: codex login")]
     CodexNotAuthenticated,
 
@@ -256,6 +262,7 @@ impl ActualError {
         match self {
             Self::UserCancelled => 4,
             Self::SelfUpdateToolFailed { code, .. } | Self::PluginUpdate { code, .. } => *code,
+            Self::Reported(code) => *code,
             Self::ClaudeNotFound
             | Self::ClaudeNotAuthenticated
             | Self::CodexNotFound
