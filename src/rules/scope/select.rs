@@ -289,9 +289,22 @@ pub fn prefilter(
                 .unwrap_or_default()
         })
         .collect();
+    // The rank reads the text in one call: a diff larger than a part is cut to
+    // one by leaving out its largest files, and names only the paths left, so
+    // its prompt stays one part's size however many files the diff changes.
+    let (plan, paths) = if query.diff {
+        let cut = super::index::leave_out_largest(&query.text, |lens| {
+            lens.iter().sum::<usize>() <= super::index::DIFF_PART_BYTES
+        })
+        .0;
+        let paths = Query::for_diff(cut.clone()).all_paths();
+        (cut, paths)
+    } else {
+        (query.text.clone(), query.all_paths())
+    };
     Prefiltered {
-        plan: query.text.clone(),
-        paths: query.all_paths(),
+        plan,
+        paths,
         indexed_documents: index.len(),
         limit,
         candidates,
@@ -771,6 +784,34 @@ mod tests {
         format!(
             "diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+signing keys rotate\n"
         )
+    }
+
+    /// The rank reads a diff larger than one judge call cut to one, largest
+    /// files left out, and is still told every changed path.
+    #[test]
+    fn test_the_rank_reads_a_large_diff_cut_to_one_part() {
+        use crate::rules::scope::DIFF_PART_BYTES;
+        let (_root, index) = index_of_files(&[("words".into(), v2_file("words", "signing", &[]))]);
+        let big = |path: &str, len: usize| format!("{}+{}\n", diff_of(path), "x".repeat(len));
+        let diff = format!(
+            "{}{}{}",
+            big("src/a.ts", 100 * 1024),
+            big("src/huge.ts", 150 * 1024),
+            diff_of("src/small.ts")
+        );
+        let prefiltered = prefilter(&index, &Query::for_diff(diff.clone()), 1, 10);
+        assert_eq!(
+            prefiltered.plan(),
+            format!("{}{}", big("src/a.ts", 100 * 1024), diff_of("src/small.ts"))
+        );
+        assert!(prefiltered.plan().len() <= DIFF_PART_BYTES);
+        assert_eq!(prefiltered.paths(), ["src/a.ts", "src/small.ts"]);
+        // A diff that fits is read whole.
+        let small = diff_of("src/small.ts");
+        assert_eq!(
+            prefilter(&index, &Query::for_diff(small.clone()), 1, 10).plan(),
+            small
+        );
     }
 
     /// 69fc's case: many decisions tie on path, and the candidate cap, the
