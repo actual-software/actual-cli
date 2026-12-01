@@ -45,6 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The local enforcement log drops a round when it can't take its lock within the ledger's wait, rather than writing it without the lock, so `actual stats` can undercount under heavy contention; a hook call that skips the judge no longer repeats the last round number
 - On codex-cli, a stage-2 rank or a `plan-check` or `impl-check` judge run outside a git repository no longer fails with "Not inside a trusted directory". These calls run read-only, so they pass `--skip-git-repo-check`. Tailoring, which writes files, still requires a git repository
 
+### Changed
+- Signed in, `actual adr restore` returns a decision to the status it had before it was archived, so a decision a person wrote comes back as theirs instead of as one Actual AI found. Some decisions, such as one that was deferred before it was archived, are refused (exit 3) and are restored from the Archived list in the web app
+
 ## [0.17.0] - 2026-11-24
 
 ### Added
