@@ -1517,6 +1517,30 @@ mod tests {
         );
     }
 
+    /// A path score with no glob behind it is a whole-repository document
+    /// matching a plan that names no file, and the reason says so.
+    #[test]
+    fn test_reason_for_a_whole_repository_hit_on_a_plan_without_paths() {
+        let hit = Match {
+            slug: "slug".to_string(),
+            adr: None,
+            root: None,
+            adr_id: None,
+            candidate_group_id: None,
+            relative_path: "p".to_string(),
+            title: None,
+            score: 0.3,
+            contributions: vec![FieldContribution {
+                field: Field::Path,
+                coverage: 0.1,
+                weighted: 0.3,
+                matched: Vec::new(),
+            }],
+            matched_globs: Vec::new(),
+        };
+        assert_eq!(prefilter_reason(&hit), "governs the whole repository");
+    }
+
     /// A rank that skipped more candidates than it judged is padding with
     /// prefilter hits, and the summary should not call that "ranked".
     #[test]
