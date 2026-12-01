@@ -1113,6 +1113,30 @@ fn render(report: &Report) -> String {
             }
         ),
     };
+    // The list is news only when it changes, so the message leaves it out
+    // the rest of the time; a person running the refresh still hears how
+    // many files no rule file comes from, and what converts them.
+    let unnormalized = report.unnormalized.len();
+    if unnormalized > 0 && !report.unnormalized_changed {
+        out.push_str(&format!(
+            "{unnormalized} {} under {DECISION_DIR}/ {} normalized, so {} no rule file. \
+             `actual adr normalize --all --dry-run` shows how {} convert, and `actual adr \
+             discover` lists {}.\n",
+            if unnormalized == 1 { "file" } else { "files" },
+            if unnormalized == 1 { "isn't" } else { "aren't" },
+            if unnormalized == 1 {
+                "it gets"
+            } else {
+                "they get"
+            },
+            if unnormalized == 1 {
+                "it would"
+            } else {
+                "they would"
+            },
+            if unnormalized == 1 { "it" } else { "them" },
+        ));
+    }
     for problem in &report.problems {
         out.push_str(&format!("{} {problem}\n", theme::warning("warning:")));
     }
@@ -1235,9 +1259,23 @@ mod tests {
         assert!(quiet.written.is_empty() && !quiet.unnormalized_changed);
         assert_eq!(quiet.message, None);
         assert_eq!(quiet.unnormalized.len(), 1);
+        // A person running it still hears about the file, in the terminal only.
         assert_eq!(
             render(&quiet),
-            ".actual/rules/ already matches docs/adr/.\n"
+            ".actual/rules/ already matches docs/adr/.\n1 file under docs/adr/ isn't normalized, \
+             so it gets no rule file. `actual adr normalize --all --dry-run` shows how it would \
+             convert, and `actual adr discover` lists it.\n"
+        );
+        let mut two = quiet.clone();
+        two.unnormalized.push(two.unnormalized[0].clone());
+        assert!(
+            render(&two).contains(
+                "2 files under docs/adr/ aren't normalized, so they get no rule file. \
+                 `actual adr normalize --all --dry-run` shows how they would convert, and \
+                 `actual adr discover` lists them.\n"
+            ),
+            "{}",
+            render(&two)
         );
 
         // The list empties: said once.
