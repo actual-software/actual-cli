@@ -4,7 +4,7 @@ The detail behind the [README](../README.md): what the Actual.AI Plugin does and
 
 ## What is the Actual.AI Plugin?
 
-The Actual CLI checks your coding agent's plans and changes against your team's Architectural Decision Records (ADRs), committed as rule files in `.actual/rules/`. The [Actual.AI Plugin](https://github.com/actual-software/actual-skill) brings it into Claude Code: it runs the checks at the right moments, briefs your agent on the rules for each file it reads, and manages the CLI for you.
+The Actual CLI checks your coding agent's plans and changes against your team's Architectural Decision Records (ADRs), committed as rule files in `.actual/rules/`. The [Actual.AI Plugin](https://github.com/actual-software/actual-plugin) brings it into Claude Code: it runs the checks at the right moments, briefs your agent on the rules for each file it reads, and manages the CLI for you.
 
 ## Why do I need the Actual.AI Plugin?
 
@@ -44,10 +44,10 @@ In Claude Code, the plugin checks your agent's work against the rule documents c
 Governance never gets in the way of unrelated work. Infrastructure failures fail open, and an unresolved rule stops blocking after three denied rounds per session. To clear a denied rule for the rest of the session, type this as a message in the session, or pick the rule in the dialog that opens when a gate denies:
 
 ```
-/actual-cli:override <rule-id> [code] [reason]
+/actual:override <rule-id> [code] [reason]
 ```
 
-`/actual-cli:override all` clears every rule a gate is blocking now. You can also run `actual check-override --session <id> --rule <doc-slug>::<rule-id>` from an ordinary terminal, outside Claude Code, with an optional `--reason "..."` and `--reason-code`. The code is one of `misread`, `not-here`, `adr-wrong`, `adr-outdated` or `accepted`; in the session, it is the first word after the target. Telemetry sends the code. When the code is `other` (the reason names no code) and you're signed in, it also sends the typed text, with anything that looks like a secret stripped, cut to 280 characters and shown only to your organization's admins. Words typed after one of the five named codes stay on your machine. See [PRIVACY.md](../PRIVACY.md). An override applies to both gates for the rest of the session.
+`/actual:override all` clears every rule a gate is blocking now. You can also run `actual check-override --session <id> --rule <doc-slug>::<rule-id>` from an ordinary terminal, outside Claude Code, with an optional `--reason "..."` and `--reason-code`. The code is one of `misread`, `not-here`, `adr-wrong`, `adr-outdated` or `accepted`; in the session, it is the first word after the target. Telemetry sends the code. When the code is `other` (the reason names no code) and you're signed in, it also sends the typed text, with anything that looks like a secret stripped, cut to 280 characters and shown only to your organization's admins. Words typed after one of the five named codes stay on your machine. See [PRIVACY.md](../PRIVACY.md). An override applies to both gates for the rest of the session.
 
 Every check round that reaches a verdict, from a hook or a command you ran, is recorded in `~/.actualai/actual/enforcement.jsonl`, and every override, round-limit pass and partially judged hook round in `~/.actualai/actual/plan-check-overrides.log`. Both stay on your machine. `actual stats` reads them and shows, for the last 7 days by default, how many rounds ran and blocked and, per ADR, its checks, breaches and overrides. A hook call with nothing left to judge, because every rule that applied was already cleared or overridden, is counted on its own line, outside the rounds and the pass rate. `enforcement.jsonl` keeps at most 90 days and 10 MB of rounds and the override log keeps everything, so when a period's overrides go back further than the rounds do, `actual stats` says how far back the rounds go. `ACTUAL_ENFORCEMENT_LOG=off` stops new lines going to `enforcement.jsonl`; see [PRIVACY.md](../PRIVACY.md#local-enforcement-log-stays-on-your-machine). Governance relies on Claude Code hooks, which the plugin installs.
 
@@ -129,9 +129,9 @@ The plugin manages the CLI with its defaults, so most teams never touch configur
 
 ### Documentation
 
-See the [Actual.AI Plugin README](https://github.com/actual-software/actual-skill) for plugin setup, and [Getting Started](GETTING_STARTED.md#commands) for the commands the plugin wraps. [adr-bot and the Advisor](ADR_BOT_AND_ADVISOR.md) covers those two commands, and [ADR commands](ADR_COMMANDS.md) covers writing decisions and managing them in Actual AI with `actual adr`.
+See the [Actual.AI Plugin README](https://github.com/actual-software/actual-plugin) for plugin setup, and [Getting Started](GETTING_STARTED.md#commands) for the commands the plugin wraps. [adr-bot and the Advisor](ADR_BOT_AND_ADVISOR.md) covers those two commands, and [ADR commands](ADR_COMMANDS.md) covers writing decisions and managing them in Actual AI with `actual adr`.
 
 ### Requirements
 
-- The [Actual.AI Plugin](https://github.com/actual-software/actual-skill) in Claude Code, for the checks and rule briefing. The plugin offers to install the CLI on first use.
+- The [Actual.AI Plugin](https://github.com/actual-software/actual-plugin) in Claude Code, for the checks and rule briefing. The plugin offers to install the CLI on first use.
 - For the checks: a configured runner. Claude Code CLI is the default; `actual runners` lists the rest. The checks and `rules` need no Actual AI account.

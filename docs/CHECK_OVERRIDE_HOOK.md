@@ -1,6 +1,6 @@
 # In-session overrides: the `check-override --claude-hook` contract
 
-When `plan-check` or `impl-check` denies a rule, the user can override it without leaving the session by typing `/actual-cli:override <rule-id|all> [code] [reason]` as a message, or by choosing an override in the dialog the actual-cli plugin raises. The plugin's mod records either one by running `actual check-override --claude-hook`. This page is the contract between the two. The plugin lives in a separate repository and relies on everything below.
+When `plan-check` or `impl-check` denies a rule, the user can override it without leaving the session by typing `/actual:override <rule-id|all> [code] [reason]` as a message, or by choosing an override in the dialog the Actual.AI Plugin raises. The plugin's mod records either one by running `actual check-override --claude-hook` and, from plugin 2.0.0 on, hands it the command as the bare `/override`. This page is the contract between the two. The plugin lives in a separate repository and relies on everything below.
 
 ## Invocation
 
@@ -34,7 +34,7 @@ The prompt must start with `/actual-cli:override` or a bare `/override`. Another
 - `all` overrides every rule a gate is blocking now: a rule the gate's latest check denied that isn't already overridden. With `--gate`, only that gate's.
 - A rule id, bare (`R-A-001`) or full (`<doc-slug>::<rule-id>`), overrides that rule. A rule a gate is blocking now wins over others with the same id; otherwise any rule in the corpus matches. A rule that isn't blocking is still overridden, and the reply says so.
 
-The reason's first word can be a reason code: `misread`, `not-here`, `adr-wrong`, `adr-outdated` or `accepted`, matched without regard to case or trailing punctuation. That word is stored as the override's code and the rest as its text. A reason that starts with any other word is stored whole, with the code `other`, and no reason means no code. So the mod's dialog sends a picked code as `/actual-cli:override all misread` and passes text typed under "Other" through unchanged. Other text that starts with a code word is read the same way: `accepted, in a hurry` is stored as the code `accepted` with the text `in a hurry`, and that text is not sent. CLI 0.13.0 and earlier store the whole reason as text, code word included. Telemetry sends the code, and for `other` from a signed-in run the typed text as well, stripped of anything that looks like a secret and cut to 280 characters; see [PRIVACY.md](../PRIVACY.md).
+The reason's first word can be a reason code: `misread`, `not-here`, `adr-wrong`, `adr-outdated` or `accepted`, matched without regard to case or trailing punctuation. That word is stored as the override's code and the rest as its text. A reason that starts with any other word is stored whole, with the code `other`, and no reason means no code. So the mod's dialog sends a picked code as `/override all misread` and passes text typed under "Other" through unchanged. Other text that starts with a code word is read the same way: `accepted, in a hurry` is stored as the code `accepted` with the text `in a hurry`, and that text is not sent. CLI 0.13.0 and earlier store the whole reason as text, code word included. Telemetry sends the code, and for `other` from a signed-in run the typed text as well, stripped of anything that looks like a secret and cut to 280 characters; see [PRIVACY.md](../PRIVACY.md).
 
 ## Output
 
@@ -66,7 +66,7 @@ With `--list-blocking`, any envelope with a `session_id` prints the rules the `-
 { "blocking": ["<doc-slug>::<rule-id>", "..."] }
 ```
 
-This is the set `/actual-cli:override all` with the same `--gate` records, so a dialog that lists it shows exactly what choosing "Override all" will turn off. Read it from here rather than from the deny text: the deny text quotes the plan or diff, which the agent writes.
+This is the set `/override all` with the same `--gate` records, so a dialog that lists it shows exactly what choosing "Override all" will turn off. Read it from here rather than from the deny text: the deny text quotes the plan or diff, which the agent writes.
 
 ### Nothing recorded
 

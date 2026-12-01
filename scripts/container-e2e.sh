@@ -7,7 +7,7 @@
 #   3. Starts a local auth-proxy (scripts/auth-proxy.py) that captures a fresh
 #      OAuth token from the host's `claude` binary and forwards container API
 #      calls to api.anthropic.com with that token
-#   4. Fetches the actual skill from the standalone repo (actual-software/actual-skill)
+#   4. Fetches the actual skill from the standalone repo (actual-software/actual-plugin)
 #   5. Invokes actual adr-bot via the 'actual' skill through Claude Code
 #   6. Streams all Claude Code output back to the host
 #
@@ -337,7 +337,7 @@ useradd -m -s /bin/bash testuser 2>/dev/null || true
 chmod 777 /output
 # Fetch the actual skill from the standalone repo into testuser's claude config
 mkdir -p /home/testuser/.claude/skills/actual
-SKILL_REPO_URL="https://raw.githubusercontent.com/actual-software/actual-skill/main/skills/actual"
+SKILL_REPO_URL="https://raw.githubusercontent.com/actual-software/actual-plugin/main/skills/actual"
 for f in SKILL.md references/config-reference.md references/error-catalog.md references/output-formats.md references/runner-guide.md references/sync-workflow.md scripts/diagnose.sh; do
   mkdir -p "/home/testuser/.claude/skills/actual/$(dirname "$f")"
   curl -sfL "$SKILL_REPO_URL/$f" -o "/home/testuser/.claude/skills/actual/$f" || log "  WARN: failed to fetch $f"

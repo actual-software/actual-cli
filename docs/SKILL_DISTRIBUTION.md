@@ -10,7 +10,7 @@ The `actual` companion skill teaches AI agents how to run and troubleshoot the a
 
 | Channel | Repo | Variant | License | Install |
 |---------|------|---------|---------|---------|
-| Claude Code marketplace, Codex, manual | [actual-software/actual-skill](https://github.com/actual-software/actual-skill) | Standard | Apache-2.0 | See repo README |
+| Claude Code marketplace, Codex, manual | [actual-software/actual-plugin](https://github.com/actual-software/actual-plugin) | Standard | Apache-2.0 | See repo README |
 | ClawHub (OpenClaw registry) | [actual-software/actual-skill-openclaw](https://github.com/actual-software/actual-skill-openclaw) | OpenClaw | MIT-0 | `clawhub install actual` |
 
 ClawHub serves its own stored copy of a skill, so a change in either repo reaches ClawHub users only through a new publish to ClawHub. Its `actual` entry is version 0.1.0, published on 2026-03-10. That copy installs only the skill and never the CLI: its frontmatter requires an `actual` binary on `PATH` and declares no way to install one. It also predates the skill's Advisor, `plan-check`, and `impl-check` guidance.
@@ -29,12 +29,12 @@ The OpenClaw variant started as the standard skill plus the section below, and t
 
 ## Repos
 
-### actual-software/actual-skill (standard)
+### actual-software/actual-plugin (standard)
 
 For Claude Code marketplace, Codex, and manual installs.
 
 ```
-actual-skill/
+actual-plugin/
 ├── .claude-plugin/
 │   ├── plugin.json              # Claude Code plugin manifest; its version decides who gets updates
 │   └── marketplace.json         # Claude Code marketplace catalog
@@ -58,15 +58,15 @@ actual-skill/
 
 ```bash
 # Claude Code marketplace
-/plugin marketplace add actual-software/actual-skill
-/plugin install actual-cli@actual-cli-skills
+/plugin marketplace add actual-software/actual-plugin
+/plugin install actual@actual-ai
 
 # Codex
-$skill-installer install the actual skill from actual-software/actual-skill
+$skill-installer install the actual skill from actual-software/actual-plugin
 
 # Manual (any platform)
-git clone https://github.com/actual-software/actual-skill.git ~/.local/share/actual-skill
-ln -s ~/.local/share/actual-skill/skills/actual ~/.claude/skills/actual
+git clone https://github.com/actual-software/actual-plugin.git ~/.local/share/actual-plugin
+ln -s ~/.local/share/actual-plugin/skills/actual ~/.claude/skills/actual
 ```
 
 ### actual-software/actual-skill-openclaw (OpenClaw)
@@ -98,15 +98,15 @@ clawhub install actual
 
 ## Publishing
 
-### Standard variant (actual-skill)
+### Standard variant (actual-plugin)
 
-Merge to `main` on `actual-software/actual-skill`. A new install copies whatever `main` holds, but an existing install changes only when `version` in `.claude-plugin/plugin.json` changes. Claude Code compares that string, so commits merged without a bump never reach anyone who already has the plugin ([Release a new version](https://code.claude.com/docs/en/plugins/host-marketplace#release-a-new-version)). Bump it in every merge users should receive.
+Merge to `main` on `actual-software/actual-plugin`. A new install copies whatever `main` holds, but an existing install changes only when `version` in `.claude-plugin/plugin.json` changes. Claude Code compares that string, so commits merged without a bump never reach anyone who already has the plugin ([Release a new version](https://code.claude.com/docs/en/plugins/host-marketplace#release-a-new-version)). Bump it in every merge users should receive.
 
-After a bump, actual 0.19.0 or later updates the plugin in Claude Code and Codex within a day ([automatic updates](UPDATE_CHECK.md#automatic-updates)). With an older CLI, an install updates itself only if its user turned on auto-update for the marketplace, which is off by default for a third-party marketplace like this one: `/plugin`, then **Marketplaces**, `actual-cli-skills`, **Enable auto-update**. Otherwise users update by hand with `actual plugin update`, which updates the plugin in Claude Code and Codex wherever it's installed, or with the two commands below, then restart Claude Code or run `/reload-plugins`:
+After a bump, actual 0.19.0 or later updates the plugin in Claude Code and Codex within a day ([automatic updates](UPDATE_CHECK.md#automatic-updates)). With an older CLI, an install updates itself only if its user turned on auto-update for the marketplace, which is off by default for a third-party marketplace like this one: `/plugin`, then **Marketplaces**, `actual-ai`, **Enable auto-update**. Otherwise users update by hand with `actual plugin update`, which updates the plugin in Claude Code and Codex wherever it's installed, or with the two commands below, then restart Claude Code or run `/reload-plugins`:
 
 ```bash
-claude plugin marketplace update actual-cli-skills
-claude plugin update actual-cli@actual-cli-skills
+claude plugin marketplace update actual-ai
+claude plugin update actual@actual-ai
 ```
 
 ### OpenClaw variant (actual-skill-openclaw)
@@ -164,7 +164,7 @@ Nothing in CI flags skill-relevant changes, so check the table above by hand in 
 
 ```bash
 # Standard variant
-git clone https://github.com/actual-software/actual-skill.git ~/repos/actual-skill
+git clone https://github.com/actual-software/actual-plugin.git ~/repos/actual-plugin
 
 # OpenClaw variant
 git clone https://github.com/actual-software/actual-skill-openclaw.git ~/repos/actual-skill-openclaw
@@ -172,10 +172,10 @@ git clone https://github.com/actual-software/actual-skill-openclaw.git ~/repos/a
 
 #### 2. Make the change in the standard variant
 
-Edit the relevant files in `actual-skill`. The skill files live under `skills/actual/`:
+Edit the relevant files in `actual-plugin`. The skill files live under `skills/actual/`:
 
 ```bash
-cd ~/repos/actual-skill
+cd ~/repos/actual-plugin
 
 # Example: update the error catalog after adding a new error variant
 vim skills/actual/references/error-catalog.md
@@ -192,8 +192,8 @@ The OpenClaw variant has the same files but at the repo root (no `skills/actual/
 cd ~/repos/actual-skill-openclaw
 
 # Copy changed files from standard variant
-cp ~/repos/actual-skill/skills/actual/references/error-catalog.md references/error-catalog.md
-cp ~/repos/actual-skill/skills/actual/SKILL.md SKILL.md
+cp ~/repos/actual-plugin/skills/actual/references/error-catalog.md references/error-catalog.md
+cp ~/repos/actual-plugin/skills/actual/SKILL.md SKILL.md
 ```
 
 **Important**: If you copied `SKILL.md`, the OpenClaw variant has extra content that the standard variant doesn't:
@@ -211,19 +211,19 @@ If the change only affects reference files or `scripts/diagnose.sh`, a straight 
 #### 4. Bump the version in the standard variant
 
 ```bash
-cd ~/repos/actual-skill
+cd ~/repos/actual-plugin
 
 # Bump version in plugin.json (e.g., 1.0.0 -> 1.1.0 for new content, 1.0.1 for fixes)
 vim .claude-plugin/plugin.json
 ```
 
-Existing Claude Code installs pick up the change only through this bump (see [Publishing](#standard-variant-actual-skill)).
+Existing Claude Code installs pick up the change only through this bump (see [Publishing](#standard-variant-actual-plugin)).
 
 #### 5. Commit and push both repos
 
 ```bash
 # Standard variant
-cd ~/repos/actual-skill
+cd ~/repos/actual-plugin
 git add -A && git commit -m "update: <what changed>" && git push
 
 # OpenClaw variant
@@ -276,8 +276,8 @@ If the change only affects the "ADR Pre-Check (OpenClaw)" section or the `metada
 |--------|--------|-------|
 | **`marketplace.json` `source` field** | Not reproduced on 2.1.304 | Keep it `"./"`. An earlier Claude Code release rejected `"."` with a schema validation error; 2.1.304 installs from a local checkout with either |
 | **Conflicting manifests** | Active | If `marketplace.json` includes a `skills` array AND `plugin.json` exists, Claude Code throws "conflicting manifests." Fix: remove `skills`/`strict` from marketplace.json and let auto-discovery find `skills/` from the plugin root |
-| **Updates key on `version`** | Active | An install keeps its cached copy until `plugin.json`'s `version` changes, so a merge without a bump reaches new installs only. See [Publishing](#standard-variant-actual-skill) |
-| **Plugin skills are namespaced** | By design | A plugin's skills are slash commands prefixed with the plugin name, so the skill's full command is `/actual-cli:actual` ([skills docs](https://code.claude.com/docs/en/skills)) |
+| **Updates key on `version`** | Active | An install keeps its cached copy until `plugin.json`'s `version` changes, so a merge without a bump reaches new installs only. See [Publishing](#standard-variant-actual-plugin) |
+| **Plugin skills are namespaced** | By design | A plugin's skills are slash commands prefixed with the plugin name, so the skill's full command is `/actual:actual` ([skills docs](https://code.claude.com/docs/en/skills)) |
 
 ### ClawHub
 
@@ -301,6 +301,6 @@ If the change only affects the "ADR Pre-Check (OpenClaw)" section or the `metada
 | 5 | Standard variant uses Apache-2.0, OpenClaw uses MIT-0 | ClawHub releases every published skill under MIT-0, and the OpenClaw repo matches it. actual-cli itself is MIT |
 | 6 | ClawHub entry owned by the `actual-software-inc` account | The first publish went out under a personal account while `actual-software-inc` was inside ClawHub's 14-day account-age gate. The entry belongs to `actual-software-inc` now |
 | 7 | Direct curl for the March 2026 ClawHub publish | clawhub CLI v0.7.0 had the acceptLicenseTerms bug, fixed upstream on 2026-03-13 |
-| 8 | Container E2E fetches skill from GitHub | Skill no longer in-repo; E2E test downloads from actual-software/actual-skill at runtime |
+| 8 | Container E2E fetches skill from GitHub | Skill no longer in-repo; E2E test downloads from actual-software/actual-plugin at runtime |
 | 9 | Skill-update reminder workflow removed | Dropped on 2026-03-13 along with the repo's other internal workflows, so the table under [Updating the Skill](#updating-the-skill) is a manual check |
 | 10 | `argument-hint` kept only in the OpenClaw variant | The standard variant dropped it on 2026-07-28 when it was packaged as a Codex and ChatGPT plugin; Codex's skill validator accepts only `name`, `description`, `license`, `allowed-tools`, and `metadata` in the frontmatter |
