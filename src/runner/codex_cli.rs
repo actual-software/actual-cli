@@ -546,6 +546,22 @@ mod tests {
         );
     }
 
+    /// A quote or backslash inside a string is not the end of the string, so a
+    /// bracket after one is still read as text.
+    #[test]
+    fn test_close_open_brackets_reads_escapes_inside_a_string() {
+        let cut = r#"{"span":"say \"hi\" \\ } done"#;
+        // Ends inside the string, whose `\"` and `\\` do not close it.
+        assert_eq!(close_open_brackets(cut), None);
+        let cut = r#"{"span":"say \"hi\" \\ } done"}"#;
+        assert_eq!(close_open_brackets(cut), None);
+        let cut = r#"{"a":["say \"hi\"","b"]"#;
+        assert_eq!(
+            close_open_brackets(cut).as_deref(),
+            Some(r#"{"a":["say \"hi\"","b"]}"#)
+        );
+    }
+
     #[test]
     fn test_close_open_brackets_leaves_other_damage_alone() {
         // Ends inside a string, a stray closer, and nothing missing.
@@ -632,6 +648,73 @@ echo '{}' > "$OUTPUT_FILE"
 
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.summary.total_input, 0);
+    }
+
+    /// Runs the fake Codex, which writes `payload` as its answer, through
+    /// `run_structured_json`.
+    #[cfg(unix)]
+    async fn answer_with(payload: &str) -> Result<serde_json::Value, ActualError> {
+        use crate::runner::structured::StructuredRunner;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-codex.sh");
+        let script_content = format!(
+            r#"#!/bin/sh
+OUTPUT_FILE=""
+NEXT_IS_OUTPUT=false
+for arg in "$@"; do
+    if $NEXT_IS_OUTPUT; then
+        OUTPUT_FILE="$arg"
+        NEXT_IS_OUTPUT=false
+    elif [ "$arg" = "--output-last-message" ]; then
+        NEXT_IS_OUTPUT=true
+    fi
+done
+printf '%s' '{payload}' > "$OUTPUT_FILE"
+"#
+        );
+        std::fs::write(&script, script_content).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = CodexCliRunner::new(script, None, Duration::from_secs(10));
+        runner
+            .run_structured_json(
+                "judge these",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                crate::runner::structured::Tuning::default(),
+            )
+            .await
+    }
+
+    /// An answer one closing brace short is read; every other kind of damage
+    /// is still the parse error.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn test_a_codex_answer_missing_its_closing_brackets_is_read() {
+        let short = r#"{"verdicts":{"1":{"verdict":"followed","span":"a } b","reason":"ok"}}"#;
+        assert_eq!(
+            answer_with(short).await.unwrap(),
+            serde_json::json!({"verdicts": {"1": {
+                "verdict": "followed", "span": "a } b", "reason": "ok"
+            }}})
+        );
+        // Cut inside a string, cut where closing leaves it invalid, and a
+        // syntax error that is not a short answer: all stay errors.
+        for bad in [
+            r#"{"verdicts":{"1":{"verdict":"foll"#,
+            r#"{"verdicts":"#,
+            r#"{"verdicts":}"#,
+        ] {
+            assert!(
+                matches!(
+                    answer_with(bad).await,
+                    Err(ActualError::RunnerOutputParse(_))
+                ),
+                "{bad}"
+            );
+        }
     }
 
     /// The second caller of the same subprocess path: any schema, returned
