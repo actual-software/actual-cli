@@ -5447,6 +5447,16 @@ mod tests {
     }
 
     #[test]
+    fn test_zero_adr_context_message_links_the_adr_bot_guide() {
+        let req = make_match_request(vec![make_match_project(vec!["typescript"], vec![])]);
+        let msg = zero_adr_context_lines(&req).join("\n");
+        assert!(
+            msg.ends_with("https://docs.actual.ai/guides/context-files-with-adr-bot"),
+            "unexpected message: {msg}"
+        );
+    }
+
+    #[test]
     fn test_zero_adr_context_message_languages_no_frameworks() {
         let req = make_match_request(vec![make_match_project(vec!["typescript"], vec![])]);
         let lines = zero_adr_context_lines(&req);
