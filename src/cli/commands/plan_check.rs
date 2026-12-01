@@ -124,7 +124,7 @@
 //!    judging from that point on, exactly like a cleared rule, but it is
 //!    never a silent bypass: an override made in the session is confirmed to
 //!    the user when it is made, and one made from a terminal is shown once,
-//!    on the first check of a later turn (`check_engine::override_reminder`).
+//!    at the session's next check (`check_engine::override_reminder`).
 //!    The session row counts the session's exceptions, and telemetry reports
 //!    every round with one active. See
 //!    [`governance_session::record_override_ending`].

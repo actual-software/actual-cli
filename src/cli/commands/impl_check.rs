@@ -972,17 +972,18 @@ fn turn_start_digests(root: &Path, head: &str) -> (Option<String>, BTreeMap<Stri
         .output()
         .is_ok_and(|output| output.status.success() && output.stdout.is_empty());
     let diff = if clean {
-        String::new()
+        Some(String::new())
     } else {
-        match working_tree_diff_from(root, head) {
-            Ok(diff) => diff.text,
-            Err(_) => return (None, BTreeMap::new()),
-        }
+        working_tree_diff_from(root, head)
+            .ok()
+            .map(|diff| diff.text)
     };
-    (
-        Some(governance_session::content_digest(&diff)),
-        file_digests(&diff),
-    )
+    diff.map_or_else(Default::default, |diff| {
+        (
+            Some(governance_session::content_digest(&diff)),
+            file_digests(&diff),
+        )
+    })
 }
 
 /// Each changed file's [`governance_session::content_digest`] of its part of
@@ -3415,6 +3416,21 @@ mod tests {
             deny_reason(&reworded[0]).contains("--turn 4-"),
             "{reworded:?}"
         );
+
+        // A pass that left a file out asks, and still tells the user which.
+        start(&args);
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); sign_once_more(); }\n",
+        )
+        .unwrap();
+        std::fs::write(repo.path().join("gen.txt"), "x".repeat(200_000)).unwrap();
+        let skipped = stop(&args, "sess-ask");
+        assert!(
+            deny_reason(&skipped[0]).contains("--turn 5-"),
+            "{skipped:?}"
+        );
+        assert!(skipped[0].to_string().contains("gen.txt"), "{skipped:?}");
 
         // A session nothing was briefed in is never asked.
         args.rules_dir = None;

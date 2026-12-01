@@ -584,13 +584,13 @@ pub struct Override {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<OverrideReasonCode>,
     /// The session's [`GovernanceSession::turn`] when it was recorded. An
-    /// override from a terminal is announced once, on the first check of a
-    /// later turn; one made in the session was seen where it was made.
+    /// override from a terminal is announced once, at the session's next
+    /// check; one made in the session was seen where it was made.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub turn: u64,
     /// The user has been told about it: where it was made, for one made in
-    /// the session, or by the reminder on the first check of a later turn,
-    /// for one made from a terminal. An override written before this field
+    /// the session, or by the reminder at the session's next check, for
+    /// one made from a terminal. An override written before this field
     /// existed was shown on every round, so it reads as told.
     #[serde(default = "told", skip_serializing_if = "Clone::clone")]
     pub announced: bool,
