@@ -412,7 +412,10 @@ pub(super) fn refresh(
         &applied,
         unnormalized_changed.then_some(scan.unnormalized.as_slice()),
         create_all.as_deref().filter(|_| create_all_changed),
-        recommendation.map(|next| (next, scan.unnormalized.len())),
+        recommendation.map(|next| {
+            let legacy = scan.unnormalized.iter().filter(|file| file.legacy).count();
+            (next, scan.unnormalized.len(), legacy)
+        }),
         no_repo.as_deref(),
     );
     Report {
@@ -1002,14 +1005,14 @@ fn save(dir: &Path, root: &Path, change: impl FnOnce(&mut Record)) -> Result<(),
 /// What a person should hear about a refresh: the rule files it changed;
 /// the files that aren't normalized and the files `create --all` would send,
 /// each list when it changed; and, when `recommend` names what to do next
-/// (with the count of files that aren't normalized), that no decision
-/// governs and how to get the first.
+/// (with the count of files that aren't normalized, and how many of those
+/// adr-bot wrote), that no decision governs and how to get the first.
 fn message(
     mode: Mode,
     applied: &Applied,
     unnormalized: Option<&[Unnormalized]>,
     create_all: Option<&[String]>,
-    recommend: Option<(&str, usize)>,
+    recommend: Option<(&str, usize, usize)>,
     no_repo: Option<&str>,
 ) -> Option<String> {
     let mut lines = Vec::new();
@@ -1043,31 +1046,30 @@ fn message(
             "Every decision file under {DECISION_DIR}/ is normalized now."
         )),
         Some(list) => {
-            lines.push(format!(
-                "{} {} under {DECISION_DIR}/ {} normalized, so {} no rule file:",
-                list.len(),
-                if list.len() == 1 { "file" } else { "files" },
-                if list.len() == 1 { "isn't" } else { "aren't" },
-                if list.len() == 1 {
-                    "it gets"
-                } else {
-                    "they get"
-                },
-            ));
-            for file in list.iter().take(LISTED) {
-                lines.push(format!("  {}: {}", file.path, file.reasons.join(" ")));
-            }
-            if list.len() > LISTED {
+            let (legacy, others): (Vec<_>, Vec<_>) = list.iter().partition(|file| file.legacy);
+            if !others.is_empty() {
+                let one = others.len() == 1;
+                lines.push(format!("{}:", not_normalized(others.len())));
+                for file in others.iter().take(LISTED) {
+                    lines.push(format!("  {}: {}", file.path, file.reasons.join(" ")));
+                }
+                if others.len() > LISTED {
+                    lines.push(format!(
+                        "  and {} more; `actual adr discover` lists them all.",
+                        others.len() - LISTED
+                    ));
+                }
                 lines.push(format!(
-                    "  and {} more; `actual adr discover` lists them all.",
-                    list.len() - LISTED
+                    "Normalize each one to a version 2 ADR header naming its id and a body that \
+                     passes `actual adr check`: `actual adr normalize --all --dry-run` shows how \
+                     {} would convert, and the same command without `--dry-run` converts {}.",
+                    if one { "it" } else { "they" },
+                    if one { "it" } else { "them" },
                 ));
             }
-            lines.push(
-                "Normalize each one: a version 2 ADR header naming its id, and a body that \
-                 passes `actual adr check`, as `actual adr create` writes."
-                    .to_string(),
-            );
+            if !legacy.is_empty() {
+                lines.push(legacy_line(legacy.len(), !others.is_empty()));
+            }
         }
         None => {}
     }
@@ -1093,17 +1095,22 @@ fn message(
         }
         None => {}
     }
-    if let Some((NORMALIZE, count)) = recommend {
+    if let Some((NORMALIZE, count, legacy)) = recommend {
         let (files, record, them, they_dont) = if count == 1 {
             ("1 file".to_string(), "records", "it", "it doesn't")
         } else {
             (format!("{count} files"), "record", "them", "they don't")
         };
+        let all = if legacy > 0 {
+            "--all --legacy"
+        } else {
+            "--all"
+        };
         lines.push(match (mode, no_repo) {
             (Mode::SignedOut, _) => format!(
                 "No decision under {DECISION_DIR}/ governs yet, and {files} there {record} \
                  decisions in another format. Convert {them} before drafting new ones: \
-                 `actual adr normalize --all --dry-run` shows what it would write, and the \
+                 `actual adr normalize {all} --dry-run` shows what it would write, and the \
                  same command without `--dry-run` writes it. The plugin's \
                  `{BOOTSTRAP_SKILL}` skill can then draft ADRs for what {they_dont} cover."
             ),
@@ -1111,7 +1118,7 @@ fn message(
                 "Signed in, rule files come from a connected repository's decisions in Actual \
                  AI, and none is this checkout's: {reason}. No decision under \
                  {DECISION_DIR}/ governs yet, and {files} there {record} decisions in another \
-                 format. Convert {them} before drafting new ones: `actual adr normalize --all \
+                 format. Convert {them} before drafting new ones: `actual adr normalize {all} \
                  --dry-run` shows what it would write, and the same command without \
                  `--dry-run` writes it under {DECISION_DIR}/. Saving {them} to Actual AI with \
                  `--push` needs an origin remote that names a connected repository."
@@ -1119,7 +1126,7 @@ fn message(
             (Mode::SignedIn, None) => format!(
                 "None of this repository's decisions in Actual AI governs yet, and {files} \
                  under {DECISION_DIR}/ {record} decisions in another format. Convert {them} \
-                 before drafting new ones: `actual adr normalize --all --dry-run` shows what \
+                 before drafting new ones: `actual adr normalize {all} --dry-run` shows what \
                  it would write, and the same command with `--push` in place of `--dry-run` \
                  writes it and saves each to Actual AI. The plugin's \
                  `{BOOTSTRAP_SKILL}` skill can then draft ADRs for what {they_dont} cover."
@@ -1142,6 +1149,38 @@ fn message(
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// "N files under docs/adr/ aren't normalized, so they get no rule file".
+fn not_normalized(count: usize) -> String {
+    let one = count == 1;
+    format!(
+        "{count} {} under {DECISION_DIR}/ {} normalized, so {} no rule file",
+        if one { "file" } else { "files" },
+        if one { "isn't" } else { "aren't" },
+        if one { "it gets" } else { "they get" },
+    )
+}
+
+/// The files `actual adr-bot` wrote, which `normalize --all` leaves alone,
+/// and the flag that converts them; `after` says another count came first.
+fn legacy_line(count: usize, after: bool) -> String {
+    let one = count == 1;
+    let head = if after {
+        format!(
+            "{count} more {} normalized",
+            if one { "isn't" } else { "aren't" }
+        )
+    } else {
+        not_normalized(count)
+    };
+    format!(
+        "{head}: `actual adr-bot` wrote {them}, so `actual adr normalize --all` leaves {them} \
+         alone; `actual adr normalize --all --legacy --dry-run` shows how {they} would \
+         convert in place.",
+        them = if one { "it" } else { "them" },
+        they = if one { "it" } else { "they" },
+    )
+}
+
 fn render(report: &Report) -> String {
     let mut out = match &report.message {
         Some(message) => format!("{message}\n"),
@@ -1158,26 +1197,29 @@ fn render(report: &Report) -> String {
     // The list is news only when it changes, so the message leaves it out
     // the rest of the time; a person running the refresh still hears how
     // many files no rule file comes from, and what converts them.
-    let unnormalized = report.unnormalized.len();
-    if unnormalized > 0 && !report.unnormalized_changed {
-        out.push_str(&format!(
-            "{unnormalized} {} under {DECISION_DIR}/ {} normalized, so {} no rule file. \
-             `actual adr normalize --all --dry-run` shows how {} convert, and `actual adr \
-             discover` lists {}.\n",
-            if unnormalized == 1 { "file" } else { "files" },
-            if unnormalized == 1 { "isn't" } else { "aren't" },
-            if unnormalized == 1 {
-                "it gets"
-            } else {
-                "they get"
-            },
-            if unnormalized == 1 {
-                "it would"
-            } else {
-                "they would"
-            },
-            if unnormalized == 1 { "it" } else { "them" },
-        ));
+    let legacy = report
+        .unnormalized
+        .iter()
+        .filter(|file| file.legacy)
+        .count();
+    let others = report.unnormalized.len() - legacy;
+    if !report.unnormalized_changed {
+        if others > 0 {
+            out.push_str(&format!(
+                "{}. `actual adr normalize --all --dry-run` shows how {} convert, and \
+                 `actual adr discover` lists {}.\n",
+                not_normalized(others),
+                if others == 1 {
+                    "it would"
+                } else {
+                    "they would"
+                },
+                if others == 1 { "it" } else { "them" },
+            ));
+        }
+        if legacy > 0 {
+            out.push_str(&format!("{}\n", legacy_line(legacy, others > 0)));
+        }
     }
     for problem in &report.problems {
         out.push_str(&format!("{} {problem}\n", theme::warning("warning:")));
@@ -3031,6 +3073,7 @@ mod tests {
             path: path.to_string(),
             adr_id: None,
             reasons: vec!["It has no ADR header.".to_string()],
+            legacy: false,
         };
         let list = [file("docs/adr/a.md"), file("docs/adr/b.md")];
         let text = message(
@@ -3057,6 +3100,7 @@ mod tests {
                 path: format!("docs/adr/{n:02}.md"),
                 adr_id: None,
                 reasons: vec!["It has no ADR header.".to_string()],
+                legacy: false,
             })
             .collect();
         let text = message(
@@ -3095,6 +3139,124 @@ mod tests {
         assert!(
             text.contains("docs/adr/09.md") && !text.contains("more;"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn the_list_message_counts_adr_bot_files_apart_and_names_normalize_legacy() {
+        let file = |path: &str, legacy: bool| Unnormalized {
+            path: path.to_string(),
+            adr_id: None,
+            reasons: vec!["It has no ADR header.".to_string()],
+            legacy,
+        };
+        let list = [
+            file("docs/adr/a.md", false),
+            file("docs/adr/b.md", true),
+            file("docs/adr/c.md", false),
+            file("docs/adr/d.md", true),
+            file("docs/adr/e.md", true),
+        ];
+        let text = message(
+            Mode::SignedIn,
+            &Applied::default(),
+            Some(&list),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "2 files under docs/adr/ aren't normalized, so they get no rule file:\n  \
+             docs/adr/a.md: It has no ADR header.\n  docs/adr/c.md: It has no ADR header.\n\
+             Normalize each one to a version 2 ADR header naming its id and a body that passes \
+             `actual adr check`: `actual adr normalize --all --dry-run` shows how they would \
+             convert, and the same command without `--dry-run` converts them.\n\
+             3 more aren't normalized: `actual adr-bot` wrote them, so `actual adr normalize \
+             --all` leaves them alone; `actual adr normalize --all --legacy --dry-run` shows how \
+             they would convert in place."
+        );
+
+        // Only adr-bot's: no list, one line with the flag that converts them.
+        let text = message(
+            Mode::SignedIn,
+            &Applied::default(),
+            Some(&list[1..2]),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "1 file under docs/adr/ isn't normalized, so it gets no rule file: `actual adr-bot` \
+             wrote it, so `actual adr normalize --all` leaves it alone; `actual adr normalize \
+             --all --legacy --dry-run` shows how it would convert in place."
+        );
+    }
+
+    #[test]
+    fn signed_out_refresh_counts_adr_bot_files_apart_and_recommends_normalize_legacy() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = signed_out(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let records = config.path().join(DIR_NAME);
+        // adr-bot's layout: a doc with no header, and a `.claude/rules/` file
+        // beside it that opens `<rule_activation`.
+        for id in [ID, OTHER] {
+            write(
+                root,
+                &format!("docs/adr/{id}-use-kafka.md"),
+                "# Use Kafka\n\n## Policies\n\n- Use Kafka\n",
+            );
+            write(
+                root,
+                &format!(".claude/rules/{id}.md"),
+                &format!("<rule_activation id=\"{id}\" applies_to=\"**/*\">\n"),
+            );
+        }
+
+        let first = refresh(root, &args(None), TODAY, Some(&records));
+        assert_eq!(first.recommendation, Some(NORMALIZE));
+        assert!(
+            first.unnormalized.iter().all(|file| file.legacy),
+            "{first:?}"
+        );
+        let message = first.message.clone().unwrap();
+        assert!(
+            message.starts_with(
+                "2 files under docs/adr/ aren't normalized, so they get no rule file: \
+                 `actual adr-bot` wrote them, so `actual adr normalize --all` leaves them alone; \
+                 `actual adr normalize --all --legacy --dry-run` shows how they would convert \
+                 in place.\n"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("Convert them before drafting new ones: `actual adr normalize --all --legacy --dry-run` shows what it would write"),
+            "{message}"
+        );
+        let json = json_text(&first);
+        assert_eq!(json.matches("\"legacy\": true").count(), 2, "{json}");
+
+        // A hand-written file joins them: it's listed, and adr-bot's are counted after it.
+        write(root, "docs/adr/plain.md", "# Use Redis\n");
+        let quiet = refresh(root, &args(None), TODAY, Some(&records));
+        assert!(quiet.unnormalized_changed, "{quiet:?}");
+        assert!(!json_text(&quiet).contains("\"legacy\": false"));
+        let mut again = quiet.clone();
+        again.unnormalized_changed = false;
+        again.message = None;
+        assert_eq!(
+            render(&again),
+            ".actual/rules/ already matches docs/adr/.\n1 file under docs/adr/ isn't normalized, \
+             so it gets no rule file. `actual adr normalize --all --dry-run` shows how it would \
+             convert, and `actual adr discover` lists it.\n2 more aren't normalized: `actual \
+             adr-bot` wrote them, so `actual adr normalize --all` leaves them alone; `actual adr \
+             normalize --all --legacy --dry-run` shows how they would convert in place.\n"
         );
     }
 

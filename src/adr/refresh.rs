@@ -311,6 +311,10 @@ pub struct Unnormalized {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adr_id: Option<String>,
     pub reasons: Vec<String>,
+    /// Whether `actual adr-bot` wrote it, so only `normalize --legacy`
+    /// converts it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub legacy: bool,
 }
 
 /// A normalized decision file.
@@ -353,6 +357,7 @@ pub fn scan_docs(root: &Path, today: &str) -> DocScan {
                         path: shown,
                         adr_id: None,
                         reasons: vec![e.to_string()],
+                        legacy: false,
                     });
                 }
                 continue;
@@ -367,6 +372,7 @@ pub fn scan_docs(root: &Path, today: &str) -> DocScan {
                 path: shown,
                 adr_id,
                 reasons: vec![format!("It has the same id as {first}.")],
+                legacy: false,
             });
             continue;
         }
@@ -383,6 +389,7 @@ pub fn scan_docs(root: &Path, today: &str) -> DocScan {
                 path,
             }),
             Err(reasons) => scan.unnormalized.push(Unnormalized {
+                legacy: adr_id.is_none() && discovery::is_legacy(root, &file),
                 path: shown,
                 adr_id,
                 reasons,
@@ -1006,6 +1013,44 @@ mod tests {
         );
         assert_eq!(scan.unnormalized[1].adr_id.as_deref(), Some("id-d"));
         assert!(scan.unnormalized[2].adr_id.is_none());
+    }
+
+    #[test]
+    fn scan_marks_the_files_adr_bot_wrote() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let id = "0b6f7e2a-3333-4333-8333-333333333333";
+        write(
+            root,
+            &format!("docs/adr/{id}-use-kafka.md"),
+            "# Use Kafka\n",
+        );
+        write(
+            root,
+            &format!(".claude/rules/{id}.md"),
+            &format!("<rule_activation id=\"{id}\">\n"),
+        );
+        write(root, "docs/adr/plain.md", "# Use Redis\n");
+        // A `.claude/rules/` file that isn't adr-bot's doesn't count.
+        write(root, "docs/adr/nice.md", "# Be nice\n");
+        write(root, ".claude/rules/nice.md", "Be nice.\n");
+        let scan = scan_docs(root, TODAY);
+        let legacy: Vec<(&str, bool)> = scan
+            .unnormalized
+            .iter()
+            .map(|u| (u.path.as_str(), u.legacy))
+            .collect();
+        assert_eq!(
+            legacy,
+            [
+                (format!("docs/adr/{id}-use-kafka.md").as_str(), true),
+                ("docs/adr/nice.md", false),
+                ("docs/adr/plain.md", false),
+            ]
+        );
+        // The flag is news for the record only where a file has it.
+        let plain: Vec<Unnormalized> = scan.unnormalized[1..].to_vec();
+        assert!(!serde_json::to_string(&plain).unwrap().contains("legacy"));
     }
 
     #[test]

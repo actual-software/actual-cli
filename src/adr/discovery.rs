@@ -435,6 +435,12 @@ fn classify_headed(
     entry
 }
 
+/// Whether `file`, a doc with no ADR header, is one `actual adr-bot` wrote,
+/// which discovery reports as [`State::Legacy`].
+pub fn is_legacy(root: &Path, file: &DecisionFile) -> bool {
+    legacy(root, file).is_some()
+}
+
 /// adr-bot's layout: a doc with no header, and a `.claude/rules/` file
 /// beside it that opens `<rule_activation`, named after the doc or after the
 /// UUID its name starts with.
