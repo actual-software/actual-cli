@@ -509,6 +509,9 @@ pub fn build_prompt(kind: ArtifactKind, text: &str, rules: &[RuleForJudging]) ->
     }
 
     let criteria = verdict_criteria(kind);
+    // The span goes before the reason: written last, right before the closing
+    // braces, a span quoting code that ends in `);` lost its closing quote,
+    // the JSON failed to parse on every turn, and the check did not run.
     out.push_str(&format!(
         "\n=== task ===\n\
          Return one verdict for every rule above, keyed by its number.\n\
@@ -521,7 +524,8 @@ pub fn build_prompt(kind: ArtifactKind, text: &str, rules: &[RuleForJudging]) ->
          applies to.\n\
          For a rule that is `not_applicable`, give the verdict alone, with no span or \
          reason. Judge only the rules listed, and give exactly one verdict for every \
-         number.\n"
+         number.\n\
+         Write each verdict's fields in the order verdict, span, reason.\n"
     ));
     out
 }
@@ -1133,6 +1137,7 @@ mod tests {
             "For a rule that is `not_applicable`, give the verdict alone, with no span or ",
             "reason. Judge only the rules listed, and give exactly one verdict for every ",
             "number.\n",
+            "Write each verdict's fields in the order verdict, span, reason.\n",
         );
         assert_eq!(&prompt[prompt.find("\n=== task ===\n").unwrap()..], task);
     }
