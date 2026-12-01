@@ -62,7 +62,7 @@ fn applies(agent: PluginAgent) -> &'static str {
     match agent {
         PluginAgent::Claude => "It applies once you restart Claude Code.",
         PluginAgent::Codex => {
-            "Start a new Codex thread and choose \"Trust all and continue\" to turn its hooks on."
+            "It applies in a new Codex thread; if Codex asks you to review the Actual hooks, choose \"Trust all and continue\"."
         }
     }
 }
@@ -410,7 +410,7 @@ exit 0
         assert_eq!(
             out,
             "Updated the Actual plugin in Claude Code from 1.13.2 to 1.14.0. It applies once you restart Claude Code.\n\
-             Updated the Actual plugin in Codex from 1.13.2 to 1.14.0. Start a new Codex thread and choose \"Trust all and continue\" to turn its hooks on.\n"
+             Updated the Actual plugin in Codex from 1.13.2 to 1.14.0. It applies in a new Codex thread; if Codex asks you to review the Actual hooks, choose \"Trust all and continue\".\n"
         );
         let home = fake.home.path().display().to_string();
         assert_eq!(
@@ -457,7 +457,7 @@ exit 0
         result.unwrap();
         assert_eq!(
             out,
-            "Updated the Actual plugin in Codex. Start a new Codex thread and choose \"Trust all and continue\" to turn its hooks on.\n"
+            "Updated the Actual plugin in Codex. It applies in a new Codex thread; if Codex asks you to review the Actual hooks, choose \"Trust all and continue\".\n"
         );
         assert_eq!(fake.log("codex").len(), 4);
     }
