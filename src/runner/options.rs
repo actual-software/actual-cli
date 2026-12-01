@@ -30,7 +30,7 @@ pub struct InvocationOptions {
     /// Reasoning-effort override for `--effort` (e.g. `"low"`, `"high"`).
     ///
     /// `None` omits the flag, leaving the CLI's own default in effect. A
-    /// single-turn, tool-free structured-output call (selection, or the plan
+    /// tool-free structured-output call (selection, or the plan
     /// conformance judge) has no need for the CLI's default extended-thinking
     /// depth — it is answering a bounded classification question the prompt
     /// already spells out, not exploring a codebase — and that default depth
@@ -94,15 +94,22 @@ impl InvocationOptions {
     /// Create options for stage-2 rule selection.
     ///
     /// The ranker is handed its candidates in the prompt and asked for a
-    /// verdict on each, so it needs no tools at all: one turn, no filesystem
+    /// verdict on each, so it needs no tools at all: no filesystem
     /// access, nothing to grant permission for. A ranker that *could* read the
     /// repository would be a ranker whose answer depended on whatever it
     /// happened to open, which is the opposite of what a reproducible
     /// selection is for.
+    ///
+    /// Two turns, though no tool is granted: Claude Code counts an answer its
+    /// `--json-schema` rejects as a turn and hands the model the reason, so
+    /// the second turn is the model's one chance to resend a valid answer.
+    /// `claude-sonnet-5-5` sometimes leaves the last rule number out of the
+    /// judge's verdicts; with one turn that call always ended
+    /// `error_max_turns`, and asking again from scratch got the same answer.
     pub fn for_selection(model_override: Option<&str>) -> Self {
         Self {
             model: model_override.unwrap_or(DEFAULT_MODEL).to_string(),
-            max_turns: 1,
+            max_turns: 2,
             tools: String::new(),
             allowed_tools: Vec::new(),
             json_schema: None,
@@ -301,19 +308,19 @@ mod tests {
         }
     }
 
-    /// The ranker is handed its candidates in the prompt, so it needs no tools
-    /// and no second turn. Granting either would let the answer depend on what
-    /// the model happened to open, which is the opposite of a reproducible
-    /// selection.
+    /// The ranker is handed its candidates in the prompt, so it needs no tools.
+    /// Granting one would let the answer depend on what the model happened to
+    /// open, which is the opposite of a reproducible selection. The second
+    /// turn is only for resending an answer the schema rejected.
     #[test]
-    fn test_for_selection_takes_one_turn_and_no_tools() {
+    fn test_for_selection_takes_a_retry_turn_and_no_tools() {
         let opts = InvocationOptions::for_selection(None);
-        assert_eq!(opts.max_turns, 1);
+        assert_eq!(opts.max_turns, 2);
         assert!(opts.tools.is_empty(), "tools: {:?}", opts.tools);
         assert!(opts.allowed_tools.is_empty());
 
         let args = opts.to_args();
-        assert_arg_value(&args, "--max-turns", "1");
+        assert_arg_value(&args, "--max-turns", "2");
         assert_arg_value(&args, "--tools", "");
         // No tool is granted, so there is nothing to allow.
         assert!(!args.contains(&"--allowedTools".to_string()));
