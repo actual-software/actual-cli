@@ -244,7 +244,15 @@ pub fn discover(root: &Path) -> Vec<Entry> {
         .collect();
     mark_duplicates(root, &mut entries);
     for rule in &rules {
-        let Some(id) = rule.adr_id() else { continue };
+        let Some(id) = rule.adr_id() else {
+            entries.push(Entry::new(
+                rule.path.clone(),
+                State::OrphanRule,
+                "This rule file names no decision, so nothing keeps it in step with one, yet \
+                 plan-check and impl-check read it.",
+            ));
+            continue;
+        };
         if paired.contains(id) {
             continue;
         }
@@ -946,8 +954,8 @@ mod tests {
         let orphan = find(&entries, "rule-gone.md");
         assert_eq!(orphan.state, State::OrphanRule);
         assert_eq!(orphan.adr_id.as_deref(), Some(OTHER));
-        // Rule files without an id are not decisions at all, and a synced
-        // rule file has no source to pair by.
+        // A rule file without an id names no decision at all, and a synced
+        // rule file has no source to pair by: both are orphans.
         write(&root.join(RULES_DIR).join("v1.md"), "# A v1 rule file\n");
         write(
             &root.join(RULES_DIR).join("sourceless.md"),
@@ -956,7 +964,12 @@ mod tests {
                 header("dddddddd-0000-4000-8000-000000000002", "accepted", false)
             ),
         );
-        assert_eq!(discover(root).len(), entries.len() + 1);
+        let more = discover(root);
+        assert_eq!(more.len(), entries.len() + 2);
+        let v1 = find(&more, "v1.md");
+        assert_eq!((v1.state, v1.action), (State::OrphanRule, Action::None));
+        assert_eq!(v1.adr_id, None);
+        assert!(v1.reason.contains("names no decision"), "{}", v1.reason);
     }
 
     #[test]

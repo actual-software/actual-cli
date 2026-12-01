@@ -33,6 +33,7 @@
 //! only means existing rule files are met again. One that can't be saved is
 //! reported, since rule files then stop following their decisions.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -105,6 +106,12 @@ pub(super) struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) create_all: Option<Vec<String>>,
     pub(super) create_all_changed: bool,
+    /// Signed in, when every decision in Actual AI was read: the rule files
+    /// under `.actual/rules/` no decision there or under `docs/adr/`
+    /// accounts for, which the checks still read. `--prune` removes them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) unaccounted: Option<Vec<String>>,
+    pub(super) unaccounted_changed: bool,
     /// What to do next when the refresh read the repository's decisions,
     /// none governs, and that's news: `normalize` when files under
     /// `docs/adr/` aren't normalized, so they're converted rather than
@@ -152,6 +159,9 @@ pub(super) fn refresh(
     let mut create_all = None;
     // Signed in, why no connected repository is the checkout's.
     let mut no_repo: Option<String> = None;
+    // Signed in, after a read of every decision: those Actual AI keeps a
+    // rule file for.
+    let mut listed: Option<HashSet<String>> = None;
     // What this refresh learned of the changed-since point, applied to the
     // record as it is at save time: a background read may have saved a
     // newer one meanwhile.
@@ -187,7 +197,7 @@ pub(super) fn refresh(
                 unresolved: unresolved.as_ref(),
                 changed_since: record.changed_since.as_ref(),
                 failures: record.full_read_failures.as_ref(),
-                full: args.full,
+                full: args.full || args.prune,
                 missing: record.rules.iter().any(|(id, entry)| {
                     entry.origin == Origin::ActualAi && !on_disk.contains_key(id)
                 }),
@@ -216,6 +226,13 @@ pub(super) fn refresh(
                             .any(|(_, rule)| matches!(rule, CloudRule::Governs(_))),
                     });
                     if read.complete {
+                        listed = Some(
+                            sources
+                                .iter()
+                                .filter(|(_, rule)| !matches!(rule, CloudRule::Retired))
+                                .map(|(id, _)| id.clone())
+                                .collect(),
+                        );
                         create_all = Some(super::batch::unsent_paths(
                             root,
                             &read.decisions,
@@ -329,6 +346,36 @@ pub(super) fn refresh(
     }
     let kept = plan.is_none();
     let (applied, set, drop) = core::apply(root, plan.unwrap_or_default());
+    let mut unaccounted = listed.as_ref().map(|listed| {
+        let accounted: HashSet<&str> = listed
+            .iter()
+            .map(String::as_str)
+            .chain(scan.decisions.iter().map(|doc| doc.source.adr_id.as_str()))
+            .chain(scan.unnormalized.iter().filter_map(|u| u.adr_id.as_deref()))
+            .collect();
+        core::unaccounted_rule_files(root, &accounted)
+    });
+    let mut pruned = core::Applied::default();
+    if args.prune {
+        match unaccounted.as_mut() {
+            Some(list) => {
+                pruned = core::remove_rule_files(root, list);
+                list.retain(|path| !pruned.removed.contains(path));
+            }
+            None => problems.push(format!(
+                "`--prune` removed nothing: it needs a signed-in refresh that reads every \
+                 decision in Actual AI, {}.",
+                match mode {
+                    Mode::SignedOut => "and you're signed out (`actual login`)",
+                    Mode::SignedIn => "and this one couldn't; run it again",
+                }
+            )),
+        }
+    }
+    if args.full {
+        unaccounted = None;
+    }
+    let unaccounted_print = unaccounted.as_deref().map(core::paths_fingerprint);
     let list = core::list_fingerprint(&scan.unnormalized);
     let unnormalized_changed = match &record.unnormalized {
         Some(last) => *last != list,
@@ -337,6 +384,11 @@ pub(super) fn refresh(
     let create_all_print = create_all.as_deref().map(core::paths_fingerprint);
     let create_all_changed = match (&create_all, &record.create_all) {
         (Some(_), Some(last)) => create_all_print.as_ref() != Some(last),
+        (Some(list), None) => !list.is_empty(),
+        (None, _) => false,
+    };
+    let unaccounted_changed = match (&unaccounted, &record.unaccounted) {
+        (Some(_), Some(last)) => unaccounted_print.as_ref() != Some(last),
         (Some(list), None) => !list.is_empty(),
         (None, _) => false,
     };
@@ -404,27 +456,37 @@ pub(super) fn refresh(
         if create_all_print.is_some() {
             record.create_all = create_all_print;
         }
+        if unaccounted_print.is_some() {
+            record.unaccounted = unaccounted_print;
+        }
     });
     problems.extend(applied.problems.iter().cloned());
+    problems.extend(pruned.problems.iter().cloned());
     problems.extend(unrecorded);
     let message = message(
         mode,
         &applied,
         unnormalized_changed.then_some(scan.unnormalized.as_slice()),
         create_all.as_deref().filter(|_| create_all_changed),
+        &pruned.removed,
+        unaccounted.as_deref().filter(|_| unaccounted_changed),
         recommendation.map(|next| (next, scan.unnormalized.len())),
         no_repo.as_deref(),
     );
+    let mut removed = applied.removed;
+    removed.extend(pruned.removed);
     Report {
         mode,
         written: applied.written,
         rewritten: applied.rewritten,
-        removed: applied.removed,
+        removed,
         kept,
         unnormalized: scan.unnormalized,
         unnormalized_changed,
         create_all,
         create_all_changed,
+        unaccounted,
+        unaccounted_changed,
         recommendation,
         message,
         problems,
@@ -1009,6 +1071,8 @@ fn message(
     applied: &Applied,
     unnormalized: Option<&[Unnormalized]>,
     create_all: Option<&[String]>,
+    pruned: &[String],
+    unaccounted: Option<&[String]>,
     recommend: Option<(&str, usize)>,
     no_repo: Option<&str>,
 ) -> Option<String> {
@@ -1092,6 +1156,43 @@ fn message(
             ));
         }
         None => {}
+    }
+    if !pruned.is_empty() {
+        lines.push(format!(
+            "Removed {} rule {} under {RULES_DIR}/ that no decision accounts for.",
+            pruned.len(),
+            if pruned.len() == 1 { "file" } else { "files" },
+        ));
+    }
+    match unaccounted {
+        Some([]) if pruned.is_empty() => lines.push(format!(
+            "Every rule file under {RULES_DIR}/ comes from a decision now."
+        )),
+        Some([]) | None => {}
+        Some(list) => {
+            let one = list.len() == 1;
+            lines.push(format!(
+                "{} rule {} under {RULES_DIR}/ {} from no decision in Actual AI or under \
+                 {DECISION_DIR}/, yet plan-check and impl-check still read {}:",
+                list.len(),
+                if one { "file" } else { "files" },
+                if one { "comes" } else { "come" },
+                if one { "it" } else { "them" },
+            ));
+            for path in list.iter().take(LISTED) {
+                lines.push(format!("  {path}"));
+            }
+            if list.len() > LISTED {
+                lines.push(format!(
+                    "  and {} more; `actual adr refresh --json` lists them all.",
+                    list.len() - LISTED
+                ));
+            }
+            lines.push(format!(
+                "`actual adr refresh --prune` removes {}.",
+                if one { "it" } else { "them" }
+            ));
+        }
     }
     if let Some((NORMALIZE, count)) = recommend {
         let (files, record, them, they_dont) = if count == 1 {
@@ -1179,6 +1280,21 @@ fn render(report: &Report) -> String {
             if unnormalized == 1 { "it" } else { "them" },
         ));
     }
+    if let Some(list) = report
+        .unaccounted
+        .as_deref()
+        .filter(|list| !list.is_empty() && !report.unaccounted_changed)
+    {
+        let one = list.len() == 1;
+        out.push_str(&format!(
+            "{} rule {} under {RULES_DIR}/ {} from no decision, and `actual adr refresh \
+             --prune` removes {}.\n",
+            list.len(),
+            if one { "file" } else { "files" },
+            if one { "comes" } else { "come" },
+            if one { "it" } else { "them" },
+        ));
+    }
     for problem in &report.problems {
         out.push_str(&format!("{} {problem}\n", theme::warning("warning:")));
     }
@@ -1240,6 +1356,7 @@ mod tests {
             root: None,
             timeout_ms: 5_000,
             full: false,
+            prune: false,
             api: AdrApiOptions {
                 api_url: server.map(mockito::Server::url),
                 json: true,
@@ -2228,6 +2345,229 @@ mod tests {
     }
 
     #[test]
+    fn signed_in_refresh_lists_rule_files_no_decision_accounts_for_and_prune_removes_them() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, Some("git@github.com:actual-software/actual-cli.git"));
+        // A rule file with no header, one naming a decision Actual AI doesn't
+        // have, and one a decision file under docs/adr/ accounts for.
+        let v1 = write(
+            root,
+            ".actual/rules/v1.md",
+            "# A v1 rule file\n\n- MUST: x\n",
+        );
+        let gone = write(
+            root,
+            ".actual/rules/gone.md",
+            "---\nversion: 2\nmetadata:\n  actual:\n    adr_id: gone-1\n---\n# Gone\n",
+        );
+        write(
+            root,
+            "docs/adr/b.md",
+            &decision_file(OTHER, "accepted", "Use Redis", "MUST: Cache in Redis."),
+        );
+        let local = write(
+            root,
+            ".actual/rules/b.md",
+            &format!("---\nversion: 2\nmetadata:\n  actual:\n    adr_id: {OTHER}\n---\n# B\n"),
+        );
+        let mut server = mockito::Server::new();
+        server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(DECISIONS)
+            .create();
+        let records = config.path().join(DIR_NAME);
+
+        let first = refresh(root, &args(Some(&server)), TODAY, Some(&records));
+        let listed = vec![
+            ".actual/rules/gone.md".to_string(),
+            ".actual/rules/v1.md".to_string(),
+        ];
+        assert_eq!(first.unaccounted.as_ref(), Some(&listed), "{first:?}");
+        assert!(first.unaccounted_changed);
+        let message = first.message.clone().unwrap();
+        assert!(
+            message.contains(
+                "2 rule files under .actual/rules/ come from no decision in Actual AI or under \
+                 docs/adr/, yet plan-check and impl-check still read them:\n  \
+                 .actual/rules/gone.md\n  .actual/rules/v1.md\n\
+                 `actual adr refresh --prune` removes them."
+            ),
+            "{message}"
+        );
+        // Listing removes nothing.
+        assert!(v1.exists() && gone.exists());
+
+        // The same list again is no news, but a person running it hears.
+        let quiet = refresh(root, &args(Some(&server)), TODAY, Some(&records));
+        assert!(!quiet.unaccounted_changed, "{quiet:?}");
+        assert!(
+            !quiet.message.as_deref().unwrap_or("").contains("--prune"),
+            "{quiet:?}"
+        );
+        assert!(
+            render(&quiet).contains(
+                "2 rule files under .actual/rules/ come from no decision, and `actual adr \
+                 refresh --prune` removes them.\n"
+            ),
+            "{}",
+            render(&quiet)
+        );
+
+        let prune = AdrRefreshArgs {
+            prune: true,
+            ..args(Some(&server))
+        };
+        let pruned = refresh(root, &prune, TODAY, Some(&records));
+        assert_eq!(pruned.removed, listed, "{pruned:?}");
+        assert!(!v1.exists() && !gone.exists() && local.exists());
+        assert_eq!(pruned.unaccounted, Some(Vec::new()));
+        let message = pruned.message.unwrap();
+        assert!(
+            message.contains(
+                "Removed 2 rule files under .actual/rules/ that no decision accounts for."
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("comes from a decision now"), "{message}");
+
+        let after = refresh(root, &args(Some(&server)), TODAY, Some(&records));
+        assert!(!after.unaccounted_changed, "{after:?}");
+        assert!(!render(&after).contains("--prune"), "{}", render(&after));
+    }
+
+    #[test]
+    fn prune_removes_nothing_without_a_read_of_every_decision() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, Some("git@github.com:actual-software/actual-cli.git"));
+        let v1 = write(root, ".actual/rules/v1.md", "# A v1 rule file\n");
+        let records = config.path().join(DIR_NAME);
+        let prune = |server: Option<&mockito::Server>| AdrRefreshArgs {
+            prune: true,
+            ..args(server)
+        };
+
+        // Signed out.
+        {
+            let _guards = signed_out(config.path());
+            let report = refresh(root, &prune(None), TODAY, Some(&records));
+            assert!(report.unaccounted.is_none(), "{report:?}");
+            assert!(
+                report.problems.iter().any(|p| p.contains(
+                    "`--prune` removed nothing: it needs a signed-in refresh that reads every \
+                     decision in Actual AI, and you're signed out (`actual login`)."
+                )),
+                "{report:?}"
+            );
+        }
+
+        // Signed in, with a read that fails.
+        let _guards = sign_in(config.path());
+        let mut failing = mockito::Server::new();
+        failing
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        failing
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .with_status(500)
+            .create();
+        let report = refresh(root, &prune(Some(&failing)), TODAY, Some(&records));
+        assert!(report.unaccounted.is_none() && report.removed.is_empty());
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.ends_with("and this one couldn't; run it again.")),
+            "{report:?}"
+        );
+        assert!(v1.exists());
+    }
+
+    #[test]
+    fn the_unaccounted_message_names_ten_files_and_counts_the_rest() {
+        let list: Vec<String> = (0..12)
+            .map(|n| format!(".actual/rules/{n:02}.md"))
+            .collect();
+        let text = message(
+            Mode::SignedIn,
+            &Applied::default(),
+            None,
+            None,
+            &[],
+            Some(&list),
+            None,
+        )
+        .unwrap();
+        assert!(text.contains("  .actual/rules/09.md\n"), "{text}");
+        assert!(!text.contains("10.md"), "{text}");
+        assert!(
+            text.contains("\n  and 2 more; `actual adr refresh --json` lists them all.\n"),
+            "{text}"
+        );
+        let one = message(
+            Mode::SignedIn,
+            &Applied::default(),
+            None,
+            None,
+            &[],
+            Some(&list[..1]),
+            None,
+        )
+        .unwrap();
+        assert!(
+            one.starts_with("1 rule file under .actual/rules/ comes from no decision")
+                && one.ends_with("`actual adr refresh --prune` removes it."),
+            "{one}"
+        );
+        // An empty list is news once, unless a prune just emptied it.
+        assert_eq!(
+            message(
+                Mode::SignedIn,
+                &Applied::default(),
+                None,
+                None,
+                &[],
+                Some(&[]),
+                None
+            )
+            .as_deref(),
+            Some("Every rule file under .actual/rules/ comes from a decision now.")
+        );
+        let pruned = [".actual/rules/v1.md".to_string()];
+        assert_eq!(
+            message(
+                Mode::SignedIn,
+                &Applied::default(),
+                None,
+                None,
+                &pruned,
+                Some(&[]),
+                None
+            )
+            .as_deref(),
+            Some("Removed 1 rule file under .actual/rules/ that no decision accounts for.")
+        );
+    }
+
+    #[test]
     fn the_create_all_message_counts_its_files() {
         let paths = ["docs/adr/a.md".to_string(), "docs/adr/b.md".to_string()];
         let text = message(
@@ -2235,6 +2575,8 @@ mod tests {
             &Applied::default(),
             None,
             Some(&paths),
+            &[],
+            None,
             None,
             None,
         )
@@ -3038,6 +3380,8 @@ mod tests {
             &Applied::default(),
             Some(&list),
             None,
+            &[],
+            None,
             None,
             None,
         )
@@ -3064,6 +3408,8 @@ mod tests {
             &Applied::default(),
             Some(&list),
             None,
+            &[],
+            None,
             None,
             None,
         )
@@ -3087,6 +3433,8 @@ mod tests {
             Mode::SignedOut,
             &Applied::default(),
             Some(&list[..10]),
+            None,
+            &[],
             None,
             None,
             None,
