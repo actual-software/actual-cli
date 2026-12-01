@@ -24,7 +24,7 @@ On Homebrew and npm, `actual self-update` asks before it runs the package manage
 
 ## When it runs
 
-No command waits for the notice's check. After a command finishes, `actual` prints the notice from a small cache file, `~/.actualai/actual/update-check.yaml`, at most once a day. When the cache's last lookup is more than a day old, `actual` records the attempt and starts a background copy of itself that asks the npm registry for the latest version and writes the answer to the cache, so the notice reaches you on a later run. Commands that finish at the same moment share one lookup and one notice: each holds a lock on `update-check.lock`, beside the cache, while it reads and updates the cache.
+No command waits for the notice's check. After a command finishes, `actual` prints the notice from a small cache file, `~/.actualai/actual/update-check.yaml`, at most once a day. When the cache's last lookup is more than a day old, `actual` records the attempt and starts a background copy of itself that asks the npm registry for the latest version and writes the answer to the cache, so the notice reaches you on a later run; once it has the answer, it starts [`actual update --auto`](#automatic-updates). Commands that finish at the same moment share one lookup and one notice: each holds a lock on `update-check.lock`, beside the cache, while it reads and updates the cache.
 
 ```mermaid
 flowchart TD
@@ -58,7 +58,7 @@ actual 0.16.0 is no longer supported (minimum 0.17.0). Run "actual self-update",
 
 `actual` reads the minimum from the same cache as the notice. Before a command, it asks the registry first (one request, at most 1.5 seconds) when the last answer is more than a week old, or when the cached minimum says this copy is too old, so a lowered minimum lets it run again. It asks at most once an hour across all its processes, so a machine that can't reach the registry waits at most once an hour. With no answer and nothing cached, it runs. A copy built from source prints the same message as a warning and runs anyway, and never asks the registry before a command. A `minimum` newer than the same answer's `latest` counts as no minimum, since no release could meet it.
 
-These always run: `actual --version`, `actual version`, `actual help` and `--help`, `actual self-update`, `actual plugin update`, `actual rules report-use`, `actual adr refresh`, and the internal commands. Below the minimum, `actual self-update` runs even with update checks turned off, so the command the message names always works. It still refuses under `CI`; install a newer pinned release there.
+These always run: `actual --version`, `actual version`, `actual help` and `--help`, `actual self-update`, `actual plugin update`, `actual update --auto`, `actual rules report-use`, `actual adr refresh`, and the internal commands. Below the minimum, `actual self-update` runs even with update checks turned off, so the command the message names always works. It still refuses under `CI`; install a newer pinned release there.
 
 Turning update checks off doesn't turn this off: `ACTUAL_NO_UPDATE_CHECK` and `update_check.enabled: false` stop the notice, `actual version --check` and the background lookup, not this one.
 
@@ -76,11 +76,11 @@ Codex gets "then start a new Codex thread and choose "Trust all and continue"." 
 
 ## Automatic updates
 
-`actual` and the Actual plugin keep themselves up to date. `actual update --auto` runs in the background when a Claude Code or Codex session starts, and once a day after a command you run at a terminal. In order:
+`actual` and the Actual plugin keep themselves up to date. `actual update --auto` runs in the background when a Claude Code or Codex session starts (a plugin from before 0.19.0's release starts it from its session-start brief or ADR refresh, at most once a day), and once a day after a command you run at a terminal. In order:
 
 1. When a newer release of `actual` is out, it upgrades actual as [`actual self-update --yes`](SELF_UPDATE.md) does: Homebrew's or npm's upgrade for their installs, the signed release for a hand-downloaded copy. It tries each release at most once a day, so a Homebrew tap that doesn't have it yet isn't asked at every session start. While npm installs the new release, a hook in an open session may briefly find no `actual`.
 2. It updates the plugin in Claude Code and Codex, at most once a day each, and right away after upgrading actual. A new Claude Code plugin applies once you restart Claude Code.
-3. For Codex, it keeps a copy of the installed plugin in `~/.actualai/actual/codex-plugin/` and declares the plugin's hooks in your Codex hooks file, `~/.codex/hooks.json` (or under `$CODEX_HOME`), after any hooks of your own, which never move. Codex asks you once, in a new thread, to trust them: choose "Trust all and continue". Later plugin versions run through the same entries, so Codex doesn't ask again. When you remove the plugin from Codex or turn it off, the hooks are removed at the next session start or `actual` command; to remove them by hand, delete the entries in `hooks.json` whose command contains `.actualai/actual/codex-plugin/current`.
+3. For Codex, it keeps a copy of the installed plugin in `~/.actualai/actual/codex-plugin/` and declares the plugin's hooks in your Codex hooks file, `~/.codex/hooks.json` (or under `$CODEX_HOME`), after any hooks of your own, which never move. Codex asks you once, in a new thread, to trust them: choose "Trust all and continue". Later plugin versions run through the same entries, so Codex asks again only when a release changes one of the hooks themselves. When you remove the plugin from Codex or turn it off, the hooks are removed at the next Codex session start; to remove them by hand, delete the entries in `hooks.json` whose command contains `.actualai/actual/codex-plugin/current`.
 
 After installing the plugin in Codex, run `actual plugin update --agent codex` once, then start a new Codex thread and trust the hooks.
 
@@ -88,7 +88,7 @@ It prints nothing on stdout and always exits 0. It doesn't run under `CI`, insid
 
 ## Turning it off
 
-Either of these stops the notice's requests to the registry, including the one `actual version --check` makes (the [supported-version check](#supported-versions) still runs):
+Either of these stops the notice's requests to the registry, including the one `actual version --check` makes, and [automatic updates](#automatic-updates) (the [supported-version check](#supported-versions) still runs):
 
 ```bash
 export ACTUAL_NO_UPDATE_CHECK=1                # any non-empty value

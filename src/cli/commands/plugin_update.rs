@@ -16,7 +16,7 @@ use crate::error::ActualError;
 
 /// The plugin's id in Claude Code and Codex.
 const PLUGIN_ID: &str = "actual-cli@actual-cli-skills";
-pub(crate) const MARKETPLACE: &str = "actual-cli-skills";
+const MARKETPLACE: &str = "actual-cli-skills";
 
 /// What `actual plugin update` reads from the machine it runs on.
 pub(crate) struct Setup {
@@ -34,7 +34,7 @@ pub fn exec(args: &PluginArgs) -> Result<(), ActualError> {
     };
     let PluginAction::Update(args) = &args.action;
     // Wait for any `actual update --auto` running, which edits the same files.
-    let _lock = auto_update::lock(&setup.dir);
+    let _lock = auto_update::lock(&setup.dir, &mut std::io::stderr());
     update(
         &setup,
         args,

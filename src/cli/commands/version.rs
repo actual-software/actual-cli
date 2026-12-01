@@ -30,6 +30,11 @@ fn report(args: &VersionArgs, url: &str) -> String {
 /// exited.
 pub fn exec_refresh() -> Result<(), ActualError> {
     refresh_from(&update_check::registry_url());
+    // With the answer recorded, bring actual and the plugin up to date.
+    let exe_and_dir = std::env::current_exe()
+        .ok()
+        .zip(crate::config::paths::config_dir().ok());
+    exe_and_dir.map(|(exe, dir)| crate::cli::commands::auto_update::spawn(&exe, &dir, None));
     Ok(())
 }
 

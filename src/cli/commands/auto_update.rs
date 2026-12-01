@@ -105,35 +105,57 @@ fn look_up_latest(context: &Context) -> Option<String> {
     )
 }
 
-/// A plugin's SessionStart hook (`rules brief --claude-session-start` or
-/// `--codex-session-start`, which every released plugin runs) starts a
-/// detached `actual update --auto` for its agent. A plugin that runs
-/// `update --auto` itself finds that one already holding the lock.
-pub fn after_session_start(command: &crate::cli::args::Command) {
-    use crate::cli::args::{Command, RulesAction};
-    let Command::Rules(rules) = command else {
-        return;
-    };
-    let RulesAction::Brief(args) = &rules.action else {
-        return;
-    };
-    let agent = if args.claude_session_start {
-        PluginAgent::Claude
-    } else if args.codex_session_start {
-        PluginAgent::Codex
-    } else {
-        return;
+/// For a plugin released before `update --auto`, which never runs it: its
+/// session-start brief (`rules brief --claude-session-start` or
+/// `--codex-session-start`) and its ADR refresh (`adr refresh`, which Claude
+/// Code's preflight runs) start a detached `actual update --auto` for its
+/// agent, unless that agent's plugin step already ran today. A plugin that
+/// reports its version runs `update --auto` itself, so it starts nothing.
+pub fn for_older_plugins(command: &crate::cli::args::Command) {
+    use crate::cli::args::{AdrAction, Command, RulesAction};
+    let codex_host = std::env::var_os("ACTUAL_HOOK_HOST").as_deref() == Some("codex".as_ref());
+    let agent = match command {
+        Command::Rules(rules) => match &rules.action {
+            RulesAction::Brief(args) if args.claude_session_start => PluginAgent::Claude,
+            RulesAction::Brief(args) if args.codex_session_start => PluginAgent::Codex,
+            _ => return,
+        },
+        Command::Adr(adr) if matches!(adr.action, AdrAction::Refresh(_)) && codex_host => {
+            PluginAgent::Codex
+        }
+        Command::Adr(adr) if matches!(adr.action, AdrAction::Refresh(_)) => PluginAgent::Claude,
+        _ => return,
     };
     // A run with its own config directory, as in tests, or under CI or a
     // command actual started, starts nothing.
     if ["ACTUAL_CONFIG", "ACTUAL_CONFIG_DIR", "CI"]
         .into_iter()
+        .chain([crate::version_gate::PLUGIN_VERSION_ENV])
         .chain([crate::runner::subprocess::SUBPROCESS_MARKER_ENV])
         .any(update_check::env_is_set)
     {
         return;
     }
-    if let (Ok(exe), Ok(dir)) = (std::env::current_exe(), crate::config::paths::config_dir()) {
+    start_unless_done_today(
+        std::env::current_exe().ok(),
+        crate::config::paths::config_dir().ok(),
+        agent,
+        Utc::now(),
+    );
+}
+
+/// Start `update --auto --agent <agent>` unless its plugin step ran within
+/// the day: one file read on the hook's path, and no process at all.
+fn start_unless_done_today(
+    exe: Option<PathBuf>,
+    dir: Option<PathBuf>,
+    agent: PluginAgent,
+    now: DateTime<Utc>,
+) {
+    let (Some(exe), Some(dir)) = (exe, dir) else {
+        return;
+    };
+    if !update_check::within_a_day(stamped(&dir, &stamp(agent)), now) {
         spawn(&exe, &dir, Some(agent));
     }
 }
@@ -255,13 +277,13 @@ fn run(context: &Context, agent: Option<PluginAgent>, err: &mut dyn Write) {
                     };
                     (before, after)
                 }
-                _ => {
-                    let cached = context
-                        .codex_home
-                        .as_deref()
-                        .map_or(Installed::Unknown, cached_codex_plugin);
-                    (cached.clone(), cached)
-                }
+                // Not due: Codex isn't asked, so this run only notices that
+                // it removed the plugin, and never declares hooks a plugin
+                // turned off would get back.
+                _ => match context.codex_home.as_deref().map(cached_codex_plugin) {
+                    Some(Installed::No) => (Installed::No, Installed::No),
+                    _ => continue,
+                },
             };
         if agent == PluginAgent::Codex {
             codex_step(
@@ -277,13 +299,25 @@ fn run(context: &Context, agent: Option<PluginAgent>, err: &mut dyn Write) {
 
 /// The Codex plugin version in Codex's cache, read without starting Codex:
 /// the newest version directory there (not one of actual's links), or none
-/// once Codex removed the plugin.
+/// once Codex removed the plugin or `config.toml` turns it off.
 fn cached_codex_plugin(codex_home: &Path) -> Installed {
+    let turned_off = std::fs::read_to_string(codex_home.join("config.toml"))
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|config| {
+            config
+                .get("plugins")?
+                .get("actual-cli@actual-cli-skills")?
+                .get("enabled")?
+                .as_bool()
+        })
+        == Some(false);
     let Ok(entries) = std::fs::read_dir(codex_home.join(CODEX_CACHE)) else {
         return Installed::No;
     };
     entries
         .flatten()
+        .filter(|_| !turned_off)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| semver::Version::parse(&entry.file_name().to_string_lossy()).ok())
         .max()
@@ -321,22 +355,30 @@ fn try_lock(lock_path: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
-/// Wait for the lock `update --auto` holds, for `actual plugin update`.
-pub(crate) fn lock(dir: &Path) -> Option<std::fs::File> {
-    update_check::lock_file(&dir.join(LOCK_FILENAME))
+/// The lock `update --auto` holds, for `actual plugin update`, which waits
+/// for it after saying so.
+pub(crate) fn lock(dir: &Path, err: &mut dyn Write) -> Option<std::fs::File> {
+    let path = dir.join(LOCK_FILENAME);
+    try_lock(&path).or_else(|| {
+        let _ = writeln!(err, "Waiting for a background actual update to finish…");
+        update_check::lock_file(&path)
+    })
 }
 
 /// True once this run has recorded `stamp` at `now`. False when it was
 /// recorded within a day of `now`, or can't be written. Called under the
 /// lock.
 fn claim(dir: &Path, stamp: &str, now: DateTime<Utc>) -> bool {
-    let path = dir.join(stamp);
-    let last = std::fs::read_to_string(&path)
+    !update_check::within_a_day(stamped(dir, stamp), now)
+        && crate::config::paths::write_secure(&dir.join(stamp), now.to_rfc3339().as_bytes()).is_ok()
+}
+
+/// When `stamp` was last recorded.
+fn stamped(dir: &Path, stamp: &str) -> Option<DateTime<Utc>> {
+    std::fs::read_to_string(dir.join(stamp))
         .ok()
         .and_then(|text| DateTime::parse_from_rfc3339(text.trim()).ok())
-        .map(|at| at.with_timezone(&Utc));
-    !update_check::within_a_day(last, now)
-        && crate::config::paths::write_secure(&path, now.to_rfc3339().as_bytes()).is_ok()
+        .map(|at| at.with_timezone(&Utc))
 }
 
 /// After Codex's plugin step: keep the hooks declared for the installed
@@ -504,9 +546,11 @@ fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
     Err(std::io::Error::from(ErrorKind::Unsupported))
 }
 
-/// Whether the installed plugin declares hooks of its own: its manifest names
-/// a hooks file that has any. A manifest that can't be read counts as
-/// declaring them, so actual's entries never run beside the plugin's.
+/// Whether the installed plugin declares hooks of its own, as Codex reads
+/// them: the file its manifest's `hooks` names, hooks given there inline, or,
+/// with no `hooks` at all, `hooks/hooks.json`. A manifest or hooks file that
+/// can't be read counts as declaring them, so actual's entries never run
+/// beside the plugin's.
 fn declares_hooks(plugin: &Path) -> bool {
     let read = |path: PathBuf| -> Option<Value> {
         serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
@@ -514,14 +558,16 @@ fn declares_hooks(plugin: &Path) -> bool {
     let Some(manifest) = read(plugin.join(".codex-plugin/plugin.json")) else {
         return true;
     };
-    let Some(file) = manifest.get("hooks") else {
-        return false;
+    let declared = match manifest.get("hooks") {
+        Some(Value::String(file)) => plugin.join(file),
+        None => plugin.join("hooks/hooks.json"),
+        // Hooks given inline, in whatever shape.
+        Some(_) => return true,
     };
-    let path = plugin.join(file.as_str().unwrap_or_default());
-    if !path.is_file() {
+    if !declared.is_file() {
         return false;
     }
-    read(path)
+    read(declared)
         .and_then(|hooks| hooks.get("hooks")?.as_object().cloned())
         .is_none_or(|events| {
             events
@@ -711,14 +757,13 @@ mod tests {
             std::fs::create_dir_all(dir.join("hooks")).unwrap();
             std::fs::create_dir_all(dir.join(".git")).unwrap();
             std::fs::write(dir.join(".git/HEAD"), "ref").unwrap();
-            let manifest = if bundled {
-                json!({"name": "actual-cli", "version": version, "hooks": "./hooks/codex-hooks.json"})
-            } else {
-                json!({"name": "actual-cli", "version": version})
-            };
+            let manifest = json!({"name": "actual-cli", "version": version, "hooks": "./hooks/codex-hooks.json"});
             std::fs::write(dir.join(".codex-plugin/plugin.json"), manifest.to_string()).unwrap();
-            let bundled_hooks =
-                json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "x"}]}]}});
+            let bundled_hooks = if bundled {
+                json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "x"}]}]}})
+            } else {
+                json!({"hooks": {}})
+            };
             std::fs::write(
                 dir.join("hooks/codex-hooks.json"),
                 bundled_hooks.to_string(),
@@ -861,6 +906,18 @@ mod tests {
         assert!(!declares_hooks(&plugin));
         std::fs::remove_file(plugin.join("hooks/codex-hooks.json")).unwrap();
         assert!(!declares_hooks(&plugin));
+        // With no `hooks` in the manifest, Codex reads hooks/hooks.json.
+        let manifest = plugin.join(".codex-plugin/plugin.json");
+        std::fs::write(&manifest, r#"{"name":"actual-cli","version":"1.14.1"}"#).unwrap();
+        assert!(!declares_hooks(&plugin));
+        std::fs::write(
+            plugin.join("hooks/hooks.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[]}]}}"#,
+        )
+        .unwrap();
+        assert!(declares_hooks(&plugin));
+        std::fs::write(&manifest, r#"{"hooks":{"hooks":{}}}"#).unwrap();
+        assert!(declares_hooks(&plugin), "inline hooks");
     }
 
     #[test]
@@ -958,6 +1015,11 @@ mod tests {
         let bridge = m.codex().join(CODEX_CACHE).join("1.15.0");
         assert_eq!(std::fs::read_link(&bridge).unwrap(), copies.join(CURRENT));
         assert!(bridge.join("hooks/preflight.sh").is_file());
+        // An old version Codex kept isn't touched.
+        m.plugin("1.17.0", false, 200);
+        set_up(&m, "1.17.0", Some("1.16.0")).unwrap();
+        let kept = std::fs::symlink_metadata(m.codex().join(CODEX_CACHE).join("1.16.0")).unwrap();
+        assert!(!kept.file_type().is_symlink());
 
         // More than a day later, the retired copy goes.
         install_copy(
@@ -1177,6 +1239,134 @@ exit 0
             2
         );
         assert_eq!(log(&m, "claude").len(), 2);
+        // A failure with no hint prints just its message.
+        let mut err = Vec::new();
+        let failure = ActualError::PluginUpdate {
+            message: "no luck".into(),
+            hint: None,
+            code: 1,
+        };
+        assert!(!report(Err(failure), &mut err));
+        assert_eq!(String::from_utf8(err).unwrap(), "no luck\n");
+    }
+
+    #[test]
+    fn a_plugin_turned_off_in_codex_never_gets_its_hooks_back() {
+        let m = Machine::new();
+        m.plugin("1.15.0", false, 200);
+        let off = r#"{"installed":[{"pluginId":"actual-cli@actual-cli-skills","version":"1.15.0","enabled":false}]}"#;
+        agent(&m, "codex", off, None);
+        let marker = m.marker();
+        let file =
+            json!({"hooks": {"Stop": [ours(&marker, "plan-gate.sh", 200), user_group("guard")]}});
+        std::fs::write(m.codex().join("hooks.json"), file.to_string()).unwrap();
+        let context = context(&m, |_| None);
+        // The day's run asks Codex; the next ones don't, and add nothing.
+        for _ in 0..3 {
+            run_once(&context, Some(PluginAgent::Codex));
+            assert_eq!(m.hooks()["hooks"], json!({"Stop": [user_group("guard")]}));
+        }
+    }
+
+    #[test]
+    fn turning_the_plugin_off_in_codex_removes_its_hooks_at_the_next_run() {
+        let m = Machine::new();
+        m.plugin("1.15.0", false, 200);
+        agent(&m, "codex", &codex_list("1.15.0"), None);
+        let context = context(&m, |_| None);
+        run_once(&context, Some(PluginAgent::Codex));
+        assert!(m.hooks()["hooks"]["Stop"].is_array());
+        let off = "[plugins.\"actual-cli@actual-cli-skills\"]\nenabled = false\n";
+        std::fs::write(m.codex().join("config.toml"), off).unwrap();
+        // The same day, without asking Codex.
+        run_once(&context, Some(PluginAgent::Codex));
+        assert_eq!(m.hooks()["hooks"], json!({}));
+        assert_eq!(
+            log(&m, "codex").len(),
+            1,
+            "only the day's first run asked Codex"
+        );
+    }
+
+    #[test]
+    fn an_older_plugin_starts_an_update_at_most_once_a_day() {
+        let m = Machine::new();
+        let exe = m.bin().join("actual");
+        let calls = m.bin().join("calls");
+        write_executable_script(
+            &exe,
+            format!("#!/bin/sh\necho \"$*\" >> {}\n", calls.display()).as_bytes(),
+        );
+        let now = Utc::now();
+        start_unless_done_today(Some(exe.clone()), Some(m.dir()), PluginAgent::Claude, now);
+        let _ = (0..250).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            calls.exists()
+        });
+        assert!(claim(&m.dir(), &stamp(PluginAgent::Claude), now));
+        start_unless_done_today(Some(exe.clone()), Some(m.dir()), PluginAgent::Claude, now);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "update --auto --agent claude\n"
+        );
+        start_unless_done_today(None, Some(m.dir()), PluginAgent::Codex, now);
+    }
+
+    #[test]
+    fn an_upgraded_actual_updates_the_plugin_the_same_day() {
+        let m = Machine::new();
+        agent(&m, "claude", &claude_list("1.14.1"), None);
+        let mut context = context(&m, |_| Some("999.0.0".into()));
+        context.upgrade = || Ok(());
+        run_once(&context, Some(PluginAgent::Claude));
+        // A newer release still: its own stamp lets it try once more.
+        context.latest = |_| Some("999.1.0".into());
+        run_once(&context, Some(PluginAgent::Claude));
+        assert_eq!(log(&m, "claude").len(), 4, "the plugin step ran both times");
+    }
+
+    #[test]
+    fn the_codex_step_reports_what_it_couldnt_do_and_skips_an_unreadable_list() {
+        let m = Machine::new();
+        let mut err = Vec::new();
+        let unknown = Installed::Unknown;
+        codex_step(&m.dir(), Some(&m.codex()), &unknown, &unknown, &mut err);
+        codex_step(&m.dir(), None, &unknown, &Installed::No, &mut err);
+        assert!(err.is_empty());
+        codex_step(
+            &m.dir(),
+            Some(&m.codex()),
+            &unknown,
+            &Installed::Yes("x".into()),
+            &mut err,
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(
+            err.starts_with("Couldn't set up the Actual hooks for Codex:"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn plugin_update_says_when_it_waits_for_a_background_run() {
+        let m = Machine::new();
+        let held = try_lock(&m.dir().join(LOCK_FILENAME)).unwrap();
+        let mut err = Vec::new();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(held);
+            });
+            assert!(lock(&m.dir(), &mut err).is_some());
+        });
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "Waiting for a background actual update to finish…\n"
+        );
+        let mut quiet = Vec::new();
+        assert!(lock(&m.dir(), &mut quiet).is_some());
+        assert!(quiet.is_empty());
     }
 
     #[test]
@@ -1291,11 +1481,13 @@ exit 0
             vec!["actual", "rules", "brief", "--claude-session-start"],
             vec!["actual", "rules", "brief", "--codex-session-start"],
             vec!["actual", "rules", "brief", "--codex-hook"],
+            vec!["actual", "adr", "refresh"],
+            vec!["actual", "adr", "list"],
             vec!["actual", "rules", "ls"],
             vec!["actual", "version"],
         ] {
             use clap::Parser;
-            after_session_start(&crate::cli::args::Cli::parse_from(argv).command);
+            for_older_plugins(&crate::cli::args::Cli::parse_from(argv).command);
         }
         assert!(!is_root(&m.dir()));
         {
@@ -1306,8 +1498,15 @@ exit 0
             let _b = EnvGuard::remove("ACTUAL_CONFIG");
             let _c = EnvGuard::remove("CI");
             let _d = EnvGuard::remove(crate::runner::subprocess::SUBPROCESS_MARKER_ENV);
+            let _e = EnvGuard::remove(crate::version_gate::PLUGIN_VERSION_ENV);
             let start = ["actual", "rules", "brief", "--codex-session-start"];
-            after_session_start(&crate::cli::args::Cli::parse_from(start).command);
+            for_older_plugins(&crate::cli::args::Cli::parse_from(start).command);
+            // An older Codex plugin's refresh names its host; the day's
+            // stamp then keeps it from starting anything.
+            let _host = EnvGuard::set("ACTUAL_HOOK_HOST", "codex");
+            assert!(claim(&m.dir(), &stamp(PluginAgent::Codex), Utc::now()));
+            let refresh = ["actual", "adr", "refresh"];
+            for_older_plugins(&crate::cli::args::Cli::parse_from(refresh).command);
         }
         let _none = EnvGuard::remove("CODEX_HOME");
         assert_eq!(codex_home(), Some(m.home.path().join(".codex")));

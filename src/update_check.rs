@@ -290,9 +290,10 @@ fn someone_is_watching(stdout_is_terminal: bool, stderr_is_terminal: bool) -> bo
 }
 
 /// After a successful command [`should_run_after`] picked: print the notice
-/// the cache holds, at most once a day, and when the last lookup is more than
-/// a day old, start a detached refresh and a detached `actual update --auto`.
-/// Never waits on the network, and never fails the command.
+/// the cache holds, at most once a day, and start a detached refresh when the
+/// last lookup is more than a day old; once it records its answer, the refresh
+/// starts `actual update --auto`. Never waits on the network, and never fails
+/// the command.
 pub fn after_command() {
     let config = crate::config::paths::load().ok();
     let refresh = after_command_with(
@@ -371,17 +372,14 @@ fn notice(latest: &str, channel: Channel) -> String {
     )
 }
 
-/// Start `actual __update-check` and `actual update --auto` as detached
-/// children, or do nothing without an executable. Its stdio is null so it cannot touch the terminal, and nothing
+/// Start `actual __update-check` as a detached child, or do nothing without an
+/// executable. Its stdio is null so it cannot touch the terminal, and nothing
 /// waits for it: it outlives this command and records its answer in the cache
 /// for a later run.
 fn spawn_refresh_from(exe: Option<PathBuf>) {
     let Some(exe) = exe else {
         return;
     };
-    if let Ok(dir) = crate::config::paths::config_dir() {
-        crate::cli::commands::auto_update::spawn(&exe, &dir, None);
-    }
     let mut child = std::process::Command::new(exe);
     child
         .arg(REFRESH_COMMAND)
@@ -785,6 +783,19 @@ mod tests {
             fresh_latest(None, "http://127.0.0.1:9/", Some(&cache), later).as_deref(),
             Some("9.0.0")
         );
+        // A lookup that answers is recorded and returned.
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/tags")
+            .with_body(r#"{"latest":"9.1.0"}"#)
+            .create();
+        let url = format!("{}/tags", server.url());
+        let next_day = later + chrono::Duration::hours(30);
+        assert_eq!(
+            fresh_latest(Some(&config), &url, Some(&cache), next_day).as_deref(),
+            Some("9.1.0")
+        );
+        mock.assert();
         let unlockable = dir.path().join("file");
         std::fs::write(&unlockable, "").unwrap();
         assert_eq!(
