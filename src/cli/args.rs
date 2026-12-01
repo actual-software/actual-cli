@@ -994,7 +994,8 @@ pub struct AdrNormalizeArgs {
     pub yes: bool,
 
     /// A JSON file of extractions, keyed by each doc's path from the
-    /// repository root, used instead of a model.
+    /// repository root, used instead of a model. Each field an extraction
+    /// sets replaces what the doc's layout gave.
     #[arg(long, value_name = "FILE")]
     pub extracted: Option<std::path::PathBuf>,
 

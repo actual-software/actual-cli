@@ -786,8 +786,10 @@ async fn run_normalize<R: StructuredRunner>(
         let mut read = normalize::read(&text);
         keep_declared_scope(&entry, &mut read.found);
         let mut merged = read.found.clone();
+        // An agent's extraction is a correction of what the layout gave, so
+        // each field it sets wins; a model's answer only fills the gaps.
         if let Some(extraction) = keyed(&extracted, &rel, &entry.path) {
-            merged = extraction.overlay(&read.found);
+            merged = read.found.overlay(&extraction);
         }
         converting.push(Prepared {
             entry,
@@ -1954,6 +1956,40 @@ mod tests {
         assert!(err.to_string().contains("keyed by path"), "{err}");
         a.answers = Some(root.join("missing.json"));
         assert!(run(&a, root, None, None).is_err());
+    }
+
+    #[test]
+    fn an_extraction_replaces_the_policies_and_fields_the_layout_gave() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let doc = adr(
+            root,
+            "0011-events.md",
+            "# Events\n\nStatus: Proposed\n\n## Context\n\n- Services call each other.\n\n\
+             ## Decision\n\n- MUST: Use Kafka.\n- MUST: All services under services/\n",
+        );
+        let extracted = root.join("extracted.json");
+        write(
+            &extracted,
+            r#"{"docs/adr/0011-events.md": {
+                "status": "accepted",
+                "policies": ["MUST: Services publish domain events to Kafka."]
+            }}"#,
+        );
+        let mut a = args(&[]);
+        a.extracted = Some(extracted);
+        let report = run(&a, root, None, None).unwrap();
+        let events = file(&report, "0011-events.md");
+        assert_eq!(events.outcome, Outcome::Written, "{events:#?}");
+        assert_eq!(events.status.as_deref(), Some("accepted"));
+        let written = std::fs::read_to_string(doc).unwrap();
+        assert!(
+            written.contains("1. MUST: Services publish domain events to Kafka."),
+            "{written}"
+        );
+        assert!(!written.contains("2. MUST"), "{written}");
+        // A field it leaves out is still the file's.
+        assert!(written.contains("- Services call each other."), "{written}");
     }
 
     #[test]
