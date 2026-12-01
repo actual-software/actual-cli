@@ -38,7 +38,7 @@ The reason's first word can be a reason code: `misread`, `not-here`, `adr-wrong`
 
 ## Output
 
-Exit code 0 in every case below. Stdout is one JSON object, or nothing. When this CLI or the plugin is out of date ([supported versions](UPDATE_CHECK.md#supported-versions)), it records nothing: it exits 78 with the reason on stderr, or, for a plugin that sets no `ACTUAL_PLUGIN_VERSION`, prints nothing and exits 0.
+Exit code 0 in every case below. Stdout is one JSON object, or nothing. When this CLI or the plugin is out of date ([supported versions](https://github.com/actual-software/actual-cli/blob/ee0397a829b8f323a6a3ea3325bf04bd7dd4022b/docs/UPDATE_CHECK.md#supported-versions)), it records nothing: it exits 78 with the reason on stderr, or, for a plugin that sets no `ACTUAL_PLUGIN_VERSION`, prints nothing and exits 0.
 
 ### Not an override command
 
