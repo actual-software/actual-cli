@@ -1090,6 +1090,9 @@ mod tests {
     #[test]
     fn test_not_logged_in_exit_code_hint_and_display() {
         assert_eq!(ActualError::NotLoggedIn.exit_code(), 2);
+        // A status a command already printed exits with its own code.
+        assert_eq!(ActualError::Reported(2).exit_code(), 2);
+        assert_eq!(ActualError::Reported(2).to_string(), "exit status 2");
         assert_eq!(
             ActualError::NotLoggedIn.hint(),
             Some(Cow::Borrowed("actual login"))
