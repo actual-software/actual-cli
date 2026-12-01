@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On claude-cli, codex-cli and cursor-cli, a rank of a diff over about 64 KiB no longer fails and falls back to the first pass, a `plan-check` of a plan over about 115 KiB no longer fails, and a prompt no longer shows in the process list: these runners now read the prompt on stdin, not as an argument. On cursor-cli, Cursor no longer receives input you pipe into `actual`; `actual` still reads it. See [Privacy and telemetry](https://docs.actual.ai/resources/privacy-and-telemetry)
 
 ### Fixed
+- `impl-check` leaves `.actual/rules/` out of the working-tree diff it reads, in the plugin's end-of-turn hook and when run with no diff given. Before, the rule files `actual adr refresh` wrote at session start were judged as the agent's change: a turn that changed nothing could take seconds and end with a note that only some of the rules were checked. `--diff-file` and a piped diff are checked as given
 - On claude-cli, a `plan-check` or `impl-check` no longer ends `not_checked` when `claude-sonnet-5-5`, the judge's default since 0.19.0, leaves a rule out of its answer: the model gets one more turn to send the whole answer again. On one 11 KB diff, 8 of 10 checks didn't run in 0.19.0; now 10 of 10 run. A check takes about 2 seconds longer only when an answer has to be resent. The rule ranking behind `plan-check`, `impl-check` and `actual rules rank`, and `actual adr normalize`'s model, get the same extra turn on claude-cli
 
 ## [0.19.0] - 2026-12-01
