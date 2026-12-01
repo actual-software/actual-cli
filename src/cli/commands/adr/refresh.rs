@@ -1268,14 +1268,14 @@ mod tests {
         );
         let mut two = quiet.clone();
         two.unnormalized.push(two.unnormalized[0].clone());
+        let text = render(&two);
         assert!(
-            render(&two).contains(
+            text.contains(
                 "2 files under docs/adr/ aren't normalized, so they get no rule file. \
                  `actual adr normalize --all --dry-run` shows how they would convert, and \
                  `actual adr discover` lists them.\n"
             ),
-            "{}",
-            render(&two)
+            "{text}"
         );
 
         // The list empties: said once.
