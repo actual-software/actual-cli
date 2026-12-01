@@ -166,12 +166,10 @@ pub(super) fn refresh(
                 repo: repo.as_ref(),
                 unresolved: unresolved.as_ref(),
                 changed_since: record.changed_since.as_ref(),
-                // A rule file written from Actual AI that's gone from disk (a
-                // branch switch, a clean) comes back only with a full read.
-                full: args.full
-                    || record.rules.iter().any(|(id, entry)| {
-                        entry.origin == Origin::ActualAi && !on_disk.contains_key(id)
-                    }),
+                full: args.full,
+                missing: record.rules.iter().any(|(id, entry)| {
+                    entry.origin == Origin::ActualAi && !on_disk.contains_key(id)
+                }),
             };
             match read_cloud(root, &creds, &args.api, args.timeout_ms, cached) {
                 Ok(read) => {
@@ -239,18 +237,21 @@ pub(super) fn refresh(
                     // The slot is claimed under the record's lock first, so
                     // refreshes cut off together (Codex runs a Stop's hooks at
                     // once) start one between them.
-                    // While a background read can still be running, a cut-off
-                    // refresh says what it will bring rather than that this
-                    // one timed out.
+                    // Only the first, on a checkout no read has reached yet,
+                    // promises the rule files: one after it may never finish
+                    // either.
                     match (full_cut_off && !args.full)
                         .then(|| dir.map(|dir| claim_background_read(dir, root)))
                         .flatten()
                     {
-                        Some(Claim::Claimed) => {
+                        Some(Claim::Started { first }) => {
                             spawn_background_read(root, &args.api);
-                            problems.push(BACKGROUND_READ_STARTED.to_string());
+                            problems.push(if first {
+                                BACKGROUND_READ_STARTED.to_string()
+                            } else {
+                                problem
+                            });
                         }
-                        Some(Claim::Running) => problems.push(BACKGROUND_READ_STARTED.to_string()),
                         _ => problems.push(problem),
                     }
                     // After a full read fails or is cut off, the next asks
@@ -457,8 +458,11 @@ struct Cached<'a> {
     repo: Option<&'a ConnectedRepo>,
     unresolved: Option<&'a Unresolved>,
     changed_since: Option<&'a ChangedSince>,
-    /// Read every decision, though a changed-since read would do.
+    /// Read every decision (`--full`), whatever else holds.
     full: bool,
+    /// A rule file written from Actual AI is gone from disk (a branch
+    /// switch, a clean), which only a full read brings back: one is due.
+    missing: bool,
 }
 
 /// A signed-in read of a connected repository's decisions.
@@ -612,15 +616,17 @@ async fn read_decisions(
         repo_id,
     };
     // Only what changed since the last read, while it was of this repository
-    // and the last full read is recent. A changed-since read that fails, such
-    // as one an api-service without it turns down, falls back to a full read.
+    // and no full read is due, or the last one failed. A changed-since read
+    // that fails, such as one an api-service without it turns down, falls
+    // back to a full read.
     let since = cached
         .changed_since
         .filter(|last| {
             reuse.is_some()
                 && !cached.full
                 && last.repo_id == connected.repo_id
-                && (last.last_read_failed || Utc::now() - last.full_read_at < FULL_READ_EVERY)
+                && (last.last_read_failed
+                    || (!cached.missing && Utc::now() - last.full_read_at < FULL_READ_EVERY))
         })
         .map(|last| last.as_of.as_str());
     if let Some(since) = since {
@@ -690,37 +696,31 @@ fn refused(e: &ActualError) -> bool {
 /// lock. A record that can't be saved starts none, since the read couldn't
 /// keep what it read either.
 fn claim_background_read(dir: &Path, root: &Path) -> Claim {
-    let mut claim = Claim::Idle;
-    let saved = save(dir, root, |record| {
+    let mut claim = Claim::Skipped;
+    save(dir, root, |record| {
         let now = Utc::now();
-        match record.background_read_at {
-            Some(at) if now - at < BACKGROUND_READ_EVERY => {
-                if now - at < chrono::TimeDelta::milliseconds(BACKGROUND_TIMEOUT_MS as i64) {
-                    claim = Claim::Running;
-                }
-            }
-            _ => {
-                record.background_read_at = Some(now);
-                claim = Claim::Claimed;
-            }
+        if record
+            .background_read_at
+            .is_none_or(|at| now - at >= BACKGROUND_READ_EVERY)
+        {
+            claim = Claim::Started {
+                first: record.background_read_at.is_none() && record.changed_since.is_none(),
+            };
+            record.background_read_at = Some(now);
         }
-    });
-    if saved.is_err() {
-        return Claim::Idle;
-    }
-    claim
+    })
+    .map_or(Claim::Skipped, |()| claim)
 }
 
 /// What [`claim_background_read`] found.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Claim {
-    /// This refresh starts the background read.
-    Claimed,
-    /// One started within its time box can still be running.
-    Running,
-    /// None is running and none may start yet, or the record couldn't be
-    /// saved, so none starts.
-    Idle,
+    /// This refresh starts the background read; `first` when no read of
+    /// this checkout has finished or been tried in the background before.
+    Started { first: bool },
+    /// One started within [`BACKGROUND_READ_EVERY`], or the record couldn't
+    /// be saved, so none starts.
+    Skipped,
 }
 
 /// Run `actual` with `args` detached, in its own process group as the
@@ -1419,8 +1419,31 @@ mod tests {
         assert_eq!(after.full_read_at, since.full_read_at);
 
         // A rule file deleted locally is written back by a full read, though a
-        // changed-since read would otherwise do.
+        // changed-since read would otherwise do. When that full read fails,
+        // the next still asks only for what changed.
         std::fs::remove_file(&rule).unwrap();
+        let full_fails = server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Exact(full_query.clone()))
+            .with_status(500)
+            .expect(1)
+            .create();
+        let still_delta = server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::UrlEncoded(
+                "updated_since".into(),
+                "2026-11-25T10:01:00.000Z".into(),
+            ))
+            .with_status(200)
+            .with_body(r#"{"adrs":[],"suggestions":[],"as_of":"2026-11-25T10:01:00.000Z"}"#)
+            .expect(1)
+            .create();
+        assert!(refresh(root, &args(Some(&server)), TODAY, dir).kept);
+        refresh(root, &args(Some(&server)), TODAY, dir);
+        full_fails.assert();
+        still_delta.assert();
+        full_fails.remove();
+        still_delta.remove();
         let no_delta = server
             .mock("GET", "/v1/gcp/product/decisions")
             .match_query(Matcher::UrlEncoded(
@@ -1542,6 +1565,41 @@ mod tests {
             Utc::now() - load(&records, root).changed_since.unwrap().full_read_at < FULL_READ_EVERY
         );
         due.assert();
+        due.remove();
+
+        // A checkout whose remote now names another connected repository
+        // reads all of that repository's decisions, not the changes since
+        // the other's as_of.
+        let other = "55555555-5555-4555-8555-555555555555";
+        std::process::Command::new("git")
+            .args([
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:fork-owner/web.git",
+            ])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let not_since = server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Regex("updated_since".into()))
+            .expect(0)
+            .create();
+        let other_full = server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Exact(format!(
+                "organization_id={ORG}&repository_id={other}&include_summaries=false"
+            )))
+            .with_status(200)
+            .with_body(r#"{"adrs":[],"suggestions":[],"as_of":"2026-11-25T10:04:00.000Z"}"#)
+            .expect(1)
+            .create();
+        let moved = refresh(root, &args(Some(&server)), TODAY, dir);
+        assert!(!moved.kept, "{moved:?}");
+        not_since.assert();
+        other_full.assert();
+        assert_eq!(load(&records, root).changed_since.unwrap().repo_id, other);
     }
 
     #[test]
@@ -1850,6 +1908,20 @@ mod tests {
         assert!(rendered.starts_with("warning: "), "{rendered}");
 
         git_repo(root, Some("git@github.com:actual-software/actual-cli.git"));
+        // A repository lookup that fails keeps the rule files, and remembers
+        // no repository.
+        let lookup_fails = server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(503)
+            .create();
+        let report = refresh(root, &args(Some(&server)), TODAY, dir);
+        assert!(
+            report.kept && report.problems[0].starts_with("Couldn't read your decisions"),
+            "{report:?}"
+        );
+        assert!(load(&records, root).connected_repo.is_none());
+        lookup_fails.remove();
         server
             .mock("GET", "/v1/connected-repos")
             .match_query(Matcher::Any)
@@ -1901,20 +1973,14 @@ mod tests {
         assert_eq!(load(&records, root).connected_repo, Some(found));
         no_lookup.assert();
         // While that read can still be running, a cut-off refresh starts no
-        // other and says the same; once its time box is over, it says this
-        // one timed out, and a while later one starts again.
+        // other; a while later one starts again. Neither promises anything,
+        // since the first may never have finished: they say this one timed
+        // out.
+        let timed_out = |report: &Report| {
+            report.problems == ["Actual AI didn't answer within 50 ms, so the rule files were left as they are."]
+        };
         let report = refresh(root, &hurried, TODAY, dir);
-        assert_eq!(report.problems, [BACKGROUND_READ_STARTED], "{report:?}");
-        assert_eq!(spawned("adr"), started + 1);
-        save(&records, root, |record| {
-            record.background_read_at = Some(Utc::now() - chrono::TimeDelta::seconds(61));
-        })
-        .unwrap();
-        let report = refresh(root, &hurried, TODAY, dir);
-        assert!(
-            report.problems[0].contains("so the rule files were left as they are"),
-            "{report:?}"
-        );
+        assert!(timed_out(&report), "{report:?}");
         assert_eq!(spawned("adr"), started + 1);
         save(&records, root, |record| {
             record.background_read_at =
@@ -1922,10 +1988,7 @@ mod tests {
         })
         .unwrap();
         let report = refresh(root, &hurried, TODAY, dir);
-        assert!(
-            report.problems[0].contains(BACKGROUND_READ_STARTED),
-            "{report:?}"
-        );
+        assert!(timed_out(&report), "{report:?}");
         assert_eq!(spawned("adr"), started + 2);
         // It reads every decision of this checkout, for at most 60 s.
         let last = SPAWNED.with(|s| s.borrow().last().cloned().unwrap());
@@ -2006,6 +2069,39 @@ mod tests {
         assert!(!report.kept, "{report:?}");
         delta.assert();
         assert!(load(&records, root).changed_since.is_none());
+        // Nor does it move back an as_of a background read saved meanwhile.
+        let since_then = |as_of: &str| ChangedSince {
+            repo_id: REPO.to_string(),
+            as_of: as_of.to_string(),
+            full_read_at: Utc::now(),
+            last_read_failed: false,
+        };
+        save(&records, root, |record| {
+            record.changed_since = Some(since_then("2026-11-25T10:09:00.000Z"));
+        })
+        .unwrap();
+        let mut later = mockito::Server::new();
+        let (meanwhile, checkout) = (records.clone(), root.to_path_buf());
+        let delta = later
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::UrlEncoded(
+                "updated_since".into(),
+                "2026-11-25T10:09:00.000Z".into(),
+            ))
+            .with_status(200)
+            .with_chunked_body(move |w| {
+                save(&meanwhile, &checkout, |record| {
+                    record.changed_since = Some(since_then("2026-11-25T10:30:00.000Z"));
+                })
+                .unwrap();
+                w.write_all(br#"{"adrs":[],"suggestions":[],"as_of":"2026-11-25T10:10:00.000Z"}"#)
+            })
+            .expect(1)
+            .create();
+        refresh(root, &args(Some(&later)), TODAY, dir);
+        delta.assert();
+        let kept_since = load(&records, root).changed_since.unwrap();
+        assert_eq!(kept_since.as_of, "2026-11-25T10:30:00.000Z");
         save(&records, root, |record| record.changed_since = None).unwrap();
 
         // A read Actual AI turns down, as for a repository no longer
