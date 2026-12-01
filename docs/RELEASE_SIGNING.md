@@ -1,8 +1,8 @@
 # Release signing
 
-From v0.12.0, the release workflow publishes `SHA256SUMS`, which lists the four tarballs, on both release pages: [actual-cli](https://github.com/actual-software/actual-cli/releases) and the [actual-releases](https://github.com/actual-software/actual-releases/releases) mirror. A member of the signing group then signs that file by hand and uploads `SHA256SUMS.minisig` to both pages. Until that step finishes, the release isn't signed. Releases through v0.11.0 don't carry either file.
+From v0.12.0, the release workflow publishes `SHA256SUMS`, which lists the four tarballs, on both release pages: [actual-cli](https://github.com/actual-software/actual-cli/releases) and the [actual-releases](https://github.com/actual-software/actual-releases/releases) mirror. Its last step signs that file and uploads `SHA256SUMS.minisig` to both pages, a few minutes after the pages appear. Releases from v0.12.0 to v0.18.0 were signed by hand afterwards, and releases through v0.11.0 don't carry either file.
 
-The signing key is an Ed25519 key in Google Cloud KMS that nobody can view or export; the release workflow can't access it.
+The signing key is an Ed25519 key in Google Cloud KMS that nobody can view or export. The release workflow can ask KMS to sign with it, but only from `release.yml` running on a `v*` tag of this repository, in its `release-signing` environment (see [Who can sign](#who-can-sign)).
 
 The public keys live in [`release-keys/`](../release-keys). Releases are signed with `primary.pub`'s key; `spare.pub` takes over if the primary is ever retired.
 
@@ -38,7 +38,13 @@ timestamp:<seconds since the Unix epoch>	file:SHA256SUMS	tag:<tag>
 
 ## Signing a release
 
-Once the release workflow has published both release pages, one member of the signing group runs `release-sign` from a checkout of `main` (any member will do). Beyond a Rust toolchain, it only needs your own logins:
+The release workflow's `Sign Release` job runs `release-sign` once both release pages are published. Google Cloud trusts the job through Workload Identity Federation, only for `release.yml` pushed as a `v*` tag of this repository and only in the `release-signing` environment, and the service account it becomes can sign with the primary key and nothing else. The job makes the same checks a person's run does (below), signs, and uploads `SHA256SUMS.minisig` to both pages.
+
+If that job fails, the release stays published but unsigned, and the job opens an issue saying so. Re-run the failed job, or have one member of the signing group sign it by hand.
+
+### Signing by hand
+
+One member of the signing group runs `release-sign` from a checkout of `main` (any member will do). Beyond a Rust toolchain, it only needs your own logins:
 
 - `gcloud auth login` with your work account. Membership in the signing group is what lets that account sign with the primary key.
 - `gh auth login` with write access to actual-cli and actual-releases, for the uploads.
@@ -60,6 +66,12 @@ If a check fails, stop. It means something on a release page isn't what the rele
 Sign while the run's artifacts still exist. They're kept for the repository's artifact retention period, 90 days unless someone has changed it.
 
 Maintainers will find the one-time setup of the signing keys, the audit of who signed what, and the steps for rotating to the spare key in the team's internal docs.
+
+### Who can sign
+
+Until v0.18.0, nothing in GitHub could make a signature: only a person in the signing group could, after checking what the workflow published. Now the release workflow signs too, so the signature shows that `release.yml`, as committed at a `v*` tag, built and published the release. Whoever can get a changed `release.yml` to run on a `v*` tag can sign what they like.
+
+The "Release Tags" ruleset lets only the release GitHub App create `v*` tags, and `Tag Release` creates them only on `main`. But the App's key is a repository or organization secret, which a workflow on any branch can read, so anyone with write access to this repository can create a `v*` tag on a commit of their choosing and have its `release.yml` sign. A code owner's review doesn't stand in the way of that. Before this change the same access could already publish to npm, Homebrew and both release pages, but couldn't sign. The signature still catches a tarball or `SHA256SUMS` changed on a release page after the run, since nothing outside a release run can sign.
 
 ## How the signature is made
 
