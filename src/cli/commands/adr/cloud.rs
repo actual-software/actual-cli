@@ -490,6 +490,12 @@ async fn scope_and_publish(
                      update {id} {}` to set it.",
                     flags.join(" ")
                 );
+                if points.len() > 1 {
+                    problem.push_str(
+                        " Its context may also read as one point; add one `--context` per point \
+                         to split it.",
+                    );
+                }
                 if publish {
                     let _ = write!(
                         problem,
@@ -2011,6 +2017,43 @@ mod tests {
             problem.contains(&format!("actual adr publish {ADR}")),
             "{problem}"
         );
+    }
+
+    #[test]
+    fn create_from_a_file_whose_scope_and_context_edit_fails_says_how_to_set_both() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let repo_dir = tempdir().unwrap();
+        let mut server = mockito::Server::new();
+        let (doc, reads, publish) = mock_multi_point_save(
+            &mut server,
+            repo_dir.path(),
+            &["src/**"],
+            "First point. Second point.",
+            0,
+        );
+        server
+            .mock("POST", "/v1/gcp/product/adr-group-update")
+            .with_status(500)
+            .with_body(r#"{"error":"boom"}"#)
+            .create();
+        let args = AdrCreateArgs {
+            allow_duplicate: true,
+            api: AdrApiOptions {
+                json: true,
+                ..api(&server)
+            },
+            ..file_args(&server, doc)
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&block(run_create(&args, tmp.path(), true)).unwrap()).unwrap();
+        reads.assert();
+        publish.assert();
+        assert_eq!(json["status"], "draft", "{json}");
+        let problem = json["scope_problem"].as_str().unwrap();
+        assert!(problem.contains("--scope 'src/**'"), "{problem}");
+        assert!(problem.contains("one `--context` per point"), "{problem}");
     }
 
     #[test]
