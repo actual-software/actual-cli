@@ -1255,6 +1255,82 @@ mod tests {
         assert_eq!(diff.text, small);
     }
 
+    /// The note names at most ten files, then counts the rest.
+    #[test]
+    fn test_skipped_note_names_ten_files_and_counts_the_rest() {
+        let skipped: Vec<String> = (1..=12).map(|i| format!("gen{i:02}.txt")).collect();
+        let note = skipped_note(&skipped).unwrap();
+        assert!(
+            note.contains("these files were left out. Review them yourself"),
+            "{note}"
+        );
+        assert!(note.ends_with("gen09.txt, gen10.txt, and 2 more"), "{note}");
+        assert_eq!(skipped_note(&[]), None);
+    }
+
+    /// A header without `a/` and `b/` prefixes is named as written, and a
+    /// diff that is not UTF-8 is refused rather than misread.
+    #[test]
+    fn test_read_diff_names_an_unprefixed_header_and_refuses_non_utf8() {
+        let input = format!("diff --git old new\n+{}\n", "x".repeat(MAX_DIFF_BYTES));
+        let diff = read_diff(input.as_bytes(), "test").unwrap();
+        assert_eq!(diff.skipped, vec!["old new"]);
+
+        let err = read_diff(&b"diff --git a/x b/x\n+caf\xe9\n"[..], "test").unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+    }
+
+    /// Direct mode with files left out, as text and `--json`, with and
+    /// without anything left to judge, and with `--selection-only`.
+    #[test]
+    fn test_exec_direct_reports_files_too_large_to_check() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let _no_claude = EnvGuard::set("CLAUDE_BINARY", "/nonexistent/path/to/claude");
+        let root = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let big = format!(
+            "diff --git a/package-lock.json b/package-lock.json\n+{}\n",
+            "x".repeat(MAX_DIFF_BYTES)
+        );
+        let small = "diff --git a/services/auth/oauth/sign.rs b/services/auth/oauth/sign.rs\n--- a/services/auth/oauth/sign.rs\n+++ b/services/auth/oauth/sign.rs\n@@ -1 +1 @@\n+sign_rs256();\n";
+        let diff_dir = tempdir().unwrap();
+        let with_small = diff_dir.path().join("with-small.diff");
+        std::fs::write(&with_small, format!("{small}{big}")).unwrap();
+        let only_big = diff_dir.path().join("only-big.diff");
+        std::fs::write(&only_big, &big).unwrap();
+
+        let mut args = base_args();
+        args.repo = Some(root.path().to_path_buf());
+        args.rules_dir = Some(crate::rules::rules_dir(root.path()));
+        args.no_rank = true;
+        for (file, json, selection_only) in [
+            (&with_small, false, true),
+            (&with_small, false, false),
+            (&with_small, true, false),
+            (&only_big, false, false),
+            (&only_big, true, false),
+        ] {
+            args.diff_file = Some(file.clone());
+            args.json = json;
+            args.selection_only = selection_only;
+            assert!(
+                exec(&args).is_ok(),
+                "{file:?} json={json} selection_only={selection_only}"
+            );
+        }
+    }
+
+    /// The working-tree diff stops git and reports it when the diff cannot be
+    /// read, here because a changed file is not UTF-8.
+    #[test]
+    fn test_working_tree_diff_errors_on_a_diff_that_is_not_utf8() {
+        let repo = git_repo_with_baseline();
+        std::fs::write(repo.path().join("latin1.txt"), b"caf\xe9\n").unwrap();
+        let err = working_tree_diff(repo.path()).unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+    }
+
     /// A file that fits stays even when a larger one follows it: the
     /// lockfile goes, not the source file read before it.
     #[test]
@@ -2145,13 +2221,30 @@ mod tests {
         let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
         assert!(notice.contains("bundle.min.js"), "{out:?}");
 
-        std::fs::remove_file(repo.path().join("oauth.rs")).unwrap();
+        // Only the oversized file changed: nothing is judged, the note alone.
+        let bare = git_repo_with_baseline();
+        std::fs::write(
+            bare.path().join("bundle.min.js"),
+            "x".repeat(MAX_DIFF_BYTES + 1),
+        )
+        .unwrap();
+        args.repo = Some(bare.path().to_path_buf());
         let out = stop(&args, "sess-impl-big-only");
         assert_eq!(out.len(), 1, "{out:?}");
         let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
+        assert_eq!(
+            notice,
+            "This change is too large to check in full against your rules, so this file was left out. Review it yourself: bundle.min.js",
+            "{out:?}"
+        );
+
+        // No rules at all: the "nothing applies" status keeps the note.
+        std::fs::write(bare.path().join("service.rs"), "fn handler() { 9 }\n").unwrap();
+        let out = stop(&args, "sess-impl-big-bare");
+        let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
         assert!(
-            notice.starts_with("This change is too large to check")
-                && notice.contains("bundle.min.js"),
+            notice.starts_with("No committed rule")
+                && notice.ends_with("Review it yourself: bundle.min.js"),
             "{out:?}"
         );
     }
