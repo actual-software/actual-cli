@@ -522,16 +522,12 @@ pub(super) fn saved_diff_path(session_id: &str) -> Option<PathBuf> {
 /// the same owner-only mode and 7-day prune. With telemetry off nothing is
 /// written and the note names no file.
 pub(super) fn keep_diff(session_id: &str, diff: &str) {
-    if !reported() {
-        return;
+    if let Some(path) = saved_diff_path(session_id).filter(|_| reported()) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = crate::config::paths::write_secure(&path, diff.as_bytes());
     }
-    let Some(path) = saved_diff_path(session_id) else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = crate::config::paths::write_secure(&path, diff.as_bytes());
 }
 
 /// Remove the saved diff: the rest has been judged, or the next prompt began.

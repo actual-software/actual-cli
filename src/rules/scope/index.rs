@@ -3156,6 +3156,32 @@ copy to src/copy.rs
         assert!(slugs_for_diff(&index, &diff).is_empty());
     }
 
+    /// What git writes before the first file, and a name that does not decode,
+    /// are read without naming a file.
+    #[test]
+    fn test_diff_text_before_the_first_file_and_undecodable_names_name_no_file() {
+        let diff = "From abc\nSubject: patch\n\ndiff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        let sections = diff_sections(diff);
+        assert_eq!(sections.len(), 2);
+        assert!(sections[0].0.starts_with("From abc"));
+        assert!(sections[0].1.is_empty());
+        assert_eq!(sections[1].1, vec!["x.rs".to_string()]);
+        assert_eq!(
+            sections
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<String>(),
+            diff
+        );
+
+        // A quoted name that is not UTF-8 keeps its quotes stripped; one that
+        // decodes to `/dev/null` is no file.
+        assert_eq!(header_name("\"b/\\377x\"", "b/").as_deref(), Some("\\377x"));
+        assert_eq!(header_name("\"/dev/null\"", ""), None);
+        // Names of different lengths are two names.
+        assert_eq!(same_name_both_sides("a/x b/xx"), None);
+    }
+
     /// A declared file with no recognized extension names that file: the rule
     /// covers a diff that touches it.
     #[test]
