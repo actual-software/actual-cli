@@ -268,7 +268,7 @@ fn test_update_auto_keeps_the_agents_output_off_stdout() {
         &claude,
         "#!/bin/sh\n\
          if [ \"$*\" = \"plugin list --json\" ]; then\n\
-           echo '[{\"id\":\"actual-cli@actual-cli-skills\",\"version\":\"2.0.1\"}]'; exit 0\n\
+           echo '[{\"id\":\"actual@actual-ai\",\"version\":\"2.0.1\"}]'; exit 0\n\
          fi\n\
          echo \"claude says: $*\"\n",
     )
@@ -297,7 +297,7 @@ fn test_update_auto_keeps_the_agents_output_off_stdout() {
         .success()
         .stdout("")
         .stderr(predicate::str::contains(
-            "claude says: plugin marketplace update actual-cli-skills",
+            "claude says: plugin marketplace update actual-ai",
         ))
         .stderr(predicate::str::contains(
             "The Actual plugin in Claude Code is up to date (2.0.1).",
@@ -1468,7 +1468,7 @@ fn recorded_overrides(config_dir: &std::path::Path) -> Vec<(String, String)> {
 fn test_check_override_claude_hook_records_a_typed_override() {
     let (repo, config_dir) = override_hook_fixture();
     let out = override_hook_cmd(repo.path(), config_dir.path())
-        .write_stdin(override_envelope("/actual-cli:override R-A-001 reviewed"))
+        .write_stdin(override_envelope("/override R-A-001 reviewed"))
         .assert()
         .success()
         .get_output()
@@ -1501,7 +1501,7 @@ fn test_check_override_claude_hook_via_dialog_records_session_dialog() {
     let (repo, config_dir) = override_hook_fixture();
     override_hook_cmd(repo.path(), config_dir.path())
         .args(["--via", "dialog"])
-        .write_stdin(override_envelope("/actual-cli:override R-A-001"))
+        .write_stdin(override_envelope("/override R-A-001"))
         .assert()
         .success()
         .stdout(predicate::str::contains("\"overridden\""));
@@ -1527,6 +1527,24 @@ fn test_check_override_claude_hook_is_silent_for_an_ordinary_prompt() {
     assert!(recorded_overrides(config_dir.path()).is_empty());
 }
 
+/// Only the bare `/override` is the command: the plugin's old and new
+/// namespaced names print nothing and record nothing.
+#[test]
+fn test_check_override_claude_hook_is_silent_for_a_namespaced_command() {
+    let (repo, config_dir) = override_hook_fixture();
+    for prompt in [
+        "/actual-cli:override R-A-001 reviewed",
+        "/actual:override R-A-001 reviewed",
+    ] {
+        override_hook_cmd(repo.path(), config_dir.path())
+            .write_stdin(override_envelope(prompt))
+            .assert()
+            .success()
+            .stdout(predicate::str::is_empty());
+    }
+    assert!(recorded_overrides(config_dir.path()).is_empty());
+}
+
 /// An agent's shell carries Claude Code's marker: the same envelope is
 /// refused, and nothing is recorded.
 #[test]
@@ -1534,7 +1552,7 @@ fn test_check_override_claude_hook_refuses_an_agents_shell() {
     let (repo, config_dir) = override_hook_fixture();
     override_hook_cmd(repo.path(), config_dir.path())
         .env("CLAUDECODE", "1")
-        .write_stdin(override_envelope("/actual-cli:override R-A-001"))
+        .write_stdin(override_envelope("/override R-A-001"))
         .assert()
         .failure()
         .stderr(predicate::str::contains("Nothing was overridden"));
@@ -4039,7 +4057,7 @@ fn test_plan_check_codex_hook_blocks_a_conflicting_plan() {
     let reason = value["reason"].as_str().unwrap();
     assert!(reason.contains("R-A-001"), "{reason}");
     assert!(reason.contains("outside Codex"), "{reason}");
-    assert!(!reason.contains("/actual-cli:override"), "{reason}");
+    assert!(!reason.contains("/override"), "{reason}");
 }
 
 /// A Codex plan gate round sends its selection, with the planning gate as the
@@ -4129,6 +4147,44 @@ fn test_plan_check_codex_hook_is_silent_outside_plan_mode() {
         .assert()
         .success()
         .stdout(predicate::str::is_empty());
+}
+
+/// A Claude Code deny ends on the sentence that tells the user what to
+/// type, naming the bare `/override`. The plugin's gates find that sentence
+/// by its first and last words and show the command under the plugin's name,
+/// and the plugin's own tests carry it word for word, so it is asserted whole.
+#[cfg(unix)]
+#[test]
+fn test_plan_check_claude_hook_deny_names_the_bare_override_command() {
+    let fixture = GovernedPlanCheck::new("http://127.0.0.1:1");
+    fixture.judge_finds_r_a_001_violated();
+
+    let output = fixture
+        .cmd()
+        .arg("--claude-hook")
+        .write_stdin(
+            r#"{"session_id":"sess-cli-deny-1","tool_input":{"plan":"Sign access tokens with HS256"}}"#,
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "deny");
+    let reason = value["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reason.contains(
+            "Session: sess-cli-deny-1. Only the user can override a rule \u{2014} the agent \
+             must not try. Tell the user they can type `/override <rule-id> [code] [reason]` \
+             (or `/override all`) as a message in this session, or run `actual \
+             check-override` from an ordinary terminal (see `actual check-override --help`)."
+        ),
+        "{reason}"
+    );
+    assert!(!reason.contains("/actual-cli:override"), "{reason}");
 }
 
 /// `--codex-hook` and `--claude-hook` are one mode or the other.

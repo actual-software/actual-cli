@@ -15,8 +15,8 @@ use crate::cli::commands::auto_update;
 use crate::error::ActualError;
 
 /// The plugin's id in Claude Code and Codex.
-const PLUGIN_ID: &str = "actual-cli@actual-cli-skills";
-const MARKETPLACE: &str = "actual-cli-skills";
+pub(crate) const PLUGIN_ID: &str = "actual@actual-ai";
+const MARKETPLACE: &str = "actual-ai";
 
 /// What `actual plugin update` reads from the machine it runs on.
 pub(crate) struct Setup {
@@ -151,7 +151,7 @@ fn update(
         return Err(ActualError::PluginUpdate {
             message: "Neither Claude Code nor Codex has the Actual plugin installed.".to_string(),
             hint: Some(
-                "See https://github.com/actual-software/actual-skill to install it.".to_string(),
+                "See https://github.com/actual-software/actual-plugin to install it.".to_string(),
             ),
             code: 2,
         });
@@ -420,8 +420,8 @@ exit 0
             fake.log("claude"),
             [
                 format!("{home} plugin list --json"),
-                format!("{home} plugin marketplace update actual-cli-skills"),
-                format!("{home} plugin update {PLUGIN_ID}"),
+                format!("{home} plugin marketplace update actual-ai"),
+                format!("{home} plugin update actual@actual-ai"),
                 format!("{home} plugin list --json"),
             ]
         );
@@ -429,7 +429,7 @@ exit 0
             fake.log("codex")[1..3],
             [
                 format!("{home} plugin marketplace list --json"),
-                format!("{home} plugin marketplace upgrade actual-cli-skills"),
+                format!("{home} plugin marketplace upgrade actual-ai"),
             ]
         );
     }
@@ -453,7 +453,7 @@ exit 0
     #[test]
     fn tries_the_update_when_the_plugin_list_cannot_be_read() {
         let fake = Fake::new();
-        fake.tool("codex", "Installed plugins:\n  actual-cli", None, None);
+        fake.tool("codex", "Installed plugins:\n  actual", None, None);
 
         let (result, out) = fake.run(None);
 
@@ -480,6 +480,37 @@ exit 0
         let err = Fake::new().run(None).0.unwrap_err();
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("on your PATH"), "{err}");
+    }
+
+    /// An install made under the plugin's ids from before its 2.0.0 rename
+    /// isn't this plugin: nothing is updated, and the hint names the renamed
+    /// repository.
+    #[test]
+    fn an_install_under_the_old_ids_reads_as_missing() {
+        let fake = Fake::new();
+        fake.tool(
+            "claude",
+            r#"[{"id":"actual-cli@actual-cli-skills","version":"1.15.0","scope":"user"}]"#,
+            None,
+            None,
+        );
+        fake.tool(
+            "codex",
+            r#"{"installed":[{"pluginId":"actual-cli@actual-cli-skills","version":"1.15.0"}]}"#,
+            None,
+            None,
+        );
+
+        let err = fake.run(None).0.unwrap_err();
+
+        assert_eq!(err.exit_code(), 2);
+        assert_eq!(
+            err.hint().as_deref(),
+            Some("See https://github.com/actual-software/actual-plugin to install it.")
+        );
+        let home = fake.home.path().display().to_string();
+        assert_eq!(fake.log("claude"), [format!("{home} plugin list --json")]);
+        assert_eq!(fake.log("codex"), [format!("{home} plugin list --json")]);
     }
 
     #[test]
@@ -512,7 +543,7 @@ exit 0
         assert_eq!(err.exit_code(), 7);
         assert!(
             err.to_string()
-                .contains("claude plugin marketplace update actual-cli-skills failed"),
+                .contains("claude plugin marketplace update actual-ai failed"),
             "{err}"
         );
         assert!(err.hint().is_some());
@@ -544,8 +575,8 @@ d="{dir}"
 echo "$*" >> "$d/codex.log"
 case "$*" in
   "plugin list --json") /bin/cat "$d/codex.list" ;;
-  "plugin marketplace list --json") echo '{{"marketplaces":[{{"name":"actual-cli-skills","marketplaceSource":{{"sourceType":"{source_type}","source":"/src"}}}}]}}' ;;
-  "plugin marketplace upgrade actual-cli-skills") echo 'Error: marketplace `actual-cli-skills` is not configured as a Git marketplace' >&2; exit 1 ;;
+  "plugin marketplace list --json") echo '{{"marketplaces":[{{"name":"actual-ai","marketplaceSource":{{"sourceType":"{source_type}","source":"/src"}}}}]}}' ;;
+  "plugin marketplace upgrade actual-ai") echo 'Error: marketplace `actual-ai` is not configured as a Git marketplace' >&2; exit 1 ;;
   "plugin add {PLUGIN_ID}") /bin/cp "$d/codex.updated" "$d/codex.list" ;;
 esac
 "#,
@@ -582,7 +613,7 @@ esac
             [
                 "plugin list --json",
                 "plugin marketplace list --json",
-                &format!("plugin add {PLUGIN_ID}"),
+                "plugin add actual@actual-ai",
                 "plugin list --json",
             ]
         );

@@ -41,7 +41,7 @@ const CURRENT: &str = "current";
 const BRIDGE_MARK: &str = ".actual-bridge";
 /// Where Codex keeps each installed version of the plugin, under
 /// `$CODEX_HOME`.
-const CODEX_CACHE: &str = "plugins/cache/actual-cli-skills/actual-cli";
+const CODEX_CACHE: &str = "plugins/cache/actual-ai/actual";
 /// The plugin's Codex hooks, in `hooks.json`'s shape, with [`PLACEHOLDER`]
 /// for the absolute path of `codex-plugin/current`.
 const TEMPLATE: &str = "hooks/codex-user-hooks.json";
@@ -310,7 +310,7 @@ fn cached_codex_plugin(codex_home: &Path) -> Installed {
         .and_then(|config| {
             config
                 .get("plugins")?
-                .get("actual-cli@actual-cli-skills")?
+                .get(plugin_update::PLUGIN_ID)?
                 .get("enabled")?
                 .as_bool()
         })
@@ -1058,6 +1058,14 @@ mod tests {
             std::fs::remove_dir_all(m.codex().join(CODEX_CACHE).join(v)).unwrap();
         }
         assert_eq!(cached_codex_plugin(&m.codex()), Installed::No);
+        // A version cached under the plugin's ids from before its 2.0.0
+        // rename isn't this plugin's.
+        std::fs::create_dir_all(
+            m.codex()
+                .join("plugins/cache/actual-cli-skills/actual-cli/1.17.0"),
+        )
+        .unwrap();
+        assert_eq!(cached_codex_plugin(&m.codex()), Installed::No);
 
         // More than a day later, the retired copy goes.
         install_copy(
@@ -1138,13 +1146,11 @@ exit 0
     }
 
     fn codex_list(version: &str) -> String {
-        format!(
-            r#"{{"installed":[{{"pluginId":"actual-cli@actual-cli-skills","version":"{version}"}}]}}"#
-        )
+        format!(r#"{{"installed":[{{"pluginId":"actual@actual-ai","version":"{version}"}}]}}"#)
     }
 
     fn claude_list(version: &str) -> String {
-        format!(r#"[{{"id":"actual-cli@actual-cli-skills","version":"{version}"}}]"#)
+        format!(r#"[{{"id":"actual@actual-ai","version":"{version}"}}]"#)
     }
 
     static UPGRADES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1207,10 +1213,7 @@ exit 0
 
         assert!(err.contains("Claude Code from 1.14.1 to 1.15.0"), "{err}");
         assert_eq!(log(&m, "claude").len(), 2);
-        assert_eq!(
-            log(&m, "codex"),
-            ["plugin marketplace upgrade actual-cli-skills"]
-        );
+        assert_eq!(log(&m, "codex"), ["plugin marketplace upgrade actual-ai"]);
         assert!(m.hooks()["hooks"]["Stop"][0]["hooks"][0]["command"]
             .as_str()
             .unwrap()
@@ -1289,7 +1292,8 @@ exit 0
     fn a_plugin_turned_off_in_codex_never_gets_its_hooks_back() {
         let m = Machine::new();
         m.plugin("1.15.0", false, 200);
-        let off = r#"{"installed":[{"pluginId":"actual-cli@actual-cli-skills","version":"1.15.0","enabled":false}]}"#;
+        let off =
+            r#"{"installed":[{"pluginId":"actual@actual-ai","version":"1.15.0","enabled":false}]}"#;
         agent(&m, "codex", off, None);
         let marker = m.marker();
         let file =
@@ -1311,7 +1315,7 @@ exit 0
         let context = context(&m, |_| None);
         run_once(&context, Some(PluginAgent::Codex));
         assert!(m.hooks()["hooks"]["Stop"].is_array());
-        let off = "[plugins.\"actual-cli@actual-cli-skills\"]\nenabled = false\n";
+        let off = "[plugins.\"actual@actual-ai\"]\nenabled = false\n";
         std::fs::write(m.codex().join("config.toml"), off).unwrap();
         // The same day, without asking Codex.
         run_once(&context, Some(PluginAgent::Codex));
