@@ -35,6 +35,7 @@ use crate::cli::ui::terminal::TerminalIO;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
 use crate::rules::scope::signals::PathGlob;
+use crate::rules::types::AdrMeta;
 use crate::runner::structured::StructuredRunner;
 
 // ── discover ───────────────────────────────────────────────────────────────
@@ -1087,12 +1088,20 @@ async fn convert(
     let doc_rel = relative(root, &doc_path);
     let doc_text = decision.doc_text(&doc_name, &read.carried);
     let rule_text = decision.rule_text(&rule_name, &doc_rel);
+    // Only a decision that governs gets a rule file: the checks skip any
+    // other, and `actual adr refresh` removes it. `publish` writes it once the
+    // decision is accepted.
+    let governs = AdrMeta {
+        status: Some(ready.status.clone()),
+        ..AdrMeta::default()
+    }
+    .is_active();
 
     let mut outcome = FileOutcome {
         adr_id: Some(adr_id.clone()),
         status: Some(ready.status.clone()),
+        rule_file: governs.then(|| relative(root, &rule_path)),
         decision_file: Some(doc_rel),
-        rule_file: Some(relative(root, &rule_path)),
         defaulted: ready.defaulted.clone(),
         follow_ups: entry
             .legacy_files
@@ -1106,6 +1115,12 @@ async fn convert(
             .chain(by_model.then(|| {
                 "A model wrote its policies from the decision's prose; review them in the doc."
                     .to_string()
+            }))
+            .chain((!governs).then(|| {
+                format!(
+                    "It isn't accepted, so it gets no rule file and no check reads it; \
+                     `actual adr publish {adr_id}` accepts it."
+                )
             }))
             .collect(),
         ..FileOutcome::new(rel, entry.state, Outcome::Written)
@@ -1134,7 +1149,9 @@ async fn convert(
         ));
     }
     write_file(&doc_path, &doc_text)?;
-    write_file(&rule_path, &rule_text)?;
+    if governs {
+        write_file(&rule_path, &rule_text)?;
+    }
     if doc_path != entry.path {
         std::fs::remove_file(&entry.path)?;
     }
@@ -1802,7 +1819,7 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_whose_rule_file_was_deleted_is_reindexed() {
+    fn a_draft_gets_no_rule_file_and_discover_leaves_it_alone() {
         let dir = tempdir().unwrap();
         let root = dir.path();
         adr(
@@ -1812,16 +1829,43 @@ mod tests {
         );
         let first = run(&args(&[]), root, None, None).unwrap();
         let written = file(&first, "0009-logging.md");
+        assert_eq!(written.outcome, Outcome::Written, "{written:#?}");
         assert_eq!(written.status.as_deref(), Some("draft"));
-        let rule = root.join(written.rule_file.as_deref().unwrap());
-        std::fs::remove_file(&rule).unwrap();
+        assert_eq!(written.rule_file, None);
+        assert!(
+            written
+                .follow_ups
+                .iter()
+                .any(|note| note.starts_with("It isn't accepted, so it gets no rule file")),
+            "{written:#?}"
+        );
+        assert!(!root.join(RULES_DIR).exists());
+        // Discover sees nothing to do, so a second run writes nothing.
+        let entries = discovery::discover(root);
+        assert_eq!(entries[0].state, State::Managed, "{entries:#?}");
+        let again = run(&args(&[]), root, None, None).unwrap();
+        assert!(!root.join(RULES_DIR).exists(), "{again:#?}");
+    }
+
+    #[test]
+    fn a_rule_file_left_by_a_decision_moved_to_draft_is_not_reindexed() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let doc = adr(root, "0009-logging.md", NYGARD);
+        let first = run(&args(&[]), root, None, None).unwrap();
+        let written = file(&first, "0009-logging.md");
+        assert_eq!(written.status.as_deref(), Some("accepted"));
+        let rule = written.rule_file.clone().unwrap();
+        let text = std::fs::read_to_string(&doc).unwrap();
+        std::fs::write(&doc, text.replacen("status: accepted", "status: draft", 1)).unwrap();
 
         let entries = discovery::discover(root);
-        assert_eq!(entries[0].state, State::MissingRule, "{entries:#?}");
-        let again = run(&args(&[]), root, None, None).unwrap();
-        assert_eq!(file(&again, "0009-logging.md").outcome, Outcome::Reindexed);
-        assert!(rule.exists());
-        assert_eq!(discovery::discover(root)[0].state, State::Managed);
+        assert_eq!(entries[0].state, State::Managed, "{entries:#?}");
+        assert_eq!(entries[0].action, Action::None);
+        assert_eq!(
+            entries[0].rule_file.as_deref(),
+            Some(root.join(&rule).as_path())
+        );
     }
 
     #[test]
