@@ -385,7 +385,11 @@ async fn login_with(
         opener(&auth_url);
     }
 
-    let redirect = server.wait_for_code(&state, timeout).await?;
+    // The callback page offers a button to the app at the server the user signs in to.
+    let redirect = server
+        .with_app_url(&cfg.base_url)
+        .wait_for_code(&state, timeout)
+        .await?;
     let token = exchange_code(
         &http,
         &cfg.base_url,
@@ -1342,12 +1346,13 @@ mod tests {
 
         // Feed the loopback with the redirect carrying the known state.
         let st = state.clone();
-        tokio::spawn(async move {
+        let browser = tokio::spawn(async move {
             let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             let req = format!("GET /callback?code=the-code&state={st} HTTP/1.1\r\nHost: x\r\n\r\n");
             s.write_all(req.as_bytes()).await.unwrap();
             let mut buf = Vec::new();
             let _ = s.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).into_owned()
         });
 
         // open_browser=true with a no-op opener covers the opener call without a browser.
@@ -1370,6 +1375,12 @@ mod tests {
         assert_eq!(creds.refresh_token, "rt");
         assert_eq!(creds.organization_id, "org-1");
         assert_eq!(creds.auth_url.as_deref(), Some(cfg.base_url.as_str()));
+        // The page the browser lands on offers the app the user signed in to.
+        let page = browser.await.unwrap();
+        assert!(
+            page.contains(&format!(r#"href="{}""#, cfg.base_url)),
+            "the callback page should link to the auth server's app: {page}"
+        );
         tok.assert_async().await;
         who.assert_async().await;
     }
