@@ -278,6 +278,31 @@ impl Book {
     }
 }
 
+/// Note in the record of `org_id` and the repository `repo_flag` or the
+/// origin remote of `root` names that `create --file` saved `path`, whose
+/// text was `text`, as `adr_id`, so `create --all` knows that decision as the
+/// file's own rather than as a look-alike of it.
+pub(super) async fn note_file_save(
+    org_id: &str,
+    repo_flag: Option<&str>,
+    root: &Path,
+    path: &Path,
+    text: &str,
+    adr_id: &str,
+    accepted: bool,
+) {
+    let mut book = Book::open(org_id, repo_flag, root).await;
+    let outcome = if accepted {
+        Outcome::Accepted
+    } else {
+        Outcome::Draft
+    };
+    book.note(
+        &source_path(root, path),
+        Entry::new(text, outcome, Some(adr_id)),
+    );
+}
+
 /// The `owner/name` a remote URL names.
 fn slug(url: &str) -> Option<String> {
     parse_git_remote_url(url).map(|remote| remote.slug())
@@ -1710,6 +1735,77 @@ mod tests {
         assert!(!text.contains("pull request"), "{text}");
         let json: serde_json::Value = serde_json::from_str(&json_text(&report)).unwrap();
         assert_eq!(json["saved"][0]["waits_for_merge"], true);
+    }
+
+    #[test]
+    fn create_all_knows_the_draft_create_file_saved_as_the_files_own() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let repo = tempdir().unwrap();
+        let root = repo.path();
+        git_repo(root, Some(ORIGIN));
+        let a = pair(
+            root,
+            "a.md",
+            "Use Postgres for storage",
+            "MUST: Store data in Postgres.",
+            &[],
+            false,
+        );
+        let mut server = mockito::Server::new();
+        connected(&mut server);
+        let first_read = read(&mut server, &[]);
+        let first = server
+            .mock("POST", IMPORT)
+            .with_status(200)
+            .with_body(saved(NEW_A, false))
+            .expect(1)
+            .create();
+        let file_args = AdrCreateArgs {
+            file: Some(a.clone()),
+            api: api(&server),
+            ..AdrCreateArgs::default()
+        };
+        block(super::super::cloud::run_create(&file_args, root, false)).unwrap();
+        first.assert();
+        first.remove();
+        first_read.remove();
+        let entry = &recorded(tmp.path())["docs/adr/a.md"];
+        assert_eq!(
+            (entry.outcome, entry.adr_id.as_deref()),
+            (Outcome::Draft, Some(NEW_A))
+        );
+
+        // The draft reads as a look-alike of the file, and the record is what
+        // tells create --all it is the file's own.
+        read(
+            &mut server,
+            &[web_json(
+                NEW_A,
+                "Use Postgres for storage",
+                "draft",
+                "Store data in Postgres.",
+            )],
+        );
+        let never = server.mock("POST", IMPORT).expect(0).create();
+        let (report, stop) = publish(
+            &all_args(&server),
+            root,
+            create_all(false, false),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        never.assert();
+        assert!(stop.is_none());
+        assert!(report.saved.is_empty(), "{report:?}");
+        assert_eq!(
+            report.skipped,
+            [FileNote {
+                file: "docs/adr/a.md".to_string(),
+                reason: format!("unchanged since it was saved as draft {NEW_A}"),
+            }]
+        );
     }
 
     #[test]

@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use super::telemetry::{self, Creation, Reviewed};
 use super::{
-    content_from_flags, interactive, json_text, missing_level, pick_repo, rule_spelling, runtime,
-    save_status, session, Repo, RepoPick, Session,
+    content_from_flags, interactive, json_text, missing_level, pick_repo, qualified_name,
+    rule_spelling, runtime, save_status, session, Repo, RepoPick, Session,
 };
 use crate::adr::context_file::{self, js_trim, ContextFile};
 use crate::adr::files::{self, DecisionFile, RenameOutcome};
@@ -150,15 +150,38 @@ pub(super) fn exec_show(args: &AdrShowArgs) -> Result<(), ActualError> {
 async fn run_show(args: &AdrShowArgs) -> Result<String, ActualError> {
     let session = session(&args.api).await?;
     let decision = workflow::view(&find(&session, &args.id).await?);
-    Ok(if args.api.json {
-        format!("{}\n", json_text(&decision))
-    } else {
-        render_decision(&decision, None)
-    })
+    if args.api.json {
+        return Ok(format!("{}\n", json_text(&decision)));
+    }
+    let repo = match &decision.repo_unique_id {
+        Some(id) => repo_name(&session, id).await,
+        None => None,
+    };
+    Ok(render_named(&decision, None, repo.as_deref()))
+}
+
+/// The `owner/name` of connected repository `id`, or `None` when the lookup
+/// fails or doesn't list it.
+async fn repo_name(session: &Session, id: &str) -> Option<String> {
+    let repos = session
+        .client
+        .list_connected_repos(&session.org_id)
+        .await
+        .ok()?;
+    repos
+        .iter()
+        .find(|repo| repo.repo_unique_id == id)
+        .map(qualified_name)
 }
 
 /// A decision as `show` prints it, with the file it came from signed out.
 pub(super) fn render_decision(decision: &Decision, file: Option<&str>) -> String {
+    render_named(decision, file, None)
+}
+
+/// [`render_decision`], naming the repository `repo` (`owner/name`) in place
+/// of its id when the caller looked it up.
+fn render_named(decision: &Decision, file: Option<&str>, repo: Option<&str>) -> String {
     let clean = |text: &str| sanitize_server_text(text);
     let mut out = format!("{}\n", theme::heading(clean(&decision.title)));
     let mut row = |label: &str, value: String| {
@@ -175,8 +198,8 @@ pub(super) fn render_decision(decision: &Decision, file: Option<&str>) -> String
     if decision.kind == "group" {
         row("Kind:", "AI-grouped".to_string());
     }
-    if let Some(repo) = &decision.repo_unique_id {
-        row("Repository:", clean(repo));
+    if let Some(id) = &decision.repo_unique_id {
+        row("Repository:", clean(repo.unwrap_or(id)));
     }
     if !decision.date.is_empty() {
         row("Date:", clean(&decision.date));
@@ -362,7 +385,22 @@ async fn run_create_noting(
     }
     let outcome = match &outgoing.file {
         None => create_from_flags(&session, &repo, &outgoing.doc, status, &args.scope).await?,
-        Some(file) => create_from_file(&session, &repo, &root, file, &outgoing.doc, status).await?,
+        Some(file) => {
+            let text = std::fs::read_to_string(&file.path).unwrap_or_default();
+            let outcome =
+                create_from_file(&session, &repo, &root, file, &outgoing.doc, status).await?;
+            super::batch::note_file_save(
+                &session.org_id,
+                args.repo.as_deref(),
+                &root,
+                &file.path,
+                &text,
+                &outcome.created.adr_id,
+                outcome.created.status == SaveStatus::Accepted.as_str(),
+            )
+            .await;
+            outcome
+        }
     };
     creation.status.clone_from(&outcome.created.status);
     creation.partial = outcome.scope_problem.is_some() || outcome.publish_problem.is_some();
@@ -1261,9 +1299,41 @@ mod tests {
         assert!(text.contains("SHOULD NOT"), "{text}");
         assert!(text.contains(&format!("id {ADR}:rule-1")));
         assert!(text.contains("State:       draft (draft)"), "{text}");
+        // With no connected-repos route the lookup fails, and the id stands in.
+        assert!(text.contains(&format!("Repository:  {REPO}")), "{text}");
         args.api.json = true;
         let json = block(run_show(&args)).unwrap();
         assert!(json.contains("\"level\": \"SHOULD_NOT\""), "{json}");
+    }
+
+    #[test]
+    fn show_names_the_repository_as_owner_and_name() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let mut server = mockito::Server::new();
+        server
+            .mock("GET", READ)
+            .match_query(org_read())
+            .with_status(200)
+            .with_body(read_body(&[web_json(ADR, "Use Postgres", "accepted", &[])]))
+            .create();
+        server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        let args = AdrShowArgs {
+            id: ADR.to_string(),
+            api: api(&server),
+        };
+        let text = block(run_show(&args)).unwrap();
+        assert!(
+            text.contains("Repository:  actual-software/actual-cli"),
+            "{text}"
+        );
+        assert!(!text.contains(REPO), "{text}");
     }
 
     #[test]

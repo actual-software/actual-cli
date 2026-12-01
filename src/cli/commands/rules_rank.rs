@@ -416,8 +416,9 @@ pub fn resolve_with_defaults(
 /// [`RANK_CODEX_MODEL`] when neither `model` nor the config names one.
 ///
 /// Its own entry point, rather than a model default inside `resolve`, because
-/// `adr adopt` resolves through `resolve` and keeps its own default, as the
-/// conformance judge does through [`resolve_for_judge`].
+/// `resolve` keeps the general default, and the conformance judge and
+/// `adr normalize` keep theirs through [`resolve_for_judge`] and
+/// [`resolve_for_normalize`].
 pub fn resolve_for_rank(
     explicit: Option<&RunnerChoice>,
     model: Option<&str>,
@@ -449,6 +450,25 @@ pub fn resolve_for_judge(
         cfg,
         timeout_cap_secs,
         defaults,
+        &JUDGE_MODELS,
+    )
+}
+
+/// [`resolve`] for `adr normalize`, falling back to the judge's models, so
+/// the policies it writes from prose come from the model `plan-check` judges
+/// a plan against them with.
+pub fn resolve_for_normalize(
+    explicit: Option<&RunnerChoice>,
+    model: Option<&str>,
+    cfg: &Config,
+    timeout_cap_secs: u64,
+) -> Result<ResolvedRunner, String> {
+    resolve_inner(
+        explicit,
+        model,
+        cfg,
+        timeout_cap_secs,
+        DEFAULT_RUNNERS,
         &JUDGE_MODELS,
     )
 }
@@ -1126,6 +1146,12 @@ mod tests {
 
         assert_eq!(judge(None).as_deref(), Some(JUDGE_CLAUDE_MODEL));
         assert_ne!(JUDGE_CLAUDE_MODEL, DEFAULT_MODEL);
+        let normalize = resolve_for_normalize(Some(&RunnerChoice::ClaudeCli), None, &config(), 150);
+        assert_eq!(
+            normalize.unwrap().model.as_deref(),
+            Some(JUDGE_CLAUDE_MODEL),
+            "normalize writes policies with the model that judges them"
+        );
         assert_eq!(
             judge(Some("claude-sonnet-4-6")).as_deref(),
             Some("claude-sonnet-4-6")

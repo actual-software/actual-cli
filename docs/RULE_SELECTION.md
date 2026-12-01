@@ -52,7 +52,7 @@ thousands of tokens over a list it then scored the same way.
 `claude-sonnet-5-5` on claude-cli and anthropic-api and `gpt-6.2-sol` on
 codex-cli. The conformance judge behind `plan-check` and `impl-check` uses
 `claude-sonnet-5-5` on claude-cli and keeps `claude-sonnet-4-6` on
-anthropic-api, and `adr adopt` keeps `claude-sonnet-4-6`.
+anthropic-api, and `adr normalize` uses the judge's models.
 
 **In the gates.** `plan-check` and `impl-check` rank before they judge, with
 the plan or the turn's diff as the query, and so do the plugin's plan and
