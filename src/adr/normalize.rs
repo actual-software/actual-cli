@@ -1518,6 +1518,19 @@ mod tests {
             "Its scope is apps/**, backend/src/python/workers/** instead, and the decision is a draft."
         ));
 
+        // When only configuration matched and the policies name nothing it
+        // misses, --yes leaves the whole repository.
+        let deploy_only = read.found.overlay(&Extraction {
+            scope: Some(vec!["deploy/**".to_string()]),
+            scope_inferred: true,
+            policies: Some(vec!["MUST: Jobs run as workflows.".to_string()]),
+            ..Extraction::default()
+        });
+        let r = ready(plan(&read, &deploy_only, &yes));
+        assert!(r.scope.is_empty(), "{:?}", r.scope);
+        assert!(r.defaulted[0]
+            .ends_with("Its scope is the whole repository instead, and the decision is a draft."));
+
         // A person's answer, or the file's own scope, isn't second-guessed.
         let answered = merged.overlay(&Extraction {
             scope: Some(vec!["deploy/**".to_string()]),
