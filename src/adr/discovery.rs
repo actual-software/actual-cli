@@ -464,20 +464,36 @@ fn legacy(root: &Path, file: &DecisionFile) -> Option<Entry> {
     Some(entry)
 }
 
+impl Entry {
+    /// The doc as the duplicate comparison reads it, named by its path from
+    /// `root`: its parsed title and policies, or for a doc written as prose,
+    /// its title alone. `None` for a doc with no title. `discover` and
+    /// `actual adr check` both compare through this, so they find the same
+    /// duplicates.
+    pub fn comparable(&self, root: &Path) -> Option<ExistingDecision> {
+        let (title, policies) = match &self.doc {
+            Some(doc) => (
+                doc.title.clone(),
+                doc.policies.iter().map(|p| p.statement.clone()).collect(),
+            ),
+            None => (self.title.clone()?, Vec::new()),
+        };
+        Some(ExistingDecision {
+            id: relative(root, &self.path),
+            title,
+            policies,
+        })
+    }
+}
+
 /// Mark each unmanaged doc that overlaps a decision doc already governing
 /// (synced, managed or stale) as a possible duplicate.
 fn mark_duplicates(root: &Path, entries: &mut [Entry]) {
     let existing: Vec<ExistingDecision> = entries
         .iter()
         .filter(|entry| matches!(entry.state, State::Synced | State::Managed | State::Stale))
-        .filter_map(|entry| {
-            let doc = entry.doc.as_ref()?;
-            Some(ExistingDecision {
-                id: relative(root, &entry.path),
-                title: doc.title.clone(),
-                policies: doc.policies.iter().map(|p| p.statement.clone()).collect(),
-            })
-        })
+        .filter(|entry| entry.doc.is_some())
+        .filter_map(|entry| entry.comparable(root))
         .collect();
     if existing.is_empty() {
         return;
@@ -486,15 +502,10 @@ fn mark_duplicates(root: &Path, entries: &mut [Entry]) {
         .iter_mut()
         .filter(|entry| entry.state == State::Unmanaged)
     {
-        let Some(title) = entry.title.clone() else {
+        let Some(this) = entry.comparable(root) else {
             continue;
         };
-        let policies: Vec<String> = entry
-            .doc
-            .as_ref()
-            .map(|doc| doc.policies.iter().map(|p| p.statement.clone()).collect())
-            .unwrap_or_default();
-        if let Some(found) = find_overlaps(&title, &policies, &existing)
+        if let Some(found) = find_overlaps(&this.title, &this.policies, &existing)
             .into_iter()
             .next()
         {
