@@ -27,7 +27,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 
 use crate::cli::args::{PluginAgent, UpdateArgs};
-use crate::cli::commands::plugin_update::{self, Installed};
+use crate::cli::commands::plugin_update::{self, Installed, Name, NAME, OLD_NAME};
 use crate::config::types::Config;
 use crate::error::ActualError;
 use crate::update_check::{self, CURRENT_VERSION};
@@ -39,9 +39,14 @@ const CURRENT: &str = "current";
 /// The file that marks a directory in Codex's cache as actual's copy for
 /// threads still running a removed version, not a version Codex installed.
 const BRIDGE_MARK: &str = ".actual-bridge";
-/// Where Codex keeps each installed version of the plugin, under
-/// `$CODEX_HOME`.
-const CODEX_CACHE: &str = "plugins/cache/actual-ai/actual";
+/// Where Codex keeps each installed version of the plugin under `name`,
+/// under `$CODEX_HOME`.
+fn codex_cache(codex_home: &Path, name: Name) -> PathBuf {
+    codex_home
+        .join("plugins/cache")
+        .join(name.marketplace)
+        .join(name.plugin)
+}
 /// The plugin's Codex hooks, in `hooks.json`'s shape, with [`PLACEHOLDER`]
 /// for the absolute path of `codex-plugin/current`.
 const TEMPLATE: &str = "hooks/codex-user-hooks.json";
@@ -58,6 +63,8 @@ struct Context {
     path: OsString,
     /// Codex's home: `$CODEX_HOME`, else `~/.codex`.
     codex_home: Option<PathBuf>,
+    /// Claude Code's config directory.
+    claude_dir: Option<PathBuf>,
     config: Option<Config>,
     in_ci: bool,
     in_subprocess: bool,
@@ -86,6 +93,7 @@ pub fn exec(args: &UpdateArgs) -> Result<(), ActualError> {
         root: is_root(&dir),
         path: std::env::var_os("PATH").unwrap_or_default(),
         codex_home: codex_home(),
+        claude_dir: plugin_update::claude_dir(),
         config: crate::config::paths::load().ok(),
         in_ci: update_check::env_is_set("CI"),
         in_subprocess: update_check::env_is_set(crate::runner::subprocess::SUBPROCESS_MARKER_ENV),
@@ -259,6 +267,7 @@ fn run(context: &Context, agent: Option<PluginAgent>, err: &mut dyn Write) {
     let setup = plugin_update::Setup {
         path: context.path.clone(),
         dir: context.dir.clone(),
+        claude_dir: context.claude_dir.clone(),
     };
     let agents = agent.map_or(vec![PluginAgent::Claude, PluginAgent::Codex], |a| vec![a]);
     for agent in agents {
@@ -301,31 +310,36 @@ fn run(context: &Context, agent: Option<PluginAgent>, err: &mut dyn Write) {
 }
 
 /// The Codex plugin version in Codex's cache, read without starting Codex:
-/// the newest version directory there (not one of actual's bridges), or none
-/// once Codex removed the plugin or `config.toml` turns it off.
+/// the newest version directory there (not one of actual's bridges), under
+/// the plugin's new name, else its old one, or none once Codex removed the
+/// plugin or `config.toml` turns it off.
 fn cached_codex_plugin(codex_home: &Path) -> Installed {
-    let turned_off = std::fs::read_to_string(codex_home.join("config.toml"))
+    let config = std::fs::read_to_string(codex_home.join("config.toml"))
         .ok()
-        .and_then(|text| text.parse::<toml::Table>().ok())
-        .and_then(|config| {
-            config
-                .get("plugins")?
-                .get(plugin_update::PLUGIN_ID)?
-                .get("enabled")?
-                .as_bool()
-        })
-        == Some(false);
-    let Ok(entries) = std::fs::read_dir(codex_home.join(CODEX_CACHE)) else {
-        return Installed::No;
+        .and_then(|text| text.parse::<toml::Table>().ok());
+    let newest = |name: Name| {
+        std::fs::read_dir(codex_cache(codex_home, name))
+            .ok()?
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter(|entry| !entry.path().join(BRIDGE_MARK).exists())
+            .filter_map(|entry| semver::Version::parse(&entry.file_name().to_string_lossy()).ok())
+            .max()
     };
-    entries
-        .flatten()
-        .filter(|_| !turned_off)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter(|entry| !entry.path().join(BRIDGE_MARK).exists())
-        .filter_map(|entry| semver::Version::parse(&entry.file_name().to_string_lossy()).ok())
-        .max()
-        .map_or(Installed::No, |version| Installed::Yes(version.to_string()))
+    [NAME, OLD_NAME]
+        .into_iter()
+        .find_map(|name| Some((name, newest(name)?)))
+        .filter(|(name, _)| {
+            config.as_ref().and_then(|config| {
+                config
+                    .get("plugins")?
+                    .get(name.id())?
+                    .get("enabled")?
+                    .as_bool()
+            }) != Some(false)
+        })
+        .map(|(name, version)| Installed::Yes(name, version.to_string()))
+        .unwrap_or(Installed::No)
 }
 
 fn stamp(agent: PluginAgent) -> String {
@@ -399,9 +413,16 @@ pub(crate) fn codex_step(
     };
     let result = match after {
         Installed::No => remove_codex_hooks(home),
-        Installed::Yes(version) => {
-            let old = before.version().filter(|old| old != version);
-            codex_hooks(dir, home, version, old, SystemTime::now())
+        Installed::Yes(name, version) => {
+            // A thread may still run the hooks of the version just replaced,
+            // also one replaced by the plugin under its new name.
+            let old = match before {
+                Installed::Yes(old_name, old) if (old_name, old) != (name, version) => {
+                    Some((*old_name, old.as_str()))
+                }
+                _ => None,
+            };
+            codex_hooks(dir, home, *name, version, old, SystemTime::now())
         }
         Installed::Unknown => Ok(()),
     };
@@ -431,29 +452,30 @@ fn remove_codex_hooks(codex_home: &Path) -> Result<(), String> {
 fn codex_hooks(
     dir: &Path,
     codex_home: &Path,
+    name: Name,
     version: &str,
-    old: Option<&str>,
+    old: Option<(Name, &str)>,
     now: SystemTime,
 ) -> Result<(), String> {
-    for v in std::iter::once(version).chain(old) {
+    for v in std::iter::once(version).chain(old.map(|(_, v)| v)) {
         if semver::Version::parse(v).is_err() {
             return Err(format!("Codex reports plugin version {v:?}."));
         }
     }
-    let cache = codex_home.join(CODEX_CACHE);
-    let installed = cache.join(version);
+    let installed = codex_cache(codex_home, name).join(version);
     if !installed.join(".codex-plugin").is_dir() {
         return Err(format!("{} isn't there.", installed.display()));
     }
     let copies = dir.join(COPIES);
     let copy = install_copy(&installed, &copies, version, now).map_err(|e| e.to_string())?;
     let current = copies.join(CURRENT);
-    if let Some(old) = old {
-        let gone = cache.join(old);
+    if let Some((old_name, old)) = old {
+        let gone = codex_cache(codex_home, old_name).join(old);
         if std::fs::symlink_metadata(&gone).is_err() {
             let _ = bridge(&copy, &gone);
         }
     }
+    prune_old_name(codex_home, now);
     // Under the home directory, never a shared one such as /tmp, where
     // another user could put scripts the hooks would run.
     let home = dirs::home_dir().unwrap_or_default();
@@ -470,6 +492,27 @@ fn codex_hooks(
     reconcile(&codex_home.join("hooks.json"), &wanted)
 }
 
+/// Remove Codex's cache for the plugin's old name once it holds only
+/// actual's bridges, untouched for more than [`KEEP`]: Codex no longer
+/// manages it, so nothing else would.
+fn prune_old_name(codex_home: &Path, now: SystemTime) {
+    let cache = codex_cache(codex_home, OLD_NAME);
+    let Ok(entries) = std::fs::read_dir(&cache) else {
+        return;
+    };
+    let retired = entries.flatten().all(|entry| {
+        entry.path().join(BRIDGE_MARK).exists()
+            && entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|at| now.duration_since(at).unwrap_or_default() > KEEP)
+    });
+    if retired {
+        let _ =
+            std::fs::remove_dir_all(codex_home.join("plugins/cache").join(OLD_NAME.marketplace));
+    }
+}
+
 /// Fill Codex's removed directory `gone` with a copy of `copy`, marked as
 /// actual's, so a thread still running the old plugin's hooks finds its
 /// scripts there. A real directory, since Codex's app server refuses a
@@ -479,6 +522,10 @@ fn bridge(copy: &Path, gone: &Path) -> std::io::Result<()> {
     staging.push(format!(".tmp-{}", std::process::id()));
     let staging = PathBuf::from(staging);
     let _ = std::fs::remove_dir_all(&staging);
+    // Codex removes the whole cache of a plugin it no longer has.
+    gone.parent()
+        .into_iter()
+        .try_for_each(std::fs::create_dir_all)?;
     copy_tree(copy, &staging)?;
     std::fs::write(staging.join(BRIDGE_MARK), "")?;
     std::fs::rename(&staging, gone)
@@ -727,6 +774,8 @@ mod tests {
     use serde_json::json;
     use tempfile::{tempdir, TempDir};
 
+    const CODEX_CACHE: &str = "plugins/cache/actual-ai/actual";
+
     /// A home directory with the config directory, `CODEX_HOME`, a bin
     /// directory for fake agents, and Codex's cache of plugin versions.
     struct Machine {
@@ -813,7 +862,14 @@ mod tests {
     }
 
     fn set_up(m: &Machine, version: &str, old: Option<&str>) -> Result<(), String> {
-        codex_hooks(&m.dir(), &m.codex(), version, old, SystemTime::now())
+        codex_hooks(
+            &m.dir(),
+            &m.codex(),
+            NAME,
+            version,
+            old.map(|v| (NAME, v)),
+            SystemTime::now(),
+        )
     }
 
     #[test]
@@ -1007,6 +1063,55 @@ mod tests {
     }
 
     #[test]
+    fn a_move_to_the_new_name_bridges_the_old_names_directory_until_it_retires() {
+        let m = Machine::new();
+        m.plugin("2.0.0", false, 200);
+        let old_cache = m.codex().join("plugins/cache/actual-cli-skills");
+        let before = Installed::Yes(OLD_NAME, "1.15.0".into());
+        let after = Installed::Yes(NAME, "2.0.0".into());
+        let mut err = Vec::new();
+
+        codex_step(&m.dir(), Some(&m.codex()), &before, &after, &mut err);
+
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            std::fs::read_link(m.dir().join("codex-plugin/current")).unwrap(),
+            Path::new("2.0.0")
+        );
+        // A thread still running 1.15.0's hooks finds them where Codex kept
+        // the plugin under its old name, which Codex removed.
+        let bridge = old_cache.join("actual-cli/1.15.0");
+        assert!(bridge.join(BRIDGE_MARK).is_file());
+        assert!(!m.codex().join(CODEX_CACHE).join("1.15.0").exists());
+        assert_eq!(cached_codex_plugin(&m.codex()), after);
+
+        // A version Codex still keeps under the old name stays, bridge and
+        // all.
+        std::fs::create_dir_all(old_cache.join("actual-cli/1.14.0")).unwrap();
+        let later = SystemTime::now() + 2 * KEEP;
+        codex_hooks(&m.dir(), &m.codex(), NAME, "2.0.0", None, later).unwrap();
+        assert!(bridge.exists());
+        // Once only actual's bridges are left, a day on, they go.
+        std::fs::remove_dir_all(old_cache.join("actual-cli/1.14.0")).unwrap();
+        codex_hooks(&m.dir(), &m.codex(), NAME, "2.0.0", None, later).unwrap();
+        assert!(!old_cache.exists());
+    }
+
+    #[test]
+    fn the_new_names_off_switch_decides_even_with_the_old_name_cached() {
+        let m = Machine::new();
+        m.plugin("2.0.0", false, 200);
+        std::fs::create_dir_all(
+            m.codex()
+                .join("plugins/cache/actual-cli-skills/actual-cli/1.15.0"),
+        )
+        .unwrap();
+        let off = "[plugins.\"actual@actual-ai\"]\nenabled = false\n";
+        std::fs::write(m.codex().join("config.toml"), off).unwrap();
+        assert_eq!(cached_codex_plugin(&m.codex()), Installed::No);
+    }
+
+    #[test]
     fn an_upgrade_swaps_current_keeps_the_old_copy_a_day_and_bridges_codexs_old_directory() {
         let m = Machine::new();
         m.plugin("1.15.0", false, 200);
@@ -1059,13 +1164,14 @@ mod tests {
         }
         assert_eq!(cached_codex_plugin(&m.codex()), Installed::No);
         // A version cached under the plugin's ids from before its 2.0.0
-        // rename isn't this plugin's.
-        std::fs::create_dir_all(
-            m.codex()
-                .join("plugins/cache/actual-cli-skills/actual-cli/1.17.0"),
-        )
-        .unwrap();
-        assert_eq!(cached_codex_plugin(&m.codex()), Installed::No);
+        // rename is the plugin not yet moved to its new name.
+        let old = m.codex().join("plugins/cache/actual-cli-skills/actual-cli");
+        std::fs::create_dir_all(old.join("1.17.0")).unwrap();
+        assert_eq!(
+            cached_codex_plugin(&m.codex()),
+            Installed::Yes(OLD_NAME, "1.17.0".into())
+        );
+        std::fs::remove_dir_all(&old).unwrap();
 
         // More than a day later, the retired copy goes.
         install_copy(
@@ -1097,8 +1203,15 @@ mod tests {
         // Copies outside the home directory are never written into a hook.
         m.plugin("1.15.0", false, 200);
         let shared = tempdir().unwrap();
-        let err =
-            codex_hooks(shared.path(), &m.codex(), "1.15.0", None, SystemTime::now()).unwrap_err();
+        let err = codex_hooks(
+            shared.path(),
+            &m.codex(),
+            NAME,
+            "1.15.0",
+            None,
+            SystemTime::now(),
+        )
+        .unwrap_err();
         assert!(err.contains("home directory"), "{err}");
         assert!(!m.codex().join("hooks.json").exists());
     }
@@ -1160,6 +1273,7 @@ exit 0
             dir: m.dir(),
             path: m.bin().into_os_string(),
             codex_home: Some(m.codex()),
+            claude_dir: Some(m.dir().join("claude")),
             config: Some(Config::default()),
             in_ci: false,
             in_subprocess: false,
@@ -1377,7 +1491,7 @@ exit 0
             &m.dir(),
             Some(&m.codex()),
             &unknown,
-            &Installed::Yes("x".into()),
+            &Installed::Yes(NAME, "x".into()),
             &mut err,
         );
         let err = String::from_utf8(err).unwrap();

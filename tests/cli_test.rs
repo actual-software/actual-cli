@@ -1527,21 +1527,16 @@ fn test_check_override_claude_hook_is_silent_for_an_ordinary_prompt() {
     assert!(recorded_overrides(config_dir.path()).is_empty());
 }
 
-/// Only the bare `/override` is the command: the plugin's old and new
-/// namespaced names print nothing and record nothing.
+/// The plugin's new namespaced name, which the plugin never sends, prints
+/// nothing and records nothing.
 #[test]
 fn test_check_override_claude_hook_is_silent_for_a_namespaced_command() {
     let (repo, config_dir) = override_hook_fixture();
-    for prompt in [
-        "/actual-cli:override R-A-001 reviewed",
-        "/actual:override R-A-001 reviewed",
-    ] {
-        override_hook_cmd(repo.path(), config_dir.path())
-            .write_stdin(override_envelope(prompt))
-            .assert()
-            .success()
-            .stdout(predicate::str::is_empty());
-    }
+    override_hook_cmd(repo.path(), config_dir.path())
+        .write_stdin(override_envelope("/actual:override R-A-001 reviewed"))
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty());
     assert!(recorded_overrides(config_dir.path()).is_empty());
 }
 
@@ -4178,13 +4173,13 @@ fn test_plan_check_claude_hook_deny_names_the_bare_override_command() {
     assert!(
         reason.contains(
             "Session: sess-cli-deny-1. Only the user can override a rule \u{2014} the agent \
-             must not try. Tell the user they can type `/override <rule-id> [code] [reason]` \
-             (or `/override all`) as a message in this session, or run `actual \
-             check-override` from an ordinary terminal (see `actual check-override --help`)."
+             must not try. Tell the user they can type `/actual-cli:override <rule-id> [code] \
+             [reason]` (or `/actual-cli:override all`) as a message in this session, or run \
+             `actual check-override` from an ordinary terminal (see `actual check-override \
+             --help`)."
         ),
         "{reason}"
     );
-    assert!(!reason.contains("/actual-cli:override"), "{reason}");
 }
 
 /// `--codex-hook` and `--claude-hook` are one mode or the other.

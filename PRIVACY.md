@@ -866,6 +866,17 @@ after any hooks of your own, which it leaves where they are. Once Codex no
 longer has the plugin, or has it turned off, the next run removes those
 hooks; the copy stays, unused.
 
+A plugin installed before 2.0.0 under its old name,
+`actual-cli@actual-cli-skills`, from `actual-software/actual-skill` on GitHub,
+is moved to its new name when its update fails because the plugin was renamed:
+`actual` adds the marketplace `actual-software/actual-plugin`, installs
+`actual@actual-ai` (in Claude Code with the plugin options you set, read from
+Claude Code's `settings.json`), then uninstalls the old plugin and removes its
+marketplace. It does the same removal when you have both installed. An install
+from anywhere else, from a pinned version or for one project only is left as it
+is. In Codex, the old name's cache gets a copy of the new version for threads
+still running the old one, which a later run removes a day after.
+
 On a Homebrew or npm install, `actual self-update` runs `brew update` and
 `brew upgrade`, or `npm install -g`, once you confirm or with `--yes`. Those
 tools then contact the servers they're configured to use, under their own

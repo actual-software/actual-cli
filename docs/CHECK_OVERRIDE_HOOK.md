@@ -29,7 +29,7 @@ A Claude Code `UserPromptSubmit` hook envelope as JSON on stdin. The fields read
 | `session_id` | yes | Claude Code's session id. Must be non-empty |
 | `prompt` | yes, except with `--list-blocking` | The user's message |
 
-The prompt must start with the bare `/override`, the form the plugin sends its override command in. A namespaced `/<plugin>:override` is not matched, the plugin's own old and new names included, so a typed or dialog override from a plugin before 2.0.0, which sends its old name, records nothing. The first word after the command is the target, and anything after it is the reason:
+The prompt must start with the bare `/override`, the form the plugin sends its override command in from 2.0.0, or `/actual-cli:override`, the form a plugin before 2.0.0 sends. Any other namespaced `/<plugin>:override`, the plugin's new name included, is not matched. A later release stops accepting `/actual-cli:override`, once plugins have moved to the new name. The first word after the command is the target, and anything after it is the reason:
 
 - `all` overrides every rule a gate is blocking now: a rule the gate's latest check denied that isn't already overridden. With `--gate`, only that gate's.
 - A rule id, bare (`R-A-001`) or full (`<doc-slug>::<rule-id>`), overrides that rule. A rule a gate is blocking now wins over others with the same id; otherwise any rule in the corpus matches. A rule that isn't blocking is still overridden, and the reply says so.
@@ -50,7 +50,7 @@ Anything else (another event, no `session_id`, unparseable JSON, a prompt that i
 {
   "hookSpecificOutput": {
     "hookEventName": "UserPromptSubmit",
-    "additionalContext": "The user overrode <keys> via /override (reason: ...). ..."
+    "additionalContext": "The user overrode <keys> via /actual-cli:override (reason: ...). ..."
   },
   "overridden": ["<doc-slug>::<rule-id>", "..."]
 }
