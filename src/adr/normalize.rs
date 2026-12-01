@@ -487,6 +487,8 @@ pub fn read(text: &str) -> Read {
     }
 
     let mut policies: Vec<String> = Vec::new();
+    let mut scope: Vec<String> = Vec::new();
+    let mut scope_partial = false;
     let mut rationale: Vec<String> = Vec::new();
     let mut neutral: Vec<String> = Vec::new();
     let mut status_carried = false;
@@ -523,6 +525,9 @@ pub fn read(text: &str) -> Read {
         } else if DECISION_KEYS.contains(&k) {
             let decision = read_decision(&lines, POLICY_LIST_KEYS.contains(&k));
             policies.extend(decision.policies);
+            context.extend(decision.context);
+            scope.extend(decision.scope);
+            scope_partial |= decision.scope_partial;
             rationale.extend(decision.rationale);
             for mapped in decision.consequences {
                 add_consequences(&mut out, &mut neutral, mapped);
@@ -570,8 +575,29 @@ pub fn read(text: &str) -> Read {
     if !context.is_empty() {
         found.context = Some(context);
     }
+    // A Policy Block that restates the Decision's policies gives each once.
+    let mut seen: Vec<String> = Vec::new();
+    policies.retain(|policy| {
+        let key = policy
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let new = !seen.contains(&key);
+        seen.push(key);
+        new
+    });
     if !policies.is_empty() {
         found.policies = Some(policies);
+    }
+    // The paths the scope lists name; asked about when an in-scope item
+    // names none, since then they're only part of what the decision covers.
+    if !scope.is_empty() {
+        scope.dedup();
+        found.scope = Some(scope);
+        if scope_partial {
+            found.uncertain.push("scope".to_string());
+        }
     }
     if !rationale.is_empty() {
         found.rationale = Some(rationale);
@@ -598,6 +624,99 @@ struct DecisionSection {
     /// Sub-sections carried as sections of their own, such as MADR's
     /// `Confirmation`.
     own_sections: Vec<(String, String)>,
+    /// Globs from the paths an `In scope:` or `Out of scope:` list names.
+    scope: Vec<String>,
+    /// Whether an `In scope:` item names no path, so [`Self::scope`] is
+    /// only part of what the decision covers.
+    scope_partial: bool,
+    /// The `In scope:`, `Out of scope:` and `Exceptions:` items, as context.
+    context: Vec<String>,
+}
+
+/// Which list of a decision section a line belongs to: its policies, or a
+/// list that bounds them (`In scope:`, `Out of scope:`, `Exceptions:`),
+/// whose items are never policies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    InScope,
+    OutOfScope,
+    Exceptions,
+}
+
+impl Bound {
+    /// The list a label names, and any item on the label's own line:
+    /// `In scope:`, `**Out of scope:** x`, `- Exceptions:`.
+    fn label(line: &str) -> Option<(Bound, &str)> {
+        static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)^\**\s*(in[-\s]scope|out[-\s]of[-\s]scope|exceptions?)\s*:?\s*\**\s*:?\s*(.*)$")
+                .expect("valid regex")
+        });
+        let (text, _) = unmarked(line);
+        let found = LABEL.captures(text)?;
+        let name = found.get(1)?.as_str().to_lowercase();
+        let rest = js_trim(found.get(2).map_or("", |m| m.as_str()));
+        // `Exceptions are rare.` is prose, not a label: a label ends in a
+        // colon or is the whole line.
+        if !rest.is_empty() && !text.contains(':') {
+            return None;
+        }
+        Bound::from_key(&name).map(|bound| (bound, rest))
+    }
+
+    /// The list a `###` heading names.
+    fn from_key(key: &str) -> Option<Bound> {
+        match key.replace('-', " ").as_str() {
+            "in scope" => Some(Bound::InScope),
+            "out of scope" => Some(Bound::OutOfScope),
+            "exception" | "exceptions" => Some(Bound::Exceptions),
+            _ => None,
+        }
+    }
+
+    /// An item of this list as a context point.
+    fn context(self, item: &str) -> String {
+        let label = match self {
+            Bound::InScope => "In scope",
+            Bound::OutOfScope => "Out of scope",
+            Bound::Exceptions => "Exception",
+        };
+        format!("{label}: {item}")
+    }
+}
+
+/// The repository paths an item names, as globs: `backend/src/x/` is
+/// `backend/src/x/**`, and a glob or a file stays as written. A word with
+/// one slash and no extension, such as `input/output`, isn't a path.
+fn named_paths(item: &str) -> Vec<String> {
+    item.split_whitespace()
+        .map(|word| {
+            word.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | ')' | ',' | ';'))
+                .trim_end_matches('.')
+        })
+        .filter(|word| {
+            word.contains('/')
+                && !word.contains("://")
+                && !word.starts_with('/')
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '*'))
+        })
+        .map(|word| word.strip_prefix("./").unwrap_or(word))
+        .filter(|word| {
+            let last = word.rsplit('/').next().unwrap_or("");
+            word.ends_with('/')
+                || word.contains('*')
+                || word.matches('/').count() >= 2
+                || (last.contains('.') && !last.starts_with('.'))
+        })
+        .map(|word| {
+            if word.ends_with('/') {
+                format!("{word}**")
+            } else {
+                word.to_string()
+            }
+        })
+        .collect()
 }
 
 /// A decision section split at its `###` headings, as MADR nests
@@ -649,7 +768,42 @@ fn read_decision(lines: &[&str], policy_list: bool) -> DecisionSection {
                 .as_deref()
                 .is_some_and(|k| POLICY_LIST_KEYS.contains(&k));
         let mut part_leftover = false;
+        let mut bound = key.as_deref().and_then(Bound::from_key);
         for line in &part {
+            let item = match Bound::label(line) {
+                Some((label, rest)) => {
+                    bound = Some(label);
+                    part_leftover = true;
+                    Some(rest).filter(|rest| !rest.is_empty())
+                }
+                None => match bound {
+                    // A bound list runs through its bullets and blank lines,
+                    // and ends at a line of prose.
+                    Some(_) if js_trim(line).is_empty() => continue,
+                    Some(_) if unmarked(line).1 => Some(unmarked(line).0),
+                    Some(_) => {
+                        bound = None;
+                        None
+                    }
+                    None => None,
+                },
+            };
+            if let Some(list_bound) = bound {
+                if let Some(item) = item {
+                    part_leftover = true;
+                    out.context.push(list_bound.context(item));
+                    let paths = named_paths(item);
+                    match list_bound {
+                        Bound::InScope if paths.is_empty() => out.scope_partial = true,
+                        Bound::InScope => out.scope.extend(paths),
+                        Bound::OutOfScope => {
+                            out.scope.extend(paths.iter().map(|p| format!("!{p}")));
+                        }
+                        Bound::Exceptions => {}
+                    }
+                }
+                continue;
+            }
             let policy =
                 policy_line(line).or_else(|| list.then(|| unleveled_policy(line)).flatten());
             match policy {
@@ -1463,6 +1617,111 @@ It should be modular.
 - Positive: Clear separation of concerns
 - Negative: More modules to organise
 ";
+
+    #[test]
+    fn a_policy_block_bounds_its_policies_with_scope_and_exceptions() {
+        let text = "# Use Field()\n\nStatus: Accepted\n\n## Decision\n\n\
+            1. SHOULD: Field definitions SHOULD use Field()\n\n\
+            ## Policy Block\n\n\
+            - SHOULD Field definitions SHOULD use Field()\n\n\
+            In scope:\n\
+            - All modules under `backend/src/activities/`\n\
+            - Files in ./apps/web/*.tsx, input/output types and https://x.io/a/b/c\n\n\
+            **Out of scope:**\n\
+            - Models in backend/src/activities/models.py\n\
+            - Internal helpers\n\n\
+            - Exceptions: EXC-001: activities with no parameters\n\
+            - EXC-002: legacy activities\n\n\
+            Exceptions are reviewed yearly.\n";
+        let read = read(text);
+        let found = &read.found;
+        // The restated policy is given once, and no bound item is a policy.
+        assert_eq!(
+            found.policies.as_deref(),
+            Some(&["SHOULD: Field definitions SHOULD use Field()".to_string()][..])
+        );
+        assert_eq!(
+            found.scope.as_deref(),
+            Some(
+                &[
+                    "backend/src/activities/**".to_string(),
+                    "apps/web/*.tsx".to_string(),
+                    "!backend/src/activities/models.py".to_string(),
+                ][..]
+            )
+        );
+        // Every in-scope item named a path, so the scope isn't a guess.
+        assert!(!found.is_uncertain("scope"), "{found:?}");
+        let context = found.context.clone().unwrap();
+        assert_eq!(
+            context,
+            [
+                "In scope: All modules under `backend/src/activities/`",
+                "In scope: Files in ./apps/web/*.tsx, input/output types and https://x.io/a/b/c",
+                "Out of scope: Models in backend/src/activities/models.py",
+                "Out of scope: Internal helpers",
+                "Exception: EXC-001: activities with no parameters",
+                "Exception: EXC-002: legacy activities",
+            ]
+        );
+        // The prose after the lists ends them and is kept with the block.
+        let (heading, kept) = &read.carried[0];
+        assert_eq!(heading, "Original Policy Block");
+        assert!(kept.ends_with("Exceptions are reviewed yearly."), "{kept}");
+    }
+
+    #[test]
+    fn an_in_scope_item_with_no_path_leaves_the_scope_to_ask_about() {
+        let text = "# T\n\n## Policy Block\n\n- MUST use queues\n\n### In scope\n\n\
+            - backend/src/workers/\n- Command handlers\n\n### Exception\n\n- Auth flows\n";
+        let found = read(text).found;
+        assert_eq!(
+            found.policies.as_deref(),
+            Some(&["MUST: use queues".to_string()][..])
+        );
+        assert_eq!(
+            found.scope.as_deref(),
+            Some(&["backend/src/workers/**".to_string()][..])
+        );
+        assert!(found.is_uncertain("scope"));
+        assert_eq!(
+            found.context.unwrap(),
+            [
+                "In scope: backend/src/workers/",
+                "In scope: Command handlers",
+                "Exception: Auth flows"
+            ]
+        );
+
+        // Only out-of-scope paths: everything else is in scope.
+        let only_out = "# T\n\n## Decision\n\n- MUST: use queues\n\nOut-of-scope: legacy/old/\n";
+        let found = read(only_out).found;
+        assert_eq!(
+            found.scope.as_deref(),
+            Some(&["!legacy/old/**".to_string()][..])
+        );
+        assert!(!found.is_uncertain("scope"));
+        // A list naming no path gives no scope at all.
+        let no_paths = "# T\n\n## Decision\n\n- MUST: use queues\n\nIn scope:\n- Handlers\n";
+        let found = read(no_paths).found;
+        assert_eq!(found.scope, None);
+        assert!(!found.is_uncertain("scope"));
+    }
+
+    #[test]
+    fn named_paths_reads_only_what_looks_like_a_path() {
+        assert_eq!(
+            named_paths("under backend/src/x/, (apps/*/lib) and `a/b/c` or src/main.rs."),
+            ["backend/src/x/**", "apps/*/lib", "a/b/c", "src/main.rs"]
+        );
+        assert!(named_paths("input/output and/or /etc/hosts and .github/x and a/.env").is_empty());
+        assert_eq!(Bound::label("Exceptions are rare."), None);
+        assert_eq!(
+            Bound::label("- **In scope**: x/"),
+            Some((Bound::InScope, "x/"))
+        );
+        assert_eq!(Bound::from_key("rules"), None);
+    }
 
     #[test]
     fn reads_adr_bot_layout() {
