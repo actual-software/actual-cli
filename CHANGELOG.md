@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `impl-check` and `plan-check` on claude-cli no longer end with "did not run: … hit the maximum number of turns" when the judge quotes a line of code ending in `);`. With claude-sonnet-4-6, 7 of 8 such answers lost that quote's closing quotation mark, and the change went through unchecked: 11 of 29 `impl-check` runs and 5 of 8 `plan-check` runs on one such change did not check it. The judge is now asked for each verdict's quote before its reason, and 12 of 12 such answers were valid, with 12 of 12 `impl-check` and 8 of 8 `plan-check` runs checking the change
+
 ## [0.18.0] - 2026-11-29
 
 ### Added
