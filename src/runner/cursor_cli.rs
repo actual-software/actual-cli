@@ -106,7 +106,9 @@ fn io_err(context: &str, e: std::io::Error) -> ActualError {
 
 /// Build the argument list for the Cursor CLI invocation.
 ///
-/// Produces: `-p --output-format json --trust [--model <model>] <prompt>`
+/// Produces: `-p --output-format json --trust [--model <model>]`. With no
+/// prompt argument, `cursor-agent` reads the prompt from stdin, where
+/// [`run_cursor_subprocess`] writes it.
 ///
 /// The `-p` flag runs Cursor in non-interactive (print) mode.
 /// `--trust` bypasses the workspace trust prompt required in headless mode.
@@ -120,19 +122,13 @@ fn io_err(context: &str, e: std::io::Error) -> ActualError {
 ///
 /// Returns `ActualError::ConfigError` if:
 /// - `model` is `Some` and does not match `^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,99}$`
-/// - `prompt` starts with `-` (would be interpreted as a flag by the CLI parser)
-fn build_cursor_args(prompt: &str, model: Option<&str>) -> Result<Vec<String>, ActualError> {
+fn build_cursor_args(model: Option<&str>) -> Result<Vec<String>, ActualError> {
     if let Some(m) = model {
         if !model_name_regex().is_match(m) {
             return Err(ActualError::ConfigError(format!(
                 "Invalid model name: {m:?}. Must match [a-zA-Z0-9][a-zA-Z0-9._/-]{{0,99}}"
             )));
         }
-    }
-    if prompt.starts_with('-') {
-        return Err(ActualError::ConfigError(
-            "Invalid prompt: must not start with '-'".to_string(),
-        ));
     }
     let mut args = vec![
         "-p".to_string(),
@@ -144,7 +140,6 @@ fn build_cursor_args(prompt: &str, model: Option<&str>) -> Result<Vec<String>, A
         args.push("--model".to_string());
         args.push(m.to_string());
     }
-    args.push(prompt.to_string());
     Ok(args)
 }
 
@@ -179,6 +174,7 @@ async fn run_cursor_subprocess<T: serde::de::DeserializeOwned>(
     binary_path: &std::path::Path,
     timeout: Duration,
     args: &[String],
+    prompt: &str,
     api_key: Option<&str>,
 ) -> Result<T, ActualError> {
     let mut cmd = Command::new(binary_path);
@@ -194,12 +190,16 @@ async fn run_cursor_subprocess<T: serde::de::DeserializeOwned>(
     // on drop, preventing orphaned processes.
     cmd.kill_on_drop(true);
 
+    // The prompt goes on stdin (see `send_prompt`), so it is never this
+    // process's own stdin that `cursor-agent` reads.
+    cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
 
-    let child = crate::runner::util::spawn_with_etxtbsy_retry(|| cmd.spawn())
+    let mut child = crate::runner::util::spawn_with_etxtbsy_retry(|| cmd.spawn())
         .await
         .map_err(|e| io_err("Failed to spawn Cursor CLI", e))?;
+    crate::runner::util::send_prompt(&mut child, prompt);
 
     let result = tokio::time::timeout(timeout, child.wait_with_output()).await;
     let output = resolve_output(result, timeout)?;
@@ -278,11 +278,12 @@ impl CursorCliRunner {
              conforming to this JSON schema:\n{schema}"
         );
 
-        let args = build_cursor_args(&augmented_prompt, model)?;
+        let args = build_cursor_args(model)?;
         run_cursor_subprocess(
             &self.binary_path,
             self.timeout,
             &args,
+            &augmented_prompt,
             self.api_key.as_deref(),
         )
         .await
@@ -468,7 +469,7 @@ mod tests {
             Duration::from_secs(10),
         );
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_tailoring(&"x".repeat(200_000), r#"{"type":"object"}"#, None, None)
             .await;
 
         let (message, stderr) = subprocess_failed(result.unwrap_err());
@@ -494,7 +495,7 @@ mod tests {
             Duration::from_millis(100),
         );
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_tailoring(&"x".repeat(200_000), r#"{"type":"object"}"#, None, None)
             .await;
 
         // 100ms timeout → 0 seconds when truncated
@@ -607,6 +608,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let args_file = dir.path().join("captured-args.txt");
+        let stdin_file = dir.path().join("captured-stdin.txt");
         let envelope = cursor_envelope(&minimal_tailoring_json());
         let script_content = format!(
             r#"#!/bin/sh
@@ -614,9 +616,11 @@ ARGS_CAPTURED=""
 for arg in "$@"; do
     echo "$arg" >> "{args_file}"
 done
+/bin/cat > "{stdin_file}"
 echo '{envelope}'
 "#,
             args_file = args_file.display(),
+            stdin_file = stdin_file.display(),
             envelope = envelope.replace('\'', "'\\''")
         );
         let script = dir.path().join("fake-agent.sh");
@@ -628,8 +632,12 @@ echo '{envelope}'
         // The runner should use "gpt-5.2", NOT "haiku".
         let runner =
             CursorCliRunner::new(script, Some("gpt-5.2".to_string()), Duration::from_secs(10));
+        // Larger than Linux's 128 KiB cap on one argument and than a pipe's
+        // buffer, and starting with `-`, which an argument parser would read
+        // as a flag.
+        let prompt = format!("-{}", "Judge this diff. ".repeat(12_000));
         runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, Some("haiku"), None)
+            .run_tailoring(&prompt, r#"{"type":"object"}"#, Some("haiku"), None)
             .await
             .unwrap();
 
@@ -660,15 +668,11 @@ echo '{envelope}'
             "haiku should NOT appear in args (model_override should be ignored)"
         );
 
-        // Verify the augmented prompt contains the original prompt and schema directive
-        assert!(
-            captured.contains("prompt"),
-            "prompt text missing from captured args"
-        );
-        assert!(
-            captured.contains("JSON schema"),
-            "schema directive missing from captured args"
-        );
+        // The augmented prompt arrives whole on stdin and in no argument.
+        let stdin = std::fs::read_to_string(&stdin_file).unwrap();
+        assert!(stdin.starts_with(&prompt));
+        assert!(stdin.contains("JSON schema"));
+        assert!(!captured.contains("Judge this diff"), "{captured}");
     }
 
     // ---- Test 11: runner omits --model when self.model is None ----
@@ -715,26 +719,26 @@ echo '{envelope}'
 
     #[test]
     fn test_build_cursor_args_with_model() {
-        let args = build_cursor_args("my prompt", Some("gpt-5.2")).unwrap();
+        let args = build_cursor_args(Some("gpt-5.2")).unwrap();
         assert_eq!(args[0], "-p");
         assert_eq!(args[1], "--output-format");
         assert_eq!(args[2], "json");
         assert_eq!(args[3], "--trust");
         assert_eq!(args[4], "--model");
         assert_eq!(args[5], "gpt-5.2");
-        assert_eq!(args[6], "my prompt");
+        assert_eq!(args.len(), 6, "no prompt argument: it goes on stdin");
     }
 
     // ---- Test 13: build_cursor_args without model ----
 
     #[test]
     fn test_build_cursor_args_without_model() {
-        let args = build_cursor_args("my prompt", None).unwrap();
+        let args = build_cursor_args(None).unwrap();
         assert_eq!(args[0], "-p");
         assert_eq!(args[1], "--output-format");
         assert_eq!(args[2], "json");
         assert_eq!(args[3], "--trust");
-        assert_eq!(args[4], "my prompt");
+        assert_eq!(args.len(), 4, "no prompt argument: it goes on stdin");
         // No --model flag — Cursor CLI uses its own default
         assert!(
             !args.iter().any(|a| a == "--model"),
@@ -746,7 +750,7 @@ echo '{envelope}'
 
     #[test]
     fn test_build_cursor_args_rejects_flag_model() {
-        let err = build_cursor_args("valid prompt", Some("--dangerous-flag")).unwrap_err();
+        let err = build_cursor_args(Some("--dangerous-flag")).unwrap_err();
         assert!(
             matches!(err, ActualError::ConfigError(_)),
             "expected ConfigError, got: {err:?}"
@@ -759,7 +763,7 @@ echo '{envelope}'
 
     #[test]
     fn test_build_cursor_args_rejects_model_with_spaces() {
-        let err = build_cursor_args("valid prompt", Some("model with spaces")).unwrap_err();
+        let err = build_cursor_args(Some("model with spaces")).unwrap_err();
         assert!(matches!(err, ActualError::ConfigError(_)));
     }
 
@@ -768,25 +772,12 @@ echo '{envelope}'
     #[test]
     fn test_build_cursor_args_rejects_model_with_shell_metacharacters() {
         for bad_model in &["model|cmd", "model;cmd", "model$var", "model`cmd`"] {
-            let err = build_cursor_args("valid prompt", Some(bad_model)).unwrap_err();
+            let err = build_cursor_args(Some(bad_model)).unwrap_err();
             assert!(
                 matches!(err, ActualError::ConfigError(_)),
                 "expected ConfigError for model {bad_model:?}, got: {err:?}"
             );
         }
-    }
-
-    // ---- Test 17: build_cursor_args rejects flag-like prompt ----
-
-    #[test]
-    fn test_build_cursor_args_rejects_flag_prompt() {
-        let err = build_cursor_args("--bad-flag", Some("gpt-5.2")).unwrap_err();
-        assert!(
-            matches!(err, ActualError::ConfigError(_)),
-            "expected ConfigError, got: {err:?}"
-        );
-        let msg = err.to_string();
-        assert!(msg.contains("Invalid prompt"), "message: {msg}");
     }
 
     // ---- Test 18: build_cursor_args accepts valid model names ----
@@ -803,7 +794,7 @@ echo '{envelope}'
         ];
         for model in &valid_models {
             assert!(
-                build_cursor_args("prompt", Some(model)).is_ok(),
+                build_cursor_args(Some(model)).is_ok(),
                 "expected Ok for model {model:?}"
             );
         }

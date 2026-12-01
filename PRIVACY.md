@@ -780,7 +780,7 @@ text goes out as you work, without anyone typing a command.
 | Command | What the prompt holds |
 |---------|-----------------------|
 | `plan-check` | The plan's full text, and each judged rule's document slug, id, level and statement |
-| `impl-check` | The diff's text, including the whole of any new file git doesn't ignore, and the same rule fields. Rules whose declared paths match a changed file see only the part of the diff for the files they govern (see below); every other rule sees the whole diff |
+| `impl-check` | The diff's text, including the whole of any new file git doesn't ignore, and the same rule fields. Rules whose declared paths match a changed file see only the part of the diff for the files they govern (see below); every other rule sees the whole diff. A diff over 160 KiB has whole files left out, the largest first, until the rest fits: no prompt holds their content, and their paths appear only in the report and the hook's notice |
 | `rules select` | The plan, the paths it names or `--file` adds, and each candidate rule's title (its slug when it has none), scope and up to four path patterns. Sent only when the first pass finds more rules than `--limit` keeps |
 
 `claude-cli` runs these calls with no tools, and the API runners have no file
@@ -801,8 +801,10 @@ longer than 75 seconds. For a plan, every one holds the same plan. For a diff,
 the rules whose declared paths match a changed file are grouped by the files
 they govern (at most six groups), and a group's prompts hold only the diff
 sections of those files; the rules that name no file are judged against the
-whole diff. A rank prompt still holds the whole diff. No file is sent that a
-whole-diff prompt would not have sent.
+whole diff. A rank prompt still holds the whole diff, after any files left out
+above. No file is sent that a whole-diff prompt would not have sent. The
+claude-cli, codex-cli and cursor-cli runners get each prompt on stdin, so it
+doesn't show in the process list.
 `rules eval --rank` can make it for each case in the file you give it. No prompt
 goes out when no rule applies or no runner is available. Turning telemetry off
 doesn't stop any of these calls.
