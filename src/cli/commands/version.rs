@@ -46,7 +46,8 @@ fn refresh_from(url: &str) {
     }
 }
 
-/// The `--json` object, documented in docs/UPDATE_CHECK.md. The actual skill's
+/// The `--json` object, documented at
+/// https://docs.actual.ai/install-cli#check-the-install. The actual skill's
 /// minimum-version check reads it, so fields are added, never renamed.
 #[derive(Debug, Serialize)]
 struct Report<'a> {
