@@ -71,7 +71,12 @@ Maintainers will find the one-time setup of the signing keys, the audit of who s
 
 Until v0.18.0, nothing in GitHub could make a signature: only a person in the signing group could, after checking what the workflow published. Now the release workflow signs too, so the signature shows that `release.yml`, as committed at a `v*` tag, built and published the release. Whoever can get a changed `release.yml` to run on a `v*` tag can sign what they like.
 
-The "Release Tags" ruleset lets only the release GitHub App create `v*` tags, and `Tag Release` creates them only on `main`. But the App's key is a repository or organization secret, which a workflow on any branch can read, so anyone with write access to this repository can create a `v*` tag on a commit of their choosing and have its `release.yml` sign. A code owner's review doesn't stand in the way of that. Before this change the same access could already publish to npm, Homebrew and both release pages, but couldn't sign. The signature still catches a tarball or `SHA256SUMS` changed on a release page after the run, since nothing outside a release run can sign.
+Three things stand in the way:
+- The "Release Tags" ruleset lets only the release GitHub App create `v*` tags.
+- The App's key is a secret of the `release-tag` environment, which only runs on `main`, so a workflow on another branch can't read it.
+- Every workflow on `main` and `release.yml` itself need a code owner's review ([`.github/CODEOWNERS`](../.github/CODEOWNERS)).
+
+So signing a release of your own takes a code owner's approval, or admin rights on this repository, which can change the environment and the rulesets. The signature still catches a tarball or `SHA256SUMS` changed on a release page after the run, since nothing outside a release run can sign.
 
 ## How the signature is made
 
