@@ -456,7 +456,7 @@ fn exec_hook_with(args: &PlanCheckArgs, host: HookHost, raw: &str) {
         &plan_text,
         &root,
         &rules_dir,
-        &args.check_knobs().for_host(host),
+        &args.check_knobs().for_host(host).with_rank_sink(session_id),
         crate::rules::check::ArtifactKind::Plan,
         !args.no_rank,
         &session,
@@ -1529,23 +1529,36 @@ mod tests {
                 .to_str()
                 .unwrap(),
         );
-        let raw = serde_json::json!({
-            "tool_input": {"plan": "Sign access tokens with RS256 and rotate the signing key"}
-        })
-        .to_string();
+        let raw = |session: &str| {
+            serde_json::json!({
+                "session_id": session,
+                "tool_input": {"plan": "Sign access tokens with RS256 and rotate the signing key"}
+            })
+            .to_string()
+        };
         let calls = || std::fs::read_to_string(&log).unwrap_or_default();
 
         let mut args = base_args();
         args.rules_dir = Some(crate::rules::rules_dir(root.path()));
         args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
         args.limit = 1;
-        exec_hook_with(&args, HookHost::Claude, &raw);
+        exec_hook_with(&args, HookHost::Claude, &raw("sess-plan-rank-1"));
         assert_eq!(calls(), "rank\njudge\n");
+        // What the rank scored is kept for the session, for `rules brief`.
+        let ranks = crate::cli::commands::task_rank::ranks_dir().unwrap();
+        let rules = crate::rules::rules_dir(root.path());
+        let kept = crate::cli::commands::task_rank::load(&ranks, "sess-plan-rank-1", &rules);
+        assert_eq!(kept.score("cross-cutting-token-signing-1c57"), Some(9));
+        assert_eq!(kept.score("cross-cutting-key-rotation-77aa"), Some(9));
 
         std::fs::remove_file(&log).unwrap();
         args.no_rank = true;
-        exec_hook_with(&args, HookHost::Claude, &raw);
+        exec_hook_with(&args, HookHost::Claude, &raw("sess-plan-rank-2"));
         assert_eq!(calls(), "judge\n");
+        // No rank ran, so nothing is kept.
+        assert!(
+            crate::cli::commands::task_rank::load(&ranks, "sess-plan-rank-2", &rules).is_empty()
+        );
     }
 
     /// AK-678: a real deny must emit a `block`-decision batch with exactly

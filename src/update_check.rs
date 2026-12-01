@@ -264,6 +264,7 @@ pub fn applies_to(command: &Command) -> bool {
         | Command::Update(_)
         | Command::UpdateCheck
         | Command::TelemetryFlush
+        | Command::RankPrompt
         | Command::SessionEnded => false,
     }
 }

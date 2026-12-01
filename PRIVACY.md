@@ -818,6 +818,17 @@ it starts and nowhere else: it doesn't store, log or send it.
 It reads nothing when `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is on, or in GitHub
 Actions unless that variable turns it off, as Claude Code decides it.
 
+From `impl-check`'s `UserPromptSubmit` turn start, the first prompt of a session
+that is 20 characters or more also goes to your AI provider, once, to rank the
+session's rules against it. That prompt holds the first 4,000 characters of what
+you typed and the candidate rules' titles, scopes and path patterns, the same
+fields as a rank prompt above. It runs in a detached process, with the prompt on
+its stdin, so the prompt is never on a command line or in a file. Only rule
+slugs and their scores 0 to 9 are kept, in `~/.actualai/actual/task-ranks/`,
+beside your other session state. `ACTUAL_PROMPT_RANK=off` stops the call. No
+prompt goes out when no rule applies, the rule set is small, or no runner is
+available.
+
 `actual check-override` keeps the reason you give, and its code, in two files on your machine:
 the session's record under `~/.actualai/actual/plan-check-sessions/` and
 `~/.actualai/actual/plan-check-overrides.log`. The reason stays out of every
