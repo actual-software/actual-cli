@@ -122,7 +122,7 @@ What's still open after that becomes a question: is this a decision at all, whic
 - `--answers answers.json` takes the answers, keyed by each doc's path from the repository root, with the field each question names: `{"docs/adr/0007-x.md": {"status": "accepted", "policies": ["MUST: …"], "scope": ["src/**"]}}`.
 - `--yes` takes the safe answer to every question. The decision is written as a draft, which no check reads, and a file with no policy is left alone.
 
-`--extracted extracted.json` takes extractions in the same shape in place of a model, for an agent that reads the ADR itself. Each field an extraction sets replaces what the doc's layout gave, so it also corrects a layout the CLI misread; a field it leaves out stays as the file says.
+With a model, `--dry-run` keeps each answer it showed, and the run that writes uses it instead of asking again, so it writes what you reviewed; an edit to the doc in between asks again. `--extracted extracted.json` takes extractions in the same shape in place of a model, for an agent that reads the ADR itself. Each field an extraction sets replaces what the doc's layout gave, so it also corrects a layout the CLI misread; a field it leaves out stays as the file says.
 
 `--push` saves each decision it writes to Actual AI, as `actual adr create --file` does, and needs `actual login`. Actual AI's sync then owns the files. When a file is written but can't be saved (signed out, a refusal, or a status other than accepted or draft), the report says why and the command exits 3.
 
