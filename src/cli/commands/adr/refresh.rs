@@ -955,6 +955,13 @@ pub(super) fn load(dir: &Path, root: &Path) -> Record {
         .unwrap_or_default()
 }
 
+/// The Actual AI repository a signed-in refresh last connected checkout
+/// `root` to, by its id, or `None` when no refresh has.
+pub(crate) fn connected_repo_id(root: &Path) -> Option<String> {
+    let dir = record_dir()?;
+    load(&dir, root).connected_repo.map(|repo| repo.repo_id)
+}
+
 /// Save `change` to the record for `root` under `dir`, or say why it
 /// couldn't be saved and what that means.
 fn keep(dir: Option<&Path>, root: &Path, change: impl FnOnce(&mut Record)) -> Option<String> {

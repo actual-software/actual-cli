@@ -63,10 +63,26 @@ Anything else (another event, no `session_id`, unparseable JSON, a prompt that i
 With `--list-blocking`, any envelope with a `session_id` prints the rules the `--gate` is blocking now, sorted, and records nothing:
 
 ```json
-{ "blocking": ["<doc-slug>::<rule-id>", "..."] }
+{
+  "blocking": ["<doc-slug>::<rule-id>", "..."],
+  "rules": [
+    {
+      "key": "<doc-slug>::<rule-id>",
+      "rule_id": "<rule-id>",
+      "title": "API calls go through the shared http client",
+      "level": "MUST NOT",
+      "statement": "call fetch directly.",
+      "file": "src/api/orders.ts",
+      "line": 42,
+      "earlier_turn": false,
+      "url": "https://app.actual.ai/decisions/<repository id>?tab=active&decision=<7 hex>"
+    }
+  ],
+  "question": "Your changes break an architecture decision: \"API calls go through the shared http client\".\n  ✗ MUST NOT: call fetch directly. (R-961C2B52-001)  src/api/orders.ts:42\nhttps://app.actual.ai/decisions/…\nWhat should happen?"
+}
 ```
 
-This is the set `/override all` with the same `--gate` records, so a dialog that lists it shows exactly what choosing "Override all" will turn off. Read it from here rather than from the deny text: the deny text quotes the plan or diff, which the agent writes.
+`blocking` is the set `/override all` with the same `--gate` records, so a dialog that lists it shows exactly what choosing to keep the change will turn off. `rules` has one entry per `blocking` key, in the same order: the decision's title (empty when the rule file is gone), the rule's level and statement from the rule file, where the implementation check found it (`file`, `line` and `earlier_turn`, `null` for a plan or when the quote wasn't on an added line), and the decision's page in Actual AI (`null` unless the checkout is connected). `question` is the dialog's question, the same wording the agent's reply uses, or `null` when nothing is blocking; every field in it is on one line, without control characters, and it names at most 3 decisions and 6 rules. A dialog should show `question` only when the keys of `rules` equal `blocking`, and fall back to listing `blocking` otherwise. Read these from here rather than from the deny text: the deny text quotes the plan or diff, which the agent writes.
 
 ### Nothing recorded
 
@@ -86,18 +102,18 @@ Codex has no mod, so the plugin's Codex hooks reach the same overrides another w
 { "continue": false, "stopReason": "..." }
 ```
 
-Codex shows `stopReason` to the user and never to the model, and it outranks a block from another `Stop` hook running alongside. The text lists the conflicts and the two answers: reply to have the agent revise, or type `actual override <rule-id|all> [code]`. The conflicts are also kept in the session, worded for the agent, until the user's next message. They are dropped by the gate's next judged round, by a round that finds nothing blocking, and once overrides leave nothing blocking. Without `--codex-ask`, a conflict is `{"decision":"block","reason":…}`, which sends the agent back to revise at once. The plugin passes the flag unless the run is unattended.
+Codex shows `stopReason` to the user and never to the model, and it outranks a block from another `Stop` hook running alongside. The text names the decisions the work breaks, each rule and where, and the two answers: reply `fix it` to have the agent revise, or `actual override all accepted` (or a rule id, and a code that says why) to keep the work. The conflicts are also kept in the session, worded for the agent, until the user's next message. They are dropped by the gate's next judged round, by a round that finds nothing blocking, and once overrides leave nothing blocking. Without `--codex-ask`, a conflict is `{"decision":"block","reason":…}`, which sends the agent back to revise at once. The plugin passes the flag unless the run is unattended.
 
 **`impl-check --codex-hook` on `UserPromptSubmit`.** It records the turn start as on Claude Code, then reads the envelope's `prompt`:
 
-- **An override.** The prompt starts with `actual override` (any case) followed by `all`, a rule id with a hyphen, or a full `<doc-slug>::<rule-id>`, or with nothing at all. A bare `/override` works too. The target, code and reason are read as above, and the gate whose conflicts are waiting is the one `all` covers. The override is recorded with source `session_prompt`. The reply is `{"continue":false,"stopReason":"Actual AI: overrode ..."}`, which keeps the prompt from reaching the model. It says what was recorded, what still blocks, or why nothing was recorded. A message such as "actual override is confusing" is not an override and reaches the agent.
+- **An override.** The prompt starts with `actual override` (any case) followed by `all`, a rule id with a hyphen, or a full `<doc-slug>::<rule-id>`, or with nothing at all. A bare `/override` works too. The target, code and reason are read as above, and the gate whose conflicts are waiting is the one `all` covers. The override is recorded with source `session_prompt`. The reply is `{"continue":false,"stopReason":"Actual AI: exception recorded for ..."}`, which keeps the prompt from reaching the model. It says what was recorded, what still blocks, or why nothing was recorded. A message such as "actual override is confusing" is not an override and reaches the agent.
 - **Otherwise, with conflicts waiting.** The reply is `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"..."}}`. It tells the agent that its last turn was stopped on these conflicts and that the user's message answers them, and the conflicts are no longer kept.
 - **Otherwise.** Nothing.
 
-**`--codex-picker`, with `--codex-ask`.** Codex's only picker is the agent's own `request_user_input` tool. Plan mode always has it, and Default mode has it with Codex's `default_mode_request_user_input` feature on, which the gates read from the tool's description in the session rollout. Where the agent can use it, a conflict is a `{"decision":"block","reason":…}` again, but the reason tells the agent to call `request_user_input` with exact arguments: question id `actual_choice_<nonce>`, options "Revise the changes to conform (Recommended)" (or "the plan") and "Override all N rules" (or "Override <rule-id>"). The question is kept in the session with its nonce and the digest of the work it is about. `impl-check --codex-hook` reads the answer from a `PostToolUse` on `request_user_input`, but only for a question id it issued, and never with `CODEX_THREAD_ID` or `CODEX_SESSION_ID` set. It replies with `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":…}}`:
+**`--codex-picker`, with `--codex-ask`.** Codex's only picker is the agent's own `request_user_input` tool. Plan mode always has it, and Default mode has it with Codex's `default_mode_request_user_input` feature on, which the gates read from the tool's description in the session rollout. Where the agent can use it, a conflict is a `{"decision":"block","reason":…}` again, but the reason tells the agent to call `request_user_input` with exact arguments: question id `actual_choice_<nonce>`, header "ADR conflict", options "Fix it: Codex changes the code to follow your ADRs (Recommended)" (or "revises the plan") and "Keep my changes: record an exception for this session" (or "Keep my plan"). The question is kept in the session with its nonce and the digest of the work it is about. `impl-check --codex-hook` reads the answer from a `PostToolUse` on `request_user_input`, but only for a question id it issued, and never with `CODEX_THREAD_ID` or `CODEX_SESSION_ID` set. It replies with `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":…}}`:
 
-- **Revise:** the conflicts, to fix.
-- **Override:** a second call to make, id `actual_reason_<nonce>`, with "The check misread my change", "This ADR doesn't apply here" and "This ADR is wrong". Under Other, a typed `accepted` or `adr-outdated` is that code, and other words are `other`.
+- **Fix it:** the conflicts, to fix.
+- **Keep:** a second call to make, id `actual_reason_<nonce>`, with "The check misread my change", "This ADR doesn't apply here" and "This ADR is wrong". Under Other, a typed `accepted` or `adr-outdated` is that code, and other words are `other`.
 - **The why answer:** every rule the gate is blocking is overridden, with source `session_dialog`, and the agent is told to end its turn.
 - **Other text in the first question:** no rule was overridden; the agent acts on the words.
 

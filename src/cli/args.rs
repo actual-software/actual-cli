@@ -2219,15 +2219,18 @@ pub struct PlanCheckOverrideArgs {
     /// `all` then covers only the rules that gate is blocking now, and a bare
     /// rule id is matched against that gate's blocking rules first. Without
     /// it, `all` covers every rule either gate is blocking. The mod's dialog
-    /// passes it, so choosing "Override all" on a plan denial never turns off
+    /// passes it, so choosing "Keep my plan" on a plan denial never turns off
     /// a rule only `impl-check` was denying.
     #[arg(long, value_name = "GATE", value_enum, requires = "claude_hook")]
     pub gate: Option<OverrideGateArg>,
 
     /// With `--claude-hook --gate`: record nothing, and print the rules that
-    /// gate is blocking now as `{"blocking": ["<doc-slug>::<rule-id>", ...]}`.
-    /// The mod lists these in its dialog, so what the user is shown is
-    /// exactly what `/override all` with the same `--gate` records.
+    /// gate is blocking now as `{"blocking": ["<doc-slug>::<rule-id>", ...],
+    /// "rules": [...], "question": "..."}`, where `rules` gives each rule's
+    /// decision title, level, statement and the file and line it was found
+    /// at, and `question` is the dialog question that names them. The mod
+    /// lists these in its dialog, so what the user is shown is exactly what
+    /// `/override all` with the same `--gate` records.
     #[arg(long, requires = "gate")]
     pub list_blocking: bool,
 

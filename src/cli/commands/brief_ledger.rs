@@ -148,7 +148,7 @@ impl BriefLedger {
 }
 
 /// The counts behind the summary line the user last saw.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reported {
     /// Decisions added to context this session.
     pub added: usize,
@@ -163,6 +163,15 @@ pub struct Reported {
     /// reason.
     #[serde(default)]
     pub covered: usize,
+    /// How this session's check rounds ended, from its governance session.
+    #[serde(default)]
+    pub checks: crate::cli::commands::governance_session::CheckCounts,
+    /// Rules the user kept an exception for this session.
+    #[serde(default)]
+    pub exceptions: usize,
+    /// How many of those were recorded from a terminal, not in the session.
+    #[serde(default)]
+    pub from_terminal: usize,
 }
 
 /// The directory the records live in, under the user's config directory.
@@ -736,6 +745,9 @@ pub(super) mod tests {
             available: 12,
             gaps: 2,
             covered: 3,
+            checks: Default::default(),
+            exceptions: 0,
+            from_terminal: 0,
         };
         record(dir.path(), &key("s1"), ["Adopt RS256"]);
         update(dir.path(), &key("s1"), |ledger| {
@@ -953,7 +965,10 @@ pub(super) mod tests {
                 added: 1,
                 available: 12,
                 gaps: 0,
-                covered: 0
+                covered: 0,
+                checks: Default::default(),
+                exceptions: 0,
+                from_terminal: 0,
             })
         );
         assert_eq!(folders(dir.path(), &key("s1")).1, ["infra/terraform"]);

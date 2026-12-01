@@ -69,6 +69,7 @@
 //! plan-check still starts impl-check with a fresh deny budget. There is
 //! nothing here to wire up for that to work.
 
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
@@ -165,7 +166,11 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     let width = term_size::terminal_width();
     if args.json {
         let report = ImplJson {
-            check: check_json(&outcome, ArtifactKind::Diff),
+            check: check_json(&outcome, ArtifactKind::Diff).locate(
+                &rules_dir,
+                &root,
+                Some(&diff_text),
+            ),
             skipped_files: &diff.skipped,
         };
         println!(
@@ -808,6 +813,12 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
         }
     }
 
+    // Each file's content when the turn started, to tell a line this turn
+    // wrote from one an earlier turn left; only a turn-based diff has it.
+    let turn_files = base
+        .is_some()
+        .then(|| session.turn_start.as_ref().map(|t| t.file_digests.clone()))
+        .flatten();
     finish_hook(
         &HookRun {
             host,
@@ -824,6 +835,8 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
             max_rounds: args.max_rounds,
             ask: ask.as_ref(),
             note: note.as_deref(),
+            diff: Some(&diff_text),
+            turn_files: turn_files.as_ref(),
             codex_ask: args.codex_ask,
             picker: args.codex_picker && facts.picker == Some(true),
             #[cfg(feature = "telemetry")]
@@ -897,10 +910,14 @@ fn record_turn_start(args: &ImplCheckArgs, envelope: &HookEnvelope) {
         .rules_dir
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
-    let turn_start = head_commit(&root).map(|head| TurnStart {
-        root: checkout_root(&root),
-        diff_digest: turn_start_digest(&root, &head),
-        head,
+    let turn_start = head_commit(&root).map(|head| {
+        let (diff_digest, file_digests) = turn_start_digests(&root, &head);
+        TurnStart {
+            root: checkout_root(&root),
+            diff_digest,
+            file_digests,
+            head,
+        }
     });
     // Under the session lock, on a fresh copy: `/override` runs on the same
     // event, and storing a copy loaded before it would drop the override.
@@ -940,10 +957,11 @@ fn start_prompt_rank(args: &ImplCheckArgs, host: HookHost, envelope: &HookEnvelo
     );
 }
 
-/// The digest of the working-tree diff against `head`, which is `HEAD`. A
-/// tree `git status` reports clean has an empty diff, so the digest skips the
+/// The digest of the working-tree diff against `head`, which is `HEAD`, and
+/// of each changed file's part of it (see [`file_digests`]). A tree `git
+/// status` reports clean has an empty diff, so the digest skips the
 /// throwaway-index diff, which rehashes every tracked file.
-fn turn_start_digest(root: &Path, head: &str) -> Option<String> {
+fn turn_start_digests(root: &Path, head: &str) -> (Option<String>, BTreeMap<String, String>) {
     let clean = git_command(root, None)
         .args([
             "--no-optional-locks",
@@ -956,9 +974,28 @@ fn turn_start_digest(root: &Path, head: &str) -> Option<String> {
     let diff = if clean {
         String::new()
     } else {
-        working_tree_diff_from(root, head).ok()?.text
+        match working_tree_diff_from(root, head) {
+            Ok(diff) => diff.text,
+            Err(_) => return (None, BTreeMap::new()),
+        }
     };
-    Some(governance_session::content_digest(&diff))
+    (
+        Some(governance_session::content_digest(&diff)),
+        file_digests(&diff),
+    )
+}
+
+/// Each changed file's [`governance_session::content_digest`] of its part of
+/// `diff`, by path. A part that names two paths (a rename) counts for both.
+pub(super) fn file_digests(diff: &str) -> BTreeMap<String, String> {
+    let mut digests = BTreeMap::new();
+    for (text, paths) in crate::rules::scope::diff_sections(diff) {
+        let digest = governance_session::content_digest(&text);
+        for path in paths {
+            digests.insert(path, digest.clone());
+        }
+    }
+    digests
 }
 
 /// The commit this turn started from, when the session recorded one in this
@@ -2955,6 +2992,7 @@ mod tests {
                 root: checkout_root(repo.path()),
                 head,
                 diff_digest: Some(governance_session::content_digest("")),
+                file_digests: Default::default(),
             })
         };
 
@@ -3023,6 +3061,7 @@ mod tests {
             root: checkout_root(unborn.path()),
             head: "a".repeat(40),
             diff_digest: None,
+            file_digests: Default::default(),
         });
         governance_session::store("sess-turn-unborn", &rules, &stale);
 
@@ -3063,6 +3102,7 @@ mod tests {
             root: canonical.clone(),
             head: start.clone(),
             diff_digest: None,
+            file_digests: Default::default(),
         });
         assert_eq!(
             turn_base(&session, &root),
@@ -3100,6 +3140,7 @@ mod tests {
             root: canonical.clone(),
             head: head_of(repo.path()),
             diff_digest: None,
+            file_digests: Default::default(),
         });
         run_git(repo.path(), &["commit", "-q", "--amend", "-m", "rewritten"]);
         assert_eq!(
@@ -3112,6 +3153,7 @@ mod tests {
             root: canonical,
             head: "--output=/tmp/injected".to_string(),
             diff_digest: None,
+            file_digests: Default::default(),
         });
         assert_eq!(turn_base(&session, repo.path()), None, "not an object id");
     }
@@ -3320,6 +3362,13 @@ mod tests {
         let first = stop(&args, "sess-ask");
         assert_eq!(first.len(), 1);
         let reason = deny_reason(&first[0]);
+        // The question blocks to be answered, so it says first that the
+        // changes passed.
+        let (passed, reason) = reason.split_once("\n\n").unwrap();
+        assert_eq!(
+            passed,
+            "Nothing for you to do: this turn's changes follow your ADRs. For the agent:"
+        );
         assert!(reason.starts_with(QUESTION), "{reason}");
         assert!(
             reason.contains("- `cross-cutting-token-signing-1c57`: Sign With Asymmetric Keys"),
@@ -3444,7 +3493,10 @@ mod tests {
         assert!(deny_reason(&out[0]).starts_with(QUESTION), "{out:?}");
         assert!(!deny_reason(&out[0]).contains("After fixing"), "{out:?}");
         let notice = out[0]["systemMessage"].as_str().unwrap();
-        assert!(notice.contains("did not run"), "{notice}");
+        assert!(
+            notice.starts_with("Actual couldn't check this turn's changes against your ADRs"),
+            "{notice}"
+        );
 
         // The answer changed no file, so the next Stop ends the turn without
         // running the check again, and without repeating the notice.
@@ -3459,7 +3511,7 @@ mod tests {
             changed[0]["systemMessage"]
                 .as_str()
                 .unwrap()
-                .contains("did not run"),
+                .contains("Nothing was blocked."),
             "{changed:?}"
         );
     }

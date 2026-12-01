@@ -493,6 +493,12 @@ The line takes one of five forms:
 | X is 0, no gap | `Actual AI: 0 of 12 ADRs added to context` |
 | Y is 0 | no line |
 
+Once the session has a check or an exception, a `checks:` clause follows the
+ADR count, most urgent first and without the empty ones:
+`Actual AI: 1 of 2 ADRs added to context · checks: 1 let through · 2 not checked · 2 exceptions (1 from a terminal) · 1 fixed · 3 passed · 2 areas with no ADR`.
+An exception counts each decision kept once. With a checks clause, an X of 0
+keeps the count form rather than `no ADR covers …`.
+
 A folder is covered whether or not its decision reached context, so
 `--limit 0`, a budget too small for any rule, or a document holding only advice
 can leave X at 0 beside a covered folder. That session's line keeps the count,
@@ -505,14 +511,16 @@ the `session_id` of a `Stop` envelope and nothing else. The rules directory is
 `--rules-dir`, else `<repo>/.actual/rules` with `--repo` or the working
 directory, the same resolution `impl-check` uses; the envelope's `cwd` is never
 read, because it follows the agent's `cd`. The hook prints a line only when X
-is above 0 or a gap was found, and the line differs from the one made by the
+is above 0, a gap was found, or the session has a check or exception, and the line differs from the one made by the
 counts last shown, which are recorded under the record's lock before printing.
 Counts missing from an older record read as 0. Everything
 else, every failure included, is empty stdout and exit 0. A cold index is built
 on the spot, and there is no network, runner or model call. `--session ID`
 prints the current line, the `0 of 12` form included, and never records it as
-shown; `--json` prints `{x, y, decisions, gaps, areas_without_adr, line}`
-instead, where `decisions` names the decisions X counted, `areas_without_adr`
+shown; `--json` prints `{x, y, decisions, gaps, areas_without_adr, checks,
+exceptions, exceptions_from_terminal, turn, last_check, line}` instead, where
+`last_check` is the latest check's gate, outcome, decision titles and rule
+counts, where `decisions` names the decisions X counted, `areas_without_adr`
 lists the gaps sorted, and `line` is what plain output prints, or `null`. The
 folder names stay on the machine, and nothing sends them anywhere.
 
