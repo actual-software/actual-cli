@@ -53,8 +53,10 @@
 //! session receives, counted in [`super::brief_ledger`] across every agent. A
 //! brief that would cross the cap is dropped whole, and the first time that
 //! happens the reply is a note saying briefing has stopped, so it never goes
-//! quietly dead. On Claude Code the actual-cli mod keeps this budget itself;
-//! the Codex hook, which has no mod, passes the flag.
+//! quietly dead. A compaction or clear of the main agent's context starts the
+//! budget over, as it does the memory: the context it guarded is gone. On
+//! Claude Code the actual-cli mod keeps this budget itself; the Codex hook,
+//! which has no mod, passes the flag.
 
 use std::io::{IsTerminal, Read};
 use std::path::{Component, Path, PathBuf};
@@ -193,7 +195,8 @@ pub fn exec(args: &RulesBriefArgs) -> Result<(), ActualError> {
 /// Answer a `SessionStart` envelope. Only a source that emptied the context
 /// forgets anything: `startup` has no state yet, and `resume` restores the
 /// transcript, brief included. The reset is for the agent whose context
-/// emptied: a subagent's `agent_id` clears its memory, never the parent's.
+/// emptied: a subagent's `agent_id` clears its memory, never the parent's,
+/// and only the main agent's reset starts the session budget over.
 /// Silent whatever happens.
 fn session_start(raw: &str, args: &RulesBriefArgs) {
     let Ok(envelope) = serde_json::from_str::<HookEnvelope>(raw) else {
@@ -210,9 +213,25 @@ fn session_start(raw: &str, args: &RulesBriefArgs) {
         .rules_dir
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
+    let key_dir = resolve(&rules_dir);
+    let agent_id = envelope.agent_id.as_deref().filter(|id| !id.is_empty());
     if let Some(dir) = brief_memory::sessions_dir() {
-        let agent_id = envelope.agent_id.as_deref().filter(|id| !id.is_empty());
-        brief_memory::reset(&dir, &session_id, agent_id, &resolve(&rules_dir));
+        brief_memory::reset(&dir, &session_id, agent_id, &key_dir);
+    }
+    // The budget guards the main context, so it starts over when that empties.
+    // Only the budget: the decisions, folders and reported ADRs are the
+    // session's, and a decision briefed again is already counted.
+    if agent_id.is_none() {
+        if let Some(dir) = brief_ledger::ledger_dir() {
+            let key = LedgerKey {
+                session_id: &session_id,
+                rules_dir: &key_dir,
+            };
+            brief_ledger::update(&dir, &key, |ledger| {
+                ledger.briefed_chars = 0;
+                ledger.budget_spent = false;
+            });
+        }
     }
     // A cleared context starts a new task, so the next prompt is ranked afresh.
     // A compaction keeps the task, and its ranking.
@@ -3876,6 +3895,63 @@ mod tests {
             let reply = hook_reply(&first, &claude).expect("the notice");
             assert!(reply.contains("per-session context budget"), "{reply}");
             assert_eq!(hook_reply(&first, &claude), None);
+        });
+    }
+
+    /// A compaction empties the context the budget guarded, so the main
+    /// agent's reset starts it over and the re-read is briefed, not turned
+    /// away with the notice. A subagent's reset leaves it alone, and the
+    /// session's decisions stay counted either way.
+    #[test]
+    fn test_a_compaction_starts_the_budget_over() {
+        with_scratch_config(|| {
+            let root = codex_repo();
+            let mut a = codex_args(root.path());
+            let read = |session: &str| {
+                codex_envelope(
+                    root.path(),
+                    session,
+                    "PostToolUse",
+                    "Bash",
+                    "cat services/auth/oauth/token.ts",
+                )
+            };
+            a.max_session_chars = Some(1_000_000);
+            let size = context_of(&codex_hook_reply(&read("probe"), &a).unwrap())
+                .2
+                .chars()
+                .count();
+
+            // Room for exactly one brief.
+            a.max_session_chars = Some(size);
+            let first = codex_hook_reply(&read("s1"), &a).expect("a brief");
+            assert_ne!(context_of(&first).2, EXHAUSTED_NOTICE);
+            let decisions = session_ledger(root.path(), "s1").briefed;
+            assert!(!decisions.is_empty());
+
+            let mut subagent: serde_json::Value =
+                serde_json::from_str(&session_start_envelope(root.path(), "s1", "compact"))
+                    .unwrap();
+            subagent["agent_id"] = "sub".into();
+            session_start(&subagent.to_string(), &a);
+            assert_eq!(session_ledger(root.path(), "s1").briefed_chars, size);
+
+            brief_ledger::update(
+                &brief_ledger::ledger_dir().unwrap(),
+                &LedgerKey {
+                    session_id: "s1",
+                    rules_dir: &resolve(&crate::rules::rules_dir(root.path())),
+                },
+                |ledger| ledger.budget_spent = true,
+            );
+            session_start(&session_start_envelope(root.path(), "s1", "compact"), &a);
+            let recorded = session_ledger(root.path(), "s1");
+            assert_eq!(recorded.briefed_chars, 0);
+            assert!(!recorded.budget_spent);
+            assert_eq!(recorded.briefed, decisions);
+
+            let again = codex_hook_reply(&read("s1"), &a).expect("briefed again");
+            assert_eq!(context_of(&again).2, context_of(&first).2);
         });
     }
 
