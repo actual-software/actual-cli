@@ -160,6 +160,14 @@ document that declares no paths, or whose glob can't be evaluated, is still
 selected on its words. See "Rules that name the changed file" in
 `RULE_SELECTION.md`.
 
+**The brief's text fallback.** `rules brief` asks about one file, so its text
+fallback holds the decisions it finds to that file the same way
+(`Query::for_exact_paths`): a decision that declares `paths` covering none of
+them is dropped, however many of its words the file's path shares. Before, a
+decision scoped to `apps/temporal-worker-*/**` could be briefed on a test helper
+elsewhere because its title shared `workflow` and `test` with the path, though
+`rules select` and the checks never apply it there.
+
 **Status.** `deleted`, `draft`, `archived-draft`, `deferred`, `rejected` and
 `suggested` mark a decision that does not govern, as do `superseded` and `deprecated`, which no
 generator emits today. Such a document is left out of the index, so it is never
