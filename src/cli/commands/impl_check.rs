@@ -518,13 +518,18 @@ fn skipped_note(skipped: &[String]) -> Option<String> {
 /// [`working_tree_diff`] against `base` instead of `HEAD`. The throwaway
 /// index still starts from `HEAD`, so a file committed since `base` is
 /// tracked there and shows up as added, and one deleted since as deleted.
+///
+/// `.actual/rules/` is left out: `actual adr refresh` rewrites it from the
+/// repository's decisions, and its files are the rules the diff is judged
+/// against, not part of the change.
 pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<Diff, ActualError> {
     let tmp = tempfile::tempdir().map_err(ActualError::IoError)?;
     let index = tmp.path().join("index");
+    let not_rules = format!(":(exclude,literal){}", crate::rules::RULES_DIR_NAME);
     for (args, what) in [
         (&["read-tree", "HEAD"][..], "git read-tree HEAD"),
         (
-            &["add", "--intent-to-add", "--", "."][..],
+            &["add", "--intent-to-add", "--", ".", not_rules.as_str()][..],
             "git add --intent-to-add",
         ),
     ] {
@@ -543,6 +548,7 @@ pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<Diff, Ac
             "--dst-prefix=b/",
             base,
             "--",
+            not_rules.as_str(),
         ])
         .spawn()
         .map_err(ActualError::IoError)?;
@@ -1462,6 +1468,47 @@ mod tests {
             "gitignored untracked files must stay out of the default diff, got: {diff}"
         );
         assert!(!diff.contains("fn secret()"));
+    }
+
+    /// A turn that changed nothing, after a refresh wrote rule files, has
+    /// nothing to check.
+    #[test]
+    fn test_working_tree_diff_leaves_out_rule_files_refresh_wrote() {
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(crate::rules::RULES_DIR_NAME);
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("from-actual-ai.md"), "# Use Kafka\n").unwrap();
+        assert_eq!(working_tree_diff(repo.path()).unwrap().text, "");
+
+        run_git(repo.path(), &["add", "."]);
+        run_git(repo.path(), &["commit", "-q", "-m", "rules"]);
+        std::fs::write(rules.join("from-actual-ai.md"), "# Use Pulsar\n").unwrap();
+        std::fs::write(rules.join("another.md"), "# Use Postgres\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("src/rules")).unwrap();
+        std::fs::write(repo.path().join("src/rules/kafka.rs"), "fn produce() {}\n").unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap().text;
+        assert!(diff.contains("+++ b/src/rules/kafka.rs"), "{diff}");
+        assert!(!diff.contains(".actual/rules"), "{diff}");
+    }
+
+    /// A rule file committed during the turn stays out of the diff against
+    /// the turn's start too.
+    #[test]
+    fn test_working_tree_diff_from_leaves_out_rule_files_committed_in_the_turn() {
+        let repo = git_repo_with_baseline();
+        let base = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        let rules = repo.path().join(crate::rules::RULES_DIR_NAME);
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("kafka.md"), "# Use Kafka\n").unwrap();
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 5 }\n").unwrap();
+        run_git(repo.path(), &["add", "."]);
+        run_git(repo.path(), &["commit", "-q", "-m", "work and rules"]);
+
+        let diff = working_tree_diff_from(repo.path(), &base).unwrap().text;
+        assert!(diff.contains("+++ b/service.rs"), "{diff}");
+        assert!(!diff.contains(".actual/rules"), "{diff}");
     }
 
     #[test]

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `impl-check` leaves `.actual/rules/` out of the working-tree diff it reads, in the plugin's end-of-turn hook and when run with no diff given. Before, the rule files `actual adr refresh` wrote at session start were judged as the agent's change: a turn that changed nothing could take seconds and end with a note that only some of the rules were checked. `--diff-file` and a piped diff are checked as given
 - On claude-cli, a `plan-check` or `impl-check` no longer ends `not_checked` when `claude-sonnet-5-5`, the judge's default since 0.19.0, leaves a rule out of its answer: the model gets one more turn to send the whole answer again. On one 11 KB diff, 8 of 10 checks didn't run in 0.19.0; now 10 of 10 run. A check takes about 2 seconds longer only when an answer has to be resent. The rule ranking behind `plan-check`, `impl-check` and `actual rules rank`, and `actual adr normalize`'s model, get the same extra turn on claude-cli
 
 ## [0.19.0] - 2026-12-01
