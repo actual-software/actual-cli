@@ -6221,7 +6221,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A terminal override is told on the first check of a later turn, beside
+    /// A terminal override is told at the session's next check, beside
     /// that round's reply, and not again; the round is still reported as one
     /// with an active override.
     #[test]
@@ -6284,6 +6284,59 @@ pub(crate) mod tests {
             let stored = governance_session::load(&id, rules.path());
             assert_eq!(stored.overrides[0].announced, told, "{source:?}");
         }
+    }
+
+    /// A conflict this turn didn't touch is recorded where it is and as still
+    /// blocked, and the user reads that an earlier turn left it.
+    #[test]
+    fn test_finish_hook_records_a_conflict_an_earlier_turn_left() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let rules_dir = crate::rules::rules_dir(repo.path());
+        let diff =
+            "diff --git a/k.rs b/k.rs\n--- a/k.rs\n+++ b/k.rs\n@@ -1,1 +1,2 @@\n x\n+log(key);\n";
+        let then = super::super::impl_check::file_digests(diff);
+        let mut run = hook_run(check::ArtifactKind::Diff, Some("s-old"), &rules_dir, 3);
+        run.diff = Some(diff);
+        run.turn_files = Some(&then);
+        let mut session = governance_session::load("s-old", &rules_dir);
+        take_emitted();
+        finish_hook(
+            &run,
+            &mut session,
+            verdicts_outcome(vec![checked(
+                "R-A-002",
+                Verdict::Conflicting,
+                "log(key);",
+                "logs it",
+            )]),
+        );
+        let out = take_emitted().join("\n");
+        assert!(
+            out.contains("k.rs, from an earlier turn, still breaks"),
+            "{out}"
+        );
+        let stored = governance_session::load("s-old", &rules_dir);
+        assert_eq!(
+            stored.last_check.expect("a latest check").outcome,
+            governance_session::CheckOutcome::StillBlocked
+        );
+        let key = governance_session::key("cross-cutting-token-signing-1c57", "R-A-002");
+        assert_eq!(stored.diff.locations[&key].line, 2);
+    }
+
+    /// A conflict the judge gave no reason for still says what it conflicts
+    /// with in the direct-mode summary.
+    #[test]
+    fn test_deny_summary_fills_in_a_missing_reason() {
+        let rule = checked("R-A-001", Verdict::Conflicting, "x", " ");
+        let summary = deny_summary(&[&rule], check::ArtifactKind::Diff);
+        assert!(
+            summary.contains("R-A-001: conflicts with the "),
+            "{summary}"
+        );
     }
 
     /// Direct `--json` names a verdict's decision and where the quote is, and
@@ -7740,17 +7793,17 @@ pub(crate) mod tests {
         );
         governance_session::store("sess-l1", &rules_dir, &session);
 
-        let list = |gate| {
+        let list_in = |gate, session_id: &str| {
             let args = PlanCheckOverrideArgs {
-                gate: Some(gate),
+                gate,
                 list_blocking: true,
                 ..hook_args(repo.path())
             };
-            let env =
-                serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": "sess-l1"});
+            let env = serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": session_id});
             let out = exec_override_hook_with(&args, &env.to_string()).expect("hook output");
             serde_json::from_str::<serde_json::Value>(&out).unwrap()
         };
+        let list = |gate| list_in(Some(gate), "sess-l1");
         let title = "Sign With Asymmetric Keys: Token Signing";
         assert_eq!(
             list(OverrideGateArg::Plan),
@@ -7787,6 +7840,14 @@ pub(crate) mod tests {
         assert!(governance_session::load("sess-l1", &rules_dir)
             .overrides
             .is_empty());
+        // Without --gate, the question is worded for the changes when either
+        // gate's block is on them, and for the plan otherwise.
+        let question = |id| list_in(None, id)["question"].as_str().unwrap().to_string();
+        assert!(question("sess-l1").starts_with("Your changes break"));
+        let mut plan_only_session = governance_session::load("sess-l2", &rules_dir);
+        plan_only_session.plan.record_denial(&plan_only);
+        governance_session::store("sess-l2", &rules_dir, &plan_only_session);
+        assert!(question("sess-l2").starts_with("This plan breaks"));
 
         // An overridden rule is no longer listed.
         exec_override_hook_with(
@@ -10448,6 +10509,10 @@ pub(crate) mod tests {
         assert_eq!(
             q["options"][0]["label"],
             "Fix it: Codex revises the plan to follow your ADRs (Recommended)"
+        );
+        assert_eq!(
+            override_label(check::ArtifactKind::Plan),
+            "Keep my plan: record an exception for this session"
         );
         let context = codex_pending_context(check::ArtifactKind::Plan, "CONFLICT R-A-001");
         assert!(context.contains("your plan conflicts"), "{context}");

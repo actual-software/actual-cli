@@ -125,10 +125,11 @@ pub(super) fn rule_facts(
         digest: String::new(),
     });
     let mut facts = BTreeMap::new();
-    for document in &report.documents {
-        let Some(slug) = document.slug() else {
-            continue;
-        };
+    for (slug, document) in report
+        .documents
+        .iter()
+        .filter_map(|document| Some((document.slug()?, document)))
+    {
         let title = document
             .title
             .clone()
@@ -180,12 +181,9 @@ pub(super) fn decision_url(app: &str, repo_id: &str, adr_id: &str) -> Option<Str
 /// signed-in refresh connected it to and the app Actual signs in to: read
 /// once, for every decision a call names.
 fn checkout_urls(root: &Path) -> impl Fn(Option<&str>) -> Option<String> {
-    let place = super::adr::refresh::connected_repo_id(root)
-        .zip(crate::auth::oauth::resolve_auth_url(None).ok());
-    move |adr_id| {
-        let (repo_id, app) = place.as_ref()?;
-        decision_url(app, repo_id, adr_id?)
-    }
+    let repo = super::adr::refresh::connected_repo_id(root);
+    let app = crate::auth::oauth::resolve_auth_url(None).ok();
+    move |id| decision_url(app.as_deref()?, repo.as_deref()?, id?)
 }
 
 /// Where in `diff` the judge's quote `span` is: the first changed file and
@@ -868,5 +866,92 @@ mod tests {
             "{body}"
         );
         assert!(body.contains("    src/a.ts:2: \"fetch(url)\""), "{body}");
+    }
+
+    /// Long text is cut to its limit with an ellipsis.
+    #[test]
+    fn test_display_cuts_long_text() {
+        assert_eq!(display("abcdef", 4), "abc…");
+        assert_eq!(display("abcd", 4), "abcd");
+    }
+
+    /// Each reason code reads as words, with typed text after it.
+    #[test]
+    fn test_reason_words_for_each_code() {
+        use OverrideReasonCode::*;
+        assert_eq!(
+            reason_words(Some(Misread), None),
+            "the check misread the change"
+        );
+        assert_eq!(
+            reason_words(Some(NotHere), None),
+            "the ADR doesn't apply here"
+        );
+        assert_eq!(reason_words(Some(AdrWrong), None), "the ADR is wrong");
+        assert_eq!(
+            reason_words(Some(AdrOutdated), Some("v2")),
+            "the ADR is out of date: v2"
+        );
+        assert_eq!(reason_words(Some(Other), Some("in a hurry")), "in a hurry");
+        assert_eq!(reason_words(None, Some(" ")), "no reason given");
+    }
+
+    /// The dialog stops at six rules even inside the third decision, and a
+    /// single decision's link is shown in the dialog and the agent's body.
+    #[test]
+    fn test_dialog_caps_mid_decision_and_links_one_decision() {
+        let sizes = [("a", 4), ("b", 2), ("c", 1)];
+        let many: Vec<Conflict> = sizes
+            .iter()
+            .flat_map(|(slug, n)| {
+                (0..*n).map(move |i| conflict(slug, &format!("R-{slug}{i}"), slug))
+            })
+            .collect();
+        let question = dialog_question(ArtifactKind::Diff, &many);
+        assert_eq!(question.matches("✗").count(), 6, "{question}");
+        assert!(!question.contains("\"c\""), "{question}");
+        assert!(question.contains("…and 1 more rule\n"), "{question}");
+
+        let url = "https://app.actual.ai/decisions/x?tab=active&decision=abcdef1";
+        let linked: Vec<Conflict> = ["R-1", "R-2"]
+            .iter()
+            .map(|id| Conflict {
+                url: Some(url.to_string()),
+                ..conflict("a", id, "A")
+            })
+            .collect();
+        assert!(dialog_question(ArtifactKind::Plan, &linked)
+            .ends_with(&format!("{url}\nWhat should happen?")),);
+        assert!(body(ArtifactKind::Plan, &linked).contains(&format!("\n{url}\n")));
+    }
+
+    /// A rule with no statement is named by its id, and a decision with no
+    /// title by its rules.
+    #[test]
+    fn test_untitled_and_unstated_rules_read_by_id() {
+        let mut bare = conflict("a", "R-9", "");
+        bare.statement = String::new();
+        assert_eq!(rule_line(&bare, 80), "✗ R-9");
+        assert_eq!(exceptions(&[bare]), "R-9");
+    }
+
+    /// Conflicts an earlier turn left in two files, across two decisions,
+    /// read in the plural.
+    #[test]
+    fn test_body_names_earlier_conflicts_in_two_files() {
+        let at = |file: &str| Location {
+            file: file.to_string(),
+            line: 1,
+            earlier_turn: true,
+        };
+        let mut a = conflict("a", "R-1", "A");
+        a.location = Some(at("src/a.ts"));
+        let mut b = conflict("b", "R-2", "B");
+        b.location = Some(at("src/b.ts"));
+        let body = body(ArtifactKind::Diff, &[a, b]);
+        assert!(
+            body.starts_with("src/a.ts, src/b.ts, from an earlier turn, still break 2 architecture decisions: This turn didn't change them."),
+            "{body}"
+        );
     }
 }

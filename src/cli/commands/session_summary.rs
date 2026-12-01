@@ -643,6 +643,34 @@ mod tests {
         );
     }
 
+    /// Exceptions count decisions, not rules, and say how many were kept
+    /// from a terminal.
+    #[test]
+    fn test_exceptions_count_decisions_and_terminal_ones() {
+        use governance_session::OverrideSource::*;
+        let mut session = GovernanceSession::default();
+        session.overrides = [
+            ("a::R-1", Terminal),
+            ("a::R-2", SessionDialog),
+            ("b::R-1", SessionPrompt),
+        ]
+        .into_iter()
+        .map(|(key, source)| governance_session::Override {
+            key: key.to_string(),
+            reason: None,
+            at: chrono::Utc::now(),
+            round: 1,
+            source,
+            gate: None,
+            reason_code: None,
+            turn: 0,
+            announced: true,
+        })
+        .collect();
+        let (_, exceptions, from_terminal) = checks_of(&session);
+        assert_eq!((exceptions, from_terminal), (2, 1));
+    }
+
     /// No rule set, or one holding no decision, has no line, whatever the
     /// record holds.
     #[test]
