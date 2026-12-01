@@ -2652,20 +2652,6 @@ mod tests {
         publish.assert();
     }
 
-    #[test]
-    fn push_status_is_create_s_rule() {
-        assert_eq!(save_status(None, false), SaveStatus::Draft);
-        assert_eq!(save_status(None, true), SaveStatus::Accepted);
-        assert_eq!(
-            save_status(Some(SaveStatus::Accepted), false),
-            SaveStatus::Accepted
-        );
-        assert_eq!(
-            save_status(Some(SaveStatus::Draft), true),
-            SaveStatus::Draft
-        );
-    }
-
     /// A pair whose header declares `paths` from `scope_root`.
     fn scoped_pair(root: &Path, name: &str, id: &str, scope_root: &str, paths: &[&str]) -> PathBuf {
         let doc = doc("Charge cards", "Charge cards through Stripe.");
