@@ -1,0 +1,23 @@
+$ # Codex Stop on a change that breaks the ADR (impl-check --codex-hook --codex-ask), stopReason:
+Actual AI stopped this turn.
+Your changes break an architecture decision: "API calls go through the shared http client".
+  ✗ MUST NOT: Code under src/ calls fetch() directly; it uses httpClient from src/lib/http.ts. (R-961C2B52-001)
+    src/api/invoices.ts:2: "const res = await fetch("/api/invoices");"
+    R-961C2B52-001 forbids calling fetch() directly under src/, and the new src/api/invoices.ts does exactly that.
+  ✗ MUST: New HTTP calls go through httpClient. (R-961C2B52-002)
+    src/api/invoices.ts:2: "const res = await fetch("/api/invoices");"
+    R-961C2B52-002 requires new HTTP calls to go through httpClient, but this new call uses fetch directly.
+
+Reply `fix it` and Codex will change the code to follow your ADRs. To keep your changes, reply `actual override all accepted`, or a rule id from the list in place of `all`. In place of `accepted` you can say why: `misread` (the check got it wrong), `not-here` (the ADR doesn't apply here), `adr-wrong` (the ADR should change) or `adr-outdated` (the ADR is out of date).
+
+$ # The user replies: actual override all not-here
+Actual AI: exception recorded for "API calls go through the shared http client" (R-961C2B52-001, R-961C2B52-002) (reason: the ADR doesn't apply here). They won't block again this session, and the agent's work stays as it is.
+
+$ # Next Stop: silent (the exception was confirmed when typed). End-of-turn line (session summary --codex-hook):
+Actual AI: 0 of 1 ADR added to context · checks: 1 exception
+
+$ # A check that could not run (no runner), systemMessage:
+Actual couldn't check this turn's changes against your ADRs: no AI runner is set up for checks. Nothing was blocked. Sign in to Codex, or choose a runner with `actual config set runner <name>` (`actual runners` lists them), then send another message.
+
+$ # Session start/resume in a repo with ADRs (preflight.sh, ACTUAL_HOOK_HOST=codex), systemMessage:
+Actual AI checks this repository's changes against its 1 ADR.
