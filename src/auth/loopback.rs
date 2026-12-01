@@ -5,10 +5,20 @@
 //! deliver the authorization `code` (and `state`) via a single GET request.
 //! This is a minimal HTTP/1.1 responder — just enough to read the request
 //! line, validate `state`, and show the user a "you can close this tab" page.
+//!
+//! The pages carry the Actual AI brand (actual.ai's black page, Inter and
+//! white pill button, and the logo the actual-plugin repository uses) and load
+//! nothing from the network: the logo is embedded and the
+//! styles are inline, under a Content-Security-Policy that allows only those.
+//! The success page also offers a button to the app the user signed in to.
+//! Its tab's URL holds the one-time code, so the page and the link both stop
+//! the browser sending that URL on as a `Referer`.
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -25,6 +35,7 @@ pub struct AuthRedirect {
 pub struct LoopbackServer {
     listener: TcpListener,
     addr: SocketAddr,
+    app_url: Option<String>,
 }
 
 impl LoopbackServer {
@@ -36,12 +47,32 @@ impl LoopbackServer {
         let addr = listener
             .local_addr()
             .map_err(|e| ActualError::ApiError(format!("Failed to read loopback address: {e}")))?;
-        Ok(Self { listener, addr })
+        Ok(Self {
+            listener,
+            addr,
+            app_url: None,
+        })
     }
 
     /// The `redirect_uri` to register with the authorization request.
     pub fn redirect_uri(&self) -> String {
         format!("http://127.0.0.1:{}/callback", self.addr.port())
+    }
+
+    /// The app the success page offers a button to: the auth server the user
+    /// signed in at, such as `https://app.actual.ai`. Only an `http(s)` URL is
+    /// linked; anything else leaves the page without the button.
+    pub fn with_app_url(mut self, url: &str) -> Self {
+        self.app_url = Some(url.to_string());
+        self
+    }
+
+    fn app_link(&self) -> Option<&str> {
+        let url = self.app_url.as_deref()?;
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))?;
+        (!rest.is_empty()).then_some(url)
     }
 
     /// The bound port (mainly for tests/diagnostics).
@@ -99,6 +130,7 @@ impl LoopbackServer {
                     "400 Bad Request",
                     "Sign-in failed",
                     "Authorization failed. You can close this tab and return to the terminal.",
+                    None,
                 )
                 .await;
                 return Err(ActualError::ApiError(format!(
@@ -119,6 +151,7 @@ impl LoopbackServer {
                             "400 Bad Request",
                             "Sign-in failed",
                             "Security check failed. Close this tab and try again.",
+                            None,
                         )
                         .await;
                         return Err(ActualError::ApiError(
@@ -132,13 +165,14 @@ impl LoopbackServer {
                         "200 OK",
                         "Almost done",
                         "Return to the terminal to finish signing in to Actual AI. You can close this tab.",
+                        self.app_link(),
                     )
                     .await;
                     return Ok(AuthRedirect { code, state });
                 }
                 _ => {
                     // Stray request (favicon, prefetch, etc.) — 404 and keep waiting.
-                    write_html(&mut stream, "404 Not Found", "Not found", "").await;
+                    write_html(&mut stream, "404 Not Found", "Not found", "", None).await;
                     continue;
                 }
             }
@@ -246,18 +280,86 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Write a minimal HTML response and close the connection.
-async fn write_html<S>(stream: &mut S, status: &str, title: &str, message: &str)
-where
+/// The Actual AI logo with its white wordmark, for dark backgrounds: the
+/// actual-plugin repository's `assets/logo-white-text.png` at 480×136, shown at
+/// 240×68 so it stays sharp on 2× screens. Embedded so the page loads nothing
+/// from the network.
+const LOGO_PNG: &[u8] = include_bytes!("assets/actual-logo.png");
+
+/// actual.ai's look: black page, white text, Inter, white pill button, green focus ring.
+const PAGE_STYLE: &str = "body{margin:0;min-height:100vh;display:flex;align-items:center;\
+justify-content:center;background:#000;color:#fff;\
+font-family:Inter,-apple-system,BlinkMacSystemFont,\"Segoe UI\",system-ui,sans-serif;\
+-webkit-font-smoothing:antialiased}\
+main{max-width:28rem;padding:2rem;text-align:center}\
+h1{margin:24px 0 12px;font-size:28px;font-weight:600;letter-spacing:-.02em;line-height:1.2}\
+p{margin:0;font-size:16px;line-height:1.5;color:rgba(255,255,255,.75)}\
+a{display:inline-flex;margin-top:32px;padding:12px 24px;border-radius:9999px;background:#fff;\
+color:#000;font-size:16px;font-weight:500;line-height:1.5;text-decoration:none}\
+a:hover{background:rgba(255,255,255,.9)}\
+a:focus-visible{outline:2px solid #4ade80;outline-offset:2px}";
+
+/// Only the inline styles and the embedded logo may load.
+const PAGE_CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
+
+/// Escape text for HTML element content and double-quoted attributes.
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The branded page: logo, title, message and, when `app_url` is given, a
+/// button to the app.
+fn render_page(title: &str, message: &str, app_url: Option<&str>) -> String {
+    let button = app_url
+        .map(|url| {
+            format!(
+                "<a href=\"{}\" rel=\"noreferrer\">Continue to Actual AI</a>",
+                html_escape(url)
+            )
+        })
+        .unwrap_or_default();
+    let message = if message.is_empty() {
+        String::new()
+    } else {
+        format!("<p>{}</p>", html_escape(message))
+    };
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>Actual AI · {title}</title><style>{PAGE_STYLE}</style></head>\
+         <body><main><img alt=\"Actual AI\" width=\"240\" height=\"68\" src=\"data:image/png;base64,{logo}\">\
+         <h1>{title}</h1>{message}{button}</main></body></html>",
+        title = html_escape(title),
+        logo = BASE64.encode(LOGO_PNG),
+    )
+}
+
+/// Write the branded HTML response and close the connection.
+async fn write_html<S>(
+    stream: &mut S,
+    status: &str,
+    title: &str,
+    message: &str,
+    app_url: Option<&str>,
+) where
     S: AsyncWriteExt + Unpin,
 {
-    let body = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head>\
-         <body style=\"font-family:-apple-system,system-ui,sans-serif;text-align:center;padding-top:4rem;color:#222\">\
-         <h1>{title}</h1><p>{message}</p></body></html>"
-    );
+    let body = render_page(title, message, app_url);
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Security-Policy: {PAGE_CSP}\r\nReferrer-Policy: no-referrer\r\n\
+         Cache-Control: no-store\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
@@ -338,6 +440,110 @@ mod tests {
             !page.to_lowercase().contains("signed in"),
             "the code exchange hasn't run yet, so the page must not say signed in: {page}"
         );
+    }
+
+    /// Send one raw request to the loopback and return the whole response.
+    async fn fetch(port: u16, request: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp).await;
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    /// The page a callback with `code`/`state` gets, from a server set up by `setup`.
+    async fn callback_page(
+        setup: impl FnOnce(LoopbackServer) -> LoopbackServer,
+        state: &str,
+    ) -> String {
+        let server = setup(LoopbackServer::bind().await.unwrap());
+        let port = server.port();
+        let handle =
+            tokio::spawn(async move { server.wait_for_code("s", Duration::from_secs(5)).await });
+        let page = fetch(
+            port,
+            &format!("GET /callback?code=c&state={state} HTTP/1.1\r\nHost: x\r\n\r\n"),
+        )
+        .await;
+        let _ = handle.await.unwrap();
+        page
+    }
+
+    #[tokio::test]
+    async fn test_success_page_offers_a_button_to_the_app() {
+        let page = callback_page(|s| s.with_app_url("https://app.actual.ai"), "s").await;
+        assert!(page.contains(r#"href="https://app.actual.ai""#), "{page}");
+        assert!(page.contains("Continue to Actual AI"), "{page}");
+        // The tab's URL carries the one-time code: following the link must not
+        // send it to the app as a Referer.
+        assert!(page.contains(r#"rel="noreferrer""#), "{page}");
+        assert!(
+            page.contains("\r\nReferrer-Policy: no-referrer\r\n"),
+            "{page}"
+        );
+        assert!(
+            page.contains("Return to the terminal to finish signing in"),
+            "{page}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_success_page_without_an_app_url_has_no_button() {
+        let page = callback_page(|s| s, "s").await;
+        assert!(page.contains("Return to the terminal"), "{page}");
+        assert!(!page.contains("<a "), "{page}");
+    }
+
+    #[tokio::test]
+    async fn test_failure_page_never_offers_the_button() {
+        let page = callback_page(|s| s.with_app_url("https://app.actual.ai"), "WRONG").await;
+        assert!(page.contains("Security check failed"), "{page}");
+        assert!(!page.contains("<a "), "{page}");
+    }
+
+    #[tokio::test]
+    async fn test_pages_carry_the_actual_ai_brand() {
+        for state in ["s", "WRONG"] {
+            let page = callback_page(|s| s.with_app_url("https://app.actual.ai"), state).await;
+            assert!(page.contains(r#"<img alt="Actual AI""#), "logo: {page}");
+            assert!(
+                page.contains("src=\"data:image/png;base64,iVBOR"),
+                "embedded logo: {page}"
+            );
+            assert!(page.contains("background:#000"), "black page: {page}");
+            assert!(page.contains("font-family:Inter,"), "Inter: {page}");
+            assert!(page.contains("<title>Actual AI · "), "title: {page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pages_load_nothing_from_the_network() {
+        let page = callback_page(|s| s.with_app_url("https://app.actual.ai"), "s").await;
+        assert!(
+            page.contains("\r\nContent-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'\r\n"),
+            "{page}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_app_url_is_escaped_and_must_be_http() {
+        let page = callback_page(
+            |s| s.with_app_url(r#"https://x.test/"><script>x</script>"#),
+            "s",
+        )
+        .await;
+        assert!(!page.contains("<script>"), "{page}");
+        assert!(page.contains("&quot;&gt;&lt;script&gt;"), "{page}");
+
+        for bad in [
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "",
+            "app.actual.ai",
+        ] {
+            let page = callback_page(|s| s.with_app_url(bad), "s").await;
+            assert!(!page.contains("<a "), "{bad}: {page}");
+        }
     }
 
     #[tokio::test]
