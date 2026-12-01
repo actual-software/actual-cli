@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::local::{cloud_decisions, CloudComparison};
 use super::telemetry::{self, NormalizeCounts, SurveyCounts};
-use super::{interactive, json_text, runtime, today};
+use super::{interactive, json_text, runtime, save_status, today};
 use crate::adr::context_file::{js_trim, ContextFile};
 use crate::adr::discovery::{self, relative, Action, Entry, State};
 use crate::adr::files::{self, DECISION_DIR, RULES_DIR};
@@ -462,7 +462,8 @@ fn normalize_and_print(
     };
     let progress = Progress::new(args.api.json);
     let today = today();
-    let normalizing = run_normalize(args, &root, &today, ask, &progress, resolve);
+    let push_as = save_status(args.status, interactive());
+    let normalizing = run_normalize(args, &root, &today, ask, push_as, &progress, resolve);
     let report = runtime()?.block_on(normalizing)?;
     *counts = normalize_counts(counts, &report);
     if args.api.json {
@@ -808,6 +809,7 @@ async fn run_normalize<R: StructuredRunner>(
     root: &Path,
     today: &str,
     ask: Option<&dyn TerminalIO>,
+    push_as: SaveStatus,
     progress: &Progress,
     resolve: impl FnOnce() -> Result<Model<R>, String>,
 ) -> Result<NormalizeReport, ActualError> {
@@ -967,7 +969,7 @@ async fn run_normalize<R: StructuredRunner>(
             term,
             hinted: &hinted,
         });
-        files.push(convert(args, root, today, asking, &repo_files, prepared).await?);
+        files.push(convert(args, root, today, asking, push_as, &repo_files, prepared).await?);
     }
     Ok(NormalizeReport {
         dry_run: args.dry_run,
@@ -1099,6 +1101,7 @@ async fn convert(
     root: &Path,
     today: &str,
     ask: Option<Asking<'_>>,
+    push_as: SaveStatus,
     repo_files: &RepoFiles<'_>,
     prepared: Prepared,
 ) -> Result<FileOutcome, ActualError> {
@@ -1264,15 +1267,23 @@ async fn convert(
         std::fs::remove_file(&entry.path)?;
     }
     if args.push {
-        push(args, &doc_path, &ready.status, &mut outcome).await;
+        push(args, &doc_path, &ready.status, push_as, &mut outcome).await;
     }
     Ok(outcome)
 }
 
-/// Save a written doc to Actual AI as `actual adr create --file` does.
-async fn push(args: &AdrNormalizeArgs, doc_path: &Path, status: &str, outcome: &mut FileOutcome) {
+/// Save a written doc to Actual AI as `actual adr create --file` does. An
+/// accepted doc is saved as `push_as`, so from an agent's shell it waits as
+/// a draft for a person to publish.
+async fn push(
+    args: &AdrNormalizeArgs,
+    doc_path: &Path,
+    status: &str,
+    push_as: SaveStatus,
+    outcome: &mut FileOutcome,
+) {
     let status = match status {
-        "accepted" => SaveStatus::Accepted,
+        "accepted" => push_as,
         "draft" => SaveStatus::Draft,
         other => {
             outcome.push_problem = Some(format!(
@@ -1302,6 +1313,18 @@ async fn push(args: &AdrNormalizeArgs, doc_path: &Path, status: &str, outcome: &
     match super::cloud::run_create(&create, dir, false).await {
         Ok(json) => outcome.pushed = serde_json::from_str(&json).ok(),
         Err(e) => outcome.push_problem = Some(e.to_string()),
+    }
+}
+
+/// The line `normalize` prints for a doc `--push` saved.
+fn pushed_line(pushed: &serde_json::Value) -> String {
+    match (pushed["status"].as_str(), pushed["adr_id"].as_str()) {
+        (Some("draft"), Some(id)) => format!(
+            "      saved to Actual AI as a draft, which governs once it's published \
+             (`actual adr publish {}`, or in the web app)\n",
+            sanitize_server_text(id)
+        ),
+        _ => "      saved to Actual AI\n".to_string(),
     }
 }
 
@@ -1422,8 +1445,8 @@ fn render_normalize(report: &NormalizeReport) -> String {
         }
         if let Some(problem) = &file.push_problem {
             out.push_str(&format!("      {} {problem}\n", theme::warning("push:")));
-        } else if file.pushed.is_some() {
-            out.push_str("      saved to Actual AI\n");
+        } else if let Some(pushed) = &file.pushed {
+            out.push_str(&pushed_line(pushed));
         }
         if let Some(diff) = &file.diff {
             for line in diff.lines() {
@@ -1524,6 +1547,7 @@ mod tests {
             model: None,
             push: false,
             repo: None,
+            status: None,
             root: None,
             api: AdrApiOptions::default(),
         }
@@ -1549,6 +1573,7 @@ mod tests {
             root,
             TODAY,
             ask,
+            save_status(args.status, false),
             &Progress::new(true),
             move || match answer {
                 Some(answer) => Ok(Model {
@@ -2064,6 +2089,7 @@ mod tests {
                 root,
                 TODAY,
                 None,
+                save_status(args.status, false),
                 &Progress::new(true),
                 move || {
                     Ok(Model {
@@ -2544,6 +2570,100 @@ mod tests {
         let mut clean = report.clone();
         clean.files.retain(|f| f.push_problem.is_none());
         assert!(unsaved_error(&clean).is_none());
+    }
+
+    #[test]
+    fn push_from_an_agent_saves_an_accepted_doc_as_a_draft() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        git_repo(root, Some("https://github.com/actual-software/actual-cli"));
+        let mut server = mockito::Server::new();
+        server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(r#"{"adrs":[],"suggestions":[],"version":1,"repository_summaries":[]}"#)
+            .create();
+        server
+            .mock("POST", "/v1/gcp/product/adr-group-update")
+            .with_status(200)
+            .with_body(r#"{"success":true}"#)
+            .create();
+        let import = server
+            .mock("POST", "/v1/gcp/product/adr-import")
+            .with_status(200)
+            .with_body(r#"{"success":true,"adr_id":"33333333-3333-4333-8333-333333333333"}"#)
+            .expect(2)
+            .create();
+        let publish = server
+            .mock("POST", "/v1/gcp/product/adr-publish")
+            .with_status(200)
+            .with_body(r#"{"success":true}"#)
+            .expect(1)
+            .create();
+
+        // No --status, and no person at the terminal: a draft, with the
+        // accepted file left as normalize wrote it.
+        adr(root, "0007-use-postgres.md", NYGARD);
+        let mut a = args(&["docs/adr/0007-use-postgres.md"]);
+        a.push = true;
+        a.api.api_url = Some(server.url());
+        let report = run(&a, root, None, None).unwrap();
+        let pushed = file(&report, "0007-use-postgres.md");
+        assert_eq!(pushed.status.as_deref(), Some("accepted"), "{pushed:#?}");
+        assert_eq!(pushed.pushed.as_ref().unwrap()["status"], "draft");
+        assert!(root.join(pushed.decision_file.as_deref().unwrap()).exists());
+        let text = render_normalize(&report);
+        assert!(
+            text.contains("saved to Actual AI as a draft")
+                && text.contains("actual adr publish 33333333-3333-4333-8333-333333333333"),
+            "{text}"
+        );
+
+        // `--status accepted` publishes it, as `create --status accepted` does.
+        adr(
+            root,
+            "0008-use-redis.md",
+            &NYGARD.replace("Postgres", "Redis"),
+        );
+        let mut a = args(&["docs/adr/0008-use-redis.md"]);
+        a.push = true;
+        a.allow_duplicate = true;
+        a.status = Some(SaveStatus::Accepted);
+        a.api.api_url = Some(server.url());
+        let report = run(&a, root, None, None).unwrap();
+        let pushed = file(&report, "0008-use-redis.md");
+        assert_eq!(
+            pushed.pushed.as_ref().unwrap()["status"],
+            "accepted",
+            "{pushed:#?}"
+        );
+        assert!(!render_normalize(&report).contains("as a draft"));
+        import.assert();
+        publish.assert();
+    }
+
+    #[test]
+    fn push_status_is_create_s_rule() {
+        assert_eq!(save_status(None, false), SaveStatus::Draft);
+        assert_eq!(save_status(None, true), SaveStatus::Accepted);
+        assert_eq!(
+            save_status(Some(SaveStatus::Accepted), false),
+            SaveStatus::Accepted
+        );
+        assert_eq!(
+            save_status(Some(SaveStatus::Draft), true),
+            SaveStatus::Draft
+        );
     }
 
     /// A pair whose header declares `paths` from `scope_root`.
