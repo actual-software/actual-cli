@@ -434,7 +434,7 @@ mod tests {
     }
 
     /// `rules ls` shows the root the index enforces: normalized, and absent for
-    /// a v2 header that declares no paths, where the root does not apply.
+    /// a v2 header that declares no paths, whose globs are repository-relative.
     #[test]
     fn test_render_json_root_is_the_normalized_declared_root_and_absent_without_paths() {
         let with_paths = "---\nversion: 2\nmetadata:\n  scope:\n    root: ./packages/web/\n    paths:\n      - \"src/**\"\n---\n\n# Beta\n\n### Rules\n\n- **R-B-001** MUST: b\n";

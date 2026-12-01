@@ -122,7 +122,14 @@ nor path-like tokens in the prose scope sentence contribute any. The body's
 generated `Scope: applies to ...` line restates the header, which is why prose
 is not read for globs once the header declares an include. The prose still
 feeds the `scope` terms. A v2 document with no include `paths` keeps the globs
-derived from its Verify operands and its prose. A v1 document is unchanged.
+derived from its Verify operands and its prose. When neither gives one, the
+header stands for its whole root, as the sync reads it: `<root>/**`, or `**`
+for root `.`, which is what `actual adr create` writes without `--scope`. A
+`**` document governs every file, ranked below any rule naming a directory,
+and is a candidate for every plan, including one that names no file. On the
+path alone it scores 0.3, so `--limit`, a `--min-score` above 0.3, or a
+candidate window filled by better matches can still leave it out. A v1
+document is unchanged.
 
 **Root.** Each declared glob is prefixed with `root/` when the index is built,
 so everything downstream sees repository-relative globs and path matching is
@@ -222,9 +229,10 @@ filename scan wastes nearly two.
   Ablating it *improves* F1 there by 0.005, because near-duplicate ADRs share
   near-identical scope sentences and it cannot separate them. It helps on the
   fixture corpus. The weight was left alone rather than fitted to ten cases.
-- **The `path` signal only fires when the caller names paths.** At plan time
-  most callers do not, so it contributes nothing to most of these numbers. It is
-  what makes the index sharp once a plan does name a file.
+- **The `path` signal barely fires when the caller names no paths.** At plan
+  time most callers do not, and then only a document governing the whole
+  repository (`**` or `**/*`) gets a path score, the floor of 0.3. It is what
+  makes the index sharp once a plan does name a file.
 - **Discovery is flat.** Only `.md` files directly under `.actual/rules/` are
   indexed; a subdirectory is skipped without comment. The directory is
   generated and written one level deep, so this avoids governing a repository

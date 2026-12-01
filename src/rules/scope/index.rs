@@ -52,7 +52,8 @@ use crate::rules::{RuleDocument, RuleLevel, RuleSetLoadReport};
 /// written by an older build is discarded rather than misread.
 ///
 /// 11: a generated name's 16-hex hash is no longer read as slug terms.
-pub const INDEX_FORMAT_VERSION: u32 = 11;
+/// 12: a v2 header with no include paths and no derived glob covers its root.
+pub const INDEX_FORMAT_VERSION: u32 = 12;
 
 /// Which signal a match came from. Ordered as the fields are documented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1284,7 +1285,15 @@ fn glob_match_coverage(segments: usize, exact: bool) -> f64 {
 /// directory and four ungoverned ones is still governed.
 fn path_coverage(doc: &IndexedDocument, query_paths: &[String]) -> (f64, Vec<GlobMatch>) {
     if query_paths.is_empty() {
-        return (0.0, Vec::new());
+        // A plan that names no file still changes the repository, so a
+        // document governing all of it applies to every plan.
+        let whole_repository = doc.globs.iter().any(|glob| glob == "**" || glob == "**/*");
+        let coverage = if whole_repository {
+            WILDCARD_EXACT_COVERAGE
+        } else {
+            0.0
+        };
+        return (coverage, Vec::new());
     }
     let mut best = 0.0f64;
     let mut matches: Vec<GlobMatch> = Vec::new();
@@ -2743,6 +2752,47 @@ mod tests {
         assert_eq!(slugs_for(&index, "shared/lib/x.ts"), vec!["shared-rules"]);
     }
 
+    /// A header with a root and no paths, and nothing to derive a glob from,
+    /// governs its whole root, as `actual adr create` without `--scope` means
+    /// it. Root `.` governs every file and every plan, below any rule naming a
+    /// directory; another root only the files under it.
+    #[test]
+    fn test_root_without_paths_or_derived_globs_governs_the_whole_root() {
+        let bare = |slug: &str, title: &str, root: &str| {
+            let text = format!(
+                "---\nversion: 2\nname: {slug}\nmetadata:\n  actual:\n    adr_id: id-{slug}\n    status: accepted\n  scope:\n    root: {root}\n---\n\n# {title}\n\nScope: applies to the whole repository.\n\n### Rules\n\n- **R-A-001** MUST: Services store relational data in Postgres.\n"
+            );
+            parse_rule_document(
+                &PathBuf::from(format!("/repo/.actual/rules/{slug}.md")),
+                &text,
+            )
+            .expect("fixture parses")
+        };
+        let index = index_of(vec![
+            bare("postgres", "Use Postgres for storage", "."),
+            bare("scripts", "Name scripts by verb", "scripts"),
+            v2_doc("src-rules", ".", &["src/**"]),
+        ]);
+        assert_eq!(index.declared_path_documents(), 3);
+
+        assert_eq!(
+            slugs_for(&index, "src/orders.ts"),
+            vec!["src-rules", "postgres"]
+        );
+        assert_eq!(
+            slugs_for(&index, "scripts/seed.ts"),
+            vec!["scripts", "postgres"]
+        );
+
+        let plan = Query::new("Add an orders service that keeps its data in MongoDB.");
+        let hits: Vec<String> = index
+            .search(&plan, 10)
+            .into_iter()
+            .map(|hit| hit.slug)
+            .collect();
+        assert_eq!(hits, vec!["postgres"]);
+    }
+
     /// An exclude that wholly covers a directory excludes a query naming that
     /// directory, as it does a file inside it. One that covers only some of its
     /// files does not, and a sibling sharing the name prefix is untouched.
@@ -3255,7 +3305,7 @@ copy to src/copy.rs
     /// Helper: a v2 document with a title, carrying `adr_id`.
     fn id_doc(slug: &str, adr_id: &str, title: &str) -> RuleDocument {
         let text = format!(
-            "---\nversion: 2\nname: {slug}\nmetadata:\n  actual:\n    adr_id: {adr_id}\n  scope:\n    root: .\n---\n\n# {title}\n\n### Rules\n\n- **R-A-001** MUST: a rule.\n"
+            "---\nversion: 2\nname: {slug}\nmetadata:\n  actual:\n    adr_id: {adr_id}\n  scope:\n    root: .\n    paths:\n      - \"lib/**\"\n---\n\n# {title}\n\n### Rules\n\n- **R-A-001** MUST: a rule.\n"
         );
         parse_rule_document(
             &PathBuf::from(format!("/repo/.actual/rules/{slug}.md")),
@@ -3400,7 +3450,7 @@ copy to src/copy.rs
             .map(|id| format!("    candidate_group_id: {id}\n"))
             .unwrap_or_default();
         let text = format!(
-            "---\nversion: 2\nname: {slug}\nmetadata:\n  actual:\n    adr_id: {adr_id}\n{group}  scope:\n    root: .\n---\n\n# {title}\n\n### Rules\n\n- **R-A-001** MUST: a rule.\n"
+            "---\nversion: 2\nname: {slug}\nmetadata:\n  actual:\n    adr_id: {adr_id}\n{group}  scope:\n    root: .\n    paths:\n      - \"lib/**\"\n---\n\n# {title}\n\n### Rules\n\n- **R-A-001** MUST: a rule.\n"
         );
         parse_rule_document(
             &PathBuf::from(format!("/repo/.actual/rules/{slug}.md")),
