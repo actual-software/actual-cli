@@ -166,6 +166,8 @@ pub(super) fn refresh(
     // record as it is at save time: a background read may have saved a
     // newer one meanwhile.
     let mut since = Since::Keep;
+    // Why no read of every decision happened, which `--prune` reports.
+    let mut no_full_read = None;
     let (mode, plan, mut governing) = match store::load() {
         Ok(None) => (
             Mode::SignedOut,
@@ -177,6 +179,7 @@ pub(super) fn refresh(
         ),
         Ok(Some(creds)) if needs_refresh(&creds) => {
             let problem = if turned_down(&creds) {
+                no_full_read = Some(NoFullRead::SignIn);
                 "Actual AI turned down your sign-in's renewal, so the rule files were left as \
                  they are. Sign in again with `actual login`."
             } else {
@@ -185,6 +188,7 @@ pub(super) fn refresh(
                 if !matches!(store::try_lock(), Ok(None)) {
                     spawn_renewal();
                 }
+                no_full_read = Some(NoFullRead::Renewing);
                 "Your sign-in is being renewed in the background, so the rule files were left \
                  as they are until the next refresh."
             };
@@ -283,6 +287,11 @@ pub(super) fn refresh(
                     cut_off,
                 }) => {
                     let full_cut_off = full_read && cut_off;
+                    no_full_read = Some(if cut_off {
+                        NoFullRead::CutOff
+                    } else {
+                        NoFullRead::Failed
+                    });
                     // A read of every decision that never fits the time box
                     // finishes in the background instead, so the repository
                     // gets the as_of its next refresh reads changes from.
@@ -322,6 +331,7 @@ pub(super) fn refresh(
                     (Mode::SignedIn, None, None)
                 }
                 Err(Unread::Refused(problem)) => {
+                    no_full_read = Some(NoFullRead::Refused);
                     problems.push(problem);
                     repo = None;
                     repo_learned = true;
@@ -331,6 +341,7 @@ pub(super) fn refresh(
             }
         }
         Err(e) => {
+            no_full_read = Some(NoFullRead::SignIn);
             problems.push(format!(
                 "Couldn't read your sign-in ({e}), so the rule files were left as they are."
             ));
@@ -362,14 +373,10 @@ pub(super) fn refresh(
                 pruned = core::remove_rule_files(root, list);
                 list.retain(|path| !pruned.removed.contains(path));
             }
-            None => problems.push(format!(
-                "`--prune` removed nothing: it needs a signed-in refresh that reads every \
-                 decision in Actual AI, {}.",
-                match mode {
-                    Mode::SignedOut => "and you're signed out (`actual login`)",
-                    Mode::SignedIn => "and this one couldn't; run it again",
-                }
-            )),
+            None => problems.push(prune_refused(match mode {
+                Mode::SignedOut => Some(NoFullRead::SignedOut),
+                Mode::SignedIn => no_repo.clone().map(NoFullRead::NoRepo).or(no_full_read),
+            })),
         }
     }
     if args.full {
@@ -637,6 +644,49 @@ impl Unread {
             full_read: false,
             cut_off: false,
         }
+    }
+}
+
+/// Why a refresh read no list of every decision, so `--prune` removed
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoFullRead {
+    SignedOut,
+    /// The sign-in couldn't be read, or Actual AI turned down its renewal.
+    SignIn,
+    /// The sign-in is being renewed in the background.
+    Renewing,
+    /// No connected repository is the checkout's, with the lookup's reason.
+    NoRepo(String),
+    /// Actual AI turned the read down.
+    Refused,
+    Failed,
+    /// The time box cut the read off.
+    CutOff,
+}
+
+/// The problem a `--prune` that removed nothing reports. Only a reason that
+/// passes, a cut-off read or a renewal under way, says to run it again.
+fn prune_refused(why: Option<NoFullRead>) -> String {
+    const NEEDS: &str = "`--prune` removed nothing: it needs a signed-in refresh that reads \
+                         every decision in Actual AI";
+    match why {
+        Some(NoFullRead::NoRepo(reason)) => format!(
+            "`--prune` removed nothing: this checkout has no connected repository in Actual AI \
+             ({reason}), so no read of its decisions can tell which rule files are stale. It can \
+             prune once the checkout's `origin` remote names exactly one connected repository."
+        ),
+        Some(NoFullRead::SignedOut) => format!("{NEEDS}, and you're signed out (`actual login`)."),
+        Some(NoFullRead::SignIn) => {
+            format!("{NEEDS}, and your sign-in couldn't be used (`actual login`).")
+        }
+        Some(NoFullRead::Renewing) => format!(
+            "{NEEDS}, and your sign-in was being renewed; run it again once the renewal finishes."
+        ),
+        Some(NoFullRead::Refused) => format!("{NEEDS}, and Actual AI turned the read down."),
+        Some(NoFullRead::Failed) => format!("{NEEDS}, and this one couldn't read Actual AI."),
+        Some(NoFullRead::CutOff) => format!("{NEEDS}, and this one ran out of time; run it again."),
+        None => format!("{NEEDS}, and this one read only what changed since the last."),
     }
 }
 
@@ -1066,6 +1116,7 @@ fn save(dir: &Path, root: &Path, change: impl FnOnce(&mut Record)) -> Result<(),
 /// each list when it changed; and, when `recommend` names what to do next
 /// (with the count of files that aren't normalized), that no decision
 /// governs and how to get the first.
+#[allow(clippy::too_many_arguments)]
 fn message(
     mode: Mode,
     applied: &Applied,
@@ -2495,7 +2546,87 @@ mod tests {
             report
                 .problems
                 .iter()
-                .any(|p| p.ends_with("and this one couldn't; run it again.")),
+                .any(|p| p.ends_with("and this one couldn't read Actual AI.")),
+            "{report:?}"
+        );
+        assert!(!report.problems.iter().any(|p| p.contains("run it again")));
+        assert!(v1.exists());
+    }
+
+    #[test]
+    fn prune_in_a_checkout_with_no_connected_repository_says_to_connect_it_not_to_run_it_again() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, Some("git@github.com:someone/elsewhere.git"));
+        let v1 = write(root, ".actual/rules/v1.md", "# A v1 rule file\n");
+        let mut server = mockito::Server::new();
+        server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        let records = config.path().join(DIR_NAME);
+        let prune = AdrRefreshArgs {
+            prune: true,
+            ..args(Some(&server))
+        };
+        let refused = "`--prune` removed nothing: this checkout has no connected repository in \
+                       Actual AI (someone/elsewhere is not a connected repository), so no read \
+                       of its decisions can tell which rule files are stale. It can prune once \
+                       the checkout's `origin` remote names exactly one connected repository.";
+
+        // The first refresh and the one after it, which reuses the lookup and
+        // doesn't repeat the no-connected-repository problem, both say why.
+        for _ in 0..2 {
+            let report = refresh(root, &prune, TODAY, Some(&records));
+            assert!(report.unaccounted.is_none() && report.removed.is_empty());
+            assert!(report.problems.iter().any(|p| p == refused), "{report:?}");
+            assert!(
+                !report.problems.iter().any(|p| p.contains("run it again")),
+                "{report:?}"
+            );
+        }
+        assert!(v1.exists());
+    }
+
+    #[test]
+    fn prune_cut_off_by_the_time_box_says_to_run_it_again() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, Some("git@github.com:actual-software/actual-cli.git"));
+        let v1 = write(root, ".actual/rules/v1.md", "# A v1 rule file\n");
+        let mut slow = mockito::Server::new();
+        slow.mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        slow.mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_chunked_body(|w| {
+                std::thread::sleep(Duration::from_millis(800));
+                w.write_all(DECISIONS.as_bytes())
+            })
+            .create();
+        let prune = AdrRefreshArgs {
+            prune: true,
+            timeout_ms: 200,
+            ..args(Some(&slow))
+        };
+        let report = refresh(root, &prune, TODAY, None);
+        assert!(report.unaccounted.is_none() && report.removed.is_empty());
+        assert!(
+            report.problems.iter().any(|p| p
+                == "`--prune` removed nothing: it needs a signed-in refresh that reads every \
+                    decision in Actual AI, and this one ran out of time; run it again."),
             "{report:?}"
         );
         assert!(v1.exists());
@@ -2514,6 +2645,7 @@ mod tests {
             &[],
             Some(&list),
             None,
+            None,
         )
         .unwrap();
         assert!(text.contains("  .actual/rules/09.md\n"), "{text}");
@@ -2529,6 +2661,7 @@ mod tests {
             None,
             &[],
             Some(&list[..1]),
+            None,
             None,
         )
         .unwrap();
@@ -2546,7 +2679,8 @@ mod tests {
                 None,
                 &[],
                 Some(&[]),
-                None
+                None,
+                None,
             )
             .as_deref(),
             Some("Every rule file under .actual/rules/ comes from a decision now.")
@@ -2560,7 +2694,8 @@ mod tests {
                 None,
                 &pruned,
                 Some(&[]),
-                None
+                None,
+                None,
             )
             .as_deref(),
             Some("Removed 1 rule file under .actual/rules/ that no decision accounts for.")
