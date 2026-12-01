@@ -2,7 +2,7 @@
 
 `actual self-update` upgrades `actual` to the latest release, however you installed it:
 
-- **Homebrew or npm**: it runs that tool's upgrade for you, after you confirm. Each keeps a record of the files it installs, so `actual` never replaces them itself. See [Homebrew and npm installs](#homebrew-and-npm-installs).
+- **Homebrew or npm**: it runs that tool's upgrade for you, after you confirm, or at once with `--yes`. Each keeps a record of the files it installs, so `actual` never replaces them itself. See [Homebrew and npm installs](#homebrew-and-npm-installs).
 - **Downloaded by hand**: it replaces the binary with the latest release, once the release's signature checks out.
 - **Built from source**, wherever it's installed: it prints the `cargo install` command, because the copy may have been built for a system the release builds don't run on, such as a Linux with a glibc older than 2.39.
 
@@ -89,4 +89,4 @@ A run stopped partway, as by Ctrl-C during the download, leaves its scratch dire
 | Update checks are off: `ACTUAL_NO_UPDATE_CHECK`, `update_check.enabled: false`, or a config file that fails to load, unless this copy is below the [oldest supported release](UPDATE_CHECK.md#supported-versions) | How to turn them back on |
 | No release build for your platform | How to build from source |
 
-A refusal exits with status 2. The ones about who is running it and who owns the binary and its directory come after the version lookup, so they can name the new release; the others make no request at all. A failed download or check exits with status 1 and leaves the old binary as it was. On Homebrew and npm, answering no exits with status 4 and runs nothing, and when `brew` or `npm` fails, `actual self-update` stops there and exits with that tool's status (1 if a signal stopped it), so a status other than 1, 2 and 4 is the package manager's own. There's no hook mode, and the [daily notice](UPDATE_CHECK.md) that suggests `actual self-update` never shows in the hook modes or under `--json`.
+A refusal exits with status 2. The ones about who is running it and who owns the binary and its directory come after the version lookup, so they can name the new release; the others make no request at all. A failed download or check exits with status 1 and leaves the old binary as it was. On Homebrew and npm, answering no exits with status 4 and runs nothing, and when `brew` or `npm` fails, `actual self-update` stops there and exits with that tool's status (1 if a signal stopped it), so a status other than 1, 2 and 4 is the package manager's own. It has no hook mode; [`actual update --auto`](UPDATE_CHECK.md#automatic-updates) runs the same upgrade unattended. The [daily notice](UPDATE_CHECK.md) that suggests `actual self-update` never shows in the hook modes or under `--json`.

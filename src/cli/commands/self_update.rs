@@ -75,11 +75,22 @@ struct Setup<'a> {
 }
 
 pub fn exec(args: &SelfUpdateArgs) -> Result<(), ActualError> {
+    exec_with(args.yes, false, &mut std::io::stdout())
+}
+
+/// `actual self-update --yes` for `actual update --auto`: never asks, shows
+/// no progress bar, and reports on stderr.
+pub(crate) fn auto() -> Result<(), ActualError> {
+    exec_with(true, true, &mut std::io::stderr())
+}
+
+fn exec_with(yes: bool, unattended: bool, out: &mut dyn Write) -> Result<(), ActualError> {
     let keys = release_verify::committed_keys().map_err(|message| failed(message, None))?;
     let terminal = RealTerminal::default();
     let registry_url = update_check::registry_url();
     let cache_path = update_check::cache_path();
     let minimum = update_check::cached_minimum(cache_path.as_deref());
+    let at_terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let setup = Setup {
         config: crate::config::paths::load().ok(),
         in_ci: update_check::env_is_set("CI"),
@@ -95,15 +106,15 @@ pub fn exec(args: &SelfUpdateArgs) -> Result<(), ActualError> {
             .ok()
             .map(|dir| dir.join(LOCK_FILENAME)),
         cache_path,
-        progress: std::io::stderr().is_terminal(),
+        progress: !unattended && std::io::stderr().is_terminal(),
         owner: owner_of,
-        interactive: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+        interactive: !unattended && at_terminal,
         terminal: &terminal,
         path: std::env::var_os("PATH").unwrap_or_default(),
-        yes: args.yes,
+        yes,
         below_minimum: minimum.is_some_and(|m| update_check::is_newer(&m, CURRENT_VERSION)),
     };
-    run(&setup, &mut std::io::stdout(), &mut std::io::stderr())
+    run(&setup, out, &mut std::io::stderr())
 }
 
 /// Check every precondition that needs no write, find the latest release,
@@ -435,17 +446,22 @@ fn delegate(
     }
 
     for step in &steps {
-        let status = std::process::Command::new(&step[0])
+        let mut command = std::process::Command::new(&step[0]);
+        command
             .args(&step[1..])
             .current_dir(&prefix)
-            .env("PATH", &setup.path)
-            .status()
-            .map_err(|e| {
-                failed(
-                    format!("Couldn't run {}: {e}", shown(&step[..1])),
-                    Some(manager.command().to_string()),
-                )
-            })?;
+            .env("PATH", &setup.path);
+        // With no one at the terminal, its output is a report, kept off
+        // stdout, which a hook or script reads.
+        if !setup.interactive {
+            command.stdout(std::io::stderr());
+        }
+        let status = command.status().map_err(|e| {
+            failed(
+                format!("Couldn't run {}: {e}", shown(&step[..1])),
+                Some(manager.command().to_string()),
+            )
+        })?;
         if !status.success() {
             let how = if status.code().is_some() {
                 "failed"

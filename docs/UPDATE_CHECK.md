@@ -1,6 +1,6 @@
 # Update check
 
-Once a day, `actual` tells you when a newer release is out and prints the command that upgrades the copy you're running. The check itself never replaces the binary. For a release installed with Homebrew or npm or downloaded by hand, the notice names [`actual self-update`](SELF_UPDATE.md), which runs Homebrew's or npm's upgrade for their installs; for a copy built from source, it names the `cargo install` command that rebuilds it.
+Once a day, `actual` tells you when a newer release is out and prints the command that upgrades the copy you're running, and [updates actual and its plugin](#automatic-updates) in the background. For a release installed with Homebrew or npm or downloaded by hand, the notice names [`actual self-update`](SELF_UPDATE.md), which runs Homebrew's or npm's upgrade for their installs; for a copy built from source, it names the `cargo install` command that rebuilds it.
 
 ## The notice
 
@@ -70,9 +70,21 @@ The Actual plugin's hooks tell `actual` the plugin's version in `ACTUAL_PLUGIN_V
 Your Actual plugin 1.13.1 is too old for actual 0.18.0. Run "actual plugin update", then restart Claude Code.
 ```
 
-Codex gets "then start a new Codex thread and choose "Trust all and continue"." Codex keeps an updated plugin's hooks off until they are trusted. A command you or an agent run directly never needs the variable. A plugin from before this check sets no version, and it shows status 78 only as "governance did not run", so for that plugin the hook answers in a shape it already shows (a denial of the plan in Claude Code, `impl-check`'s notice at the end of a turn) and exits 0, and the other hooks stay silent.
+Codex gets "then start a new Codex thread and choose "Trust all and continue"." Codex keeps an updated plugin's hooks off until they are trusted. A command you or an agent run directly never needs the variable. A plugin from before this check sets no version, and its hooks run as before; [automatic updates](#automatic-updates) bring it up to date. Below the CLI's own minimum, such a plugin, which shows status 78 only as "governance did not run", gets the refusal in a shape it already shows (a denial of the plan in Claude Code, `impl-check`'s notice at the end of a turn) and exits 0, and its other hooks stay silent.
 
-`actual plugin update` updates the plugin with Claude Code's and Codex's own commands, in each one that has it installed, or in the one `--agent claude` or `--agent codex` names. For Codex it runs `codex plugin marketplace upgrade`, or `codex plugin add` when the marketplace was added from a local directory. It says when the new version applies: once you restart Claude Code, or in a new Codex thread once you choose "Trust all and continue". It exits 2 when neither has the plugin, and with the agent's own status when its command fails. `--background` updates Claude Code in a detached process at most once a day, prints nothing and returns at once; the plugin runs it when a session starts. It never updates Codex in the background: Codex replaces the plugin's files in place, and the session that started the update would lose its hooks.
+`actual plugin update` updates the plugin with Claude Code's and Codex's own commands, in each one that has it installed, or in the one `--agent claude` or `--agent codex` names. For Codex it runs `codex plugin marketplace upgrade`, or `codex plugin add` when the marketplace was added from a local directory, then sets up the plugin's hooks (below). It says when the new version applies: once you restart Claude Code, or in a new Codex thread. It exits 2 when neither has the plugin, and with the agent's own status when its command fails.
+
+## Automatic updates
+
+`actual` and the Actual plugin keep themselves up to date. `actual update --auto` runs in the background when a Claude Code or Codex session starts, and once a day after a command you run at a terminal. In order:
+
+1. When a newer release of `actual` is out, it upgrades actual as [`actual self-update --yes`](SELF_UPDATE.md) does: Homebrew's or npm's upgrade for their installs, the signed release for a hand-downloaded copy. It tries each release at most once a day, so a Homebrew tap that doesn't have it yet isn't asked at every session start. While npm installs the new release, a hook in an open session may briefly find no `actual`.
+2. It updates the plugin in Claude Code and Codex, at most once a day each, and right away after upgrading actual. A new Claude Code plugin applies once you restart Claude Code.
+3. For Codex, it keeps a copy of the installed plugin in `~/.actualai/actual/codex-plugin/` and declares the plugin's hooks in your Codex hooks file, `~/.codex/hooks.json` (or under `$CODEX_HOME`), after any hooks of your own, which never move. Codex asks you once, in a new thread, to trust them: choose "Trust all and continue". Later plugin versions run through the same entries, so Codex doesn't ask again. When you remove the plugin from Codex or turn it off, the hooks are removed at the next session start or `actual` command; to remove them by hand, delete the entries in `hooks.json` whose command contains `.actualai/actual/codex-plugin/current`.
+
+After installing the plugin in Codex, run `actual plugin update --agent codex` once, then start a new Codex thread and trust the hooks.
+
+It prints nothing on stdout and always exits 0. It doesn't run under `CI`, inside a command `actual` started, or as root, and `ACTUAL_NO_UPDATE_CHECK=1` or `update_check.enabled: false` turns it off (not the [supported-version check](#supported-versions)). `--budget <seconds>` returns after that long while the update carries on; the plugin's hook gives it 20.
 
 ## Turning it off
 

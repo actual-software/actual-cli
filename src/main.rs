@@ -7,6 +7,7 @@ use clap::Parser;
 fn main() {
     let cli = Cli::parse();
     init_logging(&cli);
+    actual_cli::cli::commands::auto_update::after_session_start(&cli.command);
     let verdict = version_gate::check(&cli.command);
     let stdin = std::io::stdin();
     let mut input: Box<dyn std::io::Read> = if stdin.is_terminal() {
