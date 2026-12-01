@@ -3261,6 +3261,43 @@ mod tests {
     }
 
     #[test]
+    fn signed_in_with_no_connected_repository_names_normalize_legacy_for_adr_bot_files() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, None);
+        let server = mockito::Server::new();
+        let records = config.path().join(DIR_NAME);
+        for id in [ID, OTHER] {
+            write(
+                root,
+                &format!("docs/adr/{id}-use-kafka.md"),
+                "# Use Kafka\n\n## Policies\n\n- Use Kafka\n",
+            );
+            write(
+                root,
+                &format!(".claude/rules/{id}.md"),
+                &format!("<rule_activation id=\"{id}\" applies_to=\"**/*\">\n"),
+            );
+        }
+
+        let first = refresh(root, &args(Some(&server)), TODAY, Some(&records));
+        assert_eq!(first.recommendation, Some(NORMALIZE), "{first:?}");
+        let message = first.message.unwrap();
+        assert!(
+            message.contains(
+                "none is this checkout's: this directory has no origin remote. No decision \
+                 under docs/adr/ governs yet, and 2 files there record decisions in another \
+                 format. Convert them before drafting new ones: `actual adr normalize --all \
+                 --legacy --dry-run` shows what it would write"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn a_record_another_refresh_holds_is_left_as_it_is() {
         let records = tempdir().unwrap();
         let root = tempdir().unwrap();
