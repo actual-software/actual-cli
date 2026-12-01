@@ -49,9 +49,7 @@ configuration files.
 
 ### Coverage
 
-CI enforces **100% per-file line coverage** for most source files. The [coverage workflow](.github/workflows/coverage.yml) defines the test selection and file exclusions; keep the command below aligned with its `Run coverage` step.
-
-Run coverage from the repository root. CI selects library tests and the integration tests listed below, excluding `tui_e2e` because its terminal interactions hang under coverage instrumentation. The exclusions also omit the interactive `cli/commands/login.rs` shell, whose logic is tested in the auth modules.
+CI does not measure coverage. To measure it locally, run the command below from the repository root. It selects library tests and the integration tests listed below, excluding `tui_e2e` because its terminal interactions hang under coverage instrumentation. The exclusions also omit the interactive `cli/commands/login.rs` shell, whose logic is tested in the auth modules.
 
 ```bash
 cargo install cargo-llvm-cov
@@ -128,7 +126,6 @@ Every PR runs these checks:
 | **Lint** | `cargo fmt --check` + `cargo clippy -- -D warnings` |
 | **Build** | Release builds for x86_64 and aarch64 Linux |
 | **Test** | `cargo test --workspace --features integration` |
-| **Coverage** | 100% per-file line coverage enforcement |
 
 PRs enter a **merge queue** before landing on `main`. The merge queue also
 runs live E2E tests against the real API.

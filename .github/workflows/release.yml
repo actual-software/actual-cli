@@ -105,7 +105,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7  # stable
         with:
-          toolchain: "1.99.1"  # pinned until clippy and coverage pass on 1.100
+          toolchain: "1.99.1"  # pinned until clippy passes on 1.100
           targets: aarch64-apple-darwin
 
       - name: Cache cargo
@@ -189,7 +189,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7  # stable
         with:
-          toolchain: "1.99.1"  # pinned until clippy and coverage pass on 1.100
+          toolchain: "1.99.1"  # pinned until clippy passes on 1.100
           targets: x86_64-apple-darwin
 
       - name: Cache cargo
@@ -271,7 +271,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7  # stable
         with:
-          toolchain: "1.99.1"  # pinned until clippy and coverage pass on 1.100
+          toolchain: "1.99.1"  # pinned until clippy passes on 1.100
           targets: x86_64-unknown-linux-gnu
 
       - name: Cache cargo
@@ -309,7 +309,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7  # stable
         with:
-          toolchain: "1.99.1"  # pinned until clippy and coverage pass on 1.100
+          toolchain: "1.99.1"  # pinned until clippy passes on 1.100
           targets: aarch64-unknown-linux-gnu
 
       - name: Install cross-compilation tools
@@ -453,7 +453,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7  # stable
         with:
-          toolchain: "1.99.1"  # pinned until clippy and coverage pass on 1.100
+          toolchain: "1.99.1"  # pinned until clippy passes on 1.100
 
       # No cargo cache here: this job can sign, so it builds only from the
       # locked sources. Build scripts still run where the job can mint an
@@ -699,7 +699,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7  # stable
         with:
-          toolchain: "1.99.1"  # pinned until clippy and coverage pass on 1.100
+          toolchain: "1.99.1"  # pinned until clippy passes on 1.100
           components: clippy, rustfmt
 
       - name: Cache cargo
