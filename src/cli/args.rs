@@ -1260,6 +1260,12 @@ pub struct AdrRefreshArgs {
     #[arg(long, hide = true)]
     pub full: bool,
 
+    /// Signed in, remove the rule files under `.actual/rules/` that no
+    /// decision in Actual AI or under `docs/adr/` accounts for, after
+    /// reading every decision.
+    #[arg(long)]
+    pub prune: bool,
+
     #[command(flatten)]
     pub api: AdrApiOptions,
 }

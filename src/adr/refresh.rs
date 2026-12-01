@@ -232,6 +232,10 @@ pub struct Record {
     /// signed-in refresh last listed them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_all: Option<String>,
+    /// [`paths_fingerprint`] of the rule files no decision accounts for, as
+    /// a signed-in refresh last listed them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unaccounted: Option<String>,
     /// What the last refresh that read its decisions found, so a refresh
     /// says that none governs only when that's news.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -798,6 +802,30 @@ pub fn apply(root: &Path, plan: Plan) -> (Applied, BTreeMap<String, Entry>, Vec<
         .filter(|id| !failed.contains(id))
         .collect();
     (applied, set, drop)
+}
+
+/// The rule files under `.actual/rules/` that no decision in `accounted`
+/// accounts for, from the repository root: each one whose header names a
+/// decision outside it, and each one with no header naming a decision at
+/// all, which nothing keeps in step yet the checks still read.
+pub fn unaccounted_rule_files(root: &Path, accounted: &HashSet<&str>) -> Vec<String> {
+    files::rule_files(root)
+        .into_iter()
+        .filter(|file| file.adr_id().is_none_or(|id| !accounted.contains(id)))
+        .map(|file| relative(root, &file.path))
+        .collect()
+}
+
+/// Remove each rule file in `paths`, from the repository root.
+pub fn remove_rule_files(root: &Path, paths: &[String]) -> Applied {
+    let mut applied = Applied::default();
+    for path in paths {
+        match remove(&root.join(path)) {
+            Ok(()) => applied.removed.push(path.clone()),
+            Err(e) => applied.problems.push(format!("{path}: {e}")),
+        }
+    }
+    applied
 }
 
 /// Remove `path`; one already gone counts as removed.
