@@ -416,9 +416,9 @@ pub fn resolve_with_defaults(
 /// [`RANK_CODEX_MODEL`] when neither `model` nor the config names one.
 ///
 /// Its own entry point, rather than a model default inside `resolve`, because
-/// the other callers of `resolve` keep the general default, and the
-/// conformance judge and `adr normalize` keep theirs through
-/// [`resolve_for_judge`] and [`resolve_for_normalize`].
+/// `resolve` keeps the general default, and the conformance judge and
+/// `adr normalize` keep theirs through [`resolve_for_judge`] and
+/// [`resolve_for_normalize`].
 pub fn resolve_for_rank(
     explicit: Option<&RunnerChoice>,
     model: Option<&str>,
