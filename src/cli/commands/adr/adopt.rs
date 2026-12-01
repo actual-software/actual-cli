@@ -1830,6 +1830,37 @@ mod tests {
     }
 
     #[test]
+    fn discover_compares_with_the_organization_when_no_repository_is_known() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let dir = tempdir().unwrap();
+        synced_pair(dir.path(), ID, "Use Postgres");
+        let mut server = mockito::Server::new();
+        let org = server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"adrs":[{{"id":"{ID}","title":"Use Postgres","status":"accepted"}}],"suggestions":[]}}"#
+            ))
+            .create();
+        let api = AdrApiOptions {
+            api_url: Some(server.url()),
+            json: false,
+        };
+        let report = block(run_discover(false, None, &api, dir.path()));
+        org.assert();
+        assert!(report.cloud.compared);
+        assert_eq!(
+            report.cloud.scope.as_deref(),
+            Some("the whole organization")
+        );
+        let note = report.cloud.note.as_deref().unwrap_or_default();
+        assert!(note.contains("no origin remote"), "{note}");
+    }
+
+    #[test]
     fn compare_with_cloud_skips_groups_and_docless_entries() {
         let entry = |id: &str, title: &str, statement: &str| Entry {
             path: PathBuf::from(id),
