@@ -600,13 +600,14 @@ pub fn read(text: &str) -> Read {
         found.policies = Some(policies);
     }
     // The paths the scope lists name; asked about when an in-scope item
-    // names none, since then they're only part of what the decision covers.
+    // names none, since then they're only part of what the decision covers,
+    // or, when no item names one, the whole repository would be a guess.
     if !scope.is_empty() {
         scope.dedup();
         found.scope = Some(scope);
-        if scope_partial {
-            found.uncertain.push("scope".to_string());
-        }
+    }
+    if scope_partial {
+        found.uncertain.push("scope".to_string());
     }
     if !rationale.is_empty() {
         found.rationale = Some(rationale);
@@ -1995,9 +1996,13 @@ It should be modular.
             Some(&["!legacy/old/**".to_string()][..])
         );
         assert!(!found.is_uncertain("scope"));
-        // A list naming no path gives no scope at all.
+        // A list naming no path gives no scope, and asks for one.
         let no_paths = "# T\n\n## Decision\n\n- MUST: use queues\n\nIn scope:\n- Handlers\n";
         let found = read(no_paths).found;
+        assert_eq!(found.scope, None);
+        assert!(found.is_uncertain("scope"));
+        // No scope list at all is still the whole repository, unasked.
+        let found = read("# T\n\n## Decision\n\n- MUST: use queues\n").found;
         assert_eq!(found.scope, None);
         assert!(!found.is_uncertain("scope"));
     }
