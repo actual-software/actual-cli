@@ -851,12 +851,11 @@ fn group_rules(rules: &[RuleForJudging]) -> Vec<Group> {
     }
     let slug = |group: &Group| rules[group.positions[0]].doc_slug.clone();
     while groups.len() > MAX_DIFF_GROUPS {
+        // More than the cap means at least `MAX_DIFF_GROUPS` scoped groups: the
+        // whole-diff group is at most one.
         let mut scoped: Vec<usize> = (0..groups.len())
             .filter(|&i| !groups[i].files.is_empty())
             .collect();
-        if scoped.len() < 2 {
-            break;
-        }
         scoped.sort_by_key(|&i| (groups[i].positions.len(), slug(&groups[i]), i));
         let (keep, drop) = (scoped[0].min(scoped[1]), scoped[0].max(scoped[1]));
         let merged = groups.remove(drop);

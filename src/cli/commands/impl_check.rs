@@ -1732,6 +1732,53 @@ mod tests {
         );
     }
 
+    /// A round that judges only some of the rules keeps the diff it judged,
+    /// for the command in its note; a round that judges them all removes it.
+    #[cfg(all(unix, feature = "telemetry"))]
+    #[test]
+    fn test_a_partly_judged_hook_round_keeps_its_diff_and_a_full_one_removes_it() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let _on = EnvGuard::remove("ACTUAL_NO_TELEMETRY");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "telemetry:\n  enabled: true\n",
+        )
+        .unwrap();
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); }\n",
+        )
+        .unwrap();
+        let bin = tempdir().unwrap();
+        let judge = serde_json::json!({"verdicts": {"1": "not_applicable", "2": "not_applicable"}});
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &judge).to_str().unwrap(),
+        );
+
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+        args.no_rank = true;
+        args.max_rules = 1;
+        let raw = serde_json::json!({"session_id": "sess-partial"}).to_string();
+        exec_hook_with(&args, HookHost::Claude, &raw);
+        let saved = super::super::adr_report::saved_diff_path("sess-partial").unwrap();
+        let kept = std::fs::read_to_string(&saved).expect("the partial round kept its diff");
+        assert!(kept.contains("sign_with_rs256"), "{kept}");
+
+        // Judging every rule has no use for it.
+        args.max_rules = 40;
+        exec_hook_with(&args, HookHost::Claude, &raw);
+        assert!(!saved.exists());
+    }
+
     /// The implementation gate ranks before it judges, and `--no-rank` leaves
     /// the judge as the hook's only model call.
     #[cfg(unix)]
