@@ -80,3 +80,21 @@ d9af826 actual v0.18.0
 actual 0.18.0
 === before: npm-root-prefix: actual 0.16.0
 === after: npm-root-prefix: actual 0.16.0
+reset: keg 0.16.0, tap 01d176a actual v0.16.0, origin https://github.com/actual-software/homebrew-actual
+=== before: refusals-before
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0
+=== after: refusals-before
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0
+reset: keg 0.16.0, tap 01d176a actual v0.16.0, origin https://github.com/actual-software/homebrew-actual
+=== before: refusals-after
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0
+=== after: refusals-after
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0

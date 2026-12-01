@@ -1,0 +1,40 @@
+$ actual self-update < /dev/null 2>&1 | cat; echo "actual exit: ${PIPESTATUS[0]}"
+╭─ Error ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                                                    │
+│ Error: actual self-update needs your OK before it runs Homebrew. Run it in your terminal, run actual self-update --yes to upgrade now, or upgrade  │
+│ with Homebrew yourself:                                                                                                                            │
+│                                                                                                                                                    │
+│ Fix: brew update && brew upgrade actual-software/actual/actual                                                                                     │
+│                                                                                                                                                    │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+actual exit: 2
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

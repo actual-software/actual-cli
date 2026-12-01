@@ -1,0 +1,40 @@
+$ actual self-update < /dev/null 2>&1 | cat; echo "actual exit: ${PIPESTATUS[0]}"
+╭─ Error ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                                                    │
+│ Error: This copy of actual was installed with Homebrew, which keeps track of the files it installs, so it does the upgrade.                        │
+│                                                                                                                                                    │
+│ Fix: brew upgrade actual-software/actual/actual                                                                                                    │
+│                                                                                                                                                    │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+actual exit: 2
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -21,6 +21,19 @@ selfupdate)
     $O/term.sh $D self-update-$side y "$ENV actual self-update"
     state "after: self-update-$side"
   done ;;
+refusals)
+  # The kept refusals, on a Homebrew install with 0.18.0 out: CI, inside an
+  # actual subprocess, update checks off, root, and no terminal (piped).
+  for side in before after; do
+    bin=$P/bin/actual-main; [ $side = after ] && bin=$P/bin/actual-final
+    reset $bin; state "before: refusals-$side"
+    $O/term.sh $D refuse-ci-$side - "$ENV CI=1 actual self-update"
+    $O/term.sh $D refuse-subprocess-$side - "$ENV ACTUAL_CLI_SUBPROCESS=1 actual self-update"
+    $O/term.sh $D refuse-checks-off-$side - "$ENV ACTUAL_NO_UPDATE_CHECK=1 actual self-update"
+    $O/term.sh $D refuse-root-$side - "$ENV sudo env PATH=\$PATH HOME=$D/home actual self-update"
+    $O/term.sh $D refuse-no-terminal-$side - "$ENV actual self-update < /dev/null 2>&1 | cat; echo \"actual exit: \${PIPESTATUS[0]}\""
+    state "after: refusals-$side"
+  done ;;
 decline)
   reset $P/bin/actual-final; state "before: decline"
   $O/term.sh $D decline n "$ENV actual self-update"
