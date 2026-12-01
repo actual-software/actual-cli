@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `actual rules ls` prints levels as rule files write them, `MUST NOT 2` where it printed `MUST_NOT 2`. `--json` keeps `MUST_NOT`
+- `actual adr normalize --json` lists each converted or re-indexed file's `policies` and `scope`, on a dry run too, so a script can review a dry run before anything is written. See [docs/ADR_COMMANDS.md](docs/ADR_COMMANDS.md)
+- `actual adr normalize` asks the model the `plan-check` judge uses when neither `--model` nor the config names one: `claude-sonnet-5-5` on claude-cli, where it asked `claude-sonnet-4-6`. anthropic-api keeps `claude-sonnet-4-6`
+- `actual adr create --file`, and `normalize --push` through it, note the save in the record `create --all` keeps, so a later `create --all` skips the file as unchanged since it was saved as that draft, where it skipped it as a look-alike of its own draft
+- `actual adr show` names the decision's repository as `owner/name`, where it printed the repository's id. It prints the id when the connected repositories can't be read
+
 - `impl-check` judges up to 160 KiB of diff, where 0.19.0 judged 96 KiB, so fewer files are left out of a large diff. See [docs.actual.ai/cli/impl-check](https://docs.actual.ai/cli/impl-check#large-diffs) and [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)
 - On claude-cli, codex-cli and cursor-cli, a rank of a diff over about 64 KiB no longer fails and falls back to the first pass, a `plan-check` of a plan over about 115 KiB no longer fails, and a prompt no longer shows in the process list: these runners now read the prompt on stdin, not as an argument. On cursor-cli, Cursor no longer receives input you pipe into `actual`; `actual` still reads it. See [Privacy and telemetry](https://docs.actual.ai/resources/privacy-and-telemetry)
 

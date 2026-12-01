@@ -15,6 +15,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::adr::pair::rule_spelling;
 use crate::cli::args::{RulesAction, RulesArgs, RulesLsArgs};
 use crate::cli::ui::panel::Panel;
 use crate::cli::ui::term_size;
@@ -50,8 +51,8 @@ fn exec_ls(args: &RulesLsArgs) -> Result<(), ActualError> {
     Ok(())
 }
 
-/// `MUST 7 · SHOULD 1 · MAY 1`, listing only the levels the document uses so a
-/// mostly-MUST corpus does not print four zeroes on every row.
+/// `MUST 7 · MUST NOT 2 · MAY 1`, listing only the levels the document uses so
+/// a mostly-MUST corpus does not print four zeroes on every row.
 fn level_histogram(doc: &RuleDocument) -> String {
     const ORDER: &[RuleLevel] = &[
         RuleLevel::Must,
@@ -64,7 +65,7 @@ fn level_histogram(doc: &RuleDocument) -> String {
         .iter()
         .filter_map(|level| {
             let count = doc.rules.iter().filter(|rule| rule.level == *level).count();
-            (count > 0).then(|| format!("{} {count}", level.as_str()))
+            (count > 0).then(|| format!("{} {count}", rule_spelling(*level)))
         })
         .collect::<Vec<_>>()
         .join(" · ")
@@ -305,6 +306,17 @@ mod tests {
         let root = seed(&[("a.md", DOC)]);
         let report = load_rule_set(root.path()).unwrap();
         assert_eq!(level_histogram(&report.documents[0]), "MUST 1 · MAY 1");
+    }
+
+    #[test]
+    fn test_level_histogram_spells_levels_as_rule_files_do() {
+        let doc = "# Beta\n\nScope.\n\n### Rules\n\n- **R-B-001** MUST NOT: a\n- **R-B-002** SHOULD NOT: b\n";
+        let root = seed(&[("b.md", doc)]);
+        let report = load_rule_set(root.path()).unwrap();
+        assert_eq!(
+            level_histogram(&report.documents[0]),
+            "MUST NOT 1 · SHOULD NOT 1"
+        );
     }
 
     #[test]

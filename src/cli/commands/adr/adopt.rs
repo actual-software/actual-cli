@@ -17,7 +17,7 @@ use uuid::Uuid;
 use super::local::{cloud_decisions, CloudComparison};
 use super::telemetry::{self, NormalizeCounts, SurveyCounts};
 use super::{interactive, json_text, runtime, today};
-use crate::adr::context_file::{js_trim, ContextFile};
+use crate::adr::context_file::{js_trim, ContextFile, Policy};
 use crate::adr::discovery::{self, relative, Action, Entry, State};
 use crate::adr::files::{self, DECISION_DIR, RULES_DIR};
 use crate::adr::header::{normalize_scope_root, REPOSITORY_ROOT};
@@ -26,7 +26,7 @@ use crate::adr::normalize::{self, Extraction, Plan, Question, Read, Settings};
 use crate::adr::overlap::ExistingDecision;
 use crate::adr::pair::Decision;
 use crate::adr::save_check::check_document;
-use crate::api::adr_types::SaveStatus;
+use crate::api::adr_types::{DecisionScope, SaveStatus};
 use crate::cli::args::{AdrApiOptions, AdrCreateArgs, AdrDiscoverArgs, AdrNormalizeArgs};
 use crate::cli::commands::rules_rank;
 use crate::cli::commands::sync::resolve_cwd;
@@ -363,6 +363,13 @@ struct FileOutcome {
     decision_file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rule_file: Option<String>,
+    /// The policies the doc states, as written or, on a dry run, as it would
+    /// be written.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    policies: Vec<Policy>,
+    /// The scope its rule file states.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<DecisionScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -393,6 +400,8 @@ impl FileOutcome {
             status: None,
             decision_file: None,
             rule_file: None,
+            policies: Vec::new(),
+            scope: None,
             reason: None,
             questions: Vec::new(),
             defaulted: Vec::new(),
@@ -400,6 +409,18 @@ impl FileOutcome {
             diff: None,
             pushed: None,
             push_problem: None,
+        }
+    }
+
+    /// The policies and scope `decision` states.
+    fn stating(self, decision: &Decision<'_>) -> Self {
+        FileOutcome {
+            policies: decision.doc.policies.clone(),
+            scope: Some(DecisionScope {
+                root: decision.root.to_string(),
+                paths: decision.scope.to_vec(),
+            }),
+            ..self
         }
     }
 
@@ -448,7 +469,7 @@ fn normalize_and_print(
             scope
                 .spawn(|| {
                     let cfg = crate::config::paths::load().unwrap_or_default();
-                    rules_rank::resolve(
+                    rules_rank::resolve_for_normalize(
                         args.runner.as_ref(),
                         args.model.as_deref(),
                         &cfg,
@@ -1065,12 +1086,13 @@ fn reindex(
         Outcome::Reindexed
     };
     Ok(FileOutcome {
-        adr_id: Some(adr_id),
-        status: Some(status),
+        adr_id: Some(adr_id.clone()),
+        status: Some(status.clone()),
         decision_file: Some(rel.clone()),
         rule_file: Some(relative(root, &rule_path)),
         ..FileOutcome::new(rel, entry.state, outcome)
-    })
+    }
+    .stating(&decision))
 }
 
 fn write_file(path: &Path, text: &str) -> Result<(), ActualError> {
@@ -1232,7 +1254,8 @@ async fn convert(
             }))
             .collect(),
         ..FileOutcome::new(rel, entry.state, Outcome::Written)
-    };
+    }
+    .stating(&decision);
     if args.dry_run {
         outcome.outcome = Outcome::WouldWrite;
         outcome.diff = Some(
@@ -1997,6 +2020,21 @@ mod tests {
         assert_eq!(nygard.outcome, Outcome::WouldWrite);
         assert!(nygard.diff.as_deref().unwrap().contains("+version: 2"));
         assert_eq!(file(&report, "a.md").outcome, Outcome::WouldReindex);
+        // A script reviews a dry run from its JSON, so each file states the
+        // policies and scope it would be written with.
+        for (name, statement) in [
+            (
+                "0007-use-postgres.md",
+                "Services MUST store relational data in Postgres.",
+            ),
+            ("a.md", "Log JSON lines."),
+        ] {
+            let json = serde_json::to_value(file(&report, name)).unwrap();
+            assert_eq!(json["policies"][0]["level"], "MUST", "{json:#}");
+            assert_eq!(json["policies"][0]["statement"], statement, "{json:#}");
+            assert_eq!(json["scope"]["root"], ".", "{json:#}");
+            assert!(json["scope"]["paths"].is_array(), "{json:#}");
+        }
         assert_eq!(
             std::fs::read_to_string(root.join("docs/adr/0007-use-postgres.md")).unwrap(),
             NYGARD
