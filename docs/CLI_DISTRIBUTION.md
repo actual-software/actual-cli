@@ -140,7 +140,7 @@ npm install -g @actualai/actual
 
 ## Raising the supported minimum
 
-The npm dist-tag `minimum` names the oldest release still supported. A release build from 0.19.0 on that is older refuses every command except `version`, `help`, `self-update`, `plugin update` and `update --auto`, with exit 78, including in CI and in every plugin hook, and has no override. Releases up to 0.18 ignore the tag. See [UPDATE_CHECK.md](UPDATE_CHECK.md#supported-versions).
+The npm dist-tag `minimum` names the oldest release still supported. A release build from 0.19.0 on that is older refuses every command except `version`, `help`, `self-update`, `plugin update` and `update --auto`, with exit 78, including in CI and in every plugin hook, and has no override. Releases up to 0.18 ignore the tag. See [Supported versions](https://github.com/actual-software/actual-cli/blob/ee0397a829b8f323a6a3ea3325bf04bd7dd4022b/docs/UPDATE_CHECK.md#supported-versions) in the last full copy of `UPDATE_CHECK.md`.
 
 Before raising it, make sure every channel has the release users will upgrade to: the npm packages, the GitHub release with its signed `SHA256SUMS` (a hand-downloaded `self-update` checks the signature), and the Homebrew tap formula (Homebrew's `self-update` exits 1 while the tap lags). The minimum must not be newer than `latest`; the CLI ignores one that is.
 
