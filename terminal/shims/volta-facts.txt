@@ -1,0 +1,11 @@
+replaced /home/user/workspace/proof/cl/shims/volta/home/.volta/tools/image/packages/@actualai/actual/lib/node_modules/@actualai/actual/node_modules/@actualai/actual-linux-x64/bin/actual
+=== before (2026-12-01T06:05:26Z)
+actual 0.16.0
+package @actualai/actual@0.17.0 / actual / node@22.23.5 npm@built-in (default)
+/home/user/workspace/proof/cl/shims/volta/home/.volta/bin/actual
+/home/user/workspace/proof/cl/shims/volta/home/.volta/bin/npm
+=== after (2026-12-01T06:05:30Z)
+actual 0.18.0
+package @actualai/actual@0.17.0 / actual / node@22.23.5 npm@built-in (default)
+/home/user/workspace/proof/cl/shims/volta/home/.volta/bin/actual
+/home/user/workspace/proof/cl/shims/volta/home/.volta/bin/npm

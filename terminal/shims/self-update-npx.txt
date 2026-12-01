@@ -1,0 +1,40 @@
+$ npx -y @actualai/actual@0.17.0 self-update
+╭─ Error ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                                                    │
+│ Error: actual self-update upgrades only the copy npm links into its bin directory, and                                                             │
+│ /home/user/workspace/proof/cl/shims/npx/home/.npm/_npx/7ac7941ab4518abc/node_modules/@actualai/actual-linux-x64/bin/actual isn't that copy.        │
+│                                                                                                                                                    │
+│ Fix: Upgrade it with the tool that put it there.                                                                                                   │
+│                                                                                                                                                    │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+[exit status 2]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

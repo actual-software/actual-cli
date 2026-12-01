@@ -1,0 +1,11 @@
+replaced /home/user/workspace/proof/cl/shims/nvm/home/.nvm/versions/node/v22.23.5/lib/node_modules/@actualai/actual/node_modules/@actualai/actual-linux-x64/bin/actual
+=== before (2026-12-01T06:05:08Z)
+actual 0.16.0
+
+/home/user/workspace/proof/cl/shims/nvm/home/.nvm/versions/node/v22.23.5/bin/actual
+/home/user/workspace/proof/cl/shims/nvm/home/.nvm/versions/node/v22.23.5/bin/npm
+=== after (2026-12-01T06:05:13Z)
+actual 0.18.0
+
+/home/user/workspace/proof/cl/shims/nvm/home/.nvm/versions/node/v22.23.5/bin/actual
+/home/user/workspace/proof/cl/shims/nvm/home/.nvm/versions/node/v22.23.5/bin/npm

@@ -1,0 +1,40 @@
+$ actual self-update
+actual 0.18.0 is out (you have 0.16.0). To upgrade, actual self-update runs:
+  npm install -g --prefix /home/user/workspace/proof/cl/shims/nvm/home/.nvm/versions/node/v22.23.5 @actualai/actual@latest
+Close any Claude Code or Codex session that uses actual first, or its checks can fail while npm runs.
+Run npm now? yes
+
+
+changed 2 packages in 866ms
+Updated actual at /home/user/workspace/proof/cl/shims/nvm/home/.nvm/versions/node/v22.23.5/bin/actual from 0.16.0 to 0.18.0 with npm.
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

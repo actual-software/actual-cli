@@ -1,0 +1,16 @@
+npm pid 1208491: npm install @actualai/actual@latest
+sent SIGKILL at 06:08:06.561
+after: actual 0.16.0; npm ls: └── @actualai/actual@0.17.0
+actual 0.18.0 is out (you have 0.16.0). To upgrade, actual self-update runs:
+  npm install -g --prefix /home/user/workspace/proof/cl/npm-killed-KILL/home/npm @actualai/actual@latest
+Close any Claude Code or Codex session that uses actual first, or its checks can fail while npm runs.
+╭─ Error ──────────────────────────────────────────────────────────────────────╮
+│                                                                              │
+│ Error: npm install -g --prefix                                               │
+│ /home/user/workspace/proof/cl/npm-killed-KILL/home/npm                       │
+│ @actualai/actual@latest was stopped, so actual wasn't upgraded.              │
+│                                                                              │
+│ Fix: Fix the problem it reported above, then run actual self-update again.   │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯
+actual exit status: 1

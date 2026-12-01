@@ -1,0 +1,9 @@
+replaced /home/user/workspace/proof/cl/shims/npx/home/.npm/_npx/7ac7941ab4518abc/node_modules/@actualai/actual-linux-x64/bin/actual
+=== before (2026-12-01T06:05:40Z)
+actual 0.16.0
+actual
+actual-linux-x64
+=== after (2026-12-01T06:05:42Z)
+actual 0.16.0
+actual
+actual-linux-x64
