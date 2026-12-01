@@ -38,7 +38,7 @@ use crate::api::adr_types::{LifecycleAction, SaveStatus};
 use crate::api::{resolve_api_url, ActualApiClient};
 use crate::auth::refresh::ensure_fresh;
 use crate::auth::store;
-use crate::cli::args::{AdrAction, AdrApiOptions, AdrArgs, AdrContentArgs, AdrNormalizeArgs};
+use crate::cli::args::{AdrAction, AdrApiOptions, AdrArgs, AdrContentArgs};
 use crate::cli::commands::advisor::{
     match_remote_to_repos, origin_remote_url, parse_git_remote_url, qualified_name,
     resolve_repo_name,
@@ -76,10 +76,7 @@ fn exec_signed_in_at(action: &AdrAction, cwd: &Path) -> Result<(), ActualError> 
         eprintln!("{}", unconnected_note(command, &reason));
         return match action {
             AdrAction::Create(a) => local::exec_create_unconnected(a),
-            AdrAction::Normalize(a) => adopt::exec_normalize(&AdrNormalizeArgs {
-                push: false,
-                ..a.clone()
-            }),
+            AdrAction::Normalize(a) => adopt::exec_normalize_unpushed(a),
             _ => signed_out::exec_at(action, cwd),
         };
     }
@@ -120,7 +117,7 @@ fn unconnected(
             };
             ("create", &a.api, dir)
         }
-        AdrAction::Normalize(a) if a.push && a.repo.is_none() => {
+        AdrAction::Normalize(a) if a.push && !a.dry_run && a.repo.is_none() => {
             let dir = a.root.clone().unwrap_or_else(|| cwd.to_path_buf());
             ("normalize --push", &a.api, dir)
         }
@@ -762,7 +759,8 @@ mod tests {
             ))
         );
 
-        // `normalize --push` with no `--repo`; without `--push` nothing is saved anyway.
+        // `normalize --push` with no `--repo`. A dry run, or a run without
+        // `--push`, saves nothing anyway.
         assert_eq!(
             unconnected(
                 &action(&["normalize", "--all", "--push", "--root", root]),
@@ -776,6 +774,7 @@ mod tests {
         );
         for args in [
             vec!["normalize", "--all", "--push", "--repo", REPO],
+            vec!["normalize", "--all", "--push", "--dry-run"],
             vec!["normalize", "--all"],
         ] {
             assert_eq!(
