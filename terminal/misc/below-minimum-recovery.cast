@@ -1,0 +1,10 @@
+{"version": 2, "width": 150, "height": 40, "timestamp": 1796101734, "env": {"SHELL": "/bin/bash", "TERM": "tmux-256color"}}
+[0.009764, "o", "$ source /home/user/workspace/proof/cl/misc-recovery/env; export PATH=$HOME/opt:$PATH; cd /home/user/workspace/proof/cl/misc-recovery/repo; actual rules ls; echo \"exit $?\"; echo; actual self-update; echo \"exit $?\"; echo; actual --version; actual rules ls >/dev/null; echo \"rules ls exit $?\"\r\n"]
+[0.022119, "o", "actual 0.16.0 is no longer supported (minimum 0.17.0). Run \"actual self-update\", then try again.\r\n"]
+[0.023096, "o", "exit 78\r\n\r\n"]
+[0.036319, "o", "Downloading actual 0.17.0 (actual-linux-x64.tar.gz)…\r\n"]
+[1.174368, "o", "Updated actual at /home/user/workspace/proof/cl/misc-recovery/home/opt/actual from 0.16.0 to 0.17.0, signed with the primary release key.\r\n"]
+[1.222465, "o", "exit 0\r\n\r\n"]
+[1.225026, "o", "actual 0.17.0\r\n"]
+[1.228851, "o", "rules ls exit 0\r\n"]
+[1.229166, "o", "[exit status 0]\r\n"]

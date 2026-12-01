@@ -1,0 +1,5 @@
+{"version": 2, "width": 150, "height": 40, "timestamp": 1796101590, "env": {"SHELL": "/bin/bash", "TERM": "tmux-256color"}}
+[0.011334, "o", "$ actual version; actual version --json | grep upgrade_command\r\n"]
+[0.020918, "o", "actual 0.16.0\r\n  Installed via:  Homebrew\r\n  Upgrade with:   actual self-update\r\n"]
+[0.027149, "o", "  \"upgrade_command\": \"brew update && brew upgrade actual-software/actual/actual\",\r\n"]
+[0.028623, "o", "[exit status 0]\r\n"]

@@ -1,0 +1,12 @@
+=== before s1 (CI=1): installed 2.0.1, marketplace at 2.0.2 (2026-12-01T05:02:44Z)
+claude plugin list: [('actual-cli@actual-cli-skills', '2.0.1', True)]
+actual --version (PATH): actual 0.16.0
+registry stand-in: {"latest":"0.16.0"}
+=== after the CI=1 session (2026-12-01T05:03:07Z)
+claude plugin list: [('actual-cli@actual-cli-skills', '2.0.1', True)]
+actual --version (PATH): actual 0.16.0
+registry stand-in: {"latest":"0.16.0"}
+=== after the ACTUAL_NO_UPDATE_CHECK=1 session (2026-12-01T05:03:30Z)
+claude plugin list: [('actual-cli@actual-cli-skills', '2.0.1', True)]
+actual --version (PATH): actual 0.16.0
+registry stand-in: {"latest":"0.16.0"}

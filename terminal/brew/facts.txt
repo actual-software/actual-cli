@@ -1,0 +1,82 @@
+reset: keg 0.16.0, tap 01d176a actual v0.16.0, origin https://github.com/actual-software/homebrew-actual
+=== before: self-update-before
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0
+=== after: self-update-before
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0
+reset: keg 0.16.0, tap 01d176a actual v0.16.0, origin https://github.com/actual-software/homebrew-actual
+=== before: self-update-after
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0
+=== after: self-update-after
+actual 0.18.0
+d9af826 actual v0.18.0
+actual 0.18.0
+reset: keg 0.16.0, tap 01d176a actual v0.16.0, origin https://github.com/actual-software/homebrew-actual
+=== before: decline
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0
+=== after: decline
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0
+reset: keg 0.16.0, tap 01d176a actual v0.16.0, origin https://github.com/actual-software/homebrew-actual
+=== before: update-auto
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0
+=== after: update-auto
+actual 0.18.0
+d9af826 actual v0.18.0
+actual 0.18.0
+reset: keg 0.16.0, tap 01d176a actual v0.16.0, origin https://github.com/actual-software/homebrew-actual
+reset: keg 0.16.0, tap 01d176a actual v0.16.0, origin https://github.com/actual-software/homebrew-actual
+reset: keg 0.16.0, tap 01d176a actual v0.16.0, origin https://github.com/actual-software/homebrew-actual
+reset: keg 0.16.0, tap 01d176a actual v0.16.0, origin https://github.com/actual-software/homebrew-actual
+=== before: npm self-update-before
+actual 0.16.0
+└── @actualai/actual@0.17.0
+=== after: npm self-update-before
+actual 0.16.0
+└── @actualai/actual@0.17.0
+=== before: npm self-update-after
+actual 0.16.0
+└── @actualai/actual@0.17.0
+=== after: npm self-update-after
+actual 0.18.0
+└── @actualai/actual@0.18.0
+reset: keg 0.16.0, tap 01d176a actual v0.16.0, origin https://github.com/actual-software/homebrew-actual
+=== before: brew-update-fails
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0
+=== after: brew-update-fails
+actual 0.16.0
+d9af826 actual v0.18.0
+actual 0.16.0
+reset: keg 0.16.0, tap 01d176a actual v0.16.0, origin https://github.com/actual-software/homebrew-actual
+=== before: tap-lags
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0
+=== after: tap-lags
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0
+reset: keg 0.16.0, tap 01d176a actual v0.16.0, origin https://github.com/actual-software/homebrew-actual
+=== before: two-at-once
+actual 0.16.0
+01d176a actual v0.16.0
+actual 0.16.0
+upgrades across both: 1
+=== after: two-at-once
+actual 0.18.0
+d9af826 actual v0.18.0
+actual 0.18.0
+=== before: npm-root-prefix: actual 0.16.0
+=== after: npm-root-prefix: actual 0.16.0

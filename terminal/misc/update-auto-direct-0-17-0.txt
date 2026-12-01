@@ -1,0 +1,40 @@
+$ source /home/user/workspace/proof/cl/misc-signed-0.17.0/env; export PATH=$HOME/opt:$PATH; cd /home/user/workspace/proof/cl/misc-signed-0.17.0/repo;
+actual --version; actual update --auto --agent claude > out.txt; echo "exit $?, stdout bytes $(wc -c < out.txt)"; actual --version; echo; actual updat
+e --auto --agent claude; echo "second run the same day: exit $?"
+actual 0.16.0
+Downloading actual 0.17.0 (actual-linux-x64.tar.gz)…
+Updated actual at /home/user/workspace/proof/cl/misc-signed-0.17.0/home/opt/actual from 0.16.0 to 0.17.0, signed with the primary release key.
+Refreshing marketplace cache (timeout: 120s)…
+✔ Updated marketplace: actual-cli-skills
+Checking for updates for plugin "actual-cli@actual-cli-skills"…
+✔ actual-cli is already at the latest version (2.0.1).
+The Actual plugin in Claude Code is up to date (2.0.1).
+exit 0, stdout bytes 0
+actual 0.17.0
+
+error: unrecognized subcommand 'update'
+
+  tip: a similar subcommand exists: '__update-check'
+
+Usage: actual <COMMAND>
+
+For more information, try '--help'.
+second run the same day: exit 2
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,40 @@
+$ actual self-update
+actual 0.18.0 is out (you have 0.16.0). To upgrade, actual self-update runs:
+  /home/linuxbrew/.linuxbrew/bin/brew update
+  /home/linuxbrew/.linuxbrew/bin/brew upgrade actual-software/actual/actual
+Run Homebrew now? yes
+
+==> Updating Homebrew...
+Updated 1 tap (actual-software/actual).
+==> Trusted formula actual-software/actual/actual
+==> Fetching downloads for: actual-software/actual/actual
+✔︎ Formula actual (0.18.0)                                                                                                 Verified      9.9MB/  9.9MB
+==> Upgrading actual-software/actual/actual
+  0.16.0 -> 0.18.0
+
+🍺  /home/linuxbrew/.linuxbrew/Cellar/actual/0.18.0: 4 files, 40MB, built in 2 seconds
+==> Cleanup
+Removing: /home/linuxbrew/.linuxbrew/Cellar/actual/0.16.0... (4 files, 363MB)
+==> Caveats
+==> actual
+Apple-approved code signing is on the way — our Apple Developer
+application is currently under review.
+
+If macOS Gatekeeper blocks the binary on first run, unquarantine it:
+  xattr -d com.apple.quarantine /home/linuxbrew/.linuxbrew/bin/actual
+Updated actual at /home/linuxbrew/.linuxbrew/bin/actual from 0.16.0 to 0.18.0 with Homebrew.
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+

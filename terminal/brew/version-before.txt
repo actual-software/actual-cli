@@ -1,0 +1,40 @@
+$ actual version; actual version --json | grep upgrade_command
+actual 0.16.0
+  Installed via:  Homebrew
+  Upgrade with:   brew upgrade actual-software/actual/actual
+  "upgrade_command": "brew upgrade actual-software/actual/actual",
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

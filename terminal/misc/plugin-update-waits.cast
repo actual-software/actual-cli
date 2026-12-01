@@ -1,0 +1,13 @@
+{"version": 2, "width": 150, "height": 40, "timestamp": 1796101683, "env": {"SHELL": "/bin/bash", "TERM": "tmux-256color"}}
+[0.009118, "o", "$ source /home/user/workspace/proof/cl/misc-lock/env; export PATH=$HOME/opt:$PATH; cd /home/user/workspace/proof/cl/misc-lock/repo; flock $HOME/.actualai/actual/auto-update.lock sleep 4 & sleep 0.5; echo \"$(date +%T.%3N) start\"; actual plugin update --agent claude 2>&1 | while IFS= read -r l; do echo \"$(date +%T.%3N) $l\"; done\r\n"]
+[0.514655, "o", "05:08:03.964 start\r\n"]
+[0.523328, "o", "05:08:03.973 Waiting for a background actual update to finish…\r\n"]
+[4.826292, "o", "05:08:08.276 Updating marketplace: actual-cli-skills...Refreshing marketplace cache (timeout: 120s)…\r\n"]
+[4.828306, "o", "05:08:08.278 Cloning repository (timeout: 120s): http://127.0.0.1:8765/cl-skill.git\r\n"]
+[4.829641, "o", "05:08:08.279 Replacing the existing marketplace clone…\r\n"]
+[4.831179, "o", "05:08:08.281 Clone complete, validating marketplace…\r\n"]
+[4.832776, "o", "05:08:08.283 ✔ Successfully updated marketplace: actual-cli-skills\r\n"]
+[5.122083, "o", "05:08:08.572 Checking for updates for plugin \"actual-cli@actual-cli-skills\"…\r\n"]
+[5.179235, "o", "05:08:08.629 ✔ Plugin \"actual-cli\" updated from 2.0.1 to 2.0.2 for scope user. Restart to apply changes.\r\n"]
+[5.757073, "o", "05:08:09.207 Updated the Actual plugin in Claude Code from 2.0.1 to 2.0.2. It applies once you restart Claude Code.\r\n"]
+[5.75756, "o", "[exit status 0]\r\n"]

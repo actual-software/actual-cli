@@ -1,0 +1,4 @@
+=== before s1: --plugin-dir plugin-thin-client as 1.13.1 (2026-12-01T05:03:30Z)
+claude plugin list: []
+actual --version (PATH): actual 0.16.0
+registry stand-in: {"latest":"0.16.0"}

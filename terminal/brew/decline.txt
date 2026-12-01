@@ -1,0 +1,40 @@
+$ actual self-update
+actual 0.18.0 is out (you have 0.16.0). To upgrade, actual self-update runs:
+  /home/linuxbrew/.linuxbrew/bin/brew update
+  /home/linuxbrew/.linuxbrew/bin/brew upgrade actual-software/actual/actual
+Run Homebrew now? no
+Nothing was changed.
+╭─ Error ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                                                    │
+│ Error: User cancelled                                                                                                                              │
+│                                                                                                                                                    │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+[exit status 4]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

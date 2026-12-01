@@ -1,0 +1,42 @@
+
+ ▐▛███▛█   Claude Code v2.1.331
+▝▜██████▀  Sonnet 5.5 · Claude API
+ ▝▝   ▝▝   /home/user/workspace/proof/cl/migrate-before/repo
+
+  Fable 5.2 is here for your longest and toughest coding tasks. It draws down usage faster than Opus 5.5. Switch with /model.
+
+❯ Read README.md and tell me its first line.
+
+  Read 1 file
+
+● actual-cli: ▌ BRIEFED    1 ADR · 1 rule    README.md
+
+● The first line of README.md is:
+
+  # Proof repo
+  ⎿  Stop says: impl-check found no diff to check (nothing has changed since this turn started and there are no untracked files).
+
+✻ Crunched for 2s · done 4:58 AM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Actual AI: 1 of 1 ADR added to context                                                                                                            [-]
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

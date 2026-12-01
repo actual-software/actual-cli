@@ -1,0 +1,31 @@
+05:02:44 | actual --version | plugin=unset | exit=0 | 11ms
+05:02:45 | actual update --auto --agent claude --budget 20 | plugin=2.0.1 | exit=0 | 61ms
+05:02:45 | actual adr refresh --json --root /home/user/workspace/proof/cl/refuse-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 13ms
+05:02:45 | actual --version | plugin=2.0.1 | exit=0 | 9ms
+05:02:45 | actual session summary --session 1eda915a-d86f-44d7-90a3-4c345a2c1cc8 --rules-dir /home/user/workspace/proof/cl/refuse-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 20ms
+05:02:52 | actual adr refresh --json --root /home/user/workspace/proof/cl/refuse-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 13ms
+05:02:52 | actual --version | plugin=2.0.1 | exit=0 | 11ms
+05:02:52 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/refuse-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 20ms
+05:02:54 | actual rules brief --help | plugin=unset | exit=0 | 11ms
+05:02:54 | actual rules brief --claude-hook --repo /home/user/workspace/proof/cl/refuse-after/repo --rules-dir /home/user/workspace/proof/cl/refuse-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 17ms
+05:02:54 | actual session summary --session 1eda915a-d86f-44d7-90a3-4c345a2c1cc8 --rules-dir /home/user/workspace/proof/cl/refuse-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 13ms
+05:02:57 | actual adr refresh --json --root /home/user/workspace/proof/cl/refuse-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 12ms
+05:02:57 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/refuse-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 22ms
+05:02:57 | actual session summary --session 1eda915a-d86f-44d7-90a3-4c345a2c1cc8 --rules-dir /home/user/workspace/proof/cl/refuse-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 12ms
+05:03:01 | actual __session-ended | plugin=2.0.1 | exit=0 | 11ms
+05:03:07 | actual --version | plugin=unset | exit=0 | 10ms
+05:03:08 | actual update --auto --agent claude --budget 20 | plugin=2.0.1 | exit=0 | 63ms
+05:03:08 | actual adr refresh --json --root /home/user/workspace/proof/cl/refuse-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 12ms
+05:03:08 | actual --version | plugin=2.0.1 | exit=0 | 10ms
+05:03:08 | actual session summary --session b9ed3bf8-4255-4bcd-8587-ef0f9a70f321 --rules-dir /home/user/workspace/proof/cl/refuse-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 13ms
+05:03:15 | actual adr refresh --json --root /home/user/workspace/proof/cl/refuse-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 12ms
+05:03:15 | actual --version | plugin=2.0.1 | exit=0 | 12ms
+05:03:15 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/refuse-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 19ms
+05:03:16 | actual rules brief --help | plugin=unset | exit=0 | 11ms
+05:03:16 | actual rules brief --claude-hook --repo /home/user/workspace/proof/cl/refuse-after/repo --rules-dir /home/user/workspace/proof/cl/refuse-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 16ms
+05:03:17 | actual session summary --session b9ed3bf8-4255-4bcd-8587-ef0f9a70f321 --rules-dir /home/user/workspace/proof/cl/refuse-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 12ms
+05:03:17 | actual adr refresh --json --root /home/user/workspace/proof/cl/refuse-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 12ms
+05:03:17 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/refuse-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 22ms
+05:03:18 | actual session summary --session b9ed3bf8-4255-4bcd-8587-ef0f9a70f321 --rules-dir /home/user/workspace/proof/cl/refuse-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 12ms
+05:03:24 | actual __session-ended | plugin=2.0.1 | exit=0 | 11ms
+05:03:30 | actual --version | plugin=unset | exit=0 | 10ms

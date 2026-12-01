@@ -1,0 +1,40 @@
+$ source /home/user/workspace/proof/cl/misc-daily/env; export PATH=$HOME/opt:$PATH; cd /home/user/workspace/proof/cl/misc-daily/repo; A=$HOME/.actuala
+i/actual; cat $A/update-check.yaml; ls $A; actual config path; sleep 12; echo; cat $A/update-check.yaml; ls $A; claude plugin list | grep -A1 actual-c
+li@
+checked_at: "2026-11-29T05:08:24.000000000Z"
+latest_version: "0.16.0"
+fetched_at: "2026-11-29T05:08:24.000000000Z"
+update-check.yaml
+/home/user/workspace/proof/cl/misc-daily/home/.actualai/actual/config.yaml
+
+checked_at: "2026-12-01T05:08:25.061564648Z"
+latest_version: "0.16.0"
+fetched_at: "2026-12-01T05:08:25.061564648Z"
+auto-update.lock  config.yaml  plugin-update-claude.stamp  plugin-update-codex.stamp  update-check.lock  update-check.yaml
+  ❯ actual-cli@actual-cli-skills
+    Version: 2.0.2
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,15 @@
+05:04:46 | actual --version | plugin=unset | exit=0 | 10ms
+05:04:47 | actual update --auto --agent claude --budget 20 | plugin=2.0.1 | exit=0 | 63ms
+05:04:47 | actual adr refresh --json --root /home/user/workspace/proof/cl/minimum-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 15ms
+05:04:47 | actual --version | plugin=2.0.1 | exit=0 | 12ms
+05:04:48 | actual session summary --session bd87f25e-8154-40fb-9a47-ef394a8ffe1c --rules-dir /home/user/workspace/proof/cl/minimum-after/repo/.actual/rules --json | plugin=2.0.1 | exit=78 | 19ms
+    stderr: actual 0.16.0 is no longer supported (minimum 0.17.0). Run "actual self-update", then try again.
+05:04:54 | actual __session-ended | plugin=2.0.1 | exit=0 | 11ms
+05:04:54 | actual adr refresh --json --root /home/user/workspace/proof/cl/minimum-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 12ms
+05:04:54 | actual --version | plugin=2.0.1 | exit=0 | 11ms
+05:04:54 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/minimum-after/repo/.actual/rules | plugin=2.0.1 | exit=78 | 12ms
+    stderr: actual 0.16.0 is no longer supported (minimum 0.17.0). Run "actual self-update", then try again.
+05:05:03 | actual adr refresh --json --root /home/user/workspace/proof/cl/minimum-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 11ms
+05:05:03 | actual --version | plugin=2.0.1 | exit=0 | 10ms
+05:05:03 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/minimum-after/repo/.actual/rules | plugin=2.0.1 | exit=78 | 12ms
+    stderr: actual 0.16.0 is no longer supported (minimum 0.17.0). Run "actual self-update", then try again.

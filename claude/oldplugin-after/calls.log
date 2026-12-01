@@ -1,0 +1,13 @@
+05:03:49 | actual --version | plugin=unset | exit=0 | 12ms
+05:03:50 | actual session summary --session 5b181abc-51e2-4c79-8eed-46576d134924 --rules-dir /home/user/workspace/proof/cl/oldplugin-after/repo/.actual/rules --json | plugin=1.13.1 | exit=0 | 20ms
+05:03:51 | actual update --auto --agent claude --budget 20 | plugin=1.13.1 | exit=0 | 463ms
+05:03:51 | actual adr refresh --json --root /home/user/workspace/proof/cl/oldplugin-after/repo --timeout-ms 1000 | plugin=1.13.1 | exit=0 | 13ms
+05:03:51 | actual --version | plugin=1.13.1 | exit=0 | 10ms
+05:03:57 | actual adr refresh --json --root /home/user/workspace/proof/cl/oldplugin-after/repo --timeout-ms 1000 | plugin=1.13.1 | exit=0 | 12ms
+05:03:57 | actual --version | plugin=1.13.1 | exit=0 | 10ms
+05:03:57 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/oldplugin-after/repo/.actual/rules | plugin=1.13.1 | exit=78 | 11ms
+    stderr: Your Actual plugin 1.13.1 is too old for actual 0.16.0. Run "actual plugin update", then restart Claude Code.
+05:04:05 | actual adr refresh --json --root /home/user/workspace/proof/cl/oldplugin-after/repo --timeout-ms 1000 | plugin=1.13.1 | exit=0 | 14ms
+05:04:06 | actual --version | plugin=1.13.1 | exit=0 | 10ms
+05:04:06 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/oldplugin-after/repo/.actual/rules | plugin=1.13.1 | exit=78 | 12ms
+    stderr: Your Actual plugin 1.13.1 is too old for actual 0.16.0. Run "actual plugin update", then restart Claude Code.

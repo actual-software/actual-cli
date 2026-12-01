@@ -1,0 +1,11 @@
+{"version": 2, "width": 150, "height": 40, "timestamp": 1796101638, "env": {"SHELL": "/bin/bash", "TERM": "tmux-256color"}}
+[0.009534, "o", "$ actual self-update\r\n"]
+[0.124445, "o", "actual 0.18.0 is out (you have 0.16.0). To upgrade, actual self-update runs:\r\n  /home/linuxbrew/.linuxbrew/bin/brew update\r\n  /home/linuxbrew/.linuxbrew/bin/brew upgrade actual-software/actual/actual\r\nRun Homebrew now? [y/N] \u001b[?25l"]
+[1.944612, "o", "\r\u001b[2KRun Homebrew now? yes\r\n\u001b[?25h"]
+[1.94817, "o", "\r\n"]
+[2.052499, "o", "==> Updating Homebrew...\r\n"]
+[4.121502, "o", "Already up-to-date.\r\n"]
+[5.928784, "o", "==> Trusted formula actual-software/actual/actual\r\n"]
+[6.023128, "o", "Warning: actual-software/actual/actual 0.16.0 already installed\r\n"]
+[6.044117, "o", "╭─ Error ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\r\n│                                                                                                                                                    │\r\n│ Error: Homebrew finished, but /home/linuxbrew/.linuxbrew/bin/actual is still actual 0.16.0: Homebrew may not offer actual 0.18.0 yet, or it's      │\r\n│ holding actual back.                                                                                                                               │\r\n│                                                                                                                                                    │\r\n│ Fix: Try again later.                                                                                                                              │\r\n│                                                                                                                                                    │\r\n╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯\r\n"]
+[6.04649, "o", "[exit status 1]\r\n"]

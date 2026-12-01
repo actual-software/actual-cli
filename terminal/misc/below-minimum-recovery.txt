@@ -1,0 +1,40 @@
+$ source /home/user/workspace/proof/cl/misc-recovery/env; export PATH=$HOME/opt:$PATH; cd /home/user/workspace/proof/cl/misc-recovery/repo; actual rul
+es ls; echo "exit $?"; echo; actual self-update; echo "exit $?"; echo; actual --version; actual rules ls >/dev/null; echo "rules ls exit $?"
+actual 0.16.0 is no longer supported (minimum 0.17.0). Run "actual self-update", then try again.
+exit 78
+
+Downloading actual 0.17.0 (actual-linux-x64.tar.gz)…
+Updated actual at /home/user/workspace/proof/cl/misc-recovery/home/opt/actual from 0.16.0 to 0.17.0, signed with the primary release key.
+exit 0
+
+actual 0.17.0
+rules ls exit 0
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

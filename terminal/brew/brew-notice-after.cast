@@ -1,0 +1,5 @@
+{"version": 2, "width": 150, "height": 40, "timestamp": 1796101606, "env": {"SHELL": "/bin/bash", "TERM": "tmux-256color"}}
+[0.009648, "o", "$ actual config path\r\n"]
+[0.017319, "o", "/home/user/workspace/proof/cl/brew/home/.actualai/actual/config.yaml\r\n"]
+[0.019834, "o", "\r\nactual 0.18.0 is available (you have 0.16.0).\r\nTo upgrade, run: actual self-update\r\n"]
+[0.021061, "o", "[exit status 0]\r\n"]

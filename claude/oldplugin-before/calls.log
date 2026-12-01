@@ -1,0 +1,22 @@
+05:03:31 | actual --version | plugin=unset | exit=0 | 12ms
+05:03:32 | actual update --auto --agent claude --budget 20 | plugin=1.13.1 | exit=2 | 12ms
+    stderr: error: unrecognized subcommand 'update'
+    stderr: 
+    stderr:   tip: a similar subcommand exists: '__update-check'
+    stderr: 
+    stderr: Usage: actual <COMMAND>
+    stderr: 
+    stderr: For more information, try '--help'.
+05:03:32 | actual adr refresh --json --root /home/user/workspace/proof/cl/oldplugin-before/repo --timeout-ms 1000 | plugin=1.13.1 | exit=0 | 15ms
+05:03:32 | actual session summary --session 37e38db3-905e-4f59-bf19-d994ff186a47 --rules-dir /home/user/workspace/proof/cl/oldplugin-before/repo/.actual/rules --json | plugin=1.13.1 | exit=0 | 14ms
+05:03:32 | actual --version | plugin=1.13.1 | exit=0 | 11ms
+05:03:39 | actual adr refresh --json --root /home/user/workspace/proof/cl/oldplugin-before/repo --timeout-ms 1000 | plugin=1.13.1 | exit=0 | 13ms
+05:03:39 | actual --version | plugin=1.13.1 | exit=0 | 10ms
+05:03:39 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/oldplugin-before/repo/.actual/rules | plugin=1.13.1 | exit=0 | 20ms
+05:03:40 | actual rules brief --help | plugin=unset | exit=0 | 15ms
+05:03:40 | actual rules brief --claude-hook --repo /home/user/workspace/proof/cl/oldplugin-before/repo --rules-dir /home/user/workspace/proof/cl/oldplugin-before/repo/.actual/rules | plugin=1.13.1 | exit=0 | 20ms
+05:03:40 | actual session summary --session 37e38db3-905e-4f59-bf19-d994ff186a47 --rules-dir /home/user/workspace/proof/cl/oldplugin-before/repo/.actual/rules --json | plugin=1.13.1 | exit=0 | 11ms
+05:03:42 | actual adr refresh --json --root /home/user/workspace/proof/cl/oldplugin-before/repo --timeout-ms 1000 | plugin=1.13.1 | exit=0 | 12ms
+05:03:42 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/oldplugin-before/repo/.actual/rules | plugin=1.13.1 | exit=0 | 22ms
+05:03:42 | actual session summary --session 37e38db3-905e-4f59-bf19-d994ff186a47 --rules-dir /home/user/workspace/proof/cl/oldplugin-before/repo/.actual/rules --json | plugin=1.13.1 | exit=0 | 11ms
+05:03:47 | actual __session-ended | plugin=1.13.1 | exit=0 | 11ms

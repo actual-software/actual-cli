@@ -1,0 +1,40 @@
+$ actual config path
+/home/user/workspace/proof/cl/brew/home/.actualai/actual/config.yaml
+
+actual 0.18.0 is available (you have 0.16.0).
+To upgrade, run: actual self-update
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

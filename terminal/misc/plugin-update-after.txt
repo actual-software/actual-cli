@@ -1,0 +1,40 @@
+$ source /home/user/workspace/proof/cl/misc-pu-after/env; export PATH=$HOME/opt:$PATH; cd /home/user/workspace/proof/cl/misc-pu-after/repo; actual plu
+gin update; echo; claude plugin list | grep -A2 actual-cli@
+Refreshing marketplace cache (timeout: 120s)…
+Cloning repository (timeout: 120s): http://127.0.0.1:8765/cl-skill.git
+Replacing the existing marketplace clone…
+Clone complete, validating marketplace…
+✔ Updated marketplace: actual-cli-skills
+Checking for updates for plugin "actual-cli@actual-cli-skills"…
+✔ Plugin "actual-cli" updated from 2.0.1 to 2.0.2 for scope user. Restart to apply changes.
+Updated the Actual plugin in Claude Code from 2.0.1 to 2.0.2. It applies once you restart Claude Code.
+
+  ❯ actual-cli@actual-cli-skills
+    Version: 2.0.2
+    Scope: user
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

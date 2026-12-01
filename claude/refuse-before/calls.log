@@ -1,0 +1,45 @@
+05:01:57 | actual --version | plugin=unset | exit=0 | 10ms
+05:01:58 | actual update --auto --agent claude --budget 20 | plugin=2.0.1 | exit=2 | 10ms
+    stderr: error: unrecognized subcommand 'update'
+    stderr: 
+    stderr:   tip: a similar subcommand exists: '__update-check'
+    stderr: 
+    stderr: Usage: actual <COMMAND>
+    stderr: 
+    stderr: For more information, try '--help'.
+05:01:58 | actual adr refresh --json --root /home/user/workspace/proof/cl/refuse-before/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 14ms
+05:01:58 | actual --version | plugin=2.0.1 | exit=0 | 9ms
+05:01:58 | actual session summary --session e8a4aaee-0245-4a79-a593-b612f7c35d4a --rules-dir /home/user/workspace/proof/cl/refuse-before/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 19ms
+05:02:05 | actual adr refresh --json --root /home/user/workspace/proof/cl/refuse-before/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 12ms
+05:02:05 | actual --version | plugin=2.0.1 | exit=0 | 9ms
+05:02:05 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/refuse-before/repo/.actual/rules | plugin=2.0.1 | exit=0 | 18ms
+05:02:06 | actual rules brief --help | plugin=unset | exit=0 | 10ms
+05:02:06 | actual rules brief --claude-hook --repo /home/user/workspace/proof/cl/refuse-before/repo --rules-dir /home/user/workspace/proof/cl/refuse-before/repo/.actual/rules | plugin=2.0.1 | exit=0 | 19ms
+05:02:06 | actual session summary --session e8a4aaee-0245-4a79-a593-b612f7c35d4a --rules-dir /home/user/workspace/proof/cl/refuse-before/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 12ms
+05:02:08 | actual adr refresh --json --root /home/user/workspace/proof/cl/refuse-before/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 12ms
+05:02:08 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/refuse-before/repo/.actual/rules | plugin=2.0.1 | exit=0 | 22ms
+05:02:08 | actual session summary --session e8a4aaee-0245-4a79-a593-b612f7c35d4a --rules-dir /home/user/workspace/proof/cl/refuse-before/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 12ms
+05:02:13 | actual __session-ended | plugin=2.0.1 | exit=0 | 11ms
+05:02:20 | actual --version | plugin=unset | exit=0 | 12ms
+05:02:21 | actual update --auto --agent claude --budget 20 | plugin=2.0.1 | exit=2 | 10ms
+    stderr: error: unrecognized subcommand 'update'
+    stderr: 
+    stderr:   tip: a similar subcommand exists: '__update-check'
+    stderr: 
+    stderr: Usage: actual <COMMAND>
+    stderr: 
+    stderr: For more information, try '--help'.
+05:02:21 | actual adr refresh --json --root /home/user/workspace/proof/cl/refuse-before/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 12ms
+05:02:21 | actual --version | plugin=2.0.1 | exit=0 | 10ms
+05:02:21 | actual session summary --session 183ee092-076e-4d1a-a342-c4d3ddc0c1ce --rules-dir /home/user/workspace/proof/cl/refuse-before/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 12ms
+05:02:27 | actual adr refresh --json --root /home/user/workspace/proof/cl/refuse-before/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 12ms
+05:02:27 | actual --version | plugin=2.0.1 | exit=0 | 10ms
+05:02:27 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/refuse-before/repo/.actual/rules | plugin=2.0.1 | exit=0 | 18ms
+05:02:30 | actual rules brief --help | plugin=unset | exit=0 | 11ms
+05:02:30 | actual rules brief --claude-hook --repo /home/user/workspace/proof/cl/refuse-before/repo --rules-dir /home/user/workspace/proof/cl/refuse-before/repo/.actual/rules | plugin=2.0.1 | exit=0 | 17ms
+05:02:30 | actual session summary --session 183ee092-076e-4d1a-a342-c4d3ddc0c1ce --rules-dir /home/user/workspace/proof/cl/refuse-before/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 12ms
+05:02:31 | actual adr refresh --json --root /home/user/workspace/proof/cl/refuse-before/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 12ms
+05:02:31 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/refuse-before/repo/.actual/rules | plugin=2.0.1 | exit=0 | 21ms
+05:02:31 | actual session summary --session 183ee092-076e-4d1a-a342-c4d3ddc0c1ce --rules-dir /home/user/workspace/proof/cl/refuse-before/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 12ms
+05:02:36 | actual __session-ended | plugin=2.0.1 | exit=0 | 11ms
+05:02:43 | actual --version | plugin=unset | exit=0 | 11ms

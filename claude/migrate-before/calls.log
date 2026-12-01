@@ -1,0 +1,33 @@
+04:58:04 | actual --version | plugin=unset | exit=0 | 11ms
+04:58:06 | actual adr refresh --json --root /home/user/workspace/proof/cl/migrate-before/repo --timeout-ms 1000 | plugin=unset | exit=0 | 14ms
+04:58:06 | actual --version | plugin=unset | exit=0 | 10ms
+04:58:06 | actual rules brief --help | plugin=unset | exit=0 | 13ms
+04:58:06 | actual session summary --session 3add04a8-6b60-4248-8eb7-b9a599f3b560 --rules-dir /home/user/workspace/proof/cl/migrate-before/repo/.actual/rules --json | plugin=unset | exit=0 | 18ms
+04:58:12 | actual adr refresh --json --root /home/user/workspace/proof/cl/migrate-before/repo --timeout-ms 1000 | plugin=unset | exit=0 | 13ms
+04:58:12 | actual rules brief --help | plugin=unset | exit=0 | 10ms
+04:58:12 | actual impl-check --help | plugin=unset | exit=0 | 12ms
+04:58:12 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/migrate-before/repo/.actual/rules | plugin=unset | exit=0 | 20ms
+04:58:14 | actual rules brief --help | plugin=unset | exit=0 | 12ms
+04:58:14 | actual rules brief --claude-hook --repo /home/user/workspace/proof/cl/migrate-before/repo --rules-dir /home/user/workspace/proof/cl/migrate-before/repo/.actual/rules | plugin=unset | exit=0 | 18ms
+04:58:14 | actual session summary --session 3add04a8-6b60-4248-8eb7-b9a599f3b560 --rules-dir /home/user/workspace/proof/cl/migrate-before/repo/.actual/rules --json | plugin=unset | exit=0 | 12ms
+04:58:15 | actual adr refresh --json --root /home/user/workspace/proof/cl/migrate-before/repo --timeout-ms 1000 | plugin=unset | exit=0 | 13ms
+04:58:15 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/migrate-before/repo/.actual/rules | plugin=unset | exit=0 | 22ms
+04:58:15 | actual session summary --session 3add04a8-6b60-4248-8eb7-b9a599f3b560 --rules-dir /home/user/workspace/proof/cl/migrate-before/repo/.actual/rules --json | plugin=unset | exit=0 | 12ms
+04:58:21 | actual __session-ended | plugin=unset | exit=0 | 11ms
+04:58:33 | actual --version | plugin=unset | exit=0 | 12ms
+04:58:33 | actual adr refresh --json --root /home/user/workspace/proof/cl/migrate-before/repo --timeout-ms 1000 | plugin=unset | exit=0 | 12ms
+04:58:33 | actual --version | plugin=unset | exit=0 | 13ms
+04:58:34 | actual rules brief --help | plugin=unset | exit=0 | 11ms
+04:58:34 | actual session summary --session d61c4d1d-309e-43ab-8ce2-b9c2b83c85c2 --rules-dir /home/user/workspace/proof/cl/migrate-before/repo/.actual/rules --json | plugin=unset | exit=0 | 12ms
+04:58:40 | actual adr refresh --json --root /home/user/workspace/proof/cl/migrate-before/repo --timeout-ms 1000 | plugin=unset | exit=0 | 12ms
+04:58:40 | actual rules brief --help | plugin=unset | exit=0 | 12ms
+04:58:40 | actual impl-check --help | plugin=unset | exit=0 | 12ms
+04:58:40 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/migrate-before/repo/.actual/rules | plugin=unset | exit=0 | 19ms
+04:58:42 | actual rules brief --help | plugin=unset | exit=0 | 11ms
+04:58:42 | actual rules brief --claude-hook --repo /home/user/workspace/proof/cl/migrate-before/repo --rules-dir /home/user/workspace/proof/cl/migrate-before/repo/.actual/rules | plugin=unset | exit=0 | 16ms
+04:58:42 | actual session summary --session d61c4d1d-309e-43ab-8ce2-b9c2b83c85c2 --rules-dir /home/user/workspace/proof/cl/migrate-before/repo/.actual/rules --json | plugin=unset | exit=0 | 12ms
+04:58:42 | actual adr refresh --json --root /home/user/workspace/proof/cl/migrate-before/repo --timeout-ms 1000 | plugin=unset | exit=0 | 12ms
+04:58:42 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/migrate-before/repo/.actual/rules | plugin=unset | exit=0 | 24ms
+04:58:42 | actual session summary --session d61c4d1d-309e-43ab-8ce2-b9c2b83c85c2 --rules-dir /home/user/workspace/proof/cl/migrate-before/repo/.actual/rules --json | plugin=unset | exit=0 | 12ms
+04:58:49 | actual __session-ended | plugin=unset | exit=0 | 12ms
+04:58:50 | actual --version | plugin=unset | exit=0 | 10ms

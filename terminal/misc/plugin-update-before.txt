@@ -1,0 +1,40 @@
+$ source /home/user/workspace/proof/cl/misc-pu-before/env; export PATH=$HOME/opt:$PATH; cd /home/user/workspace/proof/cl/misc-pu-before/repo; actual p
+lugin update; echo; claude plugin list | grep -A2 actual-cli@
+error: unrecognized subcommand 'plugin'
+
+  tip: a similar subcommand exists: 'login'
+
+Usage: actual <COMMAND>
+
+For more information, try '--help'.
+
+  ❯ actual-cli@actual-cli-skills
+    Version: 2.0.1
+    Scope: user
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

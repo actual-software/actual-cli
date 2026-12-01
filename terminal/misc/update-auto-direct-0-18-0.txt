@@ -1,0 +1,40 @@
+$ source /home/user/workspace/proof/cl/misc-signed-0.18.0/env; export PATH=$HOME/opt:$PATH; cd /home/user/workspace/proof/cl/misc-signed-0.18.0/repo;
+actual --version; actual update --auto --agent claude > out.txt; echo "exit $?, stdout bytes $(wc -c < out.txt)"; actual --version; echo; actual updat
+e --auto --agent claude; echo "second run the same day: exit $?"
+actual 0.16.0
+Downloading actual 0.18.0 (actual-linux-x64.tar.gz)…
+The release page for actual 0.18.0 has no SHA256SUMS.minisig yet, so actual self-update can't check that release.
+Try again later.
+Refreshing marketplace cache (timeout: 120s)…
+✔ Updated marketplace: actual-cli-skills
+Checking for updates for plugin "actual-cli@actual-cli-skills"…
+✔ actual-cli is already at the latest version (2.0.1).
+The Actual plugin in Claude Code is up to date (2.0.1).
+exit 0, stdout bytes 0
+actual 0.16.0
+
+second run the same day: exit 0
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

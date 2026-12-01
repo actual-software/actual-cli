@@ -1,0 +1,40 @@
+$ source /home/user/workspace/proof/cl/misc-refuse/env; export PATH=$HOME/opt:$PATH; cd /home/user/workspace/proof/cl/misc-refuse/repo; for e in CI=1
+ACTUAL_CLI_SUBPROCESS=1 ACTUAL_NO_UPDATE_CHECK=1; do echo "== $e"; env $e actual update --auto --agent claude > out.txt; echo "exit $?, stdout bytes $
+(wc -c < out.txt)"; done; echo '== as root'; sudo -n env HOME=$HOME PATH=$PATH $HOME/opt/actual update --auto --agent claude > out.txt; echo "exit $?,
+ stdout bytes $(wc -c < out.txt)"; claude plugin list | grep -A1 actual-cli@
+== CI=1
+actual update --auto doesn't run under CI.
+exit 0, stdout bytes 0
+== ACTUAL_CLI_SUBPROCESS=1
+actual update --auto doesn't run inside a command actual started.
+exit 0, stdout bytes 0
+== ACTUAL_NO_UPDATE_CHECK=1
+Automatic updates are off, because update checks are turned off.
+exit 0, stdout bytes 0
+== as root
+actual update --auto doesn't run as root. Run it as yourself.
+exit 0, stdout bytes 0
+  ❯ actual-cli@actual-cli-skills
+    Version: 2.0.1
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

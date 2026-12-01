@@ -1,0 +1,14 @@
+05:01:32 | actual --version | plugin=unset | exit=0 | 45ms
+05:01:33 | actual session summary --session d238c3fd-9754-4a3f-84d5-02ae55bd97fe --rules-dir /home/user/workspace/proof/cl/npm-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 110ms
+05:01:37 | actual update --auto --agent claude --budget 20 | plugin=2.0.1 | exit=0 | 4222ms
+05:01:37 | actual adr refresh --json --root /home/user/workspace/proof/cl/npm-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 48ms
+05:01:37 | actual --version | plugin=2.0.1 | exit=0 | 42ms
+05:01:40 | actual adr refresh --json --root /home/user/workspace/proof/cl/npm-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 60ms
+05:01:40 | actual --version | plugin=2.0.1 | exit=0 | 47ms
+05:01:40 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/npm-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 52ms
+05:01:43 | actual --version | plugin=unset | exit=0 | 43ms
+05:01:44 | actual adr refresh --json --root /home/user/workspace/proof/cl/npm-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 45ms
+05:01:44 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/npm-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 54ms
+05:01:44 | actual session summary --session d238c3fd-9754-4a3f-84d5-02ae55bd97fe --rules-dir /home/user/workspace/proof/cl/npm-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 41ms
+05:01:49 | actual __session-ended | plugin=2.0.1 | exit=0 | 40ms
+05:01:55 | actual --version | plugin=unset | exit=0 | 43ms

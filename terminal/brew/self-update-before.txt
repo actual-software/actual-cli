@@ -1,0 +1,40 @@
+$ actual self-update
+╭─ Error ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                                                    │
+│ Error: This copy of actual was installed with Homebrew, which keeps track of the files it installs, so it does the upgrade.                        │
+│                                                                                                                                                    │
+│ Fix: brew upgrade actual-software/actual/actual                                                                                                    │
+│                                                                                                                                                    │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+[exit status 2]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

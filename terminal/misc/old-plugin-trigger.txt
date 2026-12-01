@@ -1,0 +1,40 @@
+$ source /home/user/workspace/proof/cl/misc-old/env; export PATH=$HOME/opt:$PATH; cd /home/user/workspace/proof/cl/misc-old/repo; S=$HOME/.actualai/ac
+tual/plugin-update-claude.stamp; ls $S 2>&1; time actual adr refresh --json --root . --timeout-ms 1000 >/dev/null; sleep 8; echo "stamp: $(cat $S)"; c
+laude plugin list | grep -A1 actual-cli@; time actual adr refresh --json --root . --timeout-ms 1000 >/dev/null; sleep 3; echo "stamp: $(cat $S)"; ps -
+eo args | grep -c '^/[^ ]*/opt/actual update --auto' | sed 's/^/update --auto processes running: /'
+ls: cannot access '/home/user/workspace/proof/cl/misc-old/home/.actualai/actual/plugin-update-claude.stamp': No such file or directory
+
+real    0m0.015s
+user    0m0.004s
+sys     0m0.008s
+stamp: 2026-12-01T05:08:11.170909062+00:00
+  ❯ actual-cli@actual-cli-skills
+    Version: 2.0.2
+
+real    0m0.008s
+user    0m0.004s
+sys     0m0.004s
+stamp: 2026-12-01T05:08:11.170909062+00:00
+update --auto processes running: 0
+[exit status 0]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,21 @@
+05:01:07 | actual --version | plugin=unset | exit=0 | 51ms
+05:01:07 | actual update --auto --agent claude --budget 20 | plugin=2.0.1 | exit=2 | 54ms
+    stderr: error: unrecognized subcommand 'update'
+    stderr: 
+    stderr:   tip: a similar subcommand exists: '__update-check'
+    stderr: 
+    stderr: Usage: actual <COMMAND>
+    stderr: 
+    stderr: For more information, try '--help'.
+05:01:08 | actual adr refresh --json --root /home/user/workspace/proof/cl/npm-before/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 48ms
+05:01:08 | actual --version | plugin=2.0.1 | exit=0 | 58ms
+05:01:08 | actual session summary --session d4695e16-0d62-4348-8521-ea7fbb35dcfd --rules-dir /home/user/workspace/proof/cl/npm-before/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 58ms
+05:01:14 | actual adr refresh --json --root /home/user/workspace/proof/cl/npm-before/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 47ms
+05:01:15 | actual --version | plugin=2.0.1 | exit=0 | 44ms
+05:01:15 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/npm-before/repo/.actual/rules | plugin=2.0.1 | exit=0 | 53ms
+05:01:17 | actual --version | plugin=unset | exit=0 | 44ms
+05:01:18 | actual adr refresh --json --root /home/user/workspace/proof/cl/npm-before/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 47ms
+05:01:19 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/npm-before/repo/.actual/rules | plugin=2.0.1 | exit=0 | 61ms
+05:01:19 | actual session summary --session d4695e16-0d62-4348-8521-ea7fbb35dcfd --rules-dir /home/user/workspace/proof/cl/npm-before/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 44ms
+05:01:23 | actual __session-ended | plugin=2.0.1 | exit=0 | 52ms
+05:01:30 | actual --version | plugin=unset | exit=0 | 45ms

@@ -1,0 +1,22 @@
+05:04:27 | actual --version | plugin=unset | exit=0 | 11ms
+05:04:28 | actual update --auto --agent claude --budget 20 | plugin=2.0.1 | exit=2 | 13ms
+    stderr: error: unrecognized subcommand 'update'
+    stderr: 
+    stderr:   tip: a similar subcommand exists: '__update-check'
+    stderr: 
+    stderr: Usage: actual <COMMAND>
+    stderr: 
+    stderr: For more information, try '--help'.
+05:04:28 | actual adr refresh --json --root /home/user/workspace/proof/cl/minimum-before/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 15ms
+05:04:28 | actual --version | plugin=2.0.1 | exit=0 | 10ms
+05:04:28 | actual session summary --session be7fc6b6-58e9-4e59-858f-2c66021d84c2 --rules-dir /home/user/workspace/proof/cl/minimum-before/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 16ms
+05:04:35 | actual adr refresh --json --root /home/user/workspace/proof/cl/minimum-before/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 13ms
+05:04:35 | actual --version | plugin=2.0.1 | exit=0 | 10ms
+05:04:35 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/minimum-before/repo/.actual/rules | plugin=2.0.1 | exit=0 | 18ms
+05:04:36 | actual rules brief --help | plugin=unset | exit=0 | 11ms
+05:04:36 | actual rules brief --claude-hook --repo /home/user/workspace/proof/cl/minimum-before/repo --rules-dir /home/user/workspace/proof/cl/minimum-before/repo/.actual/rules | plugin=2.0.1 | exit=0 | 18ms
+05:04:37 | actual session summary --session be7fc6b6-58e9-4e59-858f-2c66021d84c2 --rules-dir /home/user/workspace/proof/cl/minimum-before/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 11ms
+05:04:39 | actual adr refresh --json --root /home/user/workspace/proof/cl/minimum-before/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 12ms
+05:04:39 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/minimum-before/repo/.actual/rules | plugin=2.0.1 | exit=0 | 23ms
+05:04:39 | actual session summary --session be7fc6b6-58e9-4e59-858f-2c66021d84c2 --rules-dir /home/user/workspace/proof/cl/minimum-before/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 12ms
+05:04:44 | actual __session-ended | plugin=2.0.1 | exit=0 | 12ms

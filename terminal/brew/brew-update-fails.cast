@@ -1,0 +1,13 @@
+{"version": 2, "width": 150, "height": 40, "timestamp": 1796101625, "env": {"SHELL": "/bin/bash", "TERM": "tmux-256color"}}
+[0.010613, "o", "$ actual self-update\r\n"]
+[0.131774, "o", "actual 0.18.0 is out (you have 0.16.0). To upgrade, actual self-update runs:\r\n  /home/linuxbrew/.linuxbrew/bin/brew update\r\n  /home/linuxbrew/.linuxbrew/bin/brew upgrade actual-software/actual/actual\r\nRun Homebrew now? [y/N] \u001b[?25l"]
+[1.947831, "o", "\r\u001b[2KRun Homebrew now? yes"]
+[1.948046, "o", "\r\n\u001b[?25h"]
+[1.951222, "o", "\r\n"]
+[2.046675, "o", "==> Updating Homebrew...\r\n"]
+[2.074821, "o", "fatal: unable to access 'http://127.0.0.1:9/homebrew-actual.git/': Failed to connect to 127.0.0.1 port 9 after 0 ms: Could not connect to server\r\n"]
+[2.633569, "o", "Error: "]
+[2.634931, "o", "Fetching /home/linuxbrew/.linuxbrew/Homebrew/Library/Taps/actual-software/homebrew-actual failed!\r\n"]
+[4.0567, "o", "Updated 1 tap (actual-software/actual).\r\n"]
+[4.132433, "o", "╭─ Error ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\r\n│                                                                                                                                                    │\r\n│ Error: /home/linuxbrew/.linuxbrew/bin/brew update failed, so actual wasn't upgraded.                                                               │\r\n│                                                                                                                                                    │\r\n│ Fix: Fix the problem it reported above, then run actual self-update again.                                                                         │\r\n│                                                                                                                                                    │\r\n╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯\r\n"]
+[4.13458, "o", "[exit status 1]\r\n"]

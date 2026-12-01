@@ -1,0 +1,14 @@
+=== before s1: installed 2.0.1, marketplace at 2.0.2, no stamps (2026-12-01T05:00:22Z)
+claude plugin list: [('actual-cli@actual-cli-skills', '2.0.1', True)]
+actual --version (PATH): actual 0.16.0
+registry stand-in: {"latest":"0.16.0"}
+=== after s1 (2026-12-01T05:00:44Z)
+claude plugin list: [('actual-cli@actual-cli-skills', '2.0.2', True)]
+actual --version (PATH): actual 0.16.0
+stamp plugin-update-claude.stamp: 2026-12-01T05:00:23.242111939+00:00
+registry stand-in: {"latest":"0.16.0"}
+=== after s2 (nothing due) (2026-12-01T05:01:02Z)
+claude plugin list: [('actual-cli@actual-cli-skills', '2.0.2', True)]
+actual --version (PATH): actual 0.16.0
+stamp plugin-update-claude.stamp: 2026-12-01T05:00:23.242111939+00:00
+registry stand-in: {"latest":"0.16.0"}

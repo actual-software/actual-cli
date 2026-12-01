@@ -1,0 +1,42 @@
+
+ ▐▛███▛█   Claude Code v2.1.331
+▝▜██████▀  Sonnet 5.5 · Claude API
+ ▝▝   ▝▝   /home/user/workspace/proof/cl/refuse-after/repo
+
+▎ Auto mode is now Claude Code's default permission mode.
+▎ Auto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and prompt injection before executing,
+▎ runs the ones it assesses as lower-risk, and blocks the rest.
+▎ https://code.claude.com/docs/en/permission-modes
+  1 more notice hidden (ctrl+o to expand)
+
+❯ Read README.md and tell me its first line.
+
+  Read 1 file
+
+● actual-cli: ▌ BRIEFED    1 ADR · 1 rule    README.md
+
+● The first line of README.md is # Proof repo.
+
+  The README is 4 lines, so it meets the repo's rule that it stays under 20 lines.
+
+  The actual CLI plugin also reports that no ADRs under docs/adr/ govern this repository yet. Its adr-bootstrap skill can survey the repo and draft a
+  first set of ADRs, and you pick which ones to create. Do you want me to run it?
+  ⎿  Stop says: impl-check found no diff to check (nothing has changed since this turn started and there are no untracked files).
+
+✻ Cooked for 5s · done 5:02 AM
+
+
+
+
+
+
+
+
+
+
+Actual AI: 1 of 1 ADR added to context                                                                                                            [-]
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

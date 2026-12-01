@@ -1,0 +1,42 @@
+
+ ▐▛███▛█   Claude Code v2.1.331
+▝▜██████▀  Sonnet 5.5 · Claude API
+ ▝▝   ▝▝   /home/user/workspace/proof/cl/oldplugin-after/repo
+
+▎ Auto mode is now Claude Code's default permission mode.
+▎ Auto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and prompt injection before executing,
+▎ runs the ones it assesses as lower-risk, and blocks the rest.
+▎ https://code.claude.com/docs/en/permission-modes
+  1 more notice hidden (ctrl+o to expand)
+
+● UserPromptSubmit operation blocked by hook:
+  Your Actual plugin 1.13.1 is too old for actual 0.16.0. Run "actual plugin update", then restart Claude Code.
+
+  Original prompt: Read README.md and tell me its first line.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Actual AI: 0 of 1 ADR added to context                                                                                                            [-]
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Read README.md and tell me its first line.
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

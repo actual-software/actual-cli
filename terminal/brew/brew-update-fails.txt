@@ -1,0 +1,40 @@
+$ actual self-update
+actual 0.18.0 is out (you have 0.16.0). To upgrade, actual self-update runs:
+  /home/linuxbrew/.linuxbrew/bin/brew update
+  /home/linuxbrew/.linuxbrew/bin/brew upgrade actual-software/actual/actual
+Run Homebrew now? yes
+
+==> Updating Homebrew...
+fatal: unable to access 'http://127.0.0.1:9/homebrew-actual.git/': Failed to connect to 127.0.0.1 port 9 after 0 ms: Could not connect to server
+Error: Fetching /home/linuxbrew/.linuxbrew/Homebrew/Library/Taps/actual-software/homebrew-actual failed!
+Updated 1 tap (actual-software/actual).
+╭─ Error ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                                                    │
+│ Error: /home/linuxbrew/.linuxbrew/bin/brew update failed, so actual wasn't upgraded.                                                               │
+│                                                                                                                                                    │
+│ Fix: Fix the problem it reported above, then run actual self-update again.                                                                         │
+│                                                                                                                                                    │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+[exit status 1]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

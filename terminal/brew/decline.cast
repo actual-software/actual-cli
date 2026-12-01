@@ -1,0 +1,9 @@
+{"version": 2, "width": 150, "height": 40, "timestamp": 1796101556, "env": {"SHELL": "/bin/bash", "TERM": "tmux-256color"}}
+[0.009742, "o", "$ actual self-update\r\n"]
+[0.131033, "o", "actual 0.18.0 is out (you have 0.16.0). To upgrade, actual self-update runs:\r\n  /home/linuxbrew/.linuxbrew/bin/brew update\r\n  /home/linuxbrew/.linuxbrew/bin/brew upgrade actual-software/actual/actual\r\nRun Homebrew now? [y/N] "]
+[0.13132, "o", "\u001b[?25l"]
+[1.938755, "o", "\r\u001b[2KRun Homebrew now? no\r\n\u001b[?25h"]
+[1.939003, "o", "Nothing was changed.\r\n"]
+[1.939154, "o", "╭─ Error ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\r\n│                                                                                                                                                    │\r\n│ Error: User cancelled                                                                                                                              │\r\n│                                                                                                                                                    │\r\n╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯\r\n"]
+[1.941624, "o", "[exit status 4]\r\n"]
+[1.943441, "o", "\r\n"]

@@ -1,0 +1,4 @@
+=== before s1: registry minimum 0.17.0, copy 0.16.0, update checks off (2026-12-01T05:04:46Z)
+claude plugin list: [('actual-cli@actual-cli-skills', '2.0.1', True)]
+actual --version (PATH): actual 0.16.0
+registry stand-in: {"latest":"0.17.0","minimum":"0.17.0"}

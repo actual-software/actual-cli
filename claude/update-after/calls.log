@@ -1,0 +1,31 @@
+05:00:22 | actual --version | plugin=unset | exit=0 | 12ms
+05:00:23 | actual session summary --session 696f3b08-4c19-4374-96d4-c8ea654903a9 --rules-dir /home/user/workspace/proof/cl/update-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 15ms
+05:00:25 | actual update --auto --agent claude --budget 20 | plugin=2.0.1 | exit=0 | 2167ms
+05:00:25 | actual adr refresh --json --root /home/user/workspace/proof/cl/update-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 15ms
+05:00:25 | actual --version | plugin=2.0.1 | exit=0 | 11ms
+05:00:30 | actual adr refresh --json --root /home/user/workspace/proof/cl/update-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 12ms
+05:00:30 | actual --version | plugin=2.0.1 | exit=0 | 12ms
+05:00:30 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/update-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 20ms
+05:00:32 | actual rules brief --help | plugin=unset | exit=0 | 11ms
+05:00:32 | actual rules brief --claude-hook --repo /home/user/workspace/proof/cl/update-after/repo --rules-dir /home/user/workspace/proof/cl/update-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 19ms
+05:00:32 | actual session summary --session 696f3b08-4c19-4374-96d4-c8ea654903a9 --rules-dir /home/user/workspace/proof/cl/update-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 12ms
+05:00:33 | actual adr refresh --json --root /home/user/workspace/proof/cl/update-after/repo --timeout-ms 1000 | plugin=2.0.1 | exit=0 | 12ms
+05:00:33 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/update-after/repo/.actual/rules | plugin=2.0.1 | exit=0 | 22ms
+05:00:33 | actual session summary --session 696f3b08-4c19-4374-96d4-c8ea654903a9 --rules-dir /home/user/workspace/proof/cl/update-after/repo/.actual/rules --json | plugin=2.0.1 | exit=0 | 12ms
+05:00:38 | actual __session-ended | plugin=2.0.1 | exit=0 | 11ms
+05:00:45 | actual --version | plugin=unset | exit=0 | 10ms
+05:00:46 | actual update --auto --agent claude --budget 20 | plugin=2.0.2 | exit=0 | 63ms
+05:00:46 | actual adr refresh --json --root /home/user/workspace/proof/cl/update-after/repo --timeout-ms 1000 | plugin=2.0.2 | exit=0 | 15ms
+05:00:46 | actual --version | plugin=2.0.2 | exit=0 | 10ms
+05:00:46 | actual session summary --session ab5e3a63-1275-429c-9ce5-5d1bcf89a2d0 --rules-dir /home/user/workspace/proof/cl/update-after/repo/.actual/rules --json | plugin=2.0.2 | exit=0 | 12ms
+05:00:53 | actual adr refresh --json --root /home/user/workspace/proof/cl/update-after/repo --timeout-ms 1000 | plugin=2.0.2 | exit=0 | 12ms
+05:00:53 | actual --version | plugin=2.0.2 | exit=0 | 10ms
+05:00:53 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/update-after/repo/.actual/rules | plugin=2.0.2 | exit=0 | 19ms
+05:00:54 | actual rules brief --help | plugin=unset | exit=0 | 11ms
+05:00:54 | actual rules brief --claude-hook --repo /home/user/workspace/proof/cl/update-after/repo --rules-dir /home/user/workspace/proof/cl/update-after/repo/.actual/rules | plugin=2.0.2 | exit=0 | 17ms
+05:00:54 | actual session summary --session ab5e3a63-1275-429c-9ce5-5d1bcf89a2d0 --rules-dir /home/user/workspace/proof/cl/update-after/repo/.actual/rules --json | plugin=2.0.2 | exit=0 | 12ms
+05:00:55 | actual adr refresh --json --root /home/user/workspace/proof/cl/update-after/repo --timeout-ms 1000 | plugin=2.0.2 | exit=0 | 12ms
+05:00:55 | actual impl-check --claude-hook --rules-dir /home/user/workspace/proof/cl/update-after/repo/.actual/rules | plugin=2.0.2 | exit=0 | 23ms
+05:00:55 | actual session summary --session ab5e3a63-1275-429c-9ce5-5d1bcf89a2d0 --rules-dir /home/user/workspace/proof/cl/update-after/repo/.actual/rules --json | plugin=2.0.2 | exit=0 | 12ms
+05:01:01 | actual __session-ended | plugin=2.0.2 | exit=0 | 11ms
+05:01:03 | actual --version | plugin=unset | exit=0 | 11ms

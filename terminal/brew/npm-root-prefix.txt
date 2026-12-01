@@ -1,0 +1,40 @@
+$ actual self-update
+╭─ Error ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                                                    │
+│ Error: actual 0.18.0 is out, but you can't write to /opt/npm-root-985/lib/node_modules/@actualai, where npm keeps it. Have npm install into a      │
+│ folder you own with npm config set prefix ~/.local, put ~/.local/bin first on your PATH, then reinstall:                                           │
+│                                                                                                                                                    │
+│ Fix: npm install -g @actualai/actual@latest                                                                                                        │
+│                                                                                                                                                    │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+[exit status 2]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

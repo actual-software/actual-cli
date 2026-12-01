@@ -1,0 +1,8 @@
+{"version": 2, "width": 150, "height": 40, "timestamp": 1796101653, "env": {"SHELL": "/bin/bash", "TERM": "tmux-256color"}}
+[0.01228, "o", "$ actual self-update\r\n"]
+[0.107511, "o", "actual 0.18.0 is out (you have 0.16.0). To upgrade, actual self-update runs:\r\n  /home/linuxbrew/.linuxbrew/bin/brew update\r\n  /home/linuxbrew/.linuxbrew/bin/brew upgrade actual-software/actual/actual\r\nRun Homebrew now? [y/N] \u001b[?25l"]
+[1.944202, "o", "\r\u001b[2KRun Homebrew now? yes\r\n\u001b[?25h"]
+[1.944498, "o", "Waiting for another actual self-update to finish…\r\n"]
+[1.947635, "o", "\r\n"]
+[9.217709, "o", "Another actual self-update upgraded actual while this one waited.\r\n"]
+[9.272692, "o", "[exit status 0]\r\n"]

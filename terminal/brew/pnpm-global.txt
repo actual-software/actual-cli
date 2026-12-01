@@ -1,0 +1,40 @@
+$ actual self-update; echo; ls /home/user/workspace/proof/cl/pnpm-global/decoy.log 2>&1
+╭─ Error ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                                                    │
+│ Error: actual self-update upgrades only the copy npm links into its bin directory, and                                                             │
+│ /home/user/workspace/proof/cl/pnpm-global/pnpm/global/v11/11b49f-18ed08f3c4e67310-0/node_modules/.pnpm/@actualai+actual-linux-x64@0.17.0/node_modu │
+│ les/@actualai/actual-linux-x64/bin/actual isn't that copy.                                                                                         │
+│                                                                                                                                                    │
+│ Fix: Upgrade it with the tool that put it there.                                                                                                   │
+│                                                                                                                                                    │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ls: cannot access '/home/user/workspace/proof/cl/pnpm-global/decoy.log': No such file or directory
+[exit status 2]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

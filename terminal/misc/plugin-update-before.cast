@@ -1,0 +1,8 @@
+{"version": 2, "width": 150, "height": 40, "timestamp": 1796101675, "env": {"SHELL": "/bin/bash", "TERM": "tmux-256color"}}
+[0.011012, "o", "$ source /home/user/workspace/proof/cl/misc-pu-before/env; export PATH=$HOME/opt:$PATH; cd /home/user/workspace/proof/cl/misc-pu-before/repo; actual plugin update; echo; claude plugin list | grep -A2 actual-cli@\r\n"]
+[0.019083, "o", "error: unrecognized subcommand 'plugin'\r\n\r\n  tip: a similar subcommand exists: 'login'\r\n\r\nUsage: actual"]
+[0.019174, "o", " <COMMAND>\r\n\r\nFor more information, try '--help'.\r\n"]
+[0.019978, "o", "\r\n"]
+[0.279459, "o", "  ❯ actual-cli@actual-cli-skills\r\n    Version: 2.0.1\r\n    Scope: user\r\n"]
+[0.382564, "o", "\u001b[?25h"]
+[0.394973, "o", "[exit status 0]\r\n"]

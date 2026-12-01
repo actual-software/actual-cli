@@ -1,0 +1,40 @@
+$ actual self-update
+actual 0.18.0 is out (you have 0.16.0). To upgrade, actual self-update runs:
+  /home/linuxbrew/.linuxbrew/bin/brew update
+  /home/linuxbrew/.linuxbrew/bin/brew upgrade actual-software/actual/actual
+Run Homebrew now? yes
+
+==> Updating Homebrew...
+Already up-to-date.
+==> Trusted formula actual-software/actual/actual
+Warning: actual-software/actual/actual 0.16.0 already installed
+╭─ Error ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                                                    │
+│ Error: Homebrew finished, but /home/linuxbrew/.linuxbrew/bin/actual is still actual 0.16.0: Homebrew may not offer actual 0.18.0 yet, or it's      │
+│ holding actual back.                                                                                                                               │
+│                                                                                                                                                    │
+│ Fix: Try again later.                                                                                                                              │
+│                                                                                                                                                    │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+[exit status 1]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
