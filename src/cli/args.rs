@@ -2206,9 +2206,7 @@ pub struct PlanCheckOverrideArgs {
     /// Does not require a terminal, and an unrecognized or unresolvable
     /// prompt records nothing. Prints hook JSON whose top-level
     /// `overridden` array lists the keys recorded, or nothing for a prompt
-    /// that is not an override command. The full contract is in the last copy
-    /// of docs/CHECK_OVERRIDE_HOOK.md:
-    /// https://github.com/actual-software/actual-cli/blob/1724271006bc5573b2d973f5f0bd9d5734731f0b/docs/CHECK_OVERRIDE_HOOK.md
+    /// that is not an override command.
     ///
     /// Refused when this process carries Claude Code's `CLAUDECODE` marker,
     /// which every shell command an agent runs (and every settings hook)
