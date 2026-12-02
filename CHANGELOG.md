@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-02
+
 ### Changed
 - The documentation moved to [docs.actual.ai](https://docs.actual.ai): `Cargo.toml`'s homepage, the README and the new `CLAUDE.md` and `AGENTS.md` point there, and the pages in `docs/` are removed apart from the decisions in `docs/adr/` and the logo art. `CONTRIBUTING.md` now holds the build, test and check guide that `docs/LOCAL_DEVELOPMENT.md` had
 - The help for `actual adr`, `actual self-update`, `actual version --json` and `actual update`, and adr-bot's message for a repository it can't match ADRs to yet, link their pages on docs.actual.ai where they named the moved files in `docs/`: [Write and draft decisions](https://docs.actual.ai/guides/write-and-draft-decisions), [Self-update](https://docs.actual.ai/install-cli#self-update), [Check the install](https://docs.actual.ai/install-cli#check-the-install), [Updates in Claude Code](https://docs.actual.ai/install-plugin#updates-in-claude-code) and [Context files with adr-bot](https://docs.actual.ai/guides/context-files-with-adr-bot). The help for `actual check-override --claude-hook` ([actual check-override](https://docs.actual.ai/cli/check-override)) links the last copy of `docs/CHECK_OVERRIDE_HOOK.md` for the hook's full contract, which the site doesn't cover. The README's Adding decisions section now says what `actual adr new` has done since 0.17.0: signed out it writes an accepted decision from a coding agent's shell too, and signed in it saves to Actual AI
