@@ -85,9 +85,9 @@ pub(super) struct Conflict {
     pub level: Option<RuleLevel>,
     pub statement: String,
     pub location: Option<Location>,
-    /// The decision's page in Actual AI, when the checkout is connected.
+    /// The decision's page in Actual AI, or its local decision doc.
     pub url: Option<String>,
-    /// What the judge quoted and why, for the agent's reply only.
+    /// What the judge quoted, for the agent's reply only.
     pub quote: String,
     pub reason: String,
     /// The judge found the change deliberately departs from the rule.
@@ -180,10 +180,31 @@ pub(super) fn decision_url(app: &str, repo_id: &str, adr_id: &str) -> Option<Str
 /// [`decision_url`] for checkout `root`, from the repository its last
 /// signed-in refresh connected it to and the app Actual signs in to: read
 /// once, for every decision a call names.
-fn checkout_urls(root: &Path) -> impl Fn(Option<&str>) -> Option<String> {
-    let repo = super::adr::refresh::connected_repo_id(root);
-    let app = crate::auth::oauth::resolve_auth_url(None).ok();
-    move |id| decision_url(app.as_deref()?, repo.as_deref()?, id?)
+fn checkout_urls(root: &Path) -> impl Fn(Option<&str>) -> Option<String> + '_ {
+    let credentials = crate::auth::store::load().ok().flatten();
+    let repo = credentials
+        .as_ref()
+        .and_then(|_| super::adr::refresh::connected_repo_id(root));
+    let app = credentials
+        .and_then(|c| c.auth_url)
+        .or_else(|| crate::auth::oauth::resolve_auth_url(None).ok());
+    let local = std::sync::OnceLock::new();
+    move |id| {
+        let id = id?;
+        if let Some(url) = repo
+            .as_deref()
+            .and_then(|repo| decision_url(app.as_deref()?, repo, id))
+        {
+            return Some(url);
+        }
+        local
+            .get_or_init(|| crate::adr::files::discover(root))
+            .decisions
+            .iter()
+            .find(|file| file.adr_id() == Some(id))
+            .and_then(|file| file.path.strip_prefix(root).ok())
+            .map(|path| display(&path.to_string_lossy(), usize::MAX))
+    }
 }
 
 /// Where in `diff` the judge's quote `span` is: the first changed file and
@@ -443,7 +464,7 @@ pub(super) fn body(kind: ArtifactKind, conflicts: &[Conflict]) -> String {
             }
             let reason = display(&conflict.reason, AGENT_STATEMENT_MAX);
             if !reason.is_empty() {
-                lines.push(format!("{indent}    {reason}"));
+                lines.push(format!("{indent}    Why: {reason}"));
             }
         }
     }
@@ -451,8 +472,8 @@ pub(super) fn body(kind: ArtifactKind, conflicts: &[Conflict]) -> String {
 }
 
 /// The question the plugin's dialog asks: the decisions and rules, where, a
-/// link for a single decision, and "What should happen?". Never the quoted
-/// code or the judge's reason. At most [`DIALOG_MAX_DECISIONS`] decisions and
+/// link and a one-line explanation, and "What should happen?". Never the quoted
+/// code. At most [`DIALOG_MAX_DECISIONS`] decisions and
 /// [`DIALOG_MAX_RULES`] rules, then how many more.
 pub(super) fn dialog_question(kind: ArtifactKind, conflicts: &[Conflict]) -> String {
     let groups = by_decision(conflicts);
@@ -478,7 +499,14 @@ pub(super) fn dialog_question(kind: ArtifactKind, conflicts: &[Conflict]) -> Str
                 "{indent}  {}{at}",
                 rule_line(conflict, DIALOG_STATEMENT_MAX)
             ));
+            let reason = display(&conflict.reason, AGENT_STATEMENT_MAX);
+            if !reason.is_empty() {
+                lines.push(format!("{indent}    Why: {reason}"));
+            }
             shown += 1;
+        }
+        if let Some(url) = &group[0].url {
+            lines.push(format!("{indent}{url}"));
         }
     }
     if shown < conflicts.len() {
@@ -486,14 +514,6 @@ pub(super) fn dialog_question(kind: ArtifactKind, conflicts: &[Conflict]) -> Str
             "…and {}",
             plural(conflicts.len() - shown, "more rule", "more rules")
         ));
-    }
-    if let ([group], Some(url)) = (
-        groups.as_slice(),
-        conflicts.first().and_then(|c| c.url.as_ref()),
-    ) {
-        if group.len() == conflicts.len() {
-            lines.push(url.clone());
-        }
     }
     lines.push("What should happen?".to_string());
     lines.join("\n")
@@ -786,6 +806,92 @@ mod tests {
         assert_eq!(decision_url("https://app.actual.ai", repo, "adr-xyz"), None);
         assert_eq!(decision_url("javascript:alert(1)//", repo, "abcdef1"), None);
         assert_eq!(decision_url("http://evil.example", repo, "abcdef1"), None);
+    }
+
+    #[test]
+    fn feedback_links_the_actual_local_doc_or_signed_in_app() {
+        use crate::testutil::{EnvGuard, ENV_MUTEX};
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let _config = EnvGuard::set("ACTUAL_CONFIG_DIR", config.path().to_str().unwrap());
+        let _override = EnvGuard::remove("ACTUAL_CONFIG");
+        std::fs::create_dir_all(root.path().join("docs/adr")).unwrap();
+        std::fs::write(root.path().join("docs/adr/0042-client.md"),
+            "---\nname: Shared client\nmetadata:\n  actual:\n    adr_id: adr-00ab12cd3\n    status: accepted\n---\n# Shared client\n").unwrap();
+        let rules_dir = root.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::write(rules_dir.join("client.md"),
+            "---\nname: Shared client\nmetadata:\n  actual:\n    adr_id: adr-00ab12cd3\n    status: accepted\n---\n# Shared client\n\n### Rules\n**R-1** MUST NOT: call fetch directly.\n").unwrap();
+        let link = || {
+            from_keys(
+                &["client::R-1".into()],
+                &rules_dir,
+                root.path(),
+                &BTreeMap::new(),
+            )[0]
+            .url
+            .clone()
+        };
+        let local = "docs/adr/0042-client.md";
+        assert_eq!(link().as_deref(), Some(local));
+        assert_eq!(
+            from_keys(
+                &["missing::R-2".into()],
+                &rules_dir,
+                root.path(),
+                &BTreeMap::new()
+            )[0]
+            .url,
+            None
+        );
+
+        let repo = "3d02c182-4125-54af-9866-014455563b49";
+        let records = config.path().join("adr-refresh");
+        std::fs::create_dir_all(&records).unwrap();
+        let hash = crate::adr::refresh::sha256_hex(root.path().to_string_lossy().as_bytes());
+        std::fs::write(records.join(format!("{hash}.json")), serde_json::json!({
+            "format_version": crate::adr::refresh::RECORD_FORMAT,
+            "connected_repo": {"repo_id": repo, "org_id": "org", "remote": "https://example.com/repo"}
+        }).to_string()).unwrap();
+        // A cached connection does not make a signed-out user signed in.
+        assert_eq!(link().as_deref(), Some(local));
+        let credentials = serde_json::from_value(serde_json::json!({
+            "access_token": "test", "refresh_token": "test", "organization_id": "org",
+            "member_id": "member", "auth_url": "https://app.staging.actual.ai"
+        }))
+        .unwrap();
+        crate::auth::store::save(&credentials).unwrap();
+        let web =
+            format!("https://app.staging.actual.ai/decisions/{repo}?tab=active&decision=ab12cd3");
+        assert_eq!(link(), Some(web.clone()));
+        // Both readers see each decision's link and a sanitized causal line.
+        let conflicts = [local, web.as_str()]
+            .into_iter()
+            .enumerate()
+            .map(|(i, url)| Conflict {
+                url: Some(url.to_string()),
+                reason: "Direct fetch bypasses the shared client's retries.\n\u{202e}".to_string(),
+                needs_decision: i == 1,
+                ..conflict(&format!("doc{i}"), "R-1", "Shared client")
+            })
+            .collect::<Vec<_>>();
+        for text in [
+            body(ArtifactKind::Diff, &conflicts),
+            dialog_question(ArtifactKind::Plan, &conflicts),
+        ] {
+            assert!(text.contains(local), "{text}");
+            assert!(text.contains(&web), "{text}");
+            assert_eq!(
+                text.matches("Why: Direct fetch bypasses the shared client's retries.")
+                    .count(),
+                2
+            );
+            assert!(!text.contains('\u{202e}'));
+        }
+        std::fs::remove_dir_all(records).unwrap();
+        // A sign-in with no connected repository still names the local doc.
+        assert_eq!(link().as_deref(), Some(local));
     }
 
     /// Each reason a check couldn't run names the step that gets the next
