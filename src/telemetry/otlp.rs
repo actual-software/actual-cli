@@ -65,12 +65,15 @@ use opentelemetry_proto::tonic::resource::v1 as resource;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
+use crate::cli::commands::hook_host::{CLAUDE_CODE_MARKERS, CODEX_SHELL_MARKERS, HOOK_HOST_ENV};
 use crate::config::types::{validate_otlp_file, validate_otlp_logs_endpoint, Config};
 use crate::rules::scope::FilterTally;
 use crate::telemetry::debug::{self, Entry, Stage, Stream};
 use crate::telemetry::opt_out;
 use crate::telemetry::sign_in::{self, SignIn};
 use crate::telemetry::spool::OTLP_LOGS;
+use crate::update_check::Channel;
+use crate::version_gate::PLUGIN_VERSION_ENV;
 
 /// The event sent when an ADR is detected: by entering a session's context
 /// for the first time, or by a gate judging any of its rules.
@@ -168,8 +171,10 @@ const SIGNED_IN_ONLY: [&str; 9] = [
 /// [`SESSION_ENDED`]; 13 adds [`ADR_SURVEYED`] and [`ADR_NORMALIZED`] and
 /// their `actual.adr.survey.*` and `actual.adr.normalize.*` attributes; 14
 /// widens what `actual.filter.dropped.excluded_path` counts to the rule files a
-/// diff's changed files fall outside the declared paths of.
-const SCHEMA_VERSION: i64 = 14;
+/// diff's changed files fall outside the declared paths of; 15 adds
+/// `actual.plugin.version`, `actual.agent.host` and `actual.install.channel`
+/// to every record.
+const SCHEMA_VERSION: i64 = 15;
 
 /// `deployment.environment.name`: release builds are the ones users run.
 const ENVIRONMENT: &str = if cfg!(debug_assertions) {
@@ -613,23 +618,32 @@ pub(crate) struct SessionUsage {
 }
 
 /// What the records from one run share: the CLI execution that sends them,
-/// when, and the trace they belong to.
+/// when, the trace they belong to, and what started it: the plugin release,
+/// the coding agent and how the CLI was installed.
+///
+/// These are read in the run that records the events, not in the uploader
+/// that later sends them, which may send records several runs recorded.
 pub(crate) struct Origin {
     action_id: String,
     time_unix_nano: String,
     trace: Option<TraceContext>,
+    plugin_version: String,
+    agent_host: &'static str,
+    install_channel: &'static str,
 }
 
 impl Origin {
     /// The origin of a run about to emit: this execution's action id, the
-    /// current time, and the trace in `TRACEPARENT`, if any.
+    /// current time, the trace in `TRACEPARENT`, if any, and what started it.
     pub(crate) fn resolve() -> Self {
+        let var = |name: &str| std::env::var(name).ok();
         Self {
             action_id: action_id().to_string(),
             time_unix_nano: unix_nanos(SystemTime::now()),
-            trace: std::env::var("TRACEPARENT")
-                .ok()
-                .and_then(|value| TraceContext::parse(&value)),
+            trace: var("TRACEPARENT").and_then(|value| TraceContext::parse(&value)),
+            plugin_version: plugin_version(var(PLUGIN_VERSION_ENV).as_deref()),
+            agent_host: agent_host(var),
+            install_channel: install_channel(Channel::current()),
         }
     }
 
@@ -989,6 +1003,9 @@ impl Origin {
                 text("actual.action.id", Some(&self.action_id)),
                 text("actual.session.id", Some(session_id)),
                 text("actual.agent.id", agent_id),
+                text("actual.plugin.version", Some(&self.plugin_version)),
+                text("actual.agent.host", Some(self.agent_host)),
+                text("actual.install.channel", Some(self.install_channel)),
             ],
             trace_id: self.trace.as_ref().map(|t| t.trace_id.clone()),
             span_id: self.trace.as_ref().map(|t| t.span_id.clone()),
@@ -1065,6 +1082,51 @@ pub(crate) struct GateResolution<'a> {
     pub denials: u32,
     /// The `actual.action.id` of the round that opened the block.
     pub block_action_id: &'a str,
+}
+
+/// `actual.plugin.version`: the release the plugin's hooks report in
+/// `ACTUAL_PLUGIN_VERSION` for every `actual` they start, as
+/// `major.minor.patch`. Empty when the run wasn't started by a hook that sets
+/// it, or when the value isn't a version, so no free text is ever sent.
+fn plugin_version(value: Option<&str>) -> String {
+    value
+        .and_then(|value| semver::Version::parse(value).ok())
+        .map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch))
+        .unwrap_or_default()
+}
+
+/// `actual.agent.host`: the coding agent this run was started under, from the
+/// variables the agents set on what they start, checked in this order:
+/// `codex` for the plugin's Codex hooks (`ACTUAL_HOOK_HOST=codex`),
+/// `claude-code` for Claude Code's hooks and shell, `codex` for Codex's
+/// shell, `cursor` for Cursor's agent, and `other` for anything else: a
+/// terminal, CI, or an agent that sets none of them. A run nested in two
+/// agents reports the first one this order finds.
+fn agent_host(var: impl Fn(&str) -> Option<String>) -> &'static str {
+    let set = |names: &[&str]| names.iter().any(|name| var(name).is_some());
+    if var(HOOK_HOST_ENV).as_deref() == Some("codex") {
+        "codex"
+    } else if set(&CLAUDE_CODE_MARKERS) {
+        "claude-code"
+    } else if set(&CODEX_SHELL_MARKERS) {
+        "codex"
+    } else if set(&["CURSOR_AGENT"]) {
+        "cursor"
+    } else {
+        "other"
+    }
+}
+
+/// `actual.install.channel`: how the running binary was installed, in the
+/// words `actual version --json` uses for its `channel`.
+fn install_channel(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Homebrew => "homebrew",
+        Channel::Npm => "npm",
+        Channel::Bun => "bun",
+        Channel::Pnpm => "pnpm",
+        Channel::Other => "other",
+    }
 }
 
 /// This execution's `actual.action.id`, the one its records carry.
@@ -1540,8 +1602,13 @@ mod tests {
             "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
             debug::ENV,
             debug::ID_ENV,
+            PLUGIN_VERSION_ENV,
+            HOOK_HOST_ENV,
+            "CURSOR_AGENT",
         ]
         .into_iter()
+        .chain(CLAUDE_CODE_MARKERS)
+        .chain(CODEX_SHELL_MARKERS)
         .map(EnvGuard::remove)
         .collect()
     }
@@ -1562,6 +1629,9 @@ mod tests {
             action_id: "action-1".to_string(),
             time_unix_nano: "1792446915838119000".to_string(),
             trace,
+            plugin_version: "3.5.0".to_string(),
+            agent_host: "claude-code",
+            install_channel: "npm",
         }
     }
 
@@ -1825,6 +1895,9 @@ mod tests {
                 "actual.action.id",
                 "actual.session.id",
                 "actual.agent.id",
+                "actual.plugin.version",
+                "actual.agent.host",
+                "actual.install.channel",
                 "actual.adr.ref",
                 "actual.adr.ids",
                 "actual.detection.method",
@@ -1843,11 +1916,14 @@ mod tests {
         assert_eq!(value("log.record.uid"), value("actual.event.id"));
         assert_eq!(
             value("actual.event.schema_version"),
-            serde_json::json!({"intValue": "14"})
+            serde_json::json!({"intValue": "15"})
         );
         assert_eq!(value("actual.action.id")["stringValue"], "action-1");
         assert_eq!(value("actual.session.id")["stringValue"], "session-1");
         assert_eq!(value("actual.agent.id")["stringValue"], "agent-7");
+        assert_eq!(value("actual.plugin.version")["stringValue"], "3.5.0");
+        assert_eq!(value("actual.agent.host")["stringValue"], "claude-code");
+        assert_eq!(value("actual.install.channel")["stringValue"], "npm");
         assert_eq!(value("actual.adr.ref")["stringValue"], "grp-1");
         assert_eq!(
             value("actual.adr.ids"),
@@ -1863,7 +1939,12 @@ mod tests {
         let record = record_json(&origin(None).context_added("s", None, "adr-9", &ids(&["adr-9"])));
         let attributes = attributes(&record);
 
-        for (key, _) in &attributes {
+        // `actual.install.channel` says how the CLI was installed, which many
+        // installations share; it names no installation.
+        for (key, _) in attributes
+            .iter()
+            .filter(|(key, _)| key != "actual.install.channel")
+        {
             for identity in ["user", "org", "repo", "install", "hash", "fallback"] {
                 assert!(!key.contains(identity), "{key} names an identity");
             }
@@ -2091,7 +2172,7 @@ mod tests {
             &ids(&["adr-1"]),
         )));
         let adr: Vec<String> = common
-            .split_off(4)
+            .split_off(7)
             .into_iter()
             .map(|(key, _)| key)
             .collect();
@@ -2128,7 +2209,7 @@ mod tests {
         assert_eq!(start["timeUnixNano"], "1792446915000000000");
         assert_eq!(start["observedTimeUnixNano"], start["timeUnixNano"]);
         let mut start = shared(&start);
-        assert_eq!(start.split_off(4), check("plan-check", "hook"));
+        assert_eq!(start.split_off(7), check("plan-check", "hook"));
         assert_eq!(start, common);
 
         let done = record_json(&origin.action_completed(
@@ -2145,7 +2226,7 @@ mod tests {
         assert_eq!(done["timeUnixNano"], "1792446915838119000");
         assert_eq!(done["observedTimeUnixNano"], done["timeUnixNano"]);
         let mut done = shared(&done);
-        let mut tail = done.split_off(4);
+        let mut tail = done.split_off(7);
         assert_eq!(
             tail.split_off(2),
             [
@@ -2258,9 +2339,79 @@ mod tests {
         assert_eq!(record["flags"], 1);
     }
 
+    #[test]
+    fn test_agent_host_names_the_first_agent_its_markers_find() {
+        let cases: [(&[(&str, &str)], &str); 9] = [
+            (&[], "other"),
+            (&[("ACTUAL_HOOK_HOST", "codex")], "codex"),
+            (&[("ACTUAL_HOOK_HOST", "claude")], "other"),
+            (&[("CLAUDECODE", "1")], "claude-code"),
+            (&[("CLAUDE_CODE_ENTRYPOINT", "cli")], "claude-code"),
+            (&[("CODEX_SESSION_ID", "t")], "codex"),
+            (&[("CURSOR_AGENT", "1")], "cursor"),
+            // The plugin's Codex hooks win over a Claude Code shell they were
+            // started from, and Claude Code over Codex's shell markers.
+            (
+                &[("CLAUDECODE", "1"), ("ACTUAL_HOOK_HOST", "codex")],
+                "codex",
+            ),
+            (
+                &[("CODEX_THREAD_ID", "t"), ("CLAUDECODE", "1")],
+                "claude-code",
+            ),
+        ];
+        for (env, want) in cases {
+            let var = |name: &str| {
+                env.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            };
+            assert_eq!(agent_host(var), want, "{env:?}");
+        }
+    }
+
+    /// Only a version reaches the event, as its three numbers: a prerelease
+    /// tag or build metadata, which can hold any text, is dropped, and
+    /// anything else is sent empty.
+    #[test]
+    fn test_plugin_version_sends_only_the_release_numbers() {
+        let long = format!("3.5.0-{}", "a".repeat(10_000));
+        for (value, want) in [
+            (Some("3.5.0"), "3.5.0"),
+            (Some("10.0.12"), "10.0.12"),
+            (Some("3.5.0-rc.1"), "3.5.0"),
+            (Some("3.5.0+build.jdoe.laptop"), "3.5.0"),
+            (Some(long.as_str()), "3.5.0"),
+            (Some("v3.5.0"), ""),
+            (Some("3.5"), ""),
+            (Some("my plugin"), ""),
+            (Some(""), ""),
+            (None, ""),
+        ] {
+            assert_eq!(plugin_version(value), want, "{value:?}");
+        }
+    }
+
+    /// The channel goes in the words `actual version --json` prints.
+    #[test]
+    fn test_install_channel_matches_version_json() {
+        for channel in [
+            Channel::Homebrew,
+            Channel::Npm,
+            Channel::Bun,
+            Channel::Pnpm,
+            Channel::Other,
+        ] {
+            assert_eq!(
+                serde_json::json!(install_channel(channel)),
+                serde_json::to_value(channel).unwrap()
+            );
+        }
+    }
+
     /// An origin reads `TRACEPARENT` and takes this execution's action id, a
-    /// UUIDv7 every origin in the process shares. It reads no install id, so
-    /// the file that holds one is never created.
+    /// UUIDv7 every origin in the process shares, and what started the run.
+    /// It reads no install id, so the file that holds one is never created.
     #[test]
     fn test_origin_resolve_reads_traceparent_and_the_action_id() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -2272,8 +2423,13 @@ mod tests {
             "TRACEPARENT",
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
         );
+        let _plugin = EnvGuard::set(PLUGIN_VERSION_ENV, "3.5.0");
+        let _host = EnvGuard::set("ACTUAL_HOOK_HOST", "codex");
 
         let origin = Origin::resolve();
+        assert_eq!(origin.plugin_version, "3.5.0");
+        assert_eq!(origin.agent_host, "codex");
+        assert_eq!(origin.install_channel, "other");
 
         assert_eq!(origin.action_id, action_id());
         assert_eq!(Origin::resolve().action_id, origin.action_id);
@@ -2422,19 +2578,19 @@ mod tests {
         );
         assert_eq!(record.flags, 1);
         let keys: Vec<&str> = record.attributes.iter().map(|kv| kv.key.as_str()).collect();
-        assert_eq!(keys.len(), 9);
+        assert_eq!(keys.len(), 12);
         assert_eq!(keys[2], "actual.event.schema_version");
         assert_eq!(
             record.attributes[2]
                 .value
                 .as_ref()
                 .and_then(|value| value.value.as_ref()),
-            Some(&common::any_value::Value::IntValue(14))
+            Some(&common::any_value::Value::IntValue(15))
         );
         assert_eq!(keys[4], "actual.session.id");
         assert_eq!(string(record.attributes[4].value.as_ref()), "session-1");
-        assert_eq!(keys[7], "actual.adr.ids");
-        let ids = record.attributes[7]
+        assert_eq!(keys[10], "actual.adr.ids");
+        let ids = record.attributes[10]
             .value
             .as_ref()
             .and_then(|value| value.value.as_ref());
@@ -2532,7 +2688,7 @@ mod tests {
         let keys: Vec<&str> = record.attributes.iter().map(|kv| kv.key.as_str()).collect();
         assert!(
             keys.iter()
-                .skip(6)
+                .skip(9)
                 .all(|key| key.starts_with("actual.filter.")),
             "{keys:?}"
         );
@@ -2578,7 +2734,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .skip(6)
+            .skip(9)
             .map(|kv| (kv["key"].as_str().unwrap().to_string(), kv["value"].clone()))
             .collect();
         let string = |value: &str| serde_json::json!({ "stringValue": value });
@@ -2609,7 +2765,7 @@ mod tests {
         let request = decoded(&[record]);
         let decoded = &request.resource_logs[0].scope_logs[0].log_records[0];
         assert_eq!(decoded.event_name, GATE_RESOLVED);
-        assert_eq!(decoded.attributes.len(), 14);
+        assert_eq!(decoded.attributes.len(), 17);
     }
 
     /// A score JSON can't hold goes as 0 rather than breaking the spool line.
@@ -2648,7 +2804,7 @@ mod tests {
                 "4bf92f3577b34da6a3ce929d0e0e473",
             ),
             whole.replace("00f067aa0ba902b7", "00f067aa0ba902bz"),
-            whole.replace(r#"{"intValue":"14"}"#, r#"{"intValue":"fourteen"}"#),
+            whole.replace(r#"{"intValue":"15"}"#, r#"{"intValue":"fifteen"}"#),
         ];
         assert!(damaged[2..].iter().all(|line| line != whole), "{damaged:?}");
         assert!(records(&damaged).is_empty(), "{damaged:?}");
@@ -4214,7 +4370,7 @@ mod tests {
             .map(|kv| kv["key"].as_str().unwrap())
             .collect();
         assert_eq!(
-            keys[6..],
+            keys[9..],
             [
                 "actual.adr.ref",
                 "actual.adr.ids",
