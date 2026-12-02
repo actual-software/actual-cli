@@ -722,6 +722,36 @@ your machine, so the remote's URL isn't sent. The request goes to
 names another address. It isn't telemetry, so turning telemetry off doesn't stop
 it.
 
+### Repositories and decisions added to Actual AI (sent to the Actual API)
+
+Signed in, `actual login`, `actual adr create` and `actual adr refresh` add the
+checkout's repository to your organization in Actual AI when it isn't there
+yet and the checkout has a decision under `docs/adr/` or `.actual/rules/` (or
+the command creates one), unless `CI` is set. `actual repo add` does the same
+when you run it. Adding sends:
+
+| Field | Description |
+|-------|-------------|
+| `host`, `owner`, `name` | The repository's remote reduced to its host, owner path and name, such as `gitlab.com`, `acme/platform` and `api`. The scheme, any user name, password or token, and the port are dropped first, so the raw remote URL is never sent. A checkout without a remote sends `local` and its directory name |
+| `default_branch` | The branch `origin/HEAD` names, else the one checked out |
+| `root_commit` | The SHA of the checkout's first commit (`git rev-list --max-parents=0 HEAD`), left out in a shallow clone |
+| `automatic` | Whether the add was automatic |
+
+After an add, the CLI uploads the text of each decision file under `docs/adr/`
+that Actual AI doesn't have yet, as `actual adr create --all` does; a
+refresh does this in the background. Once a day per checkout, outside `CI`, a
+repository added without a remote is sent the checkout's remote and first
+commit once it has them, and a repository found by its `origin` remote with
+no first commit recorded is sent the checkout's. `actual repo link` sends the
+checkout's first commit for a repository that has none. To find a checkout's
+repository, the CLI compares its remotes, `.actual/repo.json` and first commit
+with your organization's repository list on your machine.
+
+These requests aren't telemetry, so turning telemetry off doesn't stop them.
+`actual repo show`, `add` and `link` send no telemetry event: they read and
+write which repository a checkout uses, which isn't a decision, a check or a
+session, and the add they make is recorded in Actual AI itself.
+
 ### LLM tailoring (sent to your configured AI provider)
 
 During the tailoring step of `actual adr-bot`, the CLI sends prompts through a

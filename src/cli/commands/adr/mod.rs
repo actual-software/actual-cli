@@ -18,6 +18,8 @@
 
 mod adopt;
 mod batch;
+
+pub(crate) use batch::upload_decisions;
 mod cloud;
 mod local;
 mod record;
@@ -28,8 +30,6 @@ mod telemetry;
 use std::io::IsTerminal;
 use std::path::Path;
 
-use uuid::Uuid;
-
 use crate::adr::context_file::{ContextFile, Policy};
 use crate::adr::files::{self, DECISION_DIR};
 use crate::adr::pair::rule_spelling;
@@ -38,9 +38,10 @@ use crate::api::{resolve_api_url, ActualApiClient};
 use crate::auth::refresh::ensure_fresh;
 use crate::auth::store;
 use crate::cli::args::{AdrAction, AdrApiOptions, AdrArgs, AdrContentArgs};
-use crate::cli::commands::advisor::{
-    match_remote_to_repos, origin_remote_url, parse_git_remote_url, qualified_name,
-    resolve_repo_name,
+use crate::cli::commands::repo::{
+    self,
+    identity::{label, Resolution},
+    Trigger,
 };
 use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::ui::theme;
@@ -119,13 +120,41 @@ fn unconnected(
         AdrAction::Publish(a) if has_file(cwd, &a.id) => ("publish", &a.api, cwd.to_path_buf()),
         _ => return Ok(None),
     };
-    runtime()?.block_on(async {
+    let creating_all = matches!(action, AdrAction::Create(a) if a.all);
+    let (unconnected, added) = runtime()?.block_on(async {
         let session = session(api).await?;
-        Ok(match pick_repo(&session, None, &dir).await? {
-            RepoPick::Unresolved(reason) => Some((command, reason)),
-            RepoPick::Chosen(_) | RepoPick::Ambiguous(_) => None,
+        Ok::<_, ActualError>(match pick_repo(&session, None, &dir).await? {
+            // `create` adds the checkout's repository, unless it may not.
+            RepoPick::Unresolved(reason) if command == "create" => {
+                match repo::add_automatically(&session, &dir, Trigger::Create).await {
+                    Ok(Some(added)) => (None, Some(added)),
+                    Ok(None) => (Some((command, reason)), None),
+                    Err(problem) => {
+                        eprintln!("{} {problem}", theme::hint(&theme::BULLET));
+                        (Some((command, reason)), None)
+                    }
+                }
+            }
+            RepoPick::Unresolved(reason) => (Some((command, reason)), None),
+            RepoPick::Chosen(_) | RepoPick::Ambiguous(_) => (None, None),
         })
-    })
+    })?;
+    if let Some(added) = added {
+        eprintln!("{} {}", theme::hint(&theme::BULLET), added.line());
+        repo::announced(&added.root);
+        if let Some(line) = added.pointer_line() {
+            eprintln!("{} {line}", theme::hint(&theme::BULLET));
+        }
+        // `create --all` sends them itself.
+        if !creating_all {
+            eprintln!(
+                "{} {}",
+                theme::hint(&theme::BULLET),
+                repo::upload_line(&added.root, api)
+            );
+        }
+    }
+    Ok(unconnected)
 }
 
 /// Whether a decision file under `docs/adr/` in `root` has the id `id`.
@@ -144,9 +173,9 @@ fn unconnected_note(command: &str, reason: &str) -> String {
         ""
     };
     format!(
-        "{} No connected repository in Actual AI for this checkout: {}. `actual adr {command}` \
-         works on the files under {DECISION_DIR}/, as it does signed out, and decisions stay \
-         there; connect the repository in Actual AI{repo_flag} to save them there.",
+        "{} {}. `actual adr {command}` works on \
+         the files under {DECISION_DIR}/, as it does signed out, and decisions stay there; run \
+         `actual repo add`{repo_flag} to save them there.",
         theme::hint("adr"),
         sanitize_server_text(reason)
     )
@@ -178,7 +207,7 @@ fn today() -> String {
 }
 
 /// A single-threaded runtime for the async client, as `advisor` uses.
-fn runtime() -> Result<tokio::runtime::Runtime, ActualError> {
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, ActualError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -186,19 +215,19 @@ fn runtime() -> Result<tokio::runtime::Runtime, ActualError> {
 }
 
 /// Pretty JSON for `--json`. The CLI's own types always serialize.
-fn json_text<T: serde::Serialize>(value: &T) -> String {
+pub(crate) fn json_text<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
 }
 
 /// A signed-in client and the organization its token was issued for, which
 /// every decision route requires.
-struct Session {
-    client: ActualApiClient,
-    org_id: String,
+pub(crate) struct Session {
+    pub(crate) client: ActualApiClient,
+    pub(crate) org_id: String,
 }
 
 /// The stored sign-in, renewed if it is about to expire.
-async fn session(api: &AdrApiOptions) -> Result<Session, ActualError> {
+pub(crate) async fn session(api: &AdrApiOptions) -> Result<Session, ActualError> {
     let creds = store::load()?.ok_or(ActualError::NotLoggedIn)?;
     let creds = ensure_fresh(creds).await?;
     let base = resolve_api_url(api.api_url.as_deref());
@@ -221,61 +250,44 @@ struct Repo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RepoPick {
     Chosen(Repo),
-    /// No connected repository is the checkout's.
+    /// The checkout's repository isn't in Actual AI yet.
     Unresolved(String),
-    /// The origin remote matches more than one connected repository.
+    /// Several repositories could be the checkout's, or `.actual/repo.json`
+    /// names one that can't be used: only the person can pick.
     Ambiguous(String),
 }
 
-/// `--repo` (an id, a name or `owner/name`) when given, else the connected
-/// repository the origin remote of `dir` names. A `--repo` value that
-/// matches nothing is an error; a remote that matches no connected
-/// repository is `Unresolved`, and one that matches several is `Ambiguous`,
-/// with the reason.
+impl From<&Resolution> for RepoPick {
+    fn from(resolution: &Resolution) -> Self {
+        match resolution {
+            Resolution::Found { repo, .. } => Self::Chosen(Repo {
+                id: repo.repo_unique_id.clone(),
+                label: label(repo),
+            }),
+            Resolution::NotAdded(reason) => Self::Unresolved(reason.clone()),
+            Resolution::Ambiguous(reason) => Self::Ambiguous(reason.clone()),
+        }
+    }
+}
+
+/// `--repo` (an id, a name or `owner/name`) when given, else the repository
+/// the checkout at `dir` uses, as [`repo::identity`] finds it. A `--repo`
+/// value that matches nothing is an error. What the lookup has to say, such
+/// as that the checkout is a fork, goes to standard error.
 async fn pick_repo(
     session: &Session,
     flag: Option<&str>,
     dir: &Path,
 ) -> Result<RepoPick, ActualError> {
-    if let Some(value) = flag {
-        if Uuid::parse_str(value).is_ok() {
-            return Ok(RepoPick::Chosen(Repo {
-                id: value.to_string(),
-                label: value.to_string(),
-            }));
-        }
-        let repos = session.client.list_connected_repos(&session.org_id).await?;
-        let id = resolve_repo_name(value, &repos)?;
-        let label = repos
-            .iter()
-            .find(|repo| repo.repo_unique_id == id)
-            .map_or_else(|| id.clone(), qualified_name);
-        return Ok(RepoPick::Chosen(Repo { id, label }));
+    let found = repo::find(session, flag, dir).await?;
+    for note in &found.notes {
+        eprintln!("{} {note}", theme::hint(&theme::BULLET));
     }
-    let Some(url) = origin_remote_url(dir).await else {
-        return Ok(RepoPick::Unresolved(
-            "this directory has no origin remote".to_string(),
-        ));
-    };
-    let Some(remote) = parse_git_remote_url(&url) else {
-        return Ok(RepoPick::Unresolved(format!(
-            "its origin remote ({}) doesn't name a repository",
-            sanitize_server_text(&url)
-        )));
-    };
-    let repos = session.client.list_connected_repos(&session.org_id).await?;
-    Ok(match match_remote_to_repos(&remote, &repos).as_slice() {
-        [one] => RepoPick::Chosen(Repo {
-            id: one.repo_unique_id.clone(),
-            label: qualified_name(one),
-        }),
-        [] => RepoPick::Unresolved(format!("{} is not a connected repository", remote.slug())),
-        many => RepoPick::Ambiguous(format!(
-            "{} matches {} connected repositories",
-            remote.slug(),
-            many.len()
-        )),
-    })
+    if let Some(added) = &found.announce {
+        eprintln!("{} {}", theme::hint(&theme::BULLET), added.message);
+        repo::announced(&found.checkout.root);
+    }
+    Ok(RepoPick::from(&found.resolution))
 }
 
 /// The reason a `--policy` value has no level.
@@ -593,7 +605,7 @@ mod tests {
         // No flag: the origin remote decides.
         assert_eq!(
             pick(None, repo_dir.path()).unwrap(),
-            RepoPick::Unresolved("this directory has no origin remote".to_string())
+            RepoPick::Unresolved("This checkout isn't in Actual AI yet".to_string())
         );
         git_repo(
             repo_dir.path(),
@@ -613,34 +625,34 @@ mod tests {
         );
         assert_eq!(
             pick(None, other.path()).unwrap(),
-            RepoPick::Unresolved("someone/elsewhere is not a connected repository".to_string())
+            RepoPick::Unresolved("someone/elsewhere isn't in Actual AI yet".to_string())
         );
-        let shared = tempdir().unwrap();
-        git_repo(shared.path(), Some("https://github.com/third/web.git"));
+        // A fork's owner no longer matches another owner's repository by
+        // its name alone.
+        let fork = tempdir().unwrap();
+        git_repo(fork.path(), Some("https://github.com/third/web.git"));
         assert_eq!(
-            pick(None, shared.path()).unwrap(),
-            RepoPick::Ambiguous("third/web matches 2 connected repositories".to_string())
+            pick(None, fork.path()).unwrap(),
+            RepoPick::Unresolved("third/web isn't in Actual AI yet".to_string())
         );
         let odd = tempdir().unwrap();
         git_repo(odd.path(), Some("odd"));
         assert_eq!(
             pick(None, odd.path()).unwrap(),
-            RepoPick::Unresolved("its origin remote (odd) doesn't name a repository".to_string())
+            RepoPick::Unresolved("This checkout isn't in Actual AI yet".to_string())
         );
     }
 
     #[test]
     fn unconnected_note_names_the_reason_and_how_to_sync() {
-        let create = unconnected_note("create", "this directory has no origin remote");
+        let create = unconnected_note("create", "This checkout isn't in Actual AI yet");
         assert!(create.contains(
-            "No connected repository in Actual AI for this checkout: this directory has no \
-             origin remote. `actual adr create` works on the files under docs/adr/, as it does \
-             signed out, and decisions stay there; connect the repository in Actual AI or pass \
-             `--repo` to save them there."
+            "This checkout isn't in Actual AI yet. `actual adr create` works on the files under docs/adr/, as it does signed out, and \
+             decisions stay there; run `actual repo add` or pass `--repo` to save them there."
         ));
-        let publish = unconnected_note("publish", "a/b is not a connected repository");
+        let publish = unconnected_note("publish", "a/b isn't in Actual AI yet");
         assert!(publish.contains("`actual adr publish` works on the files"));
-        assert!(publish.contains("connect the repository in Actual AI to save them there."));
+        assert!(publish.contains("run `actual repo add` to save them there."));
         assert!(!publish.contains("--repo"));
         assert!(!create.contains('\n'));
     }
@@ -674,7 +686,7 @@ mod tests {
             .create();
         let _api = EnvGuard::set("ACTUAL_API_URL", &server.url());
         let none = tempdir().unwrap();
-        let no_remote = ("create", "this directory has no origin remote".to_string());
+        let no_remote = ("create", "This checkout isn't in Actual AI yet".to_string());
 
         // `create` with no `--repo`, from `--root` or the working directory.
         let root = none.path().to_str().unwrap();
@@ -702,7 +714,7 @@ mod tests {
             None
         );
 
-        // A connected checkout, and one whose remote matches two, go to Actual AI.
+        // A connected checkout goes to Actual AI.
         let connected = tempdir().unwrap();
         git_repo(
             connected.path(),
@@ -710,12 +722,6 @@ mod tests {
         );
         assert_eq!(
             unconnected(&action(&["create", "T"]), connected.path()).unwrap(),
-            None
-        );
-        let shared = tempdir().unwrap();
-        git_repo(shared.path(), Some("https://github.com/third/web.git"));
-        assert_eq!(
-            unconnected(&action(&["create", "T"]), shared.path()).unwrap(),
             None
         );
         let elsewhere = tempdir().unwrap();
@@ -727,7 +733,7 @@ mod tests {
             unconnected(&action(&["create", "T"]), elsewhere.path()).unwrap(),
             Some((
                 "create",
-                "someone/elsewhere is not a connected repository".to_string()
+                "someone/elsewhere isn't in Actual AI yet".to_string()
             ))
         );
 
@@ -739,7 +745,7 @@ mod tests {
         ] {
             assert_eq!(
                 unconnected(&action(&args), none.path()).unwrap(),
-                Some((command, "this directory has no origin remote".to_string())),
+                Some((command, "This checkout isn't in Actual AI yet".to_string())),
                 "{args:?}"
             );
         }

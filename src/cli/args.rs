@@ -438,6 +438,9 @@ pub enum Command {
     /// Write and check ADRs in this repository, and manage your decisions in
     /// Actual AI
     Adr(AdrArgs),
+    /// Show which repository in Actual AI this checkout uses, and add it
+    /// there or point the checkout at one
+    Repo(RepoArgs),
     /// Analyze repo, fetch ADRs, tailor and write AI context files
     AdrBot(SyncArgs),
     /// Check output file state
@@ -544,12 +547,12 @@ pub struct AdvisorArgs {
     #[arg(long, value_name = "ORG_ID")]
     pub org: Option<String>,
 
-    /// Scope the query to a specific connected repository, given either as its
+    /// Scope the query to a specific repository in Actual AI, given either as its
     /// name (e.g. `actual-cli`, or `owner/actual-cli` to disambiguate a name
     /// shared across owners) or as its UUID. A name is resolved to a repo id via
     /// the connected-repos API; an unrecognized name fails with the list of
     /// repositories you can choose from. When omitted, the repository is
-    /// auto-detected from the working tree's `origin` remote; if nothing matches
+    /// found the way `actual repo show` finds it; if nothing matches
     /// (or the match is ambiguous), the query runs at the organization level.
     ///
     /// The chosen scope is remembered per repository for later `actual advisor`
@@ -913,6 +916,84 @@ pub enum AdrAction {
     Refresh(AdrRefreshArgs),
 }
 
+/// Arguments for `repo`
+#[derive(Parser, Debug)]
+#[command(
+    after_help = "Signed in, `actual login`, `actual adr create` and `actual adr refresh` add \
+    a checkout with decisions on their own, except under CI. A checkout finds its repository \
+    through --repo, then its origin remote by host, owner and name, then .actual/repo.json, \
+    then its other remotes (upstream first), then its first commit. See \
+    https://docs.actual.ai/guides/share-decisions-with-your-team."
+)]
+pub struct RepoArgs {
+    #[command(subcommand)]
+    pub action: Option<RepoAction>,
+
+    #[command(flatten)]
+    pub api: AdrApiOptions,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RepoAction {
+    /// Show which repository this checkout uses, and why
+    Show(RepoShowArgs),
+
+    /// Add this checkout's repository to your organization in Actual AI and
+    /// upload the decisions under docs/adr/
+    Add(RepoAddArgs),
+
+    /// Point this checkout at a repository in your organization, by writing
+    /// .actual/repo.json
+    Link(RepoLinkArgs),
+
+    /// Internal: upload the decisions under docs/adr/ after a refresh added
+    /// the repository. Started detached by `adr refresh`; not a user-facing
+    /// command.
+    #[command(name = "__upload", hide = true)]
+    Upload(RepoUploadArgs),
+}
+
+/// Arguments for the internal `repo __upload`
+#[derive(Parser, Debug)]
+pub struct RepoUploadArgs {
+    #[arg(long, value_name = "PATH")]
+    pub root: std::path::PathBuf,
+
+    #[command(flatten)]
+    pub api: AdrApiOptions,
+}
+
+/// Arguments for `repo show`
+#[derive(Parser, Debug)]
+pub struct RepoShowArgs {
+    #[command(flatten)]
+    pub api: AdrApiOptions,
+}
+
+/// Arguments for `repo add`
+#[derive(Parser, Debug)]
+pub struct RepoAddArgs {
+    /// Give this checkout a repository of its own, for its origin remote,
+    /// even when it uses another's decisions now, as a fork does. From then
+    /// on, the origin remote finds it; .actual/repo.json is left as it is.
+    #[arg(long)]
+    pub separate: bool,
+
+    #[command(flatten)]
+    pub api: AdrApiOptions,
+}
+
+/// Arguments for `repo link`
+#[derive(Parser, Debug)]
+pub struct RepoLinkArgs {
+    /// The repository: its id, as the web app shows it, or `owner/name`.
+    #[arg(value_name = "REPO")]
+    pub repo: String,
+
+    #[command(flatten)]
+    pub api: AdrApiOptions,
+}
+
 /// Options shared by the `adr` commands that call Actual AI.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct AdrApiOptions {
@@ -951,8 +1032,8 @@ pub struct AdrCheckArgs {
     #[arg(long)]
     pub no_cloud: bool,
 
-    /// Connected repository to compare with: its name, owner/name or id.
-    /// Defaults to the one the working tree's origin remote names.
+    /// Repository in Actual AI to compare with: its name, owner/name or id.
+    /// Defaults to the checkout's (see `actual repo show`).
     #[arg(long, value_name = "REPO")]
     pub repo: Option<String>,
 
@@ -971,8 +1052,8 @@ pub struct AdrDiscoverArgs {
     #[arg(long)]
     pub no_cloud: bool,
 
-    /// Connected repository to compare with: its name, owner/name or id.
-    /// Defaults to the one the working tree's origin remote names.
+    /// Repository in Actual AI to compare with: its name, owner/name or id.
+    /// Defaults to the checkout's (see `actual repo show`).
     #[arg(long, value_name = "REPO")]
     pub repo: Option<String>,
 
@@ -1072,8 +1153,8 @@ pub struct AdrNormalizeArgs {
 /// Arguments for `adr list`
 #[derive(Parser, Debug)]
 pub struct AdrListArgs {
-    /// Connected repository: its name, owner/name or id. Defaults to the one
-    /// the working tree's origin remote names, else the whole organization.
+    /// Repository in Actual AI: its name, owner/name or id. Defaults to the
+    /// checkout's (see `actual repo show`), else the whole organization.
     #[arg(long, value_name = "REPO")]
     pub repo: Option<String>,
 
@@ -1148,14 +1229,15 @@ pub struct AdrCreateArgs {
     pub status: Option<crate::api::adr_types::SaveStatus>,
 
     /// Repository root: where a signed-out create writes, and the checkout
-    /// whose origin remote names the connected repository signed in.
+    /// whose repository in Actual AI `create` uses signed in.
     /// Defaults to the current directory.
     #[arg(long, value_name = "PATH")]
     pub root: Option<std::path::PathBuf>,
 
-    /// Signed in: the connected repository, by its name, owner/name or id.
-    /// Defaults to the one the working tree's origin remote names; with none,
-    /// `create` writes into docs/adr/ as it does signed out.
+    /// Signed in: the repository in Actual AI, by its name, owner/name or id.
+    /// Defaults to the checkout's (see `actual repo show`); when it isn't in
+    /// Actual AI yet, `create` adds it, and where it can't (under CI or after
+    /// a removal) writes into docs/adr/ as it does signed out.
     #[arg(long, value_name = "REPO")]
     pub repo: Option<String>,
 

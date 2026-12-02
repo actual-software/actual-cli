@@ -353,7 +353,7 @@ async fn run_create_noting(
         RepoPick::Chosen(repo) => repo,
         RepoPick::Unresolved(reason) | RepoPick::Ambiguous(reason) => {
             return Err(ActualError::AdrRepoRequired(format!(
-                "Couldn't tell which connected repository the decision belongs to: {reason}."
+                "Couldn't tell which repository in Actual AI the decision belongs to: {reason}."
             )))
         }
     };
@@ -1568,7 +1568,7 @@ mod tests {
         args.repo = None;
         let err = block(run_create(&args, tmp.path(), true)).unwrap_err();
         assert!(
-            matches!(&err, ActualError::AdrRepoRequired(message) if message.contains("no origin remote")),
+            matches!(&err, ActualError::AdrRepoRequired(message) if message.contains("isn't in Actual AI yet")),
             "{err:?}"
         );
     }

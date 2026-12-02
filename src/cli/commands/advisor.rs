@@ -18,6 +18,7 @@ use crate::api::{resolve_api_url, ActualApiClient};
 use crate::auth::refresh::ensure_fresh;
 use crate::auth::store;
 use crate::cli::args::AdvisorArgs;
+use crate::cli::commands::repo::identity::{self, label, Checkout, Resolution};
 use crate::cli::ui::theme;
 use crate::config::sticky;
 use crate::config::types::StickyScope;
@@ -106,7 +107,7 @@ pub(crate) fn resolve_repo_name(
     value: &str,
     repos: &[ConnectedRepository],
 ) -> Result<String, ActualError> {
-    let matches: Vec<&ConnectedRepository> = match value.split_once('/') {
+    let matches: Vec<&ConnectedRepository> = match value.rsplit_once('/') {
         Some((owner, name)) => repos
             .iter()
             .filter(|r| {
@@ -160,71 +161,6 @@ fn ambiguous_message(value: &str, matches: &[&ConnectedRepository]) -> String {
     msg
 }
 
-/// A git remote parsed into the repository's owner and name — the
-/// `actual-software` / `actual-cli` of `git@github.com:actual-software/actual-cli.git`.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct RepoRemote {
-    owner: String,
-    name: String,
-}
-
-impl RepoRemote {
-    /// The `owner/name` form used in user-facing messages.
-    pub(crate) fn slug(&self) -> String {
-        format!("{}/{}", self.owner, self.name)
-    }
-}
-
-/// Parse a git remote URL into its owner and repository name, covering the
-/// common remote forms: SSH (`git@github.com:owner/name.git`), HTTPS
-/// (`https://github.com/owner/name(.git)`), and the `ssh://` URL variant. The
-/// last two path segments are taken as owner and name, so a scheme, an optional
-/// `user@`, and a `host:port` prefix are all tolerated. Returns `None` when the
-/// URL does not yield an owner/name pair.
-pub(crate) fn parse_git_remote_url(url: &str) -> Option<RepoRemote> {
-    let trimmed = url.trim().trim_end_matches('/');
-    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    // Split on both the path separator and the scp-style host separator, dropping
-    // empty segments (the `//` after a scheme, a leading separator).
-    let segments: Vec<&str> = without_git
-        .split(['/', ':'])
-        .filter(|s| !s.is_empty())
-        .collect();
-    if segments.len() < 2 {
-        return None;
-    }
-    Some(RepoRemote {
-        owner: segments[segments.len() - 2].to_string(),
-        name: segments[segments.len() - 1].to_string(),
-    })
-}
-
-/// Match a parsed origin remote against the org's connected repos. Prefers an
-/// exact `owner`+`name` match (case-insensitive, as GitHub owners and repo names
-/// are); when none match exactly, falls back to a name-only match so a fork whose
-/// owner differs still resolves to its connected upstream. Returns every
-/// candidate — the caller scopes on exactly one and falls back to org level on
-/// zero or several.
-pub(crate) fn match_remote_to_repos<'a>(
-    remote: &RepoRemote,
-    repos: &'a [ConnectedRepository],
-) -> Vec<&'a ConnectedRepository> {
-    let exact: Vec<&ConnectedRepository> = repos
-        .iter()
-        .filter(|r| {
-            r.external_owner.eq_ignore_ascii_case(&remote.owner)
-                && r.name.eq_ignore_ascii_case(&remote.name)
-        })
-        .collect();
-    if !exact.is_empty() {
-        return exact;
-    }
-    repos
-        .iter()
-        .filter(|r| r.name.eq_ignore_ascii_case(&remote.name))
-        .collect()
-}
-
 /// The first 8 characters of a repo id, for a compact user-facing display.
 fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
@@ -263,64 +199,51 @@ pub(crate) async fn origin_remote_url(dir: &Path) -> Option<String> {
     }
 }
 
-/// Best-effort auto-detection of the connected repo for the working tree at
-/// `dir`. Resolves the `origin` remote, matches it against the org's connected
-/// repositories, and returns the `repo_unique_id` when exactly one matches
-/// (printing the scoped repo to stderr). Returns `None` — an org-level query —
-/// when there is no remote, nothing matches, the match is ambiguous, or the
-/// lookup fails; a short note on stderr explains the fallback where it helps.
+/// Best-effort auto-detection of the repository for the working tree at
+/// `dir`, found as `actual repo show` finds it, returning its
+/// `repo_unique_id` (and printing the scope to stderr). Returns `None` — an
+/// org-level query — when nothing matches, the match is ambiguous, or the
+/// lookup fails; a short note on stderr explains the fallback.
 async fn auto_detect_repo(dir: &Path, client: &ActualApiClient, org_id: &str) -> Option<String> {
-    let url = origin_remote_url(dir).await?;
-    let remote = parse_git_remote_url(&url)?;
-    let repos = match client.list_connected_repos(org_id).await {
-        Ok(repos) => repos,
-        // A speculative lookup failure (auth, network) must not fail the command;
-        // the org-level query below surfaces any real error with better guidance.
-        Err(_) => return None,
-    };
-    let (repo_unique_id, note) =
-        detection_outcome(&remote, &match_remote_to_repos(&remote, &repos));
+    let checkout = Checkout::read(dir).await;
+    // A speculative lookup failure (auth, network) must not fail the command;
+    // the org-level query below surfaces any real error with better guidance.
+    let repos = client.list_connected_repos(org_id).await.ok()?;
+    let (resolution, _) = identity::resolve(None, &checkout, &repos).ok()?;
+    let (repo_unique_id, note) = detection_outcome(&resolution);
     eprintln!("{note}");
     repo_unique_id
 }
 
-/// The repo auto-detection scopes on, given the connected repos that match
-/// `remote`, and the note it prints on stderr. Only a single match scopes the
-/// query; none or several leave it at org level.
-fn detection_outcome(
-    remote: &RepoRemote,
-    matches: &[&ConnectedRepository],
-) -> (Option<String>, String) {
-    match matches {
-        [single] => (
-            Some(single.repo_unique_id.clone()),
+/// The repo auto-detection scopes on, and the note it prints on stderr.
+/// Only a found repository scopes the query; none or several leave it at
+/// org level.
+fn detection_outcome(resolution: &Resolution) -> (Option<String>, String) {
+    match resolution {
+        Resolution::Found { repo, .. } => (
+            Some(repo.repo_unique_id.clone()),
             format!(
                 "{} scoped to {}",
                 theme::hint("advisor"),
-                format_repo_scope(Some(&qualified_name(single)), &single.repo_unique_id)
+                format_repo_scope(Some(&label(repo)), &repo.repo_unique_id)
             ),
         ),
-        [] => (
+        Resolution::NotAdded(reason) => (
             None,
             format!(
-                "{} {} is not a connected repository; querying at org level",
+                "{} {}; querying at org level",
                 theme::hint("advisor"),
-                remote.slug()
+                sanitize_server_text(reason)
             ),
         ),
-        many => {
-            let mut note = format!(
-                "{} origin remote {} matches multiple connected repositories; \
-                 pass --repo owner/name to scope one. Querying at org level.",
+        Resolution::Ambiguous(reason) => (
+            None,
+            format!(
+                "{} {}. Querying at org level.",
                 theme::hint("advisor"),
-                remote.slug()
-            );
-            for repo in many {
-                note.push_str("\n    • ");
-                note.push_str(&sanitize_server_text(&qualified_name(repo)));
-            }
-            (None, note)
-        }
+                sanitize_server_text(reason)
+            ),
+        ),
     }
 }
 
@@ -1382,6 +1305,7 @@ mod tests {
             name: name.to_string(),
             external_owner: owner.to_string(),
             url: format!("https://github.com/{owner}/{name}"),
+            root_commit: None,
         }
     }
 
@@ -1642,161 +1566,10 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_git_remote_url_forms() {
-        let expect = |o: &str, n: &str| {
-            Some(RepoRemote {
-                owner: o.to_string(),
-                name: n.to_string(),
-            })
-        };
-        // SSH scp-like, with and without the .git suffix.
-        assert_eq!(
-            parse_git_remote_url("git@github.com:actual-software/actual-cli.git"),
-            expect("actual-software", "actual-cli")
-        );
-        assert_eq!(
-            parse_git_remote_url("git@github.com:actual-software/actual-cli"),
-            expect("actual-software", "actual-cli")
-        );
-        // HTTPS, with .git / without / with a trailing slash.
-        assert_eq!(
-            parse_git_remote_url("https://github.com/actual-software/actual-cli.git"),
-            expect("actual-software", "actual-cli")
-        );
-        assert_eq!(
-            parse_git_remote_url("https://github.com/actual-software/actual-cli"),
-            expect("actual-software", "actual-cli")
-        );
-        assert_eq!(
-            parse_git_remote_url("https://github.com/actual-software/actual-cli/"),
-            expect("actual-software", "actual-cli")
-        );
-        // ssh:// URL form carrying a port segment.
-        assert_eq!(
-            parse_git_remote_url("ssh://git@github.com:22/actual-software/actual-cli.git"),
-            expect("actual-software", "actual-cli")
-        );
-        // Surrounding whitespace is trimmed.
-        assert_eq!(
-            parse_git_remote_url("  git@github.com:actual-software/actual-cli.git\n"),
-            expect("actual-software", "actual-cli")
-        );
-    }
-
-    #[test]
-    fn test_parse_git_remote_url_rejects_unparseable() {
-        assert!(parse_git_remote_url("").is_none());
-        assert!(parse_git_remote_url("garbage").is_none());
-        assert!(parse_git_remote_url("/").is_none());
-    }
-
-    #[test]
-    fn test_repo_remote_debug_eq_and_slug() {
-        let a = RepoRemote {
-            owner: "o".to_string(),
-            name: "n".to_string(),
-        };
-        // eq false paths: name differs, then owner differs.
-        assert_ne!(
-            a,
-            RepoRemote {
-                owner: "o".to_string(),
-                name: "other".to_string()
-            }
-        );
-        assert_ne!(
-            a,
-            RepoRemote {
-                owner: "x".to_string(),
-                name: "n".to_string()
-            }
-        );
-        // eq true path.
-        assert_eq!(
-            a,
-            RepoRemote {
-                owner: "o".to_string(),
-                name: "n".to_string()
-            }
-        );
-        // Debug + slug.
-        assert!(format!("{a:?}").contains('o'));
-        assert_eq!(a.slug(), "o/n");
-    }
-
-    #[test]
     fn test_short_id_takes_first_eight_chars() {
         assert_eq!(short_id("33333333-3333-3333-3333-333333333333"), "33333333");
         // A value shorter than 8 chars is returned whole.
         assert_eq!(short_id("abc"), "abc");
-    }
-
-    #[test]
-    fn test_match_remote_exact_owner_and_name() {
-        let remote = RepoRemote {
-            owner: "actual-software".to_string(),
-            name: "actual-cli".to_string(),
-        };
-        let repos = vec![
-            repo("actual-software", "actual-cli", "id-cli"),
-            repo("other", "web", "id-web"),
-        ];
-        let m = match_remote_to_repos(&remote, &repos);
-        assert_eq!(m.len(), 1);
-        assert_eq!(m[0].repo_unique_id, "id-cli");
-    }
-
-    #[test]
-    fn test_match_remote_is_case_insensitive() {
-        let remote = RepoRemote {
-            owner: "Actual-Software".to_string(),
-            name: "Actual-CLI".to_string(),
-        };
-        let repos = vec![repo("actual-software", "actual-cli", "id-cli")];
-        let m = match_remote_to_repos(&remote, &repos);
-        assert_eq!(m.len(), 1);
-        assert_eq!(m[0].repo_unique_id, "id-cli");
-    }
-
-    #[test]
-    fn test_match_remote_name_only_fallback_for_fork() {
-        // A fork's owner differs, but the unique name resolves to the upstream.
-        let remote = RepoRemote {
-            owner: "my-fork".to_string(),
-            name: "actual-cli".to_string(),
-        };
-        let repos = vec![
-            repo("actual-software", "actual-cli", "id-cli"),
-            repo("other", "web", "id-web"),
-        ];
-        let m = match_remote_to_repos(&remote, &repos);
-        assert_eq!(m.len(), 1);
-        assert_eq!(m[0].repo_unique_id, "id-cli");
-    }
-
-    #[test]
-    fn test_match_remote_empty_when_nothing_matches() {
-        let remote = RepoRemote {
-            owner: "who".to_string(),
-            name: "unknown".to_string(),
-        };
-        let repos = vec![repo("actual-software", "actual-cli", "id-cli")];
-        assert!(match_remote_to_repos(&remote, &repos).is_empty());
-    }
-
-    #[test]
-    fn test_match_remote_many_when_name_shared_across_owners() {
-        // The fork owner matches neither; the shared name is ambiguous.
-        let remote = RepoRemote {
-            owner: "my-fork".to_string(),
-            name: "cli".to_string(),
-        };
-        let repos = vec![
-            repo("actual-software", "cli", "id-a"),
-            repo("other-org", "cli", "id-b"),
-        ];
-        let m = match_remote_to_repos(&remote, &repos);
-        assert_eq!(m.len(), 2);
     }
 
     #[tokio::test]
@@ -1883,12 +1656,11 @@ mod tests {
             r#"[{"repo_unique_id":"\u001b[2Jid-a-1234","name":"cli\u0007","external_owner":"\u001b[31mevil"},{"repo_unique_id":"id-b","name":"cli","external_owner":"other\u007f"}]"#,
         )
         .unwrap();
-        let remote = RepoRemote {
-            owner: "evil".to_string(),
-            name: "cli".to_string(),
+        let found = Resolution::Found {
+            repo: repos[0].clone(),
+            via: crate::cli::commands::repo::identity::Via::Remote("origin".to_string()),
         };
-
-        let (id, note) = detection_outcome(&remote, &[&repos[0]]);
+        let (id, note) = detection_outcome(&found);
         // The query still scopes on the id exactly as the API sent it.
         assert_eq!(id.as_deref(), Some("\x1b[2Jid-a-1234"));
         assert_eq!(
@@ -1898,15 +1670,14 @@ mod tests {
                 theme::hint("advisor")
             )
         );
-
-        let (id, note) = detection_outcome(&remote, &[&repos[0], &repos[1]]);
+        let (id, note) = detection_outcome(&Resolution::Ambiguous(
+            "The origin remote matches \u{1b}[31mevil/cli and other/cli".to_string(),
+        ));
         assert_eq!(id, None);
         assert_eq!(
             note,
             format!(
-                "{} origin remote evil/cli matches multiple connected repositories; \
-                 pass --repo owner/name to scope one. Querying at org level.\
-                 \n    • [31mevil/cli\n    • other/cli",
+                "{} The origin remote matches [31mevil/cli and other/cli. Querying at org level.",
                 theme::hint("advisor")
             )
         );

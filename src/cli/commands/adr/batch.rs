@@ -36,9 +36,7 @@ use crate::adr::overlap::{find_overlaps, ExistingDecision};
 use crate::adr::refresh::in_drafts;
 use crate::adr::save_check::check_markdown;
 use crate::api::adr_types::{Decision, ImportRequest, ImportResponse, SaveStatus};
-use crate::auth::store;
 use crate::cli::args::{AdrApiOptions, AdrCreateArgs};
-use crate::cli::commands::advisor::{origin_remote_url, parse_git_remote_url};
 use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
@@ -110,6 +108,27 @@ pub(super) fn exec_create_all(args: &AdrCreateArgs) -> Result<(), ActualError> {
         print!("{}", render(&report));
     }
     finish(&report, stop)
+}
+
+/// Send the decision files under `root/docs/adr/` that Actual AI doesn't
+/// have yet to the checkout's repository, as `create --all` does, without
+/// printing, and return how many were saved.
+pub(crate) fn upload_decisions(root: &Path, api: &AdrApiOptions) -> Result<usize, ActualError> {
+    let run = Run {
+        allow_duplicate: false,
+    };
+    let target = Target { repo: None, api };
+    let (report, stop) = runtime()?.block_on(run_publish(
+        &target,
+        root,
+        run,
+        &today(),
+        &mut std::io::sink(),
+    ))?;
+    match stop {
+        Some(e) => Err(e),
+        None => Ok(report.saved.len()),
+    }
 }
 
 /// The run's outcome: the error that stopped it, else a failure when a file
@@ -224,16 +243,6 @@ impl Book {
         }
     }
 
-    /// The record of the repository a run sends to: the one `--repo` names,
-    /// as it names it, else the origin remote's.
-    async fn open(org_id: &str, repo_flag: Option<&str>, root: &Path) -> Self {
-        let repo = match repo_flag {
-            Some(flag) => Some(flag.to_string()),
-            None => origin_remote_url(root).await.as_deref().and_then(slug),
-        };
-        Self::at(record::dir(), org_id, repo)
-    }
-
     fn entry(&self, name: &str) -> Option<&Entry> {
         self.record.files.get(name)
     }
@@ -251,11 +260,6 @@ impl Book {
     }
 }
 
-/// The `owner/name` a remote URL names.
-fn slug(url: &str) -> Option<String> {
-    parse_git_remote_url(url).map(|remote| remote.slug())
-}
-
 /// The files under `root/docs/adr/` the next `create --all` would send, as
 /// the repository names them and in path order, judged with no request
 /// against `decisions`, the repository's decisions as the caller read them.
@@ -263,18 +267,18 @@ fn slug(url: &str) -> Option<String> {
 /// record doesn't show this text as sent already (a skip's reason can lapse,
 /// so a skipped file is weighed again), and the decision it was saved as, if
 /// any, is a draft in `decisions` or missing from it. The record is the one
-/// for organization `org_id` and the repository the remote URL `remote`
-/// names, under `record_dir`, or [`record::dir`] when that is `None`.
+/// for organization `org_id` and the repository `repo_id`, under
+/// `record_dir`, or [`record::dir`] when that is `None`.
 pub(super) fn unsent_paths(
     root: &Path,
     decisions: &[Decision],
     org_id: &str,
-    remote: &str,
+    repo_id: &str,
     today: &str,
     record_dir: Option<&Path>,
 ) -> Vec<String> {
     let dir = record_dir.map(Path::to_path_buf).or_else(record::dir);
-    let book = Book::at(dir, org_id, slug(remote));
+    let book = Book::at(dir, org_id, Some(repo_id.to_string()));
     let known = Known::new(decisions.to_vec());
     let mut paths = Vec::new();
     for file in files::discover(root).decisions {
@@ -337,10 +341,14 @@ async fn run_publish(
         return Ok((report, None));
     }
 
-    // The record is the sign-in organization's, read from disk with no
-    // request.
-    let creds = store::load()?.ok_or(ActualError::NotLoggedIn)?;
-    let book = Book::open(&creds.organization_id, target.repo, root).await;
+    let cloud = open_cloud(target, root).await?;
+    // The record is the repository's, by its id, so a checkout that moves
+    // to another repository (`actual repo add --separate`) sends there too.
+    let book = Book::at(
+        record::dir(),
+        &cloud.session.org_id,
+        Some(cloud.repo.id.clone()),
+    );
     let pending: Vec<Pending<'_>> = candidates
         .into_iter()
         .filter_map(|file| {
@@ -350,7 +358,6 @@ async fn run_publish(
         })
         .collect();
 
-    let cloud = open_cloud(target, root).await?;
     report.repo_unique_id = Some(cloud.repo.id.clone());
     report.repo_label = cloud.repo.label.clone();
     let mut publishing = Publishing {
@@ -578,7 +585,7 @@ async fn open_cloud(target: &Target<'_>, root: &Path) -> Result<Cloud, ActualErr
         RepoPick::Chosen(repo) => repo,
         RepoPick::Unresolved(reason) | RepoPick::Ambiguous(reason) => {
             return Err(ActualError::AdrRepoRequired(format!(
-                "Couldn't tell which connected repository the decisions belong to: {reason}."
+                "Couldn't tell which repository in Actual AI the decisions belong to: {reason}."
             )))
         }
     };
@@ -873,6 +880,7 @@ mod tests {
     use super::super::tests::{api, git_repo, sign_in, CONNECTED, ORG, REPO};
     use super::*;
     use crate::adr::files::RenameOutcome;
+    use crate::auth::store;
     use crate::cli::args::{AdrArgs, AdrContentArgs};
     use crate::testutil::{EnvGuard, ENV_MUTEX};
     use clap::Parser;
@@ -1064,11 +1072,11 @@ mod tests {
         runtime().unwrap().block_on(future)
     }
 
-    /// The test checkout's record key.
+    /// The test checkout's record key: its repository's id.
     fn key() -> Key {
         Key {
             org_id: ORG.to_string(),
-            repo: "actual-software/actual-cli".to_string(),
+            repo: REPO.to_string(),
         }
     }
 
@@ -1625,7 +1633,7 @@ mod tests {
         );
         let records = tmp.path().join("adr-create-all");
         let decisions = [decision(NEW_A, "Use Postgres for storage", "draft")];
-        let listed = unsent_paths(root, &decisions, ORG, ORIGIN, TODAY, Some(&records));
+        let listed = unsent_paths(root, &decisions, ORG, REPO, TODAY, Some(&records));
         assert_eq!(listed, ["docs/adr/a.md"]);
         let mut server = mockito::Server::new();
         connected(&mut server);
@@ -1946,7 +1954,7 @@ mod tests {
         let mut server = mockito::Server::new();
         let err = publish(&all_args(&server), root, create_all(false), &mut Vec::new()).err();
         assert!(
-            matches!(&err, Some(ActualError::AdrRepoRequired(m)) if m.contains("no origin remote")),
+            matches!(&err, Some(ActualError::AdrRepoRequired(m)) if m.contains("isn't in Actual AI yet")),
             "{err:?}"
         );
         let args = AdrCreateArgs {
@@ -2418,7 +2426,7 @@ mod tests {
             decision(NEW_A, "Keep a changelog", "active"),
             decision(NEW_H, "Version the API in its path", "draft"),
         ];
-        let listed = unsent_paths(root, &decisions, ORG, ORIGIN, TODAY, Some(records.path()));
+        let listed = unsent_paths(root, &decisions, ORG, REPO, TODAY, Some(records.path()));
         // e.md looks like decision NEW_A, the Redis file is named for one,
         // f.md doesn't govern, and drafts/ is left out.
         assert_eq!(listed, ["docs/adr/a.md", "docs/adr/c.md", "docs/adr/h.md"]);
@@ -2436,7 +2444,7 @@ mod tests {
         ));
         let mut lapsed = decisions.to_vec();
         lapsed[4] = decision(NEW_A, "Keep a changelog", "archived");
-        let listed = unsent_paths(root, &lapsed, ORG, ORIGIN, TODAY, Some(records.path()));
+        let listed = unsent_paths(root, &lapsed, ORG, REPO, TODAY, Some(records.path()));
         assert_eq!(
             listed,
             [
@@ -2447,16 +2455,16 @@ mod tests {
             ]
         );
 
-        // With no record, for a remote that names no repository or in an
-        // empty config directory, each file sent before looks like the
-        // decision it became.
+        // With no record, for another repository or in an empty config
+        // directory, each file sent before looks like the decision it
+        // became.
         let config = tempdir().unwrap();
         let _g1 = EnvGuard::remove("ACTUAL_CONFIG");
         let _g2 = EnvGuard::set("ACTUAL_CONFIG_DIR", config.path().to_str().unwrap());
         let _no_token = EnvGuard::remove("ACTUAL_TOKEN");
-        for remote in ["not a remote", ORIGIN] {
-            let listed = unsent_paths(root, &decisions, ORG, remote, TODAY, None);
-            assert_eq!(listed, ["docs/adr/a.md"], "{remote}");
+        for repo in ["another-repository", REPO] {
+            let listed = unsent_paths(root, &decisions, ORG, repo, TODAY, None);
+            assert_eq!(listed, ["docs/adr/a.md"], "{repo}");
         }
     }
 

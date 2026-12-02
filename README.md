@@ -48,7 +48,7 @@ It runs on macOS and Linux. [Install the CLI](https://docs.actual.ai/install-cli
 
 ## Signing in (optional)
 
-The checks and `actual rules` run signed out, so you can skip this step. To connect the CLI to your Actual AI account, `actual login` signs you in through your browser and stores your credentials locally. `actual whoami` shows the signed-in account and organization, and `actual logout` signs you out. On a machine with no browser, such as a CI runner, set `ACTUAL_TOKEN` to a token from `actual auth create-token` instead; see [Unattended agents and CI](https://docs.actual.ai/guides/unattended-agents-and-ci).
+The checks and `actual rules` run signed out, so you can skip this step. To connect the CLI to your Actual AI account, `actual login` signs you in through your browser and stores your credentials locally. Run in a checkout with decisions that your organization doesn't have yet, it also adds that repository to your organization in Actual AI, with or without GitHub, and says how to undo it; `actual repo` shows which repository a checkout uses. See [Share decisions with your team](https://docs.actual.ai/guides/share-decisions-with-your-team). `actual whoami` shows the signed-in account and organization, and `actual logout` signs you out. On a machine with no browser, such as a CI runner, set `ACTUAL_TOKEN` to a token from `actual auth create-token` instead; see [Unattended agents and CI](https://docs.actual.ai/guides/unattended-agents-and-ci).
 
 ## Adding decisions
 
@@ -58,7 +58,7 @@ Keep your team's architecture decisions under `docs/adr/`. Signed out, `actual a
 actual adr new "Use Postgres for storage" --policy "MUST: Services store relational data in Postgres."
 ```
 
-Every decision it writes signed out is accepted, so the checks read it at once; review one an agent wrote before you commit it, as you would any change. A draft that an older CLI wrote from an agent's shell is read by no check until `actual adr publish <id>` accepts it. You can also manage your decisions at [app.actual.ai](https://app.actual.ai) and merge the pull request it opens. Either way, each decision lands in `docs/adr/`, with the rule file the checks read beside it under `.actual/rules/`. `actual rules ls` lists what the CLI read and warns about anything it couldn't.
+Every decision it writes signed out is accepted, so the checks read it at once; review one an agent wrote before you commit it, as you would any change. A draft that an older CLI wrote from an agent's shell is read by no check until `actual adr publish <id>` accepts it. You can also manage your decisions at [app.actual.ai](https://app.actual.ai); signed in, `actual adr refresh`, which the plugin's hooks run, writes their rule files, and for a repository connected through GitHub, Actual AI also opens a pull request. Either way, each decision lands in `docs/adr/`, with the rule file the checks read beside it under `.actual/rules/`. `actual rules ls` lists what the CLI read and warns about anything it couldn't.
 
 `actual adr check` runs Actual AI's save check on the decision files under `docs/adr/` before you commit them. Signed in, `actual adr new` and `actual adr create` save a decision to your Actual AI account instead: accepted when you run them at a terminal, and a draft when an agent, a script or CI does, unless `--status` says otherwise. `list`, `show`, `update`, `publish` and the other `actual adr` commands manage it there. The [`actual adr` reference](https://docs.actual.ai/cli/adr) covers each one.
 
