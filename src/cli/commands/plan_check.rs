@@ -82,8 +82,10 @@
 //! first. A rank now scores each candidate in one short answer, about 4
 //! seconds on claude-cli and 9 on codex-cli, and it adds 0.10 to 0.20 to the
 //! share of governing rules among the first ten selected, on a plan and on a
-//! diff (measured over 25 merged pull requests from one repository;
-//! `docs/RULE_SELECTION.md` has the numbers). It runs only when the prefilter
+//! diff (measured over 25 merged pull requests from one repository; the last
+//! copy of `docs/RULE_SELECTION.md` has the numbers,
+//! <https://github.com/actual-software/actual-cli/blob/1724271006bc5573b2d973f5f0bd9d5734731f0b/docs/RULE_SELECTION.md>).
+//! It runs only when the prefilter
 //! finds more documents than `--limit` (20 here) keeps. So every mode runs it unless
 //! `--no-rank` is given, and in a hook it keeps to
 //! [`GATE_RANK_BUDGET`](crate::rules::scope::rank::GATE_RANK_BUDGET), falling
