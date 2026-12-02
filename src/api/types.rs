@@ -185,6 +185,76 @@ pub struct ConnectedRepository {
     pub external_owner: String,
     #[serde(default)]
     pub url: String,
+    /// The SHA of the repository's first commit, when Actual AI knows it.
+    /// An older api-service doesn't send it.
+    #[serde(default)]
+    pub root_commit: Option<String>,
+}
+
+/// Request body for `POST /v1/gcp/product/repositories`, which adds a
+/// repository to the organization, or returns the one it already has with
+/// the same host, owner and name. With host `local` the owner is ignored and
+/// the root commit, which is required, is the repository's identity.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RegisterRepoRequest {
+    pub organization_id: String,
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_commit: Option<String>,
+    /// Sent by an add the person didn't ask for, so a repository an admin
+    /// removed isn't added again (409 `repository_removed`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
+}
+
+/// Request body for `PATCH /v1/gcp/product/repositories/{id}`, which moves a
+/// repository added without GitHub to the remote its checkout now has.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UpdateRepoRequest {
+    pub organization_id: String,
+    /// The new remote, sent with `owner` and `name` or not at all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The checkout's first commit: it must be the stored one to change the
+    /// remote, and alone it fills a repository that has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_commit: Option<String>,
+}
+
+/// The repository `POST` and `PATCH /v1/gcp/product/repositories` answer
+/// with.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RegisteredRepo {
+    pub repo_unique_id: String,
+    /// Whether this request added it; `false` when it was there already.
+    #[serde(default)]
+    pub created: bool,
+    pub external_owner: String,
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub organization_name: Option<String>,
+}
+
+impl From<&RegisteredRepo> for ConnectedRepository {
+    fn from(repo: &RegisteredRepo) -> Self {
+        Self {
+            repo_unique_id: repo.repo_unique_id.clone(),
+            name: repo.name.clone(),
+            external_owner: repo.external_owner.clone(),
+            url: repo.url.clone(),
+            root_commit: None,
+        }
+    }
 }
 
 /// Response body for `GET /v1/connected-repos`. `repositories` defaults to empty

@@ -11,12 +11,57 @@ use crate::api::types::{
     CanonicalIRFacet, CanonicalIRPayload, CategoriesResponse, ConnectedReposErrorBody,
     ConnectedRepository, FrameworksResponse, GetConnectedReposResponse, HealthResponse,
     LanguagesResponse, MatchFramework, MatchOptions, MatchProject, MatchRequest, MatchResponse,
-    PlanGovernanceEventRequest, PlanGovernanceEventResponse, PlanGovernanceReply, TelemetryRequest,
+    PlanGovernanceEventRequest, PlanGovernanceEventResponse, PlanGovernanceReply,
+    RegisterRepoRequest, RegisteredRepo, TelemetryRequest, UpdateRepoRequest,
 };
+
 use crate::config::types::Config;
 use crate::error::{sanitize_server_text, ActualError};
 
 mod adr;
+
+/// Why adding or updating a repository didn't happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoWriteError {
+    /// The api-service has no such route yet.
+    Unsupported,
+    /// Actual AI couldn't be reached, or failed (5xx): worth trying again.
+    Unavailable(String),
+    /// Actual AI turned the request down (4xx), with its `error` code, its
+    /// message, and the organization's name when the body carries it.
+    Refused {
+        status: u16,
+        code: String,
+        message: String,
+        organization_name: Option<String>,
+    },
+}
+
+impl std::fmt::Display for RepoWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported => {
+                f.write_str("Your Actual AI doesn't support adding repositories from the CLI yet.")
+            }
+            Self::Unavailable(reason) => write!(f, "Actual AI couldn't be reached ({reason})"),
+            Self::Refused {
+                status, message, ..
+            } if message.is_empty() => write!(f, "Actual AI turned this down (HTTP {status})"),
+            Self::Refused { message, .. } => write!(f, "Actual AI turned this down: {message}"),
+        }
+    }
+}
+
+/// The flat `{error, message}` body the repository routes answer errors with.
+#[derive(serde::Deserialize, Default)]
+struct RepoErrorBody {
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    organization_name: Option<String>,
+}
 
 pub const DEFAULT_API_URL: &str = "https://api-service.api.prod.actual.ai";
 
@@ -225,6 +270,72 @@ impl ActualApiClient {
             .await
             .map(|body| body.repositories)
             .map_err(|e| ActualError::ApiError(e.to_string()))
+    }
+
+    /// Add a repository to the organization (`POST
+    /// /v1/gcp/product/repositories`), or get the one it already has with the
+    /// same remote. Sent once, with no retry, as `start_advisor_query` is.
+    pub async fn register_repo(
+        &self,
+        request: &RegisterRepoRequest,
+    ) -> Result<RegisteredRepo, RepoWriteError> {
+        let url = format!("{}/v1/gcp/product/repositories", self.base_url);
+        self.write_repo(self.client.post(&url).json(request)).await
+    }
+
+    /// Move a repository added without GitHub to its checkout's remote
+    /// (`PATCH /v1/gcp/product/repositories/{id}`). Sent once, with no retry.
+    pub async fn update_repo(
+        &self,
+        repo_unique_id: &str,
+        request: &UpdateRepoRequest,
+    ) -> Result<RegisteredRepo, RepoWriteError> {
+        let url = format!(
+            "{}/v1/gcp/product/repositories/{repo_unique_id}",
+            self.base_url
+        );
+        self.write_repo(self.client.patch(&url).json(request)).await
+    }
+
+    async fn write_repo(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<RegisteredRepo, RepoWriteError> {
+        use reqwest::StatusCode;
+        let response = self
+            .authed(request)
+            .send()
+            .await
+            .map_err(|e| RepoWriteError::Unavailable(e.to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            return response
+                .json::<RegisteredRepo>()
+                .await
+                .map_err(|e| RepoWriteError::Unavailable(e.to_string()));
+        }
+        if status.is_server_error() {
+            return Err(RepoWriteError::Unavailable(format!("HTTP {status}")));
+        }
+        let body = response.json::<RepoErrorBody>().await.unwrap_or_default();
+        // A 404 the route answers carries `not_found`; any other is an
+        // api-service without the route.
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) && body.error != "not_found"
+        {
+            return Err(RepoWriteError::Unsupported);
+        }
+        Err(RepoWriteError::Refused {
+            status: status.as_u16(),
+            code: sanitize_server_text(&body.error),
+            message: sanitize_server_text(&body.message),
+            organization_name: body
+                .organization_name
+                .map(|name| sanitize_server_text(&name))
+                .filter(|name| !name.is_empty()),
+        })
     }
 
     /// Map a non-success connected-repos response to an error. This endpoint
@@ -2437,5 +2548,66 @@ mod tests {
             .with_bearer("t");
         let err = client.list_connected_repos("org").await.unwrap_err();
         assert!(matches!(err, ActualError::ApiError(_)));
+    }
+
+    #[tokio::test]
+    async fn repo_writes_tell_a_missing_route_from_a_refusal() {
+        let request = RegisterRepoRequest {
+            organization_id: "org".to_string(),
+            host: "gitlab.com".to_string(),
+            owner: "acme/platform".to_string(),
+            name: "api".to_string(),
+            default_branch: None,
+            root_commit: Some("abc".to_string()),
+            automatic: true,
+        };
+        type Expected = fn(&RepoWriteError) -> bool;
+        let cases: [(usize, &str, Expected); 6] = [
+            // An api-service without the route answers its own 404.
+            (404, "Cannot POST", |e| {
+                matches!(e, RepoWriteError::Unsupported)
+            }),
+            // Fastify's, as an api-service released before the route sends it.
+            (
+                404,
+                r#"{"message":"Route POST:/v1/gcp/product/repositories not found","error":"Not Found","statusCode":404}"#,
+                |e| matches!(e, RepoWriteError::Unsupported),
+            ),
+            // The route's 404 says the caller isn't a member.
+            (
+                404,
+                r#"{"error":"not_found","message":"Not found"}"#,
+                |e| matches!(e, RepoWriteError::Refused { status: 404, code, .. } if code == "not_found"),
+            ),
+            (
+                409,
+                r#"{"error":"repository_removed","message":"m","organization_name":"Acme"}"#,
+                |e| {
+                    matches!(e, RepoWriteError::Refused { status: 409, code, organization_name: Some(org), .. }
+                        if code == "repository_removed" && org == "Acme")
+                },
+            ),
+            (403, "{}", |e| {
+                matches!(e, RepoWriteError::Refused { status: 403, .. })
+            }),
+            (503, "", |e| matches!(e, RepoWriteError::Unavailable(_))),
+        ];
+        for (status, body, expected) in cases {
+            let mut server = mockito::Server::new_async().await;
+            // Sent once: a write is never retried.
+            let mock = server
+                .mock("POST", "/v1/gcp/product/repositories")
+                .with_status(status)
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+            let client = ActualApiClient::new(&server.url())
+                .unwrap()
+                .with_bearer("t");
+            let err = client.register_repo(&request).await.unwrap_err();
+            assert!(expected(&err), "HTTP {status} {body}: {err:?}");
+            mock.assert_async().await;
+        }
     }
 }

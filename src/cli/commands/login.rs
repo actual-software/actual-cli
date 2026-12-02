@@ -6,7 +6,7 @@
 
 use crate::auth::oauth::{self, OAuthConfig, DEFAULT_LOGIN_TIMEOUT};
 use crate::auth::store::{self, StoredCredentials};
-use crate::cli::args::LoginArgs;
+use crate::cli::args::{AdrApiOptions, LoginArgs};
 use crate::cli::commands::whoami::server_row;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
@@ -34,6 +34,7 @@ pub fn exec(args: &LoginArgs) -> Result<(), ActualError> {
 
     store::save(&creds)?;
     print_success(&creds);
+    crate::cli::commands::repo::after_login(&AdrApiOptions::default());
     Ok(())
 }
 
@@ -45,6 +46,7 @@ fn exec_device(base_url: String) -> Result<(), ActualError> {
     let creds = build_runtime()?.block_on(oauth::device_login(&cfg, &print_device_prompt))?;
     store::save(&creds)?;
     print_success(&creds);
+    crate::cli::commands::repo::after_login(&AdrApiOptions::default());
     Ok(())
 }
 

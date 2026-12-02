@@ -203,13 +203,19 @@ pub struct Unresolved {
     pub remote: String,
     pub reason: String,
     pub at: DateTime<Utc>,
+    /// What adding it ran into, said once until it changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 impl Unresolved {
     /// Whether `self` found what `last` did, for the same organization and
     /// remote, so a person has heard about it already.
     pub fn repeats(&self, last: &Unresolved) -> bool {
-        self.org_id == last.org_id && self.remote == last.remote && self.reason == last.reason
+        self.org_id == last.org_id
+            && self.remote == last.remote
+            && self.reason == last.reason
+            && self.problem == last.problem
     }
 }
 

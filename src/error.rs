@@ -183,6 +183,10 @@ pub enum ActualError {
     /// which one from the working tree.
     #[error("{0}")]
     AdrRepoRequired(String),
+    /// `actual repo add` or `actual repo link` couldn't tell which
+    /// repository is meant. The message names the command that settles it.
+    #[error("{0}")]
+    RepoChoice(String),
     /// `actual adr create` stopped before Actual AI saved anything: the save
     /// couldn't reach it, or the read before the save failed. The message
     /// says which, without [`Self::ApiError`]'s prefix in front of its own.
@@ -295,6 +299,7 @@ impl ActualError {
             | Self::SelfUpdateRefused { .. }
             | Self::AdrAccessDenied { .. }
             | Self::AdrRepoRequired(_)
+            | Self::RepoChoice(_)
             | Self::AdrPathway(_)
             | Self::InvalidArgument(_)
             | Self::ActualTokenRefused(_) => 2,
@@ -378,7 +383,7 @@ impl ActualError {
             | Self::AdrDuplicate { hint, .. }
             | Self::AdrCreateUnconfirmed { hint, .. } => Some(Cow::Owned(hint.clone())),
             Self::AdrRepoRequired(_) => Some(Cow::Borrowed(
-                "Run it in a connected repository's checkout, or pass --repo owner/name",
+                "Run `actual repo add` in the repository's checkout, or pass --repo owner/name",
             )),
             Self::AdrNotFound(_) => Some(Cow::Borrowed(
                 "actual adr list  (it prints each decision's id)",
@@ -1296,6 +1301,11 @@ mod tests {
         let repo = ActualError::AdrRepoRequired("no repository".to_string());
         assert_eq!(repo.exit_code(), 2);
         assert!(repo.hint().unwrap().contains("--repo"));
+
+        // Its message names the fix, so no other hint competes with it.
+        let choice = ActualError::RepoChoice("Run `actual repo link <owner/name>`.".to_string());
+        assert_eq!(choice.exit_code(), 2);
+        assert_eq!(choice.hint(), None);
 
         let pathway =
             ActualError::AdrPathway("Signed out, `accept` has nothing to act on.".to_string());

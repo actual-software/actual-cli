@@ -25,7 +25,7 @@ use std::io::{Read, Write};
 
 use chrono::Utc;
 
-use crate::cli::args::{AdrAction, Command, RulesAction, SessionAction};
+use crate::cli::args::{AdrAction, Command, RepoAction, RulesAction, SessionAction};
 use crate::cli::commands::hook_host::HookHost;
 use crate::update_check::{self, CURRENT_VERSION, RELEASE_BUILD};
 
@@ -211,6 +211,11 @@ fn role(command: &Command) -> Role {
         Command::PlanCheckOverride(args) => hook(args.claude_hook, false, Reply::Silent),
         Command::Session(session) => match &session.action {
             SessionAction::Summary(args) => hook(args.claude_hook, args.codex_hook, Reply::Silent),
+        },
+        Command::Repo(repo) => match &repo.action {
+            // A refresh's background upload, which nobody reads.
+            Some(RepoAction::Upload(_)) => Role::Exempt,
+            _ => Role::Command,
         },
         Command::Adr(adr) => match &adr.action {
             // The plugin's hooks run it, and it exits 0 whatever happens.

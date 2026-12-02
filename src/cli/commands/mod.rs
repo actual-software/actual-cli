@@ -39,6 +39,7 @@ mod override_telemetry;
 pub mod plan_check;
 mod plan_check_hook;
 pub mod plugin_update;
+pub mod repo;
 pub mod rules;
 pub mod rules_brief;
 pub mod rules_rank;

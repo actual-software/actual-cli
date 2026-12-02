@@ -39,7 +39,7 @@ use std::time::Duration;
 use chrono::Utc;
 use serde::Serialize;
 
-use super::{json_text, pick_repo, runtime, today, RepoPick, Session};
+use super::{json_text, runtime, today, Session};
 use crate::adr::context_file::Policy;
 use crate::adr::files::{rule_files_by_id, DECISION_DIR, RULES_DIR};
 use crate::adr::header::REPOSITORY_ROOT;
@@ -52,8 +52,9 @@ use crate::api::{resolve_api_url, ActualApiClient};
 use crate::auth::refresh::{needs_refresh, turned_down};
 use crate::auth::store::{self, StoredCredentials};
 use crate::cli::args::{AdrApiOptions, AdrRefreshArgs};
-use crate::cli::commands::advisor::origin_remote_url;
 use crate::cli::commands::brief_ledger;
+use crate::cli::commands::repo::identity::{label, Checkout, Pointer, Resolution, POINTER_FILE};
+use crate::cli::commands::repo::{self, AddedJson, Trigger};
 use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::ui::theme;
 use crate::error::ActualError;
@@ -115,6 +116,17 @@ pub(super) struct Report {
     pub(super) recommendation: Option<&'static str>,
     pub(super) message: Option<String>,
     pub(super) problems: Vec<String>,
+    /// The repository this refresh added, or an earlier run's add it
+    /// announces; `message` starts with its "Added …" line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) added: Option<AddedJson>,
+    /// The checkout whose add `added` announces, forgotten once printed.
+    #[serde(skip)]
+    pub(super) added_root: Option<PathBuf>,
+    /// Signed in, the rule files followed `docs/adr/`: the checkout's
+    /// repository isn't in Actual AI.
+    #[serde(skip)]
+    pub(super) from_docs: bool,
 }
 
 pub(super) fn exec_refresh(args: &AdrRefreshArgs) -> Result<(), ActualError> {
@@ -124,6 +136,9 @@ pub(super) fn exec_refresh(args: &AdrRefreshArgs) -> Result<(), ActualError> {
         println!("{}", json_text(&report));
     } else {
         print!("{}", render(&report));
+    }
+    if let Some(root) = &report.added_root {
+        repo::announced(root);
     }
     Ok(())
 }
@@ -152,6 +167,10 @@ pub(super) fn refresh(
     let mut create_all = None;
     // Signed in, why no connected repository is the checkout's.
     let mut no_repo: Option<String> = None;
+    // What the repository lookup has for the person, and an add this
+    // refresh made.
+    let said = std::cell::RefCell::new(Said::default());
+    let mut added_now: Option<AddedNow> = None;
     // What this refresh learned of the changed-since point, applied to the
     // record as it is at save time: a background read may have saved a
     // newer one meanwhile.
@@ -192,7 +211,7 @@ pub(super) fn refresh(
                     entry.origin == Origin::ActualAi && !on_disk.contains_key(id)
                 }),
             };
-            match read_cloud(root, &creds, &args.api, args.timeout_ms, cached) {
+            match read_cloud(root, &creds, &args.api, args.timeout_ms, cached, &said) {
                 Ok(read) => {
                     let sources = rule_sources(&read.decisions);
                     let plan =
@@ -220,7 +239,7 @@ pub(super) fn refresh(
                             root,
                             &read.decisions,
                             &read.connected.org_id,
-                            &read.connected.remote,
+                            &read.connected.repo_id,
                             today,
                             None,
                         ));
@@ -230,19 +249,53 @@ pub(super) fn refresh(
                     repo_learned = true;
                     (Mode::SignedIn, Some(plan), governing)
                 }
-                Err(Unread::NoRepo(lookup)) => {
-                    // Said once, and again only when the lookup finds
-                    // something else.
-                    if !unresolved.as_ref().is_some_and(|last| lookup.repeats(last)) {
+                Err(Unread::NoRepo {
+                    lookup,
+                    fresh,
+                    addable,
+                }) => {
+                    let mut lookup = lookup;
+                    // A fresh lookup that found no repository adds it, when
+                    // it may; what went wrong is said once per lookup, so at
+                    // most every ten minutes.
+                    if fresh && addable {
+                        if repo::under_ci() {
+                            lookup.problem = Some(repo::NOT_ADDED.to_string());
+                        } else if repo::may_add(root, Trigger::Refresh) {
+                            match add_within(root, &creds, &args.api, args.timeout_ms) {
+                                Ok(added) => {
+                                    spawn_upload(&added.root, &args.api);
+                                    // Rule files keep following the files
+                                    // under `docs/adr/` while they upload,
+                                    // and the next lookup finds the
+                                    // repository.
+                                    lookup.reason = format!(
+                                        "{} was just added, and its decisions are uploading",
+                                        added.name
+                                    );
+                                    added_now = Some(added);
+                                }
+                                Err(problem) => lookup.problem = Some(problem),
+                            }
+                        }
+                        // The same refusal is said once, not every ten
+                        // minutes.
+                        if let Some(problem) = &lookup.problem {
+                            if !unresolved.as_ref().is_some_and(|last| lookup.repeats(last)) {
+                                problems.push(problem.clone());
+                            }
+                        }
+                    } else if fresh && !unresolved.as_ref().is_some_and(|last| lookup.repeats(last))
+                    {
                         problems.push(format!(
-                            "No connected repository to read decisions for: {}, {KEPT}.",
+                            "{}. Until then, rule files follow the files under {DECISION_DIR}/.",
                             lookup.reason
                         ));
                     }
-                    // No decision in Actual AI can be read, so the files
-                    // under `docs/adr/` say whether none governs, and only
-                    // their conversion is worth recommending: `--push` and
-                    // `create` need the connected repository.
+                    // No decision in Actual AI can be read, so the rule
+                    // files follow the files under `docs/adr/`, which also
+                    // say whether none governs; only their conversion is
+                    // worth recommending.
                     let governing = (!scan.unnormalized.is_empty()).then(|| Governing {
                         origin: Origin::DocsAdr,
                         any: scan.decisions.iter().any(|doc| doc.governs),
@@ -251,7 +304,11 @@ pub(super) fn refresh(
                     repo = None;
                     unresolved = Some(lookup);
                     repo_learned = true;
-                    (Mode::SignedIn, None, governing)
+                    (
+                        Mode::SignedIn,
+                        Some(core::plan_from_docs(root, &scan, &on_disk, &record)),
+                        governing,
+                    )
                 }
                 Err(Unread::Waiting(connected)) => {
                     repo = Some(connected);
@@ -407,6 +464,27 @@ pub(super) fn refresh(
     });
     problems.extend(applied.problems.iter().cloned());
     problems.extend(unrecorded);
+    // An add this refresh made, or one an earlier run made and didn't get
+    // to announce, comes first, then what the lookup had to say.
+    let said = said.into_inner();
+    let (added, added_root, mut lead) = match added_now {
+        Some(added) => {
+            let mut lead = vec![added.json.message.clone()];
+            lead.extend(added.pointer);
+            (Some(added.json), Some(added.root), lead)
+        }
+        None => match said.announce {
+            // An add a cut-off run made: its upload starts now.
+            Some(json) => {
+                if let Some(root) = &said.root {
+                    spawn_upload(root, &args.api);
+                }
+                (Some(json.clone()), said.root.clone(), vec![json.message])
+            }
+            None => (None, None, Vec::new()),
+        },
+    };
+    lead.extend(said.notes);
     let message = message(
         mode,
         &applied,
@@ -418,7 +496,15 @@ pub(super) fn refresh(
         }),
         no_repo.as_deref(),
     );
+    let message = match (lead.is_empty(), message) {
+        (true, message) => message,
+        (false, None) => Some(lead.join("\n")),
+        (false, Some(rest)) => Some(format!("{}\n{rest}", lead.join("\n"))),
+    };
     Report {
+        from_docs: no_repo.is_some(),
+        added,
+        added_root,
         mode,
         written: applied.written,
         rewritten: applied.rewritten,
@@ -548,9 +634,14 @@ struct CloudRead {
 /// Why a signed-in refresh read no decisions.
 #[derive(Debug)]
 enum Unread {
-    /// No connected repository is the checkout's: found now, or by a lookup
-    /// recent enough to stand for one.
-    NoRepo(Unresolved),
+    /// No repository in Actual AI is the checkout's: found now (`fresh`),
+    /// or by a lookup recent enough to stand for one. `addable` when it may
+    /// be added: no repository matched, rather than several.
+    NoRepo {
+        lookup: Unresolved,
+        fresh: bool,
+        addable: bool,
+    },
     /// Actual AI couldn't be read, with the connected repository found
     /// before the read failed, if any.
     Failed {
@@ -606,6 +697,7 @@ fn read_cloud(
     api: &AdrApiOptions,
     timeout_ms: u64,
     cached: Cached<'_>,
+    said: &std::cell::RefCell<Said>,
 ) -> Result<CloudRead, Unread> {
     // Set while the read is of every decision, so a cut-off one is told apart.
     let full = std::cell::Cell::new(cached.full || cached.changed_since.is_none());
@@ -617,7 +709,7 @@ fn read_cloud(
     match within(
         rt,
         timeout_ms,
-        read_decisions(root, creds, api, cached, &full, &reading),
+        read_decisions(root, creds, api, cached, &full, &reading, said),
     ) {
         Some(Ok(read)) => Ok(read),
         Some(Err(Unread::Failed { problem, found, .. })) => Err(Unread::Failed {
@@ -664,6 +756,7 @@ async fn read_decisions(
     cached: Cached<'_>,
     full: &std::cell::Cell<bool>,
     reading: &std::cell::RefCell<Option<ConnectedRepo>>,
+    said: &std::cell::RefCell<Said>,
 ) -> Result<CloudRead, Unread> {
     let unread = |e: ActualError| format!("Couldn't read your decisions in Actual AI ({e})");
     let base = resolve_api_url(api.api_url.as_deref());
@@ -674,9 +767,29 @@ async fn read_decisions(
             .with_bearer(&creds.access_token),
         org_id: creds.organization_id.clone(),
     };
-    let remote = origin_remote_url(root).await.unwrap_or_default();
+    // What the checkout is known by, so a lookup is cached for it: its
+    // origin remote and `.actual/repo.json`, or with neither its first
+    // commit. Never sent anywhere.
+    // The cached lookup needs only the key; the whole checkout is read
+    // only when a lookup runs.
+    let keyed = Checkout::read_key(root).await;
+    let remote = checkout_key(&keyed);
+    // A read of every decision that is due looks the repository up again
+    // first: one an admin removed still answers, with every decision
+    // deleted, and its rule files must follow `docs/adr/` instead.
+    let full_due = |repo: &ConnectedRepo| {
+        cached.changed_since.is_some_and(|last| {
+            last.repo_id == repo.repo_id
+                && (cached.full
+                    || (!waiting(cached.failures, &repo.repo_id)
+                        && (cached.missing || Utc::now() - last.full_read_at >= FULL_READ_EVERY)))
+        })
+    };
     let reuse = cached.repo.filter(|repo| {
-        !remote.is_empty() && repo.remote == remote && repo.org_id == session.org_id
+        !remote.is_empty()
+            && repo.remote == remote
+            && repo.org_id == session.org_id
+            && !full_due(repo)
     });
     let repo_id = match reuse {
         Some(repo) => repo.repo_id.clone(),
@@ -687,20 +800,45 @@ async fn read_decisions(
                     && last.remote == remote
                     && now - last.at < RECHECK_UNRESOLVED
             }) {
-                return Err(Unread::NoRepo(last.clone()));
+                return Err(Unread::NoRepo {
+                    lookup: last.clone(),
+                    fresh: false,
+                    addable: false,
+                });
             }
-            match pick_repo(&session, None, root)
+            let found = repo::find_in(&session, None, Checkout::read(root).await)
                 .await
-                .map_err(|e| Unread::failed(unread(e)))?
-            {
-                RepoPick::Chosen(repo) => repo.id,
-                RepoPick::Unresolved(reason) | RepoPick::Ambiguous(reason) => {
-                    return Err(Unread::NoRepo(Unresolved {
-                        org_id: session.org_id,
-                        remote,
-                        reason,
-                        at: now,
-                    }))
+                .map_err(|e| Unread::failed(unread(e)))?;
+            said.borrow_mut().notes.extend(found.notes);
+            said.borrow_mut().announce = found.announce;
+            said.borrow_mut().root = Some(found.checkout.root.clone());
+            match found.resolution {
+                Resolution::Found { repo, .. } => repo.repo_unique_id,
+                Resolution::NotAdded(reason) => {
+                    return Err(Unread::NoRepo {
+                        lookup: Unresolved {
+                            org_id: session.org_id,
+                            remote,
+                            reason,
+                            at: now,
+                            problem: None,
+                        },
+                        fresh: true,
+                        addable: true,
+                    })
+                }
+                Resolution::Ambiguous(reason) => {
+                    return Err(Unread::NoRepo {
+                        lookup: Unresolved {
+                            org_id: session.org_id,
+                            remote,
+                            reason,
+                            at: now,
+                            problem: None,
+                        },
+                        fresh: true,
+                        addable: false,
+                    })
                 }
             }
         }
@@ -777,6 +915,86 @@ async fn read_decisions(
             cut_off: false,
         }),
     }
+}
+
+/// What a checkout is known by for the cached lookup: its origin remote and
+/// the repository `.actual/repo.json` names, or with neither its first
+/// commit. Empty when it has none, which is never cached.
+fn checkout_key(checkout: &Checkout) -> String {
+    let mut key = checkout.origin_url().unwrap_or_default().to_string();
+    if let Pointer::Repo(id) = &checkout.pointer {
+        key.push_str(&format!(" {POINTER_FILE}:{id}"));
+    }
+    if key.is_empty() {
+        if let Some(root_commit) = &checkout.root_commit {
+            key = format!("root:{root_commit}");
+        }
+    }
+    key
+}
+
+/// What a repository lookup said for the person: notices, and the "Added …"
+/// line of an add no command printed yet, with the checkout it's for.
+#[derive(Debug, Default)]
+pub(super) struct Said {
+    notes: Vec<String>,
+    announce: Option<AddedJson>,
+    root: Option<PathBuf>,
+}
+
+/// An add this refresh made.
+struct AddedNow {
+    json: AddedJson,
+    name: String,
+    pointer: Option<String>,
+    root: PathBuf,
+}
+
+/// Add the checkout's repository within `timeout_ms`, or say why it wasn't.
+fn add_within(
+    root: &Path,
+    creds: &StoredCredentials,
+    api: &AdrApiOptions,
+    timeout_ms: u64,
+) -> Result<AddedNow, String> {
+    let rt = runtime().map_err(|e| e.to_string())?;
+    let session = Session {
+        client: ActualApiClient::new(&resolve_api_url(api.api_url.as_deref()))
+            .map_err(|e| e.to_string())?
+            .with_bearer(&creds.access_token),
+        org_id: creds.organization_id.clone(),
+    };
+    match within(
+        rt,
+        timeout_ms,
+        repo::add_automatically(&session, root, Trigger::Refresh),
+    ) {
+        Some(Ok(Some(added))) => Ok(AddedNow {
+            json: added.json(),
+            name: label(&crate::api::types::ConnectedRepository::from(&added.repo)),
+            pointer: added.pointer_line(),
+            root: added.root,
+        }),
+        Some(Ok(None)) => Err(repo::NOT_ADDED.to_string()),
+        Some(Err(problem)) => Err(problem),
+        None => Err(repo::NOT_ADDED.to_string()),
+    }
+}
+
+/// Upload the decisions under `docs/adr/` to the repository just added, in
+/// a detached `actual repo __upload`, so the refresh doesn't wait on it.
+fn spawn_upload(root: &Path, api: &AdrApiOptions) {
+    let mut args: Vec<std::ffi::OsString> = vec!["repo".into(), "__upload".into(), {
+        let mut root_arg = std::ffi::OsString::from("--root=");
+        root_arg.push(root);
+        root_arg
+    }];
+    args.extend(
+        api.api_url
+            .iter()
+            .flat_map(|url| ["--api-url".into(), url.into()]),
+    );
+    spawn_detached(&args);
 }
 
 /// The decisions of a read as `list` prints them.
@@ -1019,9 +1237,10 @@ fn message(
 ) -> Option<String> {
     let mut lines = Vec::new();
     if applied.changed() > 0 {
-        let from = match mode {
-            Mode::SignedOut => format!("{DECISION_DIR}/"),
-            Mode::SignedIn => "your decisions in Actual AI".to_string(),
+        // Signed in with no repository in Actual AI, they follow `docs/adr/`.
+        let from = match (mode, no_repo) {
+            (Mode::SignedIn, None) => "your decisions in Actual AI".to_string(),
+            _ => format!("{DECISION_DIR}/"),
         };
         let mut counts = Vec::new();
         for (verb, paths) in [
@@ -1117,13 +1336,12 @@ fn message(
                  `{BOOTSTRAP_SKILL}` skill can then draft ADRs for what {they_dont} cover."
             ),
             (Mode::SignedIn, Some(reason)) => format!(
-                "Signed in, rule files come from a connected repository's decisions in Actual \
-                 AI, and none is this checkout's: {reason}. No decision under \
-                 {DECISION_DIR}/ governs yet, and {files} there {record} decisions in another \
-                 format. Convert {them} before drafting new ones: `actual adr normalize {all} \
-                 --dry-run` shows what it would write, and the same command without \
-                 `--dry-run` writes it under {DECISION_DIR}/. Saving {them} to Actual AI with \
-                 `--push` needs an origin remote that names a connected repository."
+                "Signed in, rule files follow {DECISION_DIR}/ for now: {reason}. No decision under {DECISION_DIR}/ governs yet, and \
+                 {files} there {record} decisions in another format. Convert {them} before \
+                 drafting new ones: `actual adr normalize {all} --dry-run` shows what it would \
+                 write, and the same command without `--dry-run` writes it under \
+                 {DECISION_DIR}/. Saving {them} to Actual AI with `--push` needs the \
+                 repository there: `actual repo add` adds it."
             ),
             (Mode::SignedIn, None) => format!(
                 "None of this repository's decisions in Actual AI governs yet, and {files} \
@@ -1191,8 +1409,8 @@ fn render(report: &Report) -> String {
         None => format!(
             "{RULES_DIR}/ already matches {}.\n",
             match report.mode {
-                Mode::SignedOut => format!("{DECISION_DIR}/"),
-                Mode::SignedIn => "your decisions in Actual AI".to_string(),
+                Mode::SignedIn if !report.from_docs => "your decisions in Actual AI".to_string(),
+                _ => format!("{DECISION_DIR}/"),
             }
         ),
     };
@@ -1999,6 +2217,13 @@ mod tests {
         // Refreshes cut off together count once: one that started before
         // another's failure was saved adds none.
         let mut racing = mockito::Server::new();
+        // A full read looks the repository up first.
+        racing
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
         let (meanwhile, checkout) = (records.clone(), root.to_path_buf());
         racing
             .mock("GET", "/v1/gcp/product/decisions")
@@ -2053,6 +2278,13 @@ mod tests {
         })
         .unwrap();
         let mut failing = mockito::Server::new();
+        // A full read looks the repository up first.
+        failing
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
         failing
             .mock("GET", "/v1/gcp/product/decisions")
             .match_query(Matcher::Any)
@@ -2067,6 +2299,12 @@ mod tests {
 
         // A full read that comes back clears them.
         let mut fast = mockito::Server::new();
+        // A full read looks the repository up first.
+        fast.mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
         fast.mock("GET", "/v1/gcp/product/decisions")
             .match_query(Matcher::Any)
             .with_status(200)
@@ -2313,14 +2551,15 @@ mod tests {
         let dir = Some(records.as_path());
         let mut failing = args(Some(&server));
         failing.api.json = false;
-        // `--repo` isn't a refresh flag, so the remote decides: there is none.
+        // Outside git there is nothing to find the repository by, or to add
+        // it with: the rule files follow docs/adr/, which leaves this one.
         let report = refresh(root, &failing, TODAY, dir);
-        assert!(report.kept);
-        assert!(
-            report.problems[0].contains("No connected repository"),
-            "{report:?}"
+        assert!(!report.kept && kept.exists(), "{report:?}");
+        assert_eq!(
+            report.problems,
+            ["This checkout has no remote and no commits yet, so Actual AI can't tell it apart. \
+              Make its first commit, then run `actual repo add`."],
         );
-        assert!(report.problems[0].ends_with("so the rule files were left as they are."));
         let rendered = render(&report);
         assert!(rendered.starts_with("warning: "), "{rendered}");
 
@@ -2594,26 +2833,24 @@ mod tests {
         let mut text = args(Some(&server));
         text.api.json = false;
 
+        // A checkout with no decisions isn't added, and its rule files
+        // follow docs/adr/; nothing is said about it.
         let first = refresh(root, &text, TODAY, dir);
-        assert!(first.kept);
-        assert_eq!(
-            first.problems,
-            [
-                "No connected repository to read decisions for: someone/elsewhere is not a \
-              connected repository, so the rule files were left as they are."
-            ]
-        );
+        assert!(!first.kept && first.problems.is_empty(), "{first:?}");
         let lookup = load(&records, root).unresolved.unwrap();
         assert_eq!(lookup.org_id, ORG);
+        assert_eq!(lookup.reason, "someone/elsewhere isn't in Actual AI yet");
 
         // Right after, the lookup stands, so nothing is asked or said.
         let second = refresh(root, &text, TODAY, dir);
-        assert!(second.kept && second.problems.is_empty(), "{second:?}");
-        assert_eq!(render(&second), "");
+        assert!(second.problems.is_empty(), "{second:?}");
+        assert_eq!(
+            render(&second),
+            ".actual/rules/ already matches docs/adr/.\n"
+        );
         assert_eq!(load(&records, root).unresolved, Some(lookup.clone()));
 
-        // Once it's old, the refresh looks again, and finding the same says
-        // nothing new.
+        // Once it's old, the refresh looks again.
         save(&records, root, |record| {
             record.unresolved.as_mut().unwrap().at -= chrono::TimeDelta::minutes(11);
         })
@@ -2622,7 +2859,7 @@ mod tests {
         assert!(third.problems.is_empty(), "{third:?}");
         assert!(load(&records, root).unresolved.unwrap().at >= lookup.at);
 
-        // Another remote is looked up at once, and said.
+        // Another remote is looked up at once.
         let git = |args: &[&str]| {
             std::process::Command::new("git")
                 .args(args)
@@ -2636,13 +2873,208 @@ mod tests {
             "origin",
             "git@github.com:someone/other.git",
         ]);
-        let fourth = refresh(root, &text, TODAY, dir);
-        assert!(
-            fourth.problems[0].contains("someone/other is not a connected repository"),
-            "{fourth:?}"
+        refresh(root, &text, TODAY, dir);
+        assert_eq!(
+            load(&records, root).unresolved.unwrap().reason,
+            "someone/other isn't in Actual AI yet"
         );
         lookups.assert();
         reads.assert();
+    }
+
+    #[test]
+    fn a_checkout_with_decisions_is_added_unless_under_ci_or_refused() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, Some("git@gitlab.com:acme/platform/api.git"));
+        write(
+            root,
+            "docs/adr/a.md",
+            &decision_file(ID, "accepted", "Use Postgres", "MUST: Use Postgres."),
+        );
+        let commit = std::process::Command::new("git")
+            .args(["-c", "user.email=a@b", "-c", "user.name=A", "commit", "-q"])
+            .args(["--allow-empty", "-m", "first"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(commit.status.success(), "{commit:?}");
+        let mut server = mockito::Server::new();
+        server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        let reads = server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .expect(0)
+            .create();
+        let records = config.path().join(DIR_NAME);
+        let dir = Some(records.as_path());
+        let rule = format!("{RULES_DIR}/{}", rule_file_name(ID, "Use Postgres"));
+        let stale = || {
+            save(&records, root, |record| {
+                record.unresolved.as_mut().unwrap().at -= chrono::TimeDelta::minutes(11);
+            })
+            .unwrap();
+        };
+
+        // Under CI nothing is sent: the rule files follow docs/adr/ and the
+        // problem names `actual repo add`.
+        let never = server
+            .mock("POST", "/v1/gcp/product/repositories")
+            .expect(0)
+            .create();
+        {
+            let _ci = EnvGuard::set("CI", "true");
+            let report = refresh(root, &args(Some(&server)), TODAY, dir);
+            assert_eq!(report.problems, [repo::NOT_ADDED]);
+            assert_eq!(report.written, std::slice::from_ref(&rule));
+            assert!(report.added.is_none() && spawned("repo") == 0, "{report:?}");
+        }
+        never.assert();
+        never.remove();
+        let _no_ci = EnvGuard::remove("CI");
+
+        // An org whose admin removed it: nothing is added or uploaded, and
+        // the problem says who removed it from where.
+        stale();
+        let removed = server
+            .mock("POST", "/v1/gcp/product/repositories")
+            .match_body(Matcher::PartialJsonString(
+                r#"{"host":"gitlab.com","owner":"acme/platform","name":"api","automatic":true}"#
+                    .to_string(),
+            ))
+            .with_status(409)
+            .with_body(
+                r#"{"error":"repository_removed","message":"removed","organization_name":"Acme"}"#,
+            )
+            .expect(2)
+            .create();
+        let report = refresh(root, &args(Some(&server)), TODAY, dir);
+        assert_eq!(
+            report.problems,
+            ["An admin removed this repository from Acme. Run `actual repo add` to add it again."]
+        );
+        assert!(report.added.is_none() && spawned("repo") == 0, "{report:?}");
+        // Asked again ten minutes later, the same refusal isn't said again.
+        stale();
+        let again = refresh(root, &args(Some(&server)), TODAY, dir);
+        assert!(again.problems.is_empty(), "{again:?}");
+        removed.assert();
+        removed.remove();
+
+        // Otherwise it's added, the upload starts in the background, and
+        // the message starts with the line that says how to undo it.
+        stale();
+        let added = server
+            .mock("POST", "/v1/gcp/product/repositories")
+            .with_status(201)
+            .with_body(
+                r#"{"repo_unique_id":"66666666-6666-4666-8666-666666666666","created":true,
+                "source":"local","external_owner":"acme/platform","name":"api",
+                "url":"https://gitlab.com/acme/platform/api","organization_name":"Acme"}"#,
+            )
+            .expect(1)
+            .create();
+        let report = refresh(root, &args(Some(&server)), TODAY, dir);
+        added.assert();
+        assert!(report.problems.is_empty(), "{report:?}");
+        let json = report.added.clone().expect("an added object");
+        assert_eq!(json.repo_unique_id, "66666666-6666-4666-8666-666666666666");
+        assert_eq!(json.name, "acme/platform/api");
+        let message = report.message.clone().unwrap();
+        assert!(
+            message.starts_with("Added acme/platform/api to Acme.")
+                && message.contains("To undo, an admin can remove it in Settings → Repositories."),
+            "{message}"
+        );
+        assert_eq!(spawned("repo"), 1);
+        let upload = SPAWNED.with(|s| s.borrow().last().cloned().unwrap());
+        assert_eq!(upload[1], "__upload");
+        reads.assert();
+    }
+
+    #[test]
+    fn a_repository_an_admin_removed_is_looked_up_again_and_its_rule_files_follow_docs_adr() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let _no_ci = EnvGuard::remove("CI");
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, Some("git@github.com:actual-software/actual-cli.git"));
+        write(
+            root,
+            "docs/adr/a.md",
+            &decision_file(ID, "accepted", "Use Postgres", "MUST: Use Postgres."),
+        );
+        let records = config.path().join(DIR_NAME);
+        let dir = Some(records.as_path());
+        let mut connected = mockito::Server::new();
+        connected
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        connected
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(r#"{"adrs":[],"suggestions":[],"as_of":"2026-11-25T10:00:00.000Z"}"#)
+            .create();
+        refresh(root, &args(Some(&connected)), TODAY, dir);
+        assert_eq!(load(&records, root).connected_repo.unwrap().repo_id, REPO);
+
+        // Removed, its decisions still answer, every one deleted. Once a full
+        // read is due the lookup runs again, finds none, and the add the
+        // removal refuses reads nothing.
+        save(&records, root, |record| {
+            record.changed_since.as_mut().unwrap().full_read_at -= FULL_READ_EVERY;
+        })
+        .unwrap();
+        let mut removed = mockito::Server::new();
+        let lookup = removed
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(r#"{"repositories":[]}"#)
+            .expect(1)
+            .create();
+        let reads = removed
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .expect(0)
+            .create();
+        removed
+            .mock("POST", "/v1/gcp/product/repositories")
+            .with_status(409)
+            .with_body(
+                r#"{"error":"repository_removed","message":"removed","organization_name":"Acme"}"#,
+            )
+            .create();
+        let report = refresh(root, &args(Some(&removed)), TODAY, dir);
+        assert_eq!(
+            report.problems,
+            ["An admin removed this repository from Acme. Run `actual repo add` to add it again."]
+        );
+        assert!(!report.kept && report.removed.is_empty(), "{report:?}");
+        assert_eq!(
+            report.written,
+            [format!(
+                "{RULES_DIR}/{}",
+                rule_file_name(ID, "Use Postgres")
+            )]
+        );
+        lookup.assert();
+        reads.assert();
+        assert!(load(&records, root).connected_repo.is_none());
     }
 
     /// A sign-in whose access token expires within the renewal leeway.
@@ -2973,17 +3405,18 @@ mod tests {
         write(root, "docs/adr/0002-use-redis.md", "# Use Redis\n");
 
         let first = refresh(root, &args(Some(&server)), TODAY, dir);
-        assert!(first.kept, "{first:?}");
+        // The rule files follow docs/adr/, which has none that governs.
+        assert!(!first.kept, "{first:?}");
         assert_eq!(first.recommendation, Some(NORMALIZE), "{first:?}");
         assert!(
             first.message.as_deref().unwrap().ends_with(
-                "Signed in, rule files come from a connected repository's decisions in Actual \
-                 AI, and none is this checkout's: this directory has no origin remote. No \
-                 decision under docs/adr/ governs yet, and 2 files there record decisions in \
-                 another format. Convert them before drafting new ones: `actual adr normalize \
-                 --all --dry-run` shows what it would write, and the same command without \
-                 `--dry-run` writes it under docs/adr/. Saving them to Actual AI with `--push` \
-                 needs an origin remote that names a connected repository."
+                "Signed in, rule files follow docs/adr/ for now: This checkout isn't in Actual AI \
+                 yet. No decision under docs/adr/ \
+                 governs yet, and 2 files there record decisions in another format. Convert \
+                 them before drafting new ones: `actual adr normalize --all --dry-run` shows \
+                 what it would write, and the same command without `--dry-run` writes it under \
+                 docs/adr/. Saving them to Actual AI with `--push` needs the repository there: \
+                 `actual repo add` adds it."
             ),
             "{first:?}"
         );
@@ -3291,10 +3724,10 @@ mod tests {
         let message = first.message.unwrap();
         assert!(
             message.contains(
-                "none is this checkout's: this directory has no origin remote. No decision \
-                 under docs/adr/ governs yet, and 2 files there record decisions in another \
-                 format. Convert them before drafting new ones: `actual adr normalize --all \
-                 --legacy --dry-run` shows what it would write"
+                "for now: This checkout isn't in Actual AI yet. No decision under docs/adr/ \
+                 governs yet, and 2 files there record decisions in another format. Convert \
+                 them before drafting new ones: `actual adr normalize --all --legacy --dry-run` \
+                 shows what it would write"
             ),
             "{message}"
         );

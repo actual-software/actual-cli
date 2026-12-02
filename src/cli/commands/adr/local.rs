@@ -111,16 +111,16 @@ fn refuse_unconnected_flags(args: &AdrCreateArgs) -> Result<(), ActualError> {
         "`--file` sends a decision file to this checkout's repository in Actual AI, and it \
          has none, so the file stays in docs/adr/, where it needs no sending: `actual adr \
          publish <id>` accepts a draft, and `actual adr refresh` writes an accepted file's \
-         rule file. Pass `--repo` to send it to a connected repository."
+         rule file. Run `actual repo add` to add this checkout's repository, or pass `--repo` to send it to another."
     } else if args.all {
         "`--all` sends the decision files under docs/adr/ to this checkout's repository in \
          Actual AI, and it has none, so they stay in docs/adr/, where they need no sending: \
          `actual adr check` checks them, and `actual adr refresh` writes the rule file of \
-         each accepted one. Pass `--repo` to send them to a connected repository."
+         each accepted one. Run `actual repo add` to add this checkout's repository, or pass `--repo` to send them to another."
     } else if args.status == Some(SaveStatus::Draft) {
         "`--status draft` saves a draft in this checkout's repository in Actual AI, and it \
          has none. In docs/adr/ `create` writes an accepted decision, so leave `--status` \
-         out, or pass `--repo` to save a draft in a connected repository."
+         out, or run `actual repo add` first, or pass `--repo` to save a draft in another repository."
     } else if args.allow_duplicate {
         "`--allow-duplicate` lets Actual AI save a decision that looks like one it holds, and \
          this checkout has no repository there. In docs/adr/ `create` compares with nothing, \
@@ -1233,7 +1233,7 @@ mod tests {
             text.contains("Compared with 1 decision in the whole organization."),
             "{text}"
         );
-        assert!(text.contains("no origin remote"), "{text}");
+        assert!(text.contains("isn't in Actual AI yet"), "{text}");
     }
 
     #[test]

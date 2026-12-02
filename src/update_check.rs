@@ -22,7 +22,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::cli::args::{AdrAction, Command, RulesAction, SessionAction};
+use crate::cli::args::{AdrAction, Command, RepoAction, RulesAction, SessionAction};
 use crate::cli::ui::theme;
 use crate::config::types::Config;
 
@@ -295,6 +295,13 @@ pub fn applies_to(command: &Command) -> bool {
             SessionAction::Summary(args) => !(args.claude_hook || args.codex_hook || args.json),
         },
         Command::Stats(args) => !args.json,
+        Command::Repo(repo) => match &repo.action {
+            Some(RepoAction::Show(args)) => !args.api.json,
+            Some(RepoAction::Add(args)) => !args.api.json,
+            Some(RepoAction::Link(args)) => !args.api.json,
+            Some(RepoAction::Upload(_)) => false,
+            None => !repo.api.json,
+        },
         Command::Adr(adr) => match &adr.action {
             AdrAction::Check(args) => !args.api.json,
             AdrAction::Discover(args) => !args.api.json,
