@@ -498,7 +498,7 @@ jobs:
         run: |
           gh issue create --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME is published but not signed" \
-            --body "The Sign Release job failed in $RUN_URL, so $GITHUB_REF_NAME has no SHA256SUMS.minisig and hand-downloaded copies can't self-update to it. Re-run the failed job, or have a member of the signing group sign it by hand, as the last copy of docs/RELEASE_SIGNING.md describes: https://github.com/actual-software/actual-cli/blob/1724271006bc5573b2d973f5f0bd9d5734731f0b/docs/RELEASE_SIGNING.md#signing-by-hand"
+            --body "The Sign Release job failed in $RUN_URL, so $GITHUB_REF_NAME has no SHA256SUMS.minisig and hand-downloaded copies can't self-update to it. Re-run the failed job, or have a member of the signing group sign it by hand (docs/RELEASE_SIGNING.md#signing-by-hand)."
 
   update-homebrew-tap:
     name: Update Homebrew Tap
