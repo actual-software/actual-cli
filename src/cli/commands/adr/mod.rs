@@ -763,6 +763,8 @@ mod tests {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempdir().unwrap();
         let _guards = sign_in(tmp.path());
+        #[cfg(feature = "telemetry")]
+        let _telemetry = telemetry::tests::sending_to_a_file(tmp.path());
         // A server with no routes: nothing here reaches it.
         let server = mockito::Server::new();
         let _api = EnvGuard::set("ACTUAL_API_URL", &server.url());
@@ -792,6 +794,23 @@ mod tests {
             Some("accepted")
         );
         assert!(written[0].body.contains("Deciders: Ana"));
+        // Each run sends its event, as a local write or review.
+        #[cfg(feature = "telemetry")]
+        let sent = |event: &str| {
+            let records = crate::cli::commands::brief_telemetry::tests::take_captured();
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0]["eventName"], event);
+            telemetry::tests::own(&records[0])
+        };
+        #[cfg(feature = "telemetry")]
+        {
+            let created = sent(crate::telemetry::otlp::ADR_CREATED);
+            assert_eq!(created["actual.adr.create.target"], "local");
+            assert_eq!(created["actual.adr.create.status"], "accepted");
+            assert_eq!(created["actual.adr.create.policies"], 1);
+            assert_eq!(created["actual.adr.command.outcome"], "succeeded");
+            assert_eq!(created["actual.adr.command.exit_code"], 0);
+        }
         assert_eq!(
             std::fs::read_dir(root.join(".actual/rules"))
                 .unwrap()
@@ -808,6 +827,9 @@ mod tests {
             matches!(&err, ActualError::AdrPathway(m) if !m.contains("actual login")),
             "{err:?}"
         );
+        // Refused before it runs, as signed out: no event.
+        #[cfg(feature = "telemetry")]
+        assert!(crate::cli::commands::brief_telemetry::tests::take_captured().is_empty());
 
         // `publish` accepts a draft file `normalize` left, by its id.
         let id = accepted_file(root);
@@ -826,6 +848,13 @@ mod tests {
         exec_signed_in_at(&action(&["publish", id.as_str()]), root).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("Status: accepted"), "{text}");
+        #[cfg(feature = "telemetry")]
+        {
+            let published = sent(crate::telemetry::otlp::ADR_REVIEWED);
+            assert_eq!(published["actual.adr.review.action"], "publish");
+            assert_eq!(published["actual.adr.review.pathway"], "local");
+            assert_eq!(published["actual.adr.command.outcome"], "succeeded");
+        }
         // `update` changes it on the files too.
         exec_signed_in_at(
             &action(&["update", id.as_str(), "--title", "Use Valkey"]),
@@ -836,6 +865,13 @@ mod tests {
             .decisions
             .iter()
             .any(|file| file.body.contains("# Use Valkey")));
+        #[cfg(feature = "telemetry")]
+        {
+            let updated = sent(crate::telemetry::otlp::ADR_REVIEWED);
+            assert_eq!(updated["actual.adr.review.action"], "update");
+            assert_eq!(updated["actual.adr.review.pathway"], "local");
+            assert_eq!(updated["actual.adr.command.outcome"], "succeeded");
+        }
     }
 
     #[test]
