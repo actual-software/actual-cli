@@ -12,6 +12,8 @@
 //!   file this CLI wrote keeps of the doc it came from.
 //! * [`discovery`] sorts every file under `docs/adr/` and `.actual/rules/`
 //!   into a state: synced, managed, stale, unmanaged and the rest.
+//! * [`elsewhere`] finds the ADRs other tools keep in their own folders, and
+//!   moves them into `docs/adr/`.
 //! * [`normalize`] turns a decision doc written in another format into a
 //!   Context File, without a model where its layout allows.
 //! * [`refresh`] keeps each decision's rule file in step with its decision,
@@ -22,6 +24,7 @@
 
 pub mod context_file;
 pub mod discovery;
+pub mod elsewhere;
 pub mod files;
 pub mod header;
 pub mod names;

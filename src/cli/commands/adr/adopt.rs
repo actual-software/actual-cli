@@ -4,6 +4,9 @@
 //!
 //! Both work signed out. Signed in, `discover` also compares synced
 //! decisions with Actual AI, and `normalize --push` saves what it writes.
+//! `discover` also lists the ADRs other tools keep in their own folders
+//! ([`crate::adr::elsewhere`]), which `normalize --move` brings into
+//! `docs/adr/` before converting them.
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -19,6 +22,9 @@ use super::telemetry::{self, NormalizeCounts, SurveyCounts};
 use super::{interactive, json_text, runtime, save_status, today};
 use crate::adr::context_file::{js_trim, ContextFile};
 use crate::adr::discovery::{self, relative, Action, Entry, State};
+use crate::adr::elsewhere::{
+    self, ElsewhereFile, Move, MoveOutcome, SettingChange, SettingOutcome,
+};
 use crate::adr::files::{self, DECISION_DIR, RULES_DIR};
 use crate::adr::header::{normalize_scope_root, REPOSITORY_ROOT};
 use crate::adr::names::{decision_doc_file_name, rule_file_name};
@@ -47,6 +53,12 @@ struct DiscoverReport {
     /// How many files are in each state.
     counts: BTreeMap<&'static str, usize>,
     cloud: CloudComparison,
+    /// The ADRs other tools keep in their own folders, which `normalize
+    /// --move` brings into `docs/adr/`.
+    elsewhere: Vec<ElsewhereFile>,
+    /// What couldn't be read in those folders or the tools' settings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
 }
 
 pub(super) fn exec_discover(args: &AdrDiscoverArgs) -> Result<(), ActualError> {
@@ -135,10 +147,13 @@ async fn run_discover(
             .map(|path| PathBuf::from(relative(root, path)))
             .collect();
     }
+    let found = elsewhere::find(root);
     DiscoverReport {
         entries,
         counts,
         cloud,
+        elsewhere: found.files,
+        notes: found.notes,
     }
 }
 
@@ -285,13 +300,13 @@ fn render_discover(report: &DiscoverReport) -> String {
     let mut out = String::new();
     if report.entries.is_empty() {
         out.push_str(&format!("No ADRs under {DECISION_DIR}/.\n"));
-        return out;
+    } else {
+        out.push_str(&format!(
+            "{} {}\n",
+            theme::heading("ADRs under"),
+            theme::heading(format!("{DECISION_DIR}/"))
+        ));
     }
-    out.push_str(&format!(
-        "{} {}\n",
-        theme::heading("ADRs under"),
-        theme::heading(format!("{DECISION_DIR}/"))
-    ));
     let width = report
         .entries
         .iter()
@@ -314,10 +329,19 @@ fn render_discover(report: &DiscoverReport) -> String {
             out.push_str(&format!("      beside it: {}\n", path.display()));
         }
     }
+    render_elsewhere(&mut out, &report.elsewhere, &report.notes);
+    if report.entries.is_empty() && report.elsewhere.is_empty() {
+        return out;
+    }
     let todo = report
         .entries
         .iter()
         .filter(|entry| entry.action.normalizes())
+        .count();
+    let movable = report
+        .elsewhere
+        .iter()
+        .filter(|file| file.moves_to.is_some())
         .count();
     if todo > 0 {
         out.push_str(&format!(
@@ -325,13 +349,81 @@ fn render_discover(report: &DiscoverReport) -> String {
              to preview).\n",
             if todo == 1 { "file" } else { "files" }
         ));
-    } else {
+    } else if movable == 0 {
         out.push_str("\nNothing to normalize.\n");
     }
-    if let Some(note) = &report.cloud.note {
+    if movable > 0 {
+        let them = if movable == 1 { "it" } else { "them" };
+        out.push_str(&format!(
+            "{}{movable} {} in other tools' folders: `actual adr normalize --all --move` moves \
+             {them} into {DECISION_DIR}/ and converts {them} (add --dry-run to preview).\n",
+            if todo > 0 { "" } else { "\n" },
+            if movable == 1 { "ADR" } else { "ADRs" },
+        ));
+    }
+    if let Some(note) = report
+        .cloud
+        .note
+        .as_ref()
+        .filter(|_| !report.entries.is_empty())
+    {
         out.push_str(&format!("{note}\n"));
     }
     out
+}
+
+/// The ADRs other tools keep in their own folders, by folder, each folder
+/// with its tool and where its files would move, then what couldn't be read.
+fn render_elsewhere(out: &mut String, files: &[ElsewhereFile], notes: &[String]) {
+    if files.is_empty() && notes.is_empty() {
+        return;
+    }
+    out.push_str(&format!(
+        "\n{}\n",
+        theme::heading("ADRs in other tools' folders")
+    ));
+    let mut folders: Vec<&str> = Vec::new();
+    for file in files {
+        if !folders.contains(&file.folder.as_str()) {
+            folders.push(&file.folder);
+        }
+    }
+    for folder in folders {
+        let held: Vec<&ElsewhereFile> = files.iter().filter(|f| f.folder == folder).collect();
+        let tool = held[0]
+            .tool
+            .label()
+            .map(|tool| format!(" ({tool})"))
+            .unwrap_or_default();
+        // The folder its files move to: a moved file's path less its path
+        // within the folder.
+        let to = held
+            .iter()
+            .find_map(|file| {
+                let within = file.path.strip_prefix(&format!("{folder}/"))?;
+                file.moves_to.as_deref()?.strip_suffix(within)
+            })
+            .map(|to| format!(" -> {to}"))
+            .unwrap_or_default();
+        out.push_str(&format!("  {folder}/{tool}{to}\n"));
+        for file in held {
+            let title = file
+                .title
+                .as_deref()
+                .map(|title| format!("  {}", sanitize_server_text(title)))
+                .unwrap_or_default();
+            out.push_str(&format!("    {}{title}\n", file.path));
+            if let Some(reason) = &file.reason {
+                out.push_str(&format!(
+                    "      {}\n",
+                    theme::muted(format!("not moved: {reason}"))
+                ));
+            }
+        }
+    }
+    for note in notes {
+        out.push_str(&format!("  {}\n", theme::muted(note)));
+    }
 }
 
 // ── normalize ──────────────────────────────────────────────────────────────
@@ -353,6 +445,9 @@ enum Outcome {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct FileOutcome {
     path: String,
+    /// With `--move`, where the doc was before it moved to `path`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moved_from: Option<String>,
     state: State,
     outcome: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -387,6 +482,7 @@ impl FileOutcome {
     fn new(path: String, state: State, outcome: Outcome) -> Self {
         FileOutcome {
             path,
+            moved_from: None,
             state,
             outcome,
             adr_id: None,
@@ -415,10 +511,26 @@ impl FileOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct NormalizeReport {
     dry_run: bool,
+    /// With `--move`, each ADR moved from another tool's folder into
+    /// `docs/adr/`, or with `--dry-run` that would be.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    moves: Vec<Move>,
+    /// With `--move`, each tool setting pointed at the folder its ADRs moved
+    /// to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    settings: Vec<SettingChange>,
     files: Vec<FileOutcome>,
     /// The runner used for decisions written as prose, or why none was.
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    /// With `--all` and no `--move`, how many ADRs in other tools' folders
+    /// stayed where they are.
+    #[serde(skip_serializing_if = "is_zero")]
+    elsewhere: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 pub(super) fn exec_normalize(args: &AdrNormalizeArgs) -> Result<(), ActualError> {
@@ -632,10 +744,11 @@ fn read_keyed(path: Option<&Path>) -> Result<HashMap<String, Extraction>, Actual
     })
 }
 
-/// The entries `normalize` acts on: the named files, or with `--all` every
+/// The entries `normalize` acts on: the named `files`, or with `--all` every
 /// one that needs it.
 fn targets(
     args: &AdrNormalizeArgs,
+    files: &[PathBuf],
     root: &Path,
     entries: Vec<Entry>,
 ) -> Result<Vec<Entry>, ActualError> {
@@ -647,28 +760,176 @@ fn targets(
             })
             .collect());
     }
-    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let mut by_path: HashMap<PathBuf, Entry> = entries
         .into_iter()
         .map(|entry| (canonical(&entry.path), entry))
         .collect();
-    args.files
+    files
         .iter()
         .map(|file| {
-            let path = if file.is_absolute() {
-                file.clone()
-            } else {
-                root.join(file)
-            };
-            by_path.remove(&canonical(&path)).ok_or_else(|| {
-                ActualError::InvalidArgument(format!(
-                    "{} isn't a markdown file under {}/{DECISION_DIR}/",
-                    file.display(),
-                    root.display()
-                ))
-            })
+            by_path
+                .remove(&canonical(&under(root, file)))
+                .ok_or_else(|| not_a_doc(root, file))
         })
         .collect()
+}
+
+/// `path` with its links resolved, or as it is when it can't be.
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `file` as named on the command line, from `root` when it is relative.
+fn under(root: &Path, file: &Path) -> PathBuf {
+    if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        root.join(file)
+    }
+}
+
+fn not_a_doc(root: &Path, file: &Path) -> ActualError {
+    ActualError::InvalidArgument(format!(
+        "{} isn't a markdown file under {}/{DECISION_DIR}/",
+        file.display(),
+        root.display()
+    ))
+}
+
+/// The docs `normalize` works on, once `--move` has brought other tools'
+/// ADRs into `docs/adr/`, or with `--dry-run` would have.
+struct Gathered {
+    entries: Vec<Entry>,
+    /// The files named on the command line, each moved one by its new path.
+    named: Vec<PathBuf>,
+    moves: Vec<Move>,
+    settings: Vec<SettingChange>,
+    /// A dry run's moved docs: the path each would have, and where it is.
+    sources: HashMap<PathBuf, PathBuf>,
+    /// With `--all` and no `--move`, how many ADRs other tools' folders hold.
+    elsewhere: usize,
+}
+
+impl Gathered {
+    /// Where the doc discovery lists at `path` can be read now.
+    fn on_disk<'a>(&'a self, path: &'a Path) -> &'a Path {
+        self.sources.get(path).map_or(path, PathBuf::as_path)
+    }
+
+    /// Where the doc now at `rel`, from the root, was before `--move`.
+    fn moved_from(&self, rel: &str) -> Option<String> {
+        self.moves
+            .iter()
+            .find(|planned| {
+                planned.outcome != MoveOutcome::Skipped && planned.to.as_deref() == Some(rel)
+            })
+            .map(|planned| planned.from.clone())
+    }
+}
+
+/// Sort the docs under `root` for `normalize`, after checking each named
+/// file. With `--move`, the ADRs in other tools' folders (all of them with
+/// `--all`, else the named ones) move into `docs/adr/` first; a dry run
+/// places them there without writing, read from where they are. A named
+/// file in another tool's folder needs `--move`.
+fn gather(args: &AdrNormalizeArgs, root: &Path) -> Result<Gathered, ActualError> {
+    let before = discovery::discover(root);
+    let cell = OnceCell::new();
+    let found = || cell.get_or_init(|| elsewhere::find(root));
+    let known: HashSet<PathBuf> = before.iter().map(|entry| canonical(&entry.path)).collect();
+    let mut named = Vec::new();
+    let mut to_move: HashSet<String> = HashSet::new();
+    for file in &args.files {
+        let path = canonical(&under(root, file));
+        if known.contains(&path) {
+            named.push(file.clone());
+            continue;
+        }
+        let Some(other) = found()
+            .files
+            .iter()
+            .find(|other| canonical(&root.join(&other.path)) == path)
+        else {
+            return Err(not_a_doc(root, file));
+        };
+        if !args.move_files {
+            return Err(ActualError::InvalidArgument(format!(
+                "{} is in {}, outside {DECISION_DIR}/: pass --move to move it there and \
+                 convert it.",
+                file.display(),
+                folder_name(other)
+            )));
+        }
+        to_move.insert(other.path.clone());
+    }
+    if !args.move_files {
+        return Ok(Gathered {
+            entries: before,
+            named,
+            moves: Vec::new(),
+            settings: Vec::new(),
+            sources: HashMap::new(),
+            elsewhere: if args.all { found().files.len() } else { 0 },
+        });
+    }
+    let mut plan = elsewhere::plan(root, found(), (!args.all).then_some(&to_move));
+    if !args.dry_run {
+        elsewhere::apply(root, &mut plan);
+    }
+    let moved: Vec<(String, String)> = plan
+        .moves
+        .iter()
+        .filter(|planned| planned.outcome != MoveOutcome::Skipped)
+        .filter_map(|planned| Some((planned.from.clone(), planned.to.clone()?)))
+        .collect();
+    named.extend(
+        moved
+            .iter()
+            .filter(|(from, _)| to_move.contains(from))
+            .map(|(_, to)| PathBuf::from(to)),
+    );
+    let mut sources = HashMap::new();
+    let entries = if args.dry_run {
+        let mut docs = files::decision_docs(root);
+        for (from, to) in &moved {
+            let at = root.join(to);
+            docs.push(
+                files::read_decision_file(&root.join(from))
+                    .map(|file| files::DecisionFile {
+                        path: at.clone(),
+                        ..file
+                    })
+                    .map_err(|e| (at.clone(), e.to_string())),
+            );
+            sources.insert(at, root.join(from));
+        }
+        let path_of = |read: &Result<files::DecisionFile, (PathBuf, String)>| match read {
+            Ok(file) => file.path.clone(),
+            Err((path, _)) => path.clone(),
+        };
+        docs.sort_by_key(path_of);
+        discovery::discover_docs(root, docs)
+    } else {
+        discovery::discover(root)
+    };
+    Ok(Gathered {
+        entries,
+        named,
+        moves: plan.moves,
+        settings: plan.settings,
+        sources,
+        elsewhere: 0,
+    })
+}
+
+/// The folder an ADR in another tool's folder sits in, for a person:
+/// "adr-tools' folder doc/adr/", or "decisions/" for a common folder.
+fn folder_name(file: &ElsewhereFile) -> String {
+    match file.tool.label() {
+        Some(tool) if tool.ends_with('s') => format!("{tool}' folder {}/", file.folder),
+        Some(tool) => format!("{tool}'s folder {}/", file.folder),
+        None => format!("{}/", file.folder),
+    }
 }
 
 /// The repository's files, listed once, for checking scope globs.
@@ -821,14 +1082,17 @@ async fn run_normalize<R: StructuredRunner>(
             .cloned()
     };
     let repo_files = RepoFiles::new(root);
+    let mut gathered = gather(args, root)?;
+    let entries = std::mem::take(&mut gathered.entries);
 
     let mut files: Vec<FileOutcome> = Vec::new();
     let mut converting: Vec<Prepared> = Vec::new();
-    for entry in targets(args, root, discovery::discover(root))? {
+    for entry in targets(args, &gathered.named, root, entries)? {
         let rel = relative(root, &entry.path);
+        let on_disk = gathered.on_disk(&entry.path);
         match (entry.state, entry.doc.clone()) {
             (State::Stale | State::MissingRule, Some(doc)) => {
-                files.push(reindex(args, root, &entry, doc, today)?);
+                files.push(reindex(args, root, &entry, on_disk, doc, today)?);
                 continue;
             }
             (State::Managed, _) => {
@@ -862,9 +1126,9 @@ async fn run_normalize<R: StructuredRunner>(
             }
             _ => {}
         }
-        let text = std::fs::read_to_string(&entry.path)?;
+        let text = std::fs::read_to_string(on_disk)?;
         let mut read = normalize::read(&text);
-        keep_declared_scope(&entry, &mut read.found);
+        keep_declared_scope(&entry, on_disk, &mut read.found);
         let mut merged = read.found.clone();
         // An agent's extraction is a correction of what the layout gave, so
         // each field it sets wins; a model's answer only fills the gaps. A
@@ -973,10 +1237,16 @@ async fn run_normalize<R: StructuredRunner>(
         });
         files.push(convert(args, root, today, asking, push_as, &repo_files, prepared).await?);
     }
+    for file in &mut files {
+        file.moved_from = gathered.moved_from(&file.path);
+    }
     Ok(NormalizeReport {
         dry_run: args.dry_run,
+        moves: gathered.moves,
+        settings: gathered.settings,
         files,
         model: model_note,
+        elsewhere: gathered.elsewhere,
     })
 }
 
@@ -987,23 +1257,24 @@ fn declares_scope(state: State) -> bool {
 }
 
 /// A decision written again keeps the scope it declares, and is asked about
-/// when that can't be read, rather than governing everything.
-fn keep_declared_scope(entry: &Entry, found: &mut Extraction) {
+/// when that can't be read, rather than governing everything. Its doc is
+/// read at `doc`.
+fn keep_declared_scope(entry: &Entry, doc: &Path, found: &mut Extraction) {
     if !declares_scope(entry.state) {
         return;
     }
-    match declared_scope(entry) {
+    match declared_scope(entry, doc) {
         Some(scope) => found.scope = Some(scope),
         None => found.uncertain.push("scope".to_string()),
     }
 }
 
 /// The scope a decision already declares, as globs from the repository
-/// root: its doc's header's, or failing that its rule file's. `None` when
-/// neither has a header to read.
-fn declared_scope(entry: &Entry) -> Option<Vec<String>> {
+/// root: its doc's header's, read at `doc`, or failing that its rule
+/// file's. `None` when neither has a header to read.
+fn declared_scope(entry: &Entry, doc: &Path) -> Option<Vec<String>> {
     let meta = |path: &Path| files::read_decision_file(path).ok()?.meta;
-    let meta = meta(&entry.path).or_else(|| meta(entry.rule_file.as_deref()?))?;
+    let meta = meta(doc).or_else(|| meta(entry.rule_file.as_deref()?))?;
     Some(repo_globs(
         meta.root.as_deref().unwrap_or(REPOSITORY_ROOT),
         &meta.paths,
@@ -1031,16 +1302,18 @@ fn repo_globs(root: &str, paths: &[String]) -> Vec<String> {
     globs
 }
 
-/// Write a doc's rule file again from `doc`, the decision it reads as now.
+/// Write a doc's rule file again from `doc`, the decision it reads as now,
+/// reading its header at `on_disk`.
 fn reindex(
     args: &AdrNormalizeArgs,
     root: &Path,
     entry: &Entry,
+    on_disk: &Path,
     doc: ContextFile,
     today: &str,
 ) -> Result<FileOutcome, ActualError> {
     let rel = relative(root, &entry.path);
-    let file = files::read_decision_file(&entry.path)?;
+    let file = files::read_decision_file(on_disk)?;
     let meta = file.meta.clone().unwrap_or_default();
     let status = meta
         .status
@@ -1399,8 +1672,64 @@ fn ask_scope(term: &dyn TerminalIO, question: &Question) -> Result<Vec<String>, 
     })
 }
 
+/// The moves and setting changes of a `--move` run, before its files.
+fn render_moves(out: &mut String, report: &NormalizeReport) {
+    if report.moves.is_empty() && report.settings.is_empty() {
+        return;
+    }
+    out.push_str(&format!(
+        "{}\n",
+        theme::heading(format!(
+            "{} into {DECISION_DIR}/",
+            if report.dry_run {
+                "Would move"
+            } else {
+                "Moved"
+            }
+        ))
+    ));
+    let done = theme::success(&theme::SUCCESS).to_string();
+    let would = theme::hint("~").to_string();
+    let left = theme::muted("-").to_string();
+    for planned in &report.moves {
+        let to = planned.to.as_deref().unwrap_or_default();
+        match planned.outcome {
+            MoveOutcome::Moved => out.push_str(&format!("  {done} {} -> {to}\n", planned.from)),
+            MoveOutcome::WouldMove => {
+                out.push_str(&format!("  {would} {} -> {to}\n", planned.from))
+            }
+            MoveOutcome::Skipped => out.push_str(&format!(
+                "  {left} {}  not moved\n      {}\n",
+                planned.from,
+                planned.reason.as_deref().unwrap_or_default()
+            )),
+        }
+    }
+    for change in &report.settings {
+        let written = if change.creates { ", a new file" } else { "" };
+        match change.outcome {
+            SettingOutcome::Repointed => out.push_str(&format!(
+                "  {done} {} now names {} (was {}{written})\n",
+                change.file, change.to, change.from
+            )),
+            SettingOutcome::WouldRepoint => out.push_str(&format!(
+                "  {would} {} would name {} (was {}{written})\n",
+                change.file, change.to, change.from
+            )),
+            SettingOutcome::NotRepointed => out.push_str(&format!(
+                "  {left} {} still names {}\n      {}\n",
+                change.file,
+                change.from,
+                change.reason.as_deref().unwrap_or_default()
+            )),
+        }
+    }
+    out.push('\n');
+}
+
 fn render_normalize(report: &NormalizeReport) -> String {
     let mut out = String::new();
+    render_moves(&mut out, report);
     if report.files.is_empty() {
         out.push_str("Nothing to normalize.\n");
     }
@@ -1427,6 +1756,14 @@ fn render_normalize(report: &NormalizeReport) -> String {
             out.push_str(&format!(" ({status})"));
         }
         out.push('\n');
+        if let Some(from) = &file.moved_from {
+            let moved = if report.dry_run {
+                "would move from"
+            } else {
+                "moved from"
+            };
+            out.push_str(&format!("      {moved} {from}\n"));
+        }
         if let (Some(doc), Some(rule)) = (&file.decision_file, &file.rule_file) {
             if matches!(file.outcome, Outcome::Written | Outcome::WouldWrite) && doc != &file.path {
                 out.push_str(&format!("      -> {doc}\n"));
@@ -1474,6 +1811,19 @@ fn render_normalize(report: &NormalizeReport) -> String {
             "\nSome files need answers: run again at a terminal, pass --answers <file.json> \
              (keyed by path, fields as in --json), or --yes to write them as drafts.\n",
         );
+    }
+    if report.elsewhere > 0 {
+        let one = report.elsewhere == 1;
+        out.push_str(&format!(
+            "\n{} {} in other tools' folders {} where {}: `--move` moves {} into \
+             {DECISION_DIR}/ and converts {} too.\n",
+            report.elsewhere,
+            if one { "ADR" } else { "ADRs" },
+            if one { "stays" } else { "stay" },
+            if one { "it is" } else { "they are" },
+            if one { "it" } else { "them" },
+            if one { "it" } else { "them" },
+        ));
     }
     out
 }
@@ -1543,6 +1893,7 @@ mod tests {
         AdrNormalizeArgs {
             files: files.iter().map(PathBuf::from).collect(),
             all: files.is_empty(),
+            move_files: false,
             dry_run: false,
             yes: false,
             extracted: None,
@@ -1675,7 +2026,116 @@ mod tests {
             .unwrap();
     }
 
+    /// Every file under `root` and its text, outside `.git/`.
+    fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if entry.file_name() == ".git" {
+                    continue;
+                }
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.insert(relative(root, &path), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        files
+    }
+
+    /// An adr-tools ADR in its default folder and a MADR one in its own.
+    fn other_tools(root: &Path) {
+        write(&root.join("doc/adr/0001-use-postgres.md"), NYGARD);
+        write(&root.join("doc/adr/README.md"), "# Decisions\n");
+        write(
+            &root.join("docs/decisions/0002-cache.md"),
+            "# Cache sessions\n\n## Decision Outcome\n\n- Sessions MUST be cached in Redis.\n",
+        );
+    }
+
     // ── discover ──
+
+    #[test]
+    fn discover_lists_adrs_in_other_tools_folders_beside_docs_adr() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        other_tools(root);
+        let report = block(run_discover(true, None, &AdrApiOptions::default(), root));
+        assert!(report.entries.is_empty());
+        let listed: Vec<(&str, &str, &str, Option<&str>)> = report
+            .elsewhere
+            .iter()
+            .map(|file| {
+                (
+                    file.path.as_str(),
+                    file.folder.as_str(),
+                    file.tool.label().unwrap_or_default(),
+                    file.moves_to.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (
+                    "doc/adr/0001-use-postgres.md",
+                    "doc/adr",
+                    "adr-tools",
+                    Some("docs/adr/0001-use-postgres.md")
+                ),
+                (
+                    "docs/decisions/0002-cache.md",
+                    "docs/decisions",
+                    "MADR",
+                    Some("docs/adr/0002-cache.md")
+                ),
+            ]
+        );
+        // The survey's counts stay those of docs/adr/ and .actual/rules/.
+        assert_eq!(survey_counts(&report).files, 0);
+        let json = json_text(&report);
+        for part in [
+            "\"tool\": \"adr-tools\"",
+            "\"folder\": \"doc/adr\"",
+            "\"tool\": \"madr\"",
+            "\"moves_to\": \"docs/adr/0002-cache.md\"",
+            "\"title\": \"Use Postgres\"",
+        ] {
+            assert!(json.contains(part), "{part} in {json}");
+        }
+        let text = console::strip_ansi_codes(&render_discover(&report)).into_owned();
+        assert!(
+            text.starts_with(
+                "No ADRs under docs/adr/.\n\nADRs in other tools' folders\n  doc/adr/ \
+                 (adr-tools) -> docs/adr/\n    doc/adr/0001-use-postgres.md  Use Postgres\n  \
+                 docs/decisions/ (MADR) -> docs/adr/\n    docs/decisions/0002-cache.md  Cache \
+                 sessions\n\n2 ADRs in other tools' folders: `actual adr normalize --all \
+                 --move` moves them into docs/adr/ and converts them (add --dry-run to \
+                 preview).\n"
+            ),
+            "{text}"
+        );
+
+        // Beside a file to normalize, both hints show, and a name taken in
+        // docs/adr/ sends that folder into a folder of its own.
+        adr(root, "0001-use-postgres.md", PROSE);
+        let report = block(run_discover(true, None, &AdrApiOptions::default(), root));
+        let text = console::strip_ansi_codes(&render_discover(&report)).into_owned();
+        assert!(
+            text.contains("  doc/adr/ (adr-tools) -> docs/adr/doc-adr/\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "\n1 file to normalize or re-index: `actual adr normalize --all` (add \
+                 --dry-run to preview).\n2 ADRs in other tools' folders:"
+            ),
+            "{text}"
+        );
+    }
 
     #[test]
     fn discover_lists_states_with_relative_paths() {
@@ -2821,12 +3281,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut found = Extraction::default();
         let mut entry = Entry::new(dir.path().join("gone.md"), State::Broken, "");
-        keep_declared_scope(&entry, &mut found);
+        keep_declared_scope(&entry, &entry.path, &mut found);
         assert_eq!(found.scope, None);
         assert!(found.is_uncertain("scope"));
         let mut unmanaged = Extraction::default();
         entry.state = State::Unmanaged;
-        keep_declared_scope(&entry, &mut unmanaged);
+        keep_declared_scope(&entry, &entry.path, &mut unmanaged);
         assert_eq!(unmanaged, Extraction::default());
     }
 
@@ -2942,6 +3402,193 @@ mod tests {
         let model = model_from(resolved);
         assert_eq!(model.model.as_deref(), Some("m"));
         assert!(model.label.contains("m"));
+    }
+
+    // ── normalize --move ──
+
+    #[test]
+    fn normalize_move_dry_run_reports_each_move_and_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        other_tools(root);
+        let before = snapshot(root);
+        let mut a = args(&[]);
+        a.move_files = true;
+        a.dry_run = true;
+        a.no_model = true;
+        let report = run(&a, root, None, None).unwrap();
+        assert_eq!(snapshot(root), before, "a dry run writes nothing");
+        let moves: Vec<(&str, Option<&str>, MoveOutcome)> = report
+            .moves
+            .iter()
+            .map(|m| (m.from.as_str(), m.to.as_deref(), m.outcome))
+            .collect();
+        assert_eq!(
+            moves,
+            [
+                (
+                    "doc/adr/0001-use-postgres.md",
+                    Some("docs/adr/0001-use-postgres.md"),
+                    MoveOutcome::WouldMove
+                ),
+                (
+                    "docs/decisions/0002-cache.md",
+                    Some("docs/adr/0002-cache.md"),
+                    MoveOutcome::WouldMove
+                ),
+            ]
+        );
+        assert_eq!(report.settings.len(), 1, "{report:#?}");
+        assert_eq!(report.settings[0].file, ".adr-dir");
+        assert_eq!(report.settings[0].outcome, SettingOutcome::WouldRepoint);
+        assert!(report.settings[0].creates);
+        // Each one is read where it is and converted as it would be where it
+        // lands.
+        let postgres = file(&report, "docs/adr/0001-use-postgres.md");
+        assert_eq!(postgres.outcome, Outcome::WouldWrite, "{postgres:#?}");
+        assert_eq!(
+            postgres.moved_from.as_deref(),
+            Some("doc/adr/0001-use-postgres.md")
+        );
+        let diff = postgres.diff.as_deref().unwrap();
+        assert!(diff.contains("+++ docs/adr/0001-use-postgres.md"), "{diff}");
+        let cache = file(&report, "docs/adr/0002-cache.md");
+        assert_ne!(cache.outcome, Outcome::Skipped, "{cache:#?}");
+        assert_eq!(
+            cache.moved_from.as_deref(),
+            Some("docs/decisions/0002-cache.md")
+        );
+        let json = json_text(&report);
+        for part in [
+            "\"outcome\": \"would-move\"",
+            "\"moved_from\": \"doc/adr/0001-use-postgres.md\"",
+            "\"outcome\": \"would-repoint\"",
+            "\"creates\": true",
+        ] {
+            assert!(json.contains(part), "{part} in {json}");
+        }
+        let text = console::strip_ansi_codes(&render_normalize(&report)).into_owned();
+        for line in [
+            "Would move into docs/adr/\n",
+            "  ~ doc/adr/0001-use-postgres.md -> docs/adr/0001-use-postgres.md\n",
+            "  ~ .adr-dir would name docs/adr (was doc/adr, a new file)\n",
+            "      would move from doc/adr/0001-use-postgres.md\n",
+        ] {
+            assert!(text.contains(line), "{line:?} in {text}");
+        }
+    }
+
+    #[test]
+    fn normalize_move_moves_with_git_converts_and_points_the_tool_at_docs_adr() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        git_repo(root, None);
+        other_tools(root);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "adrs"]);
+        let mut a = args(&[]);
+        a.move_files = true;
+        a.no_model = true;
+        let report = run(&a, root, None, None).unwrap();
+        assert!(
+            report.moves.iter().all(|m| m.outcome == MoveOutcome::Moved),
+            "{report:#?}"
+        );
+        assert_eq!(report.settings[0].outcome, SettingOutcome::Repointed);
+        assert_eq!(
+            std::fs::read_to_string(root.join(".adr-dir")).unwrap(),
+            "docs/adr\n"
+        );
+        assert!(!root.join("doc/adr/0001-use-postgres.md").exists());
+        assert!(root.join("doc/adr/README.md").exists());
+        let postgres = file(&report, "docs/adr/0001-use-postgres.md");
+        assert_eq!(postgres.outcome, Outcome::Written, "{postgres:#?}");
+        assert_eq!(
+            postgres.moved_from.as_deref(),
+            Some("doc/adr/0001-use-postgres.md")
+        );
+        assert!(root.join(postgres.rule_file.as_deref().unwrap()).is_file());
+        let status = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let status = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            status.contains("doc/adr/0001-use-postgres.md -> docs/adr/0001-use-postgres.md"),
+            "{status}"
+        );
+        let text = console::strip_ansi_codes(&render_normalize(&report)).into_owned();
+        assert!(
+            text.contains(" .adr-dir now names docs/adr (was doc/adr, a new file)\n"),
+            "{text}"
+        );
+        // Nothing is left to move, and the moved doc is this CLI's now.
+        let after = block(run_discover(true, None, &AdrApiOptions::default(), root));
+        assert!(after.elsewhere.is_empty(), "{after:#?}");
+        let entry = after
+            .entries
+            .iter()
+            .find(|entry| entry.path.ends_with("0001-use-postgres.md"))
+            .unwrap();
+        assert_eq!(entry.state, State::Managed, "{entry:#?}");
+    }
+
+    #[test]
+    fn a_file_in_another_tools_folder_moves_only_with_move() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        other_tools(root);
+        write(&root.join("doc/adr/0003-use-kafka.md"), "# 3. Use Kafka\n");
+        let mut a = args(&["doc/adr/0001-use-postgres.md"]);
+        a.no_model = true;
+        let err = run(&a, root, None, None).unwrap_err();
+        assert!(
+            err.to_string().starts_with(
+                "Argument error: doc/adr/0001-use-postgres.md is in adr-tools' folder \
+                 doc/adr/, outside docs/adr/: pass --move to move it there and convert it."
+            ),
+            "{err}"
+        );
+        assert_eq!(err.exit_code(), 2);
+
+        // Named with `--move`, it alone moves, and adr-tools' setting stays,
+        // since its folder keeps another ADR.
+        a.move_files = true;
+        a.dry_run = true;
+        let report = run(&a, root, None, None).unwrap();
+        assert_eq!(report.moves.len(), 1, "{report:#?}");
+        assert!(report.settings.is_empty(), "{report:#?}");
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].path, "docs/adr/0001-use-postgres.md");
+
+        // A name that is neither is refused before anything moves.
+        let mut b = args(&["doc/adr/0001-use-postgres.md", "docs/adr/missing.md"]);
+        b.move_files = true;
+        let before = snapshot(root);
+        let err = run(&b, root, None, None).unwrap_err().to_string();
+        assert!(
+            err.contains("missing.md isn't a markdown file under"),
+            "{err}"
+        );
+        assert_eq!(snapshot(root), before);
+
+        // `--all` without `--move` leaves them where they are and says so.
+        let mut all = args(&[]);
+        all.no_model = true;
+        all.dry_run = true;
+        let report = run(&all, root, None, None).unwrap();
+        assert_eq!(report.elsewhere, 3);
+        assert!(report.moves.is_empty());
+        assert!(json_text(&report).contains("\"elsewhere\": 3"));
+        let text = render_normalize(&report);
+        assert!(
+            text.contains(
+                "3 ADRs in other tools' folders stay where they are: `--move` moves them into \
+                 docs/adr/ and converts them too."
+            ),
+            "{text}"
+        );
     }
 
     // ── telemetry ──
@@ -3168,5 +3815,53 @@ mod tests {
         result.unwrap();
         assert_eq!(counts(&own), [1, 1, 0, 0, 0, 0, 1, 0]);
         assert_eq!(own["actual.adr.command.outcome"], "succeeded");
+    }
+
+    /// Other tools' ADRs change no event: `discover` still counts the files
+    /// under docs/adr/ and .actual/rules/, and `normalize --move` counts the
+    /// files it converted where they landed, naming no path or tool.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn the_move_paths_send_their_commands_events() {
+        use super::super::telemetry::tests::sending_to_a_file;
+        use crate::cli::commands::brief_telemetry::tests::take_captured;
+        use crate::telemetry::otlp::{ADR_NORMALIZED, ADR_SURVEYED};
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let content = ["postgres", "doc/adr", "docs/decisions", "adr-tools"];
+        let home = tempdir().unwrap();
+        let _dir = EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap());
+        let _telemetry = sending_to_a_file(home.path());
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        other_tools(root);
+
+        exec_discover(&AdrDiscoverArgs {
+            no_cloud: true,
+            repo: None,
+            root: Some(root.to_path_buf()),
+            api: AdrApiOptions {
+                api_url: None,
+                json: true,
+            },
+        })
+        .unwrap();
+        let own = the_event(&take_captured(), ADR_SURVEYED, &content);
+        assert_eq!(own["actual.adr.survey.files"], 0);
+        assert_eq!(own["actual.adr.survey.to_normalize"], 0);
+        assert_eq!(own["actual.adr.command.outcome"], "succeeded");
+
+        let mut a = args(&[]);
+        a.root = Some(root.to_path_buf());
+        a.move_files = true;
+        a.no_model = true;
+        a.api.json = true;
+        exec_normalize(&a).unwrap();
+        let own = the_event(&take_captured(), ADR_NORMALIZED, &content);
+        assert_eq!(own["actual.adr.normalize.files"], 2);
+        assert_eq!(own["actual.adr.normalize.converted"], 1);
+        assert_eq!(own["actual.adr.normalize.needs_input"], 1);
+        assert_eq!(own["actual.adr.normalize.dry_run"], false);
+        assert_eq!(own["actual.adr.command.outcome"], "succeeded");
+        assert_eq!(own["actual.adr.command.exit_code"], 0);
     }
 }

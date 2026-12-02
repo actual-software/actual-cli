@@ -33,6 +33,7 @@
 //! only means existing rule files are met again. One that can't be saved is
 //! reported, since rule files then stop following their decisions.
 
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -41,6 +42,7 @@ use serde::Serialize;
 
 use super::{json_text, pick_repo, runtime, today, RepoPick, Session};
 use crate::adr::context_file::Policy;
+use crate::adr::elsewhere::{self, FolderCount};
 use crate::adr::files::{rule_files_by_id, DECISION_DIR, RULES_DIR};
 use crate::adr::header::REPOSITORY_ROOT;
 use crate::adr::refresh::{
@@ -107,10 +109,11 @@ pub(super) struct Report {
     pub(super) create_all_changed: bool,
     /// What to do next when the refresh read the repository's decisions,
     /// none governs, and that's news: `normalize` when files under
-    /// `docs/adr/` aren't normalized, so they're converted rather than
-    /// drafted again, and otherwise the skill that drafts the first ones.
-    /// Signed in with no connected repository, the files under `docs/adr/`
-    /// are all there is to read, and only `normalize` is recommended.
+    /// `docs/adr/` aren't normalized or other tools' folders hold ADRs
+    /// (`normalize --move` brings those in), so they're converted rather
+    /// than drafted again, and otherwise the skill that drafts the first
+    /// ones. Signed in with no connected repository, those files are all
+    /// there is to read, and only `normalize` is recommended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) recommendation: Option<&'static str>,
     pub(super) message: Option<String>,
@@ -140,6 +143,9 @@ pub(super) fn refresh(
     let started_at = Utc::now();
     let record = dir.map(|dir| load(dir, root)).unwrap_or_default();
     let scan = core::scan_docs(root, today);
+    // Other tools' folders, read only when a recommendation needs them.
+    let other_folders = OnceCell::new();
+    let elsewhere = || other_folders.get_or_init(|| elsewhere::find(root).counts());
     let on_disk = rule_files_by_id(root);
     let mut problems = Vec::new();
     let mut repo = record.connected_repo.clone();
@@ -241,12 +247,14 @@ pub(super) fn refresh(
                     }
                     // No decision in Actual AI can be read, so the files
                     // under `docs/adr/` say whether none governs, and only
-                    // their conversion is worth recommending: `--push` and
-                    // `create` need the connected repository.
-                    let governing = (!scan.unnormalized.is_empty()).then(|| Governing {
-                        origin: Origin::DocsAdr,
-                        any: scan.decisions.iter().any(|doc| doc.governs),
-                    });
+                    // their conversion, or the move of other tools' ADRs,
+                    // is worth recommending: `--push` and `create` need
+                    // the connected repository.
+                    let governing = (!scan.unnormalized.is_empty() || !elsewhere().is_empty())
+                        .then(|| Governing {
+                            origin: Origin::DocsAdr,
+                            any: scan.decisions.iter().any(|doc| doc.governs),
+                        });
                     no_repo = Some(lookup.reason.clone());
                     repo = None;
                     unresolved = Some(lookup);
@@ -342,10 +350,12 @@ pub(super) fn refresh(
     };
     let recommendation = governing
         .is_some_and(|found| found.none_is_news(record.governing))
-        .then_some(if scan.unnormalized.is_empty() {
-            BOOTSTRAP_SKILL
-        } else {
-            NORMALIZE
+        .then(|| {
+            if scan.unnormalized.is_empty() && elsewhere().is_empty() {
+                BOOTSTRAP_SKILL
+            } else {
+                NORMALIZE
+            }
         });
     let unrecorded = keep(dir, root, |record| {
         record.apply_edits(&set, &drop);
@@ -412,9 +422,15 @@ pub(super) fn refresh(
         &applied,
         unnormalized_changed.then_some(scan.unnormalized.as_slice()),
         create_all.as_deref().filter(|_| create_all_changed),
-        recommendation.map(|next| {
-            let legacy = scan.unnormalized.iter().filter(|file| file.legacy).count();
-            (next, scan.unnormalized.len(), legacy)
+        recommendation.map(|next| Recommend {
+            next,
+            unnormalized: scan.unnormalized.len(),
+            legacy: scan.unnormalized.iter().filter(|file| file.legacy).count(),
+            elsewhere: if next == NORMALIZE {
+                elsewhere().as_slice()
+            } else {
+                &[]
+            },
         }),
         no_repo.as_deref(),
     );
@@ -1002,17 +1018,49 @@ fn save(dir: &Path, root: &Path, change: impl FnOnce(&mut Record)) -> Result<(),
 
 // ── output ─────────────────────────────────────────────────────────────────
 
+/// What a refresh recommends, with what its message counts.
+struct Recommend<'a> {
+    next: &'static str,
+    /// The files under `docs/adr/` that aren't normalized.
+    unnormalized: usize,
+    /// How many of those adr-bot wrote.
+    legacy: usize,
+    /// The other tools' folders holding ADRs, which `normalize --move`
+    /// brings into `docs/adr/`.
+    elsewhere: &'a [FolderCount],
+}
+
+/// The ADRs `folders` hold, for a person: "3 in doc/adr/ (adr-tools) and 1
+/// in decisions/".
+fn held(folders: &[FolderCount]) -> String {
+    let parts: Vec<String> = folders
+        .iter()
+        .map(|folder| {
+            let tool = folder
+                .tool
+                .label()
+                .map(|tool| format!(" ({tool})"))
+                .unwrap_or_default();
+            format!("{} in {}/{tool}", folder.files, folder.path)
+        })
+        .collect();
+    match parts.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
 /// What a person should hear about a refresh: the rule files it changed;
 /// the files that aren't normalized and the files `create --all` would send,
-/// each list when it changed; and, when `recommend` names what to do next
-/// (with the count of files that aren't normalized, and how many of those
-/// adr-bot wrote), that no decision governs and how to get the first.
+/// each list when it changed; and, when `recommend` names what to do next,
+/// that no decision governs and how to get the first.
 fn message(
     mode: Mode,
     applied: &Applied,
     unnormalized: Option<&[Unnormalized]>,
     create_all: Option<&[String]>,
-    recommend: Option<(&str, usize, usize)>,
+    recommend: Option<Recommend<'_>>,
     no_repo: Option<&str>,
 ) -> Option<String> {
     let mut lines = Vec::new();
@@ -1095,45 +1143,35 @@ fn message(
         }
         None => {}
     }
-    if let Some((NORMALIZE, count, legacy)) = recommend {
-        let (files, record, them, they_dont) = if count == 1 {
-            ("1 file".to_string(), "records", "it", "it doesn't")
-        } else {
-            (format!("{count} files"), "record", "them", "they don't")
-        };
-        let all = if legacy > 0 {
-            "--all --legacy"
-        } else {
-            "--all"
-        };
-        lines.push(match (mode, no_repo) {
-            (Mode::SignedOut, _) => format!(
-                "No decision under {DECISION_DIR}/ governs yet, and {files} there {record} \
-                 decisions in another format. Convert {them} before drafting new ones: \
-                 `actual adr normalize {all} --dry-run` shows what it would write, and the \
-                 same command without `--dry-run` writes it. The plugin's \
-                 `{BOOTSTRAP_SKILL}` skill can then draft ADRs for what {they_dont} cover."
-            ),
-            (Mode::SignedIn, Some(reason)) => format!(
-                "Signed in, rule files come from a connected repository's decisions in Actual \
-                 AI, and none is this checkout's: {reason}. No decision under \
-                 {DECISION_DIR}/ governs yet, and {files} there {record} decisions in another \
-                 format. Convert {them} before drafting new ones: `actual adr normalize {all} \
-                 --dry-run` shows what it would write, and the same command without \
-                 `--dry-run` writes it under {DECISION_DIR}/. Saving {them} to Actual AI with \
-                 `--push` needs an origin remote that names a connected repository."
-            ),
-            (Mode::SignedIn, None) => format!(
-                "None of this repository's decisions in Actual AI governs yet, and {files} \
-                 under {DECISION_DIR}/ {record} decisions in another format. Convert {them} \
-                 before drafting new ones: `actual adr normalize {all} --dry-run` shows what \
-                 it would write, and the same command with `--push` in place of `--dry-run` \
-                 writes it and saves each to Actual AI. The plugin's \
-                 `{BOOTSTRAP_SKILL}` skill can then draft ADRs for what {they_dont} cover."
-            ),
-        });
-    } else if recommend.is_some() {
-        lines.push(match mode {
+    match recommend {
+        Some(Recommend {
+            next: NORMALIZE,
+            unnormalized: 0,
+            elsewhere,
+            ..
+        }) => lines.push(move_message(mode, no_repo, elsewhere)),
+        Some(Recommend {
+            next: NORMALIZE,
+            unnormalized: count,
+            legacy,
+            elsewhere,
+        }) => {
+            lines.push(normalize_message(
+                mode,
+                no_repo,
+                count,
+                legacy,
+                !elsewhere.is_empty(),
+            ));
+            if !elsewhere.is_empty() {
+                lines.push(format!(
+                    "The `--move` in it brings this repository's other ADRs into \
+                     {DECISION_DIR}/ first: {}.",
+                    held(elsewhere)
+                ));
+            }
+        }
+        Some(_) => lines.push(match mode {
             Mode::SignedOut => format!(
                 "No decision under {DECISION_DIR}/ governs yet. To draft this repository's \
                  first ADRs, run the plugin's `{BOOTSTRAP_SKILL}` skill: `actual adr create` \
@@ -1144,9 +1182,95 @@ fn message(
                  first ADRs, run the plugin's `{BOOTSTRAP_SKILL}` skill: `actual adr create` \
                  saves each one you pick to Actual AI."
             ),
-        });
+        }),
+        None => {}
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The recommendation for `count` files under `docs/adr/` in another
+/// format, `legacy` of them adr-bot's, and with `--move` in its command when
+/// other tools' folders hold ADRs too.
+fn normalize_message(
+    mode: Mode,
+    no_repo: Option<&str>,
+    count: usize,
+    legacy: usize,
+    moving: bool,
+) -> String {
+    let (files, record, them, they_dont) = if count == 1 {
+        ("1 file".to_string(), "records", "it", "it doesn't")
+    } else {
+        (format!("{count} files"), "record", "them", "they don't")
+    };
+    let all = format!(
+        "--all{}{}",
+        if legacy > 0 { " --legacy" } else { "" },
+        if moving { " --move" } else { "" }
+    );
+    match (mode, no_repo) {
+        (Mode::SignedOut, _) => format!(
+            "No decision under {DECISION_DIR}/ governs yet, and {files} there {record} \
+             decisions in another format. Convert {them} before drafting new ones: \
+             `actual adr normalize {all} --dry-run` shows what it would write, and the \
+             same command without `--dry-run` writes it. The plugin's \
+             `{BOOTSTRAP_SKILL}` skill can then draft ADRs for what {they_dont} cover."
+        ),
+        (Mode::SignedIn, Some(reason)) => format!(
+            "Signed in, rule files come from a connected repository's decisions in Actual \
+             AI, and none is this checkout's: {reason}. No decision under \
+             {DECISION_DIR}/ governs yet, and {files} there {record} decisions in another \
+             format. Convert {them} before drafting new ones: `actual adr normalize {all} \
+             --dry-run` shows what it would write, and the same command without \
+             `--dry-run` writes it under {DECISION_DIR}/. Saving {them} to Actual AI with \
+             `--push` needs an origin remote that names a connected repository."
+        ),
+        (Mode::SignedIn, None) => format!(
+            "None of this repository's decisions in Actual AI governs yet, and {files} \
+             under {DECISION_DIR}/ {record} decisions in another format. Convert {them} \
+             before drafting new ones: `actual adr normalize {all} --dry-run` shows what \
+             it would write, and the same command with `--push` in place of `--dry-run` \
+             writes it and saves each to Actual AI. The plugin's \
+             `{BOOTSTRAP_SKILL}` skill can then draft ADRs for what {they_dont} cover."
+        ),
+    }
+}
+
+/// The recommendation for a repository whose ADRs sit only in other tools'
+/// folders, `folders`: move them into `docs/adr/` and convert them.
+fn move_message(mode: Mode, no_repo: Option<&str>, folders: &[FolderCount]) -> String {
+    let count: usize = folders.iter().map(|folder| folder.files).sum();
+    let (them, they_dont) = if count == 1 {
+        ("it", "it doesn't")
+    } else {
+        ("them", "they don't")
+    };
+    let sit = format!("ADRs sit in other tools' folders: {}", held(folders));
+    let preview = "`actual adr normalize --all --move --dry-run` shows what it would move and \
+                   write";
+    match (mode, no_repo) {
+        (Mode::SignedOut, _) => format!(
+            "No decision under {DECISION_DIR}/ governs yet, and this repository's {sit}. Move \
+             and convert {them} before drafting new ones: {preview}, and the same command \
+             without `--dry-run` moves {them} into {DECISION_DIR}/ and converts {them}. The \
+             plugin's `{BOOTSTRAP_SKILL}` skill can then draft ADRs for what {they_dont} cover."
+        ),
+        (Mode::SignedIn, Some(reason)) => format!(
+            "Signed in, rule files come from a connected repository's decisions in Actual \
+             AI, and none is this checkout's: {reason}. No decision under {DECISION_DIR}/ \
+             governs yet, and this repository's {sit}. Move and convert {them} before \
+             drafting new ones: {preview}, and the same command without `--dry-run` moves \
+             {them} into {DECISION_DIR}/ and converts {them} there. Saving {them} to Actual AI \
+             with `--push` needs an origin remote that names a connected repository."
+        ),
+        (Mode::SignedIn, None) => format!(
+            "None of this repository's decisions in Actual AI governs yet, and its {sit}. \
+             Move and convert {them} before drafting new ones: {preview}, and the same command \
+             with `--push` in place of `--dry-run` moves {them} into {DECISION_DIR}/, \
+             converts {them} and saves each to Actual AI. The plugin's `{BOOTSTRAP_SKILL}` \
+             skill can then draft ADRs for what {they_dont} cover."
+        ),
+    }
 }
 
 /// "N files under docs/adr/ aren't normalized, so they get no rule file".
@@ -3000,6 +3124,162 @@ mod tests {
         let normalized = refresh(root, &args(Some(&server)), TODAY, dir);
         assert_eq!(normalized.recommendation, None, "{normalized:?}");
         reads.assert();
+    }
+
+    #[test]
+    fn adrs_only_in_other_tools_folders_are_recommended_for_moving_once() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = signed_out(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let records = config.path().join(DIR_NAME);
+        write(
+            root,
+            "doc/adr/0001-record-decisions.md",
+            "# 1. Record decisions\n",
+        );
+        write(root, "doc/adr/0002-use-kafka.md", "# 2. Use Kafka\n");
+        write(root, "decisions/0001-use-redis.md", "# Use Redis\n");
+
+        let first = refresh(root, &args(None), TODAY, Some(&records));
+        assert_eq!(first.recommendation, Some(NORMALIZE), "{first:?}");
+        assert_eq!(
+            first.message.as_deref(),
+            Some(
+                "No decision under docs/adr/ governs yet, and this repository's ADRs sit in \
+                 other tools' folders: 2 in doc/adr/ (adr-tools) and 1 in decisions/. Move and \
+                 convert them before drafting new ones: `actual adr normalize --all --move \
+                 --dry-run` shows what it would move and write, and the same command without \
+                 `--dry-run` moves them into docs/adr/ and converts them. The plugin's \
+                 `adr-bootstrap` skill can then draft ADRs for what they don't cover."
+            )
+        );
+        assert!(json_text(&first).contains("\"recommendation\": \"normalize\""));
+        // Said once, like the other recommendations.
+        let second = refresh(root, &args(None), TODAY, Some(&records));
+        assert_eq!(second.recommendation, None, "{second:?}");
+
+        // Files under docs/adr/ in another format lead, and `--move` joins
+        // their command.
+        let fresh = tempdir().unwrap();
+        let root = fresh.path();
+        write(root, "docs/adr/plain.md", "# Use Kafka\n");
+        write(root, "docs/decisions/0003-use-s3.md", "# Use S3\n");
+        let mixed = refresh(root, &args(None), TODAY, Some(&records));
+        assert_eq!(mixed.recommendation, Some(NORMALIZE), "{mixed:?}");
+        let message = mixed.message.unwrap();
+        assert!(
+            message.ends_with(
+                "No decision under docs/adr/ governs yet, and 1 file there records decisions \
+                 in another format. Convert it before drafting new ones: `actual adr \
+                 normalize --all --move --dry-run` shows what it would write, and the same \
+                 command without `--dry-run` writes it. The plugin's `adr-bootstrap` skill can \
+                 then draft ADRs for what it doesn't cover.\nThe `--move` in it brings this \
+                 repository's other ADRs into docs/adr/ first: 1 in docs/decisions/ (MADR)."
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn signed_in_with_no_connected_repository_recommends_moving_other_tools_adrs() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, None);
+        let mut server = mockito::Server::new();
+        let reads = server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .expect(0)
+            .create();
+        let records = config.path().join(DIR_NAME);
+        let dir = Some(records.as_path());
+        write(root, ".adr-dir", "architecture/decisions\n");
+        write(
+            root,
+            "architecture/decisions/0001-use-kafka.md",
+            "# Use Kafka\n",
+        );
+
+        let first = refresh(root, &args(Some(&server)), TODAY, dir);
+        assert!(first.kept, "{first:?}");
+        assert_eq!(first.recommendation, Some(NORMALIZE), "{first:?}");
+        assert!(
+            first.message.as_deref().unwrap().ends_with(
+                "Signed in, rule files come from a connected repository's decisions in Actual \
+                 AI, and none is this checkout's: this directory has no origin remote. No \
+                 decision under docs/adr/ governs yet, and this repository's ADRs sit in other \
+                 tools' folders: 1 in architecture/decisions/ (adr-tools). Move and convert it \
+                 before drafting new ones: `actual adr normalize --all --move --dry-run` shows \
+                 what it would move and write, and the same command without `--dry-run` moves \
+                 it into docs/adr/ and converts it there. Saving it to Actual AI with `--push` \
+                 needs an origin remote that names a connected repository."
+            ),
+            "{first:?}"
+        );
+        let second = refresh(root, &args(Some(&server)), TODAY, dir);
+        assert_eq!(second.recommendation, None, "{second:?}");
+        reads.assert();
+    }
+
+    #[test]
+    fn the_move_recommendation_reads_for_a_connected_repository_and_names_each_folder() {
+        use crate::adr::elsewhere::Tool;
+        let folder = |path: &str, tool, files| FolderCount {
+            path: path.to_string(),
+            tool,
+            files,
+        };
+        let folders = [
+            folder("doc/adr", Tool::AdrTools, 2),
+            folder("docs/decisions", Tool::Madr, 1),
+            folder("decisions", Tool::Common, 3),
+        ];
+        assert_eq!(
+            held(&folders),
+            "2 in doc/adr/ (adr-tools), 1 in docs/decisions/ (MADR) and 3 in decisions/"
+        );
+        let recommend = |unnormalized, legacy| Recommend {
+            next: NORMALIZE,
+            unnormalized,
+            legacy,
+            elsewhere: &folders[..1],
+        };
+        let text = message(
+            Mode::SignedIn,
+            &Applied::default(),
+            None,
+            None,
+            Some(recommend(0, 0)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "None of this repository's decisions in Actual AI governs yet, and its ADRs sit in \
+             other tools' folders: 2 in doc/adr/ (adr-tools). Move and convert them before \
+             drafting new ones: `actual adr normalize --all --move --dry-run` shows what it \
+             would move and write, and the same command with `--push` in place of `--dry-run` \
+             moves them into docs/adr/, converts them and saves each to Actual AI. The \
+             plugin's `adr-bootstrap` skill can then draft ADRs for what they don't cover."
+        );
+        let text = message(
+            Mode::SignedOut,
+            &Applied::default(),
+            None,
+            None,
+            Some(recommend(2, 1)),
+            None,
+        )
+        .unwrap();
+        assert!(
+            text.contains("`actual adr normalize --all --legacy --move --dry-run`"),
+            "{text}"
+        );
     }
 
     #[test]
