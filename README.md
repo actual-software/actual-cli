@@ -48,7 +48,7 @@ It runs on macOS and Linux. [Install the CLI](https://docs.actual.ai/install-cli
 
 ## Signing in (optional)
 
-The checks and `actual rules` run signed out, so you can skip this step. To connect the CLI to your Actual AI account, `actual login` signs you in through your browser and stores your credentials locally. `actual whoami` shows the signed-in account and organization, and `actual logout` signs you out. On a machine with no browser, such as an Amp orb, set `ACTUAL_TOKEN` to a token from `actual auth create-token` instead; see [Unattended agents and CI](https://docs.actual.ai/guides/unattended-agents-and-ci).
+The checks and `actual rules` run signed out, so you can skip this step. To connect the CLI to your Actual AI account, `actual login` signs you in through your browser and stores your credentials locally. `actual whoami` shows the signed-in account and organization, and `actual logout` signs you out. On a machine with no browser, such as a CI runner, set `ACTUAL_TOKEN` to a token from `actual auth create-token` instead; see [Unattended agents and CI](https://docs.actual.ai/guides/unattended-agents-and-ci).
 
 ## Adding decisions
 

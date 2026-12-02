@@ -1,5 +1,5 @@
 //! Signing in from a personal access token in the `ACTUAL_TOKEN` env var, for
-//! machines nobody can open a browser on, such as an Amp orb.
+//! machines nobody can open a browser on, such as a CI job.
 //!
 //! With `ACTUAL_TOKEN` set, [`crate::auth::store::load`] returns credentials
 //! built from it instead of `credentials.yaml`: the token is the bearer, and
@@ -52,13 +52,12 @@ const UNREACHABLE_BACKOFF_MINUTES: i64 = 5;
 
 pub const REJECTED: &str =
     "Your ACTUAL_TOKEN has expired or was revoked. On a computer signed in to \
-     the actual CLI, run `actual auth create-token --name amp-orbs --scopes adr:query,adr:review`, \
-     then replace ACTUAL_TOKEN in Amp Settings and start a new thread (or run `amp orb \
-     restart-processes` in this one). If you think it's still valid, run `actual whoami --check`.";
+     the actual CLI, run `actual auth create-token --name <name> --scopes adr:query,adr:review` \
+     and replace ACTUAL_TOKEN with the new token. If you think it's still valid, run `actual whoami --check`.";
 
 pub const UNSUPPORTED: &str = "ACTUAL_TOKEN isn't an Actual access token. On a computer signed in \
-     to the actual CLI, run `actual auth create-token --name amp-orbs --scopes \
-     adr:query,adr:review`, then replace ACTUAL_TOKEN in Amp Settings.";
+     to the actual CLI, run `actual auth create-token --name <name> --scopes \
+     adr:query,adr:review` and set ACTUAL_TOKEN to the new token.";
 
 pub const FOREIGN_HOST: &str = "ACTUAL_TOKEN works only with Actual AI. Unset ACTUAL_API_URL (or \
      --api-url), or unset ACTUAL_TOKEN to use another server.";
@@ -402,7 +401,7 @@ pub(crate) mod tests {
     pub(crate) fn identity_json(expires_at: DateTime<Utc>) -> String {
         serde_json::json!({
             "id": "tok-1",
-            "name": "amp-orbs",
+            "name": "ci",
             "organization_id": "org-pat",
             "member_id": "member-pat",
             "email": "dev@example.com",

@@ -23,10 +23,6 @@ const REFUSED_WITH_ACTUAL_TOKEN: &str = "ACTUAL_TOKEN is set, so this computer c
      another token with it. Run `actual auth create-token` on a computer signed in with \
      `actual login`, where ACTUAL_TOKEN isn't set.";
 
-/// The step after creating a token, on stderr.
-const NEXT_STEP: &str = "Add it in Amp Settings → Secrets & Env Vars → Personal as ACTUAL_TOKEN, \
-     then start a new thread (or run `amp orb restart-processes`). Don't paste it into a chat.";
-
 pub fn exec(args: &CreateTokenArgs) -> Result<(), ActualError> {
     build_runtime()?.block_on(run(args))
 }
@@ -72,8 +68,8 @@ async fn run_inner(
 
 /// Print the mint result. The raw token goes to `out` first, on its own line
 /// (so `TOKEN=$(actual auth create-token …)` captures just the secret, and a
-/// broken stderr can't keep it from the user); the organization, expiry and
-/// next step go to `err`. The token is printed once here and never logged.
+/// broken stderr can't keep it from the user); the organization and expiry
+/// go to `err`. The token is printed once here and never logged.
 fn print_result(
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -104,8 +100,6 @@ fn print_result(
     if let Some(exp) = &issued.expires_at {
         writeln!(err, "  {:<14} {}", "Expires:", sanitize_server_text(exp))?;
     }
-    writeln!(err)?;
-    writeln!(err, "{}", theme::hint(NEXT_STEP))?;
     Ok(())
 }
 
@@ -131,7 +125,7 @@ mod tests {
 
     fn args(api_url: Option<String>) -> CreateTokenArgs {
         CreateTokenArgs {
-            name: "amp-orbs".to_string(),
+            name: "ci".to_string(),
             scopes: vec!["adr:query".to_string(), "adr:review".to_string()],
             api_url,
         }
@@ -170,7 +164,7 @@ mod tests {
     }
 
     /// A mint posts to /v1/oauth/tokens with the session's bearer, puts only the
-    /// token on stdout, the organization, expiry and next step on stderr, and
+    /// token on stdout, the organization and expiry on stderr, and
     /// writes no file holding it.
     #[tokio::test]
     async fn test_mints_prints_once_and_stores_nothing() {
@@ -182,12 +176,12 @@ mod tests {
             .mock("POST", "/v1/oauth/tokens")
             .match_header("authorization", "Bearer session-token")
             .match_body(mockito::Matcher::PartialJsonString(
-                r#"{"name":"amp-orbs","scopes":["adr:query","adr:review"]}"#.to_string(),
+                r#"{"name":"ci","scopes":["adr:query","adr:review"]}"#.to_string(),
             ))
             .with_status(201)
             .with_header("content-type", "application/json")
             .with_body(
-                r#"{"token":"actl_pat_minted","id":"tok_9","name":"amp-orbs","scopes":["adr:query","adr:review"],"organization_id":"org-1","organization_name":"Mockingbird\u001b[31m Maps","created_at":"2026-11-27T00:00:00Z","expires_at":"2027-02-25T00:00:00Z"}"#,
+                r#"{"token":"actl_pat_minted","id":"tok_9","name":"ci","scopes":["adr:query","adr:review"],"organization_id":"org-1","organization_name":"Mockingbird\u001b[31m Maps","created_at":"2026-11-27T00:00:00Z","expires_at":"2027-02-25T00:00:00Z"}"#,
             )
             .create_async()
             .await;
@@ -208,7 +202,6 @@ mod tests {
             err.contains("Expires:       2027-02-25T00:00:00Z\n"),
             "{err}"
         );
-        assert!(err.contains(NEXT_STEP), "{err}");
         assert!(!err.contains("actl_pat_minted"), "{err}");
         let files = glob::glob(&format!("{}/**/*", home.path().display())).unwrap();
         for entry in files.flatten() {
@@ -224,7 +217,7 @@ mod tests {
         pat::IssuedToken {
             token: "actl_pat_minted".to_string(),
             id: None,
-            name: Some("amp-orbs".to_string()),
+            name: Some("ci".to_string()),
             scopes: Vec::new(),
             organization_id: None,
             organization_name: organization_name.map(str::to_string),
@@ -261,7 +254,6 @@ mod tests {
             !err.contains("Organization:") && !err.contains("Expires:"),
             "{err}"
         );
-        assert!(err.contains(NEXT_STEP), "{err}");
     }
 
     fn sample_creds() -> StoredCredentials {
