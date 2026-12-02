@@ -664,6 +664,7 @@ jobs:
     permissions:
       contents: read
       id-token: write        # mint the OIDC token for npm trusted publishing
+      issues: write          # report a failure: the run's actor is the release app, so no person is told
     env:
       VERSION: ${{ needs.check-stable.outputs.version }}
     steps:
@@ -751,6 +752,16 @@ jobs:
             cd npm/actual && npm publish --access public
           fi
 
+      - name: Report a release npm doesn't have
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "npm doesn't have $GITHUB_REF_NAME yet" \
+            --body "Publish to npm failed in $RUN_URL. Homebrew and the GitHub releases have $GITHUB_REF_NAME; npm, which actual update --auto reads, still has the previous release. Fix what the job reported, then re-run Publish to npm: each package npm already has is skipped."
+
   # A fresh global install of the release, as `npm i -g @actualai/actual@latest`
   # makes one, must run and report the release. It runs code from the
   # registry, so it runs here, in a job that can't publish, not in publish-npm.
@@ -758,10 +769,13 @@ jobs:
   npm-install-check:
     name: Check the npm install
     needs: [check-stable, publish-npm]
-    if: needs.check-stable.outputs.publish == 'true'
+    # A status function of its own: without one, a Sign Release that failed
+    # before someone signed by hand and re-ran Publish to npm skips this job.
+    if: ${{ !cancelled() && needs.check-stable.outputs.publish == 'true' && needs.publish-npm.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      issues: write
     env:
       VERSION: ${{ needs.check-stable.outputs.version }}
     steps:
@@ -785,6 +799,16 @@ jobs:
             sleep 15
           done
           echo "A fresh npm install of @actualai/actual@$VERSION prints: actual $VERSION"
+
+      - name: Report a release that doesn't install
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME doesn't run from a fresh npm install" \
+            --body "Check the npm install failed in $RUN_URL, after npm's latest moved to $GITHUB_REF_NAME, which installs pick up at their next session start. Stop it as docs/RELEASE_SIGNING.md#a-bad-release says, starting with: npm dist-tag add @actualai/actual@<previous> latest"
 
   signing-tool:
     name: Signing Tool
