@@ -496,7 +496,7 @@ pub enum Command {
     /// upgraded by running that tool after you confirm, or at once with
     /// `--yes`; with no terminal to ask in and no `--yes`, its command is
     /// printed. A build from source gets cargo's command. See
-    /// docs/SELF_UPDATE.md.
+    /// https://docs.actual.ai/install-cli#self-update.
     SelfUpdate(SelfUpdateArgs),
 
     /// Manage the Actual plugin in Claude Code and Codex
@@ -508,7 +508,7 @@ pub enum Command {
     /// release is out, then updates the plugin in Claude Code and Codex, and
     /// keeps Codex's Actual hooks in `$CODEX_HOME/hooks.json`. The plugin runs
     /// it when a session starts. It prints nothing on stdout and always exits
-    /// 0. See docs/UPDATE_CHECK.md.
+    /// 0. See https://docs.actual.ai/install-plugin#updates-in-claude-code.
     #[command(hide = true)]
     Update(UpdateArgs),
 
@@ -850,7 +850,8 @@ pub enum CacheAction {
     after_help = "Signed out, the commands work on the decision files in docs/adr/. After \
     `actual login` they work on your organization's decisions in Actual AI; unpublish, \
     restore, accept, reject, create --file and create --all need it. check, discover, normalize \
-    and refresh read the files either way. See docs/ADR_COMMANDS.md."
+    and refresh read the files either way. See \
+    https://docs.actual.ai/guides/write-and-draft-decisions."
 )]
 pub struct AdrArgs {
     #[command(subcommand)]
@@ -2205,8 +2206,7 @@ pub struct PlanCheckOverrideArgs {
     /// Does not require a terminal, and an unrecognized or unresolvable
     /// prompt records nothing. Prints hook JSON whose top-level
     /// `overridden` array lists the keys recorded, or nothing for a prompt
-    /// that is not an override command; docs/CHECK_OVERRIDE_HOOK.md has the
-    /// full contract.
+    /// that is not an override command.
     ///
     /// Refused when this process carries Claude Code's `CLAUDECODE` marker,
     /// which every shell command an agent runs (and every settings hook)
@@ -2332,7 +2332,7 @@ pub struct VersionArgs {
 
     /// Print one JSON object: `current_version`, `latest_version`,
     /// `update_available`, `channel`, `upgrade_command` and `release_url`.
-    /// See docs/UPDATE_CHECK.md.
+    /// See https://docs.actual.ai/install-cli#check-the-install.
     #[arg(long)]
     pub json: bool,
 }

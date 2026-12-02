@@ -883,7 +883,7 @@ version is no longer supported. While the request keeps failing, it is tried
 again at most once an hour. This one runs with update checks turned off, since
 it decides whether `actual` may run at all. A run it refuses ends before its
 command starts, so it sends none of that command's telemetry. See
-[docs/UPDATE_CHECK.md](docs/UPDATE_CHECK.md#supported-versions).
+[Supported versions](https://docs.actual.ai/install-cli#supported-versions).
 
 `actual plugin update` runs `claude plugin marketplace update` and `claude
 plugin update`, or `codex plugin marketplace upgrade`. Those tools then fetch
@@ -918,7 +918,7 @@ later events already carry.
 
 `ACTUAL_NO_UPDATE_CHECK=1`, or `update_check.enabled: false` in the config
 file, stops the daily and on-demand requests and `actual update --auto`, but
-not the supported-version check before a command. See [docs/UPDATE_CHECK.md](docs/UPDATE_CHECK.md).
+not the supported-version check before a command. See [the update notice](https://docs.actual.ai/install-cli#the-update-notice).
 
 ## Where data is sent
 

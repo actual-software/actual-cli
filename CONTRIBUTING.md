@@ -7,8 +7,14 @@ covers the development workflow, coding standards, and how to submit changes.
 
 ### Prerequisites
 
-- **Rust** (stable toolchain) — install via [rustup](https://rustup.rs/)
-- **Clippy and rustfmt** — installed with the default Rust toolchain
+- **Rust** (stable toolchain) — install via [rustup](https://rustup.rs/):
+  ```bash
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+  ```
+- **Clippy and rustfmt** — installed with the default Rust toolchain; add them if they're missing:
+  ```bash
+  rustup component add clippy rustfmt
+  ```
 - **Git** — for version control
 
 ### Building
@@ -24,21 +30,38 @@ cargo build --release
 The binary is named `actual` and lives in `target/debug/actual` or
 `target/release/actual`.
 
+### Running the local build
+
+Run the binary you built without installing it, or put `target/debug` first on your `PATH` for the session:
+
+```bash
+./target/debug/actual --version
+export PATH="$PWD/target/debug:$PATH"
+```
+
+For a quick check against a real repository, `./target/debug/actual adr-bot --dry-run` shows what it would write without writing files.
+
 ### Running Tests
 
 ```bash
+# Unit tests only (fast, no external dependencies)
+cargo test --workspace
+
 # Unit tests + integration tests
 cargo test --workspace --features integration
 ```
 
 Integration tests are gated behind the `integration` feature flag. Without
-it, only unit tests run.
+it, only unit tests run. They start a mock HTTP server (`mockito`) and run the whole CLI pipeline end to end without calling the real API.
 
 ### Linting and Formatting
 
 ```bash
 # Check formatting (must pass before committing)
 cargo fmt --check
+
+# Fix formatting
+cargo fmt
 
 # Run clippy (all warnings are errors)
 cargo clippy -- -D warnings
@@ -69,6 +92,32 @@ cargo llvm-cov --lib \
   --ignore-filename-regex '(src/main\.rs|tests/|real_terminal\.rs|sync_kb_poller\.rs|tui/renderer\.rs|pty\.rs|session\.rs|test_support\.rs|cli/commands/login\.rs)' \
   --lcov --output-path lcov.info
 ```
+
+After that run, this writes an HTML report of the same data, with the same exclusions, and opens it:
+
+```bash
+cargo llvm-cov report \
+  --ignore-filename-regex '(src/main\.rs|tests/|real_terminal\.rs|sync_kb_poller\.rs|tui/renderer\.rs|pty\.rs|session\.rs|test_support\.rs|cli/commands/login\.rs)' \
+  --html --open
+```
+
+### End-to-end tests
+
+`scripts/e2e.sh` runs end-to-end tests against the real API, with a `CLAUDE_CODE_OAUTH_TOKEN` and a live API endpoint. The merge queue runs them, so run them locally only to debug a case that reproduces against the real API:
+
+```bash
+cargo build --release
+CLAUDE_CODE_OAUTH_TOKEN=<token> \
+ACTUAL_E2E_API_URL=<api-url> \
+  scripts/e2e.sh ./target/release/actual
+```
+
+### Iterating quickly
+
+- `cargo check` gives compiler feedback without a full build.
+- `cargo test --workspace <name-fragment>` runs only the tests whose names contain the fragment.
+- `cargo test --workspace --features integration -- --nocapture` shows `println!` and `tracing` output from tests.
+- `RUST_LOG=debug ./target/debug/actual adr-bot --dry-run` turns on the binary's own tracing output.
 
 ## Project Structure
 
