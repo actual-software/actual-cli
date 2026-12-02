@@ -869,12 +869,14 @@ pub enum AdrAction {
     /// duplicates
     Check(AdrCheckArgs),
 
-    /// Sort every ADR under docs/adr/ by state: synced by Actual AI, managed
-    /// by this CLI, stale, or written elsewhere and not yet normalized
+    /// Sort every ADR under docs/adr/ by state (synced by Actual AI, managed
+    /// by this CLI, stale, or written elsewhere and not yet normalized), and
+    /// list the ADRs other tools keep in their own folders
     Discover(AdrDiscoverArgs),
 
     /// Convert ADRs written elsewhere to Actual's format and write their
-    /// rule files, or re-index those whose doc changed
+    /// rule files, or re-index those whose doc changed; --move brings other
+    /// tools' ADRs into docs/adr/ first
     Normalize(AdrNormalizeArgs),
 
     /// List decisions: the files in docs/adr/ signed out, your
@@ -986,16 +988,26 @@ pub struct AdrDiscoverArgs {
 #[derive(Parser, Debug)]
 #[command(group(clap::ArgGroup::new("which").required(true).args(["files", "all"])))]
 pub struct AdrNormalizeArgs {
-    /// Decision docs under docs/adr/ to normalize or re-index.
+    /// Decision docs under docs/adr/ to normalize or re-index, and with
+    /// --move, ADRs in other tools' folders.
     #[arg(value_name = "FILE")]
     pub files: Vec<std::path::PathBuf>,
 
-    /// Every doc `actual adr discover` says needs normalizing or re-indexing.
+    /// Every doc `actual adr discover` says needs normalizing or re-indexing,
+    /// and with --move, every ADR it lists in other tools' folders.
     #[arg(long)]
     pub all: bool,
 
+    /// First move the ADRs other tools keep in their own folders (adr-tools,
+    /// MADR, log4brains, Backstage and the usual folder names) into
+    /// docs/adr/, with `git mv` for a file git tracks, and point the tool's
+    /// folder setting there. A file is never moved onto another.
+    #[arg(long = "move")]
+    pub move_files: bool,
+
     /// Show what would be written, and write nothing: each converted doc as a
-    /// diff, and which rule files would be written or re-indexed.
+    /// diff, which rule files would be written or re-indexed, and with
+    /// --move, each move and setting change.
     #[arg(long)]
     pub dry_run: bool,
 

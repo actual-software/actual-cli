@@ -233,9 +233,19 @@ pub fn relative(root: &Path, path: &Path) -> String {
 /// under `<root>/.actual/rules/` into a state. Docs come first, by path,
 /// then orphan rule files.
 pub fn discover(root: &Path) -> Vec<Entry> {
+    discover_docs(root, files::decision_docs(root))
+}
+
+/// [`discover`] on `docs`, the decision docs as read, sorted by path: those
+/// under `docs/adr/`, plus any a dry run of `normalize --move` places there
+/// without writing them.
+pub fn discover_docs(
+    root: &Path,
+    docs: Vec<Result<DecisionFile, (PathBuf, String)>>,
+) -> Vec<Entry> {
     let rules = files::rule_files(root);
     let mut paired: HashSet<String> = HashSet::new();
-    let mut entries: Vec<Entry> = files::decision_docs(root)
+    let mut entries: Vec<Entry> = docs
         .into_iter()
         .map(|read| match read {
             Ok(file) => classify(root, &file, &rules, &mut paired),
@@ -261,8 +271,13 @@ pub fn discover(root: &Path) -> Vec<Entry> {
 
 /// Whether a doc is furniture or marked to be ignored.
 fn ignored(file: &DecisionFile) -> bool {
-    let name = file
-        .path
+    is_furniture(&file.path) || file.body.contains(IGNORE_MARKER)
+}
+
+/// Whether `path` names an ADR folder's furniture, such as an index or a
+/// template, rather than a decision.
+pub(crate) fn is_furniture(path: &Path) -> bool {
+    let name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
@@ -270,7 +285,6 @@ fn ignored(file: &DecisionFile) -> bool {
         || name
             .strip_prefix("0000")
             .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
-        || file.body.contains(IGNORE_MARKER)
 }
 
 /// The UUID a file stem starts with, lowercased.
