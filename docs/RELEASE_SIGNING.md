@@ -67,6 +67,15 @@ Sign while the run's artifacts still exist. They're kept for the repository's ar
 
 Maintainers will find the one-time setup of the signing keys, the audit of who signed what, and the steps for rotating to the spare key in the team's internal docs.
 
+### A bad release
+
+`actual update --auto` upgrades installs to npm's `latest` at their next session start, from 0.19.2 on (0.19.1 and earlier look once a day), and Homebrew and hand-downloaded copies read npm's `latest` too. To stop a bad release:
+
+1. Point `latest` back at the previous release: `npm dist-tag add @actualai/actual@<previous> latest`. This stops automatic upgrades on every channel.
+2. Revert the `actual <version>` commit in [actual-software/homebrew-actual](https://github.com/actual-software/homebrew-actual), so `brew install` and `brew upgrade` stop getting it.
+3. Mark the previous release as latest on [actual-releases](https://github.com/actual-software/actual-releases/releases), which the install instructions download from: `gh release edit v<previous> --repo actual-software/actual-releases --latest`.
+4. Fix forward with a new release. `actual` never downgrades, so copies already upgraded stay on the bad release until then.
+
 ### Who can sign
 
 Until v0.18.0, nothing in GitHub could make a signature: only a person in the signing group could, after checking what the workflow published. Now the release workflow signs too, so the signature shows that `release.yml`, as committed at a `v*` tag, built and published the release. Whoever can get a changed `release.yml` to run on a `v*` tag can sign what they like.
