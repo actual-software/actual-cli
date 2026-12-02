@@ -2,7 +2,9 @@
 //! matches wins:
 //!
 //! 1. `--repo`;
-//! 2. the `origin` remote, by the same host, owner and name;
+//! 2. the `origin` remote, by the same host, owner and name. An SSH host
+//!    alias from `~/.ssh/config` (`git@github-work:acme/api.git`) counts as
+//!    the host it names, as `ssh -G` reads it;
 //! 3. `.actual/repo.json`, which names the repository by id. One that isn't
 //!    in the organization, or whose first commit isn't the checkout's, is
 //!    ignored with a notice;
@@ -279,7 +281,8 @@ impl Checkout {
     }
 }
 
-/// Each remote's name and URL, as one git run reads them from the config.
+/// Each remote's name and URL, as one git run reads them from the config,
+/// with an SSH host alias replaced by the host `~/.ssh/config` names.
 async fn remotes(dir: &Path) -> Vec<(String, String)> {
     let config = git(
         dir,
@@ -291,7 +294,82 @@ async fn remotes(dir: &Path) -> Vec<(String, String)> {
     )
     .await
     .unwrap_or_default();
-    remotes_from_config(&config)
+    let mut remotes = remotes_from_config(&config);
+    let mut resolved: Vec<(String, Option<String>)> = Vec::new();
+    for (_, url) in &mut remotes {
+        let Some(span) = ssh_host_span(url) else {
+            continue;
+        };
+        let alias = url[span.clone()].to_string();
+        let hostname = match resolved.iter().find(|(host, _)| *host == alias) {
+            Some((_, hostname)) => hostname.clone(),
+            None => {
+                let hostname = ssh_hostname(&alias).await;
+                resolved.push((alias.clone(), hostname.clone()));
+                hostname
+            }
+        };
+        if let Some(hostname) = hostname.filter(|h| !h.eq_ignore_ascii_case(&alias)) {
+            url.replace_range(span, &hostname);
+        }
+    }
+    remotes
+}
+
+/// Where the host of an SSH remote (`[user@]host:path`, `ssh://[user@]host[:port]/path`)
+/// sits in `url`, when it is a name ssh could hold an alias for.
+fn ssh_host_span(url: &str) -> Option<std::ops::Range<usize>> {
+    let (start, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            if !matches!(scheme.as_str(), "ssh" | "git+ssh" | "ssh+git") {
+                return None;
+            }
+            (url.len() - rest.len(), rest)
+        }
+        None => {
+            let (authority, _) = url.split_once(':')?;
+            if authority.is_empty() || authority.contains('/') {
+                return None;
+            }
+            (0, url)
+        }
+    };
+    let end = rest.find(['/', ':']).unwrap_or(rest.len());
+    let host_start = rest[..end].rfind('@').map_or(0, |at| at + 1);
+    let host = &rest[host_start..end];
+    // Only a plain host name, which ssh can't read as an option.
+    plain_host(host).then_some(start + host_start..start + end)
+}
+
+/// A host name of letters, digits, `.`, `-` and `_`, not starting with `-`.
+fn plain_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+}
+
+/// The host `~/.ssh/config` sends `alias` to, as `ssh -G` prints it: read
+/// locally, with no connection made. `None` when ssh isn't there or fails.
+async fn ssh_hostname(alias: &str) -> Option<String> {
+    let mut cmd = tokio::process::Command::new("ssh");
+    cmd.args(["-G", "--", alias])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let child = cmd.spawn().ok()?;
+    let output = match tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(output)) if output.status.success() => output,
+        _ => return None,
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("hostname "))
+        .map(|host| host.trim().to_string())
+        .filter(|host| plain_host(host))
 }
 
 /// The remotes `git config --get-regexp` printed, each URL rewritten by
@@ -963,6 +1041,104 @@ mod tests {
         assert_eq!(named("/x/a+b  c"), "a-b-c");
         assert_eq!(named("/x/día"), "d-a");
         assert_eq!(named("/x/@@@"), "repository");
+    }
+
+    #[test]
+    fn finds_the_host_of_ssh_remotes_only() {
+        let host = |url: &str| ssh_host_span(url).map(|span| url[span].to_string());
+        assert_eq!(
+            host("git@github-work:acme/api.git").as_deref(),
+            Some("github-work")
+        );
+        assert_eq!(host("work:acme/api").as_deref(), Some("work"));
+        assert_eq!(
+            host("ssh://git@gh.work:2222/acme/api.git").as_deref(),
+            Some("gh.work")
+        );
+        assert_eq!(host("git+ssh://gh/acme/api").as_deref(), Some("gh"));
+        for url in [
+            "https://github.com/acme/api.git",
+            "git://example.com/acme/api",
+            "/srv/git/api.git",
+            "./api",
+            "git@-oProxyCommand=x:acme/api",
+            "git@a;b:acme/api",
+        ] {
+            assert_eq!(host(url), None, "{url}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ssh_host_alias_counts_as_the_host_it_names() {
+        use crate::testutil::{EnvGuard, ENV_MUTEX};
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        // An ssh whose config sends `github-work` to github.com, and every
+        // other name to itself, as `ssh -G` does with no entry.
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ssh = bin.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\n[ \"$1 $2\" = \"-G --\" ] || exit 9\n\
+             case \"$3\" in github-work) echo 'hostname github.com' ;; \
+             *) echo \"hostname $3\" ;; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let _path = EnvGuard::set("PATH", &path);
+        let root = tmp.path().join("api");
+        std::fs::create_dir_all(&root).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "git@github-work:acme/api.git"],
+            vec![
+                "remote",
+                "add",
+                "upstream",
+                "ssh://git@github-work:22/acme/core",
+            ],
+            vec!["remote", "add", "gl", "git@gitlab.com:acme/api.git"],
+            vec!["remote", "add", "web", "https://github-work/acme/web"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let checkout = rt.block_on(Checkout::read(&root));
+        let urls: Vec<&str> = checkout
+            .remotes
+            .iter()
+            .map(|(_, url)| url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "git@github.com:acme/api.git",
+                "ssh://git@github.com:22/acme/core",
+                "git@gitlab.com:acme/api.git",
+                "https://github-work/acme/web",
+            ]
+        );
+        assert_eq!(
+            rt.block_on(Checkout::read_key(&root)).remotes,
+            checkout.remotes
+        );
+        let stored = repo(A, "https://github.com/acme/api", "acme", "api", None);
+        assert!(matches!(
+            match_remotes(&checkout.remotes.iter().collect::<Vec<_>>(), &[stored]),
+            Some(Resolution::Found { .. })
+        ));
     }
 
     #[test]
