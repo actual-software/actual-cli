@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The line `actual login`, `adr create`, `adr refresh` and `repo add` print when they add a repository links its decisions page in Actual AI (`<app>/decisions/<repository id>`). Before, it linked `<app>/rules?repo=<id>`, which app.actual.ai doesn't serve, so it opened a page that wasn't found. See [Share decisions with your team](https://docs.actual.ai/guides/share-decisions-with-your-team)
+
 ## [0.20.0] - 2026-12-02
 
 ### Added

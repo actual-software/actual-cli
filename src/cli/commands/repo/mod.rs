@@ -280,7 +280,8 @@ fn web_link(repo_id: &str) -> String {
         .and_then(|creds| creds.auth_url)
         .or_else(|| crate::auth::oauth::resolve_auth_url(None).ok())
         .unwrap_or_else(|| "https://app.actual.ai".to_string());
-    format!("{}/rules?repo={repo_id}", app.trim_end_matches('/'))
+    // The app's decisions page; app.actual.ai has no `/rules` page yet.
+    format!("{}/decisions/{repo_id}", app.trim_end_matches('/'))
 }
 
 /// Add the checkout's repository to the organization: its own remote, or
@@ -856,6 +857,22 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_added_line_links_the_repositorys_decisions_page() {
+        let _lock = crate::testutil::ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let config = tempfile::tempdir().unwrap();
+        let _g1 = crate::testutil::EnvGuard::remove("ACTUAL_CONFIG");
+        let _g2 =
+            crate::testutil::EnvGuard::set("ACTUAL_CONFIG_DIR", config.path().to_str().unwrap());
+        let _g3 = crate::testutil::EnvGuard::set("ACTUAL_AUTH_URL", "https://app.example.test/");
+        assert_eq!(
+            web_link("3d02c182-4125-54af-9866-014455563b49"),
+            "https://app.example.test/decisions/3d02c182-4125-54af-9866-014455563b49"
+        );
+    }
 
     fn refused(status: u16, code: &str, org: Option<&str>) -> RepoWriteError {
         RepoWriteError::Refused {
