@@ -694,7 +694,10 @@ fn render_created(outcome: &CreateOutcome, repo: &Repo) -> String {
         sanitize_server_text(&created.adr_id),
     );
     if created.status == "accepted" {
-        out.push_str("Actual AI opens a pull request that writes its rule files.\n");
+        out.push_str(
+            "`actual adr refresh` writes its rule file; for a repository connected through \
+             GitHub, Actual AI also opens a pull request with it.\n",
+        );
     } else {
         let _ = writeln!(
             out,

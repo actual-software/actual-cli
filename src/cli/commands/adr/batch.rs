@@ -798,7 +798,8 @@ fn render(report: &BatchReport) -> String {
         );
         if accepted > 0 {
             out.push_str(
-                "Actual AI opens a pull request that writes the accepted decisions' rule files.\n",
+                "`actual adr refresh` writes the accepted decisions' rule files; for a repository \
+                 connected through GitHub, Actual AI also opens a pull request with them.\n",
             );
         }
     }
