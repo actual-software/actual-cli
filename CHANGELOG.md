@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `actual mint-token` says "isn't available on Actual AI yet" (exit 2) and points to `actual auth create-token` when the server doesn't issue service-account tokens, which app.actual.ai doesn't yet. Before, it failed with an HTTP 400 (exit 3), and only after you supplied a key. It starts working without a new release once Actual AI offers them. `actual mint-token --help` says it isn't available yet. See [Unattended agents and CI](https://docs.actual.ai/guides/unattended-agents-and-ci#personal-access-tokens)
+- `actual adr discover` and `actual adr normalize` leave out `docs/adr/drafts/`, as `actual adr refresh` does. `discover` no longer lists a file there, so one without an ADR header isn't reported as unmanaged, and a rule file whose decision's only doc is there now lists as an orphan rule. `normalize --all` no longer converts or re-indexes a file there, and with `--dry-run` no longer reports one; `normalize` given one by name exits 2 with an argument error that says to move it into `docs/adr/` first. `actual adr check` compares a file with the other decision docs as `discover` reads them, so it no longer compares it with a doc under `docs/adr/drafts/` unless it is checking that doc too. See [actual adr discover](https://docs.actual.ai/cli/adr#actual-adr-discover) and [actual adr normalize](https://docs.actual.ai/cli/adr#actual-adr-normalize)
 
 ## [0.21.0] - 2026-12-07
 
