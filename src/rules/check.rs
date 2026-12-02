@@ -52,7 +52,7 @@
 //! R-014" — supersession is read off a coherent replacement of the mandated
 //! approach rather than off a stated one. See `verdict_criteria`.
 //!
-//! **Every verdict except `not_applicable` names the rule id and quotes the
+//! **Every verdict except `not_applicable` carries the rule id and quotes the
 //! artifact.** A `followed` verdict quotes the one line that meets the rule. A
 //! deny that only says "a rule was violated" is not actionable — the whole
 //! point of gating at the plan stage rather than after implementation is that
@@ -391,7 +391,7 @@ pub fn output_schema(rules: usize) -> String {
             },
             "reason": {
                 "type": "string",
-                "description": "One sentence naming the rule id and what in the provided material it applies to. For conflicting or requires_decision, explain why the quoted change breaks the rule, tracing the underlying choice and its consequence only as far as the evidence supports. Omitted for not_applicable."
+                "description": "For followed, one sentence naming the rule id and what in the provided material it applies to. For conflicting or requires_decision, one sentence naming the code in plain words and what breaking the rule costs, without naming the rule id or restating the rule, tracing the underlying choice and its consequence only as far as the evidence supports. Omitted for not_applicable."
             }
         },
         "required": ["verdict"],
@@ -523,13 +523,16 @@ pub fn build_prompt(kind: ArtifactKind, text: &str, rules: &[RuleForJudging]) ->
          For every rule you judge `conflicting` or `requires_decision`, quote the exact span \
          of {verb}, verbatim, that conflicts. For every rule you judge `followed`, quote the \
          one line of {verb}, verbatim, that shows the rule being met: a single line, never \
-         more. If no line shows it, the verdict is `not_applicable`. For those three \
-         verdicts, also give a one-sentence reason naming the rule id and what in {verb} it \
-         applies to.\n\
-         For `conflicting` or `requires_decision`, make that sentence explain why the quoted \
-         change breaks the rule: summarize the underlying choice and its consequence, in the \
-         spirit of five whys, not just a restatement of the verdict. Use only evidence in the \
-         provided material; do not invent motives or missing history.\n\
+         more. If no line shows it, the verdict is `not_applicable`. For `followed`, also give \
+         a one-sentence reason naming the rule id and what in {verb} it applies to.\n\
+         For `conflicting` or `requires_decision`, instead give a one-sentence reason that a \
+         person reads under the rule's id, its statement and the file and line, without the \
+         quoted span. Do not name the rule id or restate the rule, and do not write \"this \
+         call\" or \"this change\": name the code in a few plain words, then say what breaking \
+         the rule costs, tracing the underlying choice and its consequence in the spirit of \
+         five whys. Use only evidence in the provided material; do not invent motives or \
+         missing history. If the material does not say what is lost, say plainly what the code \
+         does differently instead of guessing.\n\
          For a rule that is `not_applicable`, give the verdict alone, with no span or \
          reason. Judge only the rules listed, and give exactly one verdict for every \
          number.\n\
@@ -1141,12 +1144,16 @@ mod tests {
             "span of the plan, verbatim, that conflicts. For every rule you judge ",
             "`followed`, quote the one line of the plan, verbatim, that shows the rule ",
             "being met: a single line, never more. If no line shows it, the verdict is ",
-            "`not_applicable`. For those three verdicts, also give a one-sentence reason ",
-            "naming the rule id and what in the plan it applies to.\n",
-            "For `conflicting` or `requires_decision`, make that sentence explain why the quoted ",
-            "change breaks the rule: summarize the underlying choice and its consequence, in the ",
-            "spirit of five whys, not just a restatement of the verdict. Use only evidence in the ",
-            "provided material; do not invent motives or missing history.\n",
+            "`not_applicable`. For `followed`, also give a one-sentence reason naming the ",
+            "rule id and what in the plan it applies to.\n",
+            "For `conflicting` or `requires_decision`, instead give a one-sentence reason that a ",
+            "person reads under the rule's id, its statement and the file and line, without the ",
+            "quoted span. Do not name the rule id or restate the rule, and do not write \"this ",
+            "call\" or \"this change\": name the code in a few plain words, then say what breaking ",
+            "the rule costs, tracing the underlying choice and its consequence in the spirit of ",
+            "five whys. Use only evidence in the provided material; do not invent motives or ",
+            "missing history. If the material does not say what is lost, say plainly what the code ",
+            "does differently instead of guessing.\n",
             "For a rule that is `not_applicable`, give the verdict alone, with no span or ",
             "reason. Judge only the rules listed, and give exactly one verdict for every ",
             "number.\n",

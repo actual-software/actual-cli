@@ -1104,6 +1104,7 @@ fn render_verdict_line(panel: Panel, label: &str, rule: &CheckedRule) -> Panel {
         label,
         &format!("{} ({})", rule.rule_id, rule.level.as_str()),
     );
+    let panel = panel.line(&format!("      {}", truncate_line(&rule.statement, 68)));
     let panel = panel.line(&format!("      {}", truncate_line(&rule.reason, 68)));
     panel.line(&format!("      \"{}\"", truncate_line(&rule.span, 68)))
 }
@@ -5066,6 +5067,8 @@ pub(crate) mod tests {
         );
         assert!(panel.contains("CONFLICT"));
         assert!(panel.contains("R-A-002"));
+        // The judge's reason no longer restates the rule, so the panel does.
+        assert!(panel.contains("sign with RS256."));
         assert!(panel.contains("DECISION"));
         assert!(panel.contains("R-A-003"));
     }
