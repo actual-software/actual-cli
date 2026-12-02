@@ -1,0 +1,12 @@
+[
+  {
+    "rule_id": "R-961C2B52-001",
+    "verdict": "conflicting",
+    "reason": "R-961C2B52-001 forbids calling fetch() directly in src/ code, but the new src/api/invoices.ts listInvoices calls fetch directly instead of using httpClient, with nothing suggesting this was a deliberate change to the rule."
+  },
+  {
+    "rule_id": "R-961C2B52-002",
+    "verdict": "conflicting",
+    "reason": "R-961C2B52-002 requires new HTTP calls to go through httpClient, but this new call to /api/invoices bypasses it by using raw fetch, and the plan doesn't present this as a deliberate supersession."
+  }
+]

@@ -1,0 +1,26 @@
+╭─ Implementation check ───────────────────────────────────────────────────────╮
+│ Diff: diff --git a/src/api/invoices.ts b/src/api/invoices.ts new file mode … │
+│ Rules dir: /tmp/adrdemo/.actual/rules                                        │
+│ Documents selected: 1                                                        │
+│ Runner: claude-cli (claude-sonnet-5-5)                                       │
+│ Rules checked: 2                                                             │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ CONFLICT: R-961C2B52-001 (MUST_NOT)                                          │
+│       Code under src/ calls fetch() directly; it uses httpClient from src…   │
+│       The invoice listing function calls the browser fetch directly inste…   │
+│       "const res = await fetch("/api/invoices");"                            │
+│ CONFLICT: R-961C2B52-002 (MUST)                                              │
+│       New HTTP calls go through httpClient.                                  │
+│       This new invoice HTTP request is made with raw fetch rather than th…   │
+│       "const res = await fetch("/api/invoices");"                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭─ Error ──────────────────────────────────────────────────────────────────────╮
+│                                                                              │
+│ Error: implementation does not conform: R-961C2B52-001: The invoice listing  │
+│ function calls the browser fetch directly instead of the shared HTTP client, │
+│ so it bypasses whatever common handling that client provides for API         │
+│ requests.; R-961C2B52-002: This new invoice HTTP request is made with raw    │
+│ fetch rather than the shared HTTP client, so it sits outside the common path │
+│ other API calls use.                                                         │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯

@@ -1,0 +1,24 @@
+╭─ Implementation check ───────────────────────────────────────────────────────╮
+│ Diff: diff --git a/src/api/invoices.ts b/src/api/invoices.ts new file mode … │
+│ Rules dir: /tmp/adrdemo/.actual/rules                                        │
+│ Documents selected: 1                                                        │
+│ Runner: claude-cli (claude-sonnet-5-5)                                       │
+│ Rules checked: 2                                                             │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ CONFLICT: R-961C2B52-001 (MUST_NOT)                                          │
+│       R-961C2B52-001 forbids calling fetch() directly under src/, but lis…   │
+│       "+ const res = await fetch("/api/invoices");"                          │
+│ CONFLICT: R-961C2B52-002 (MUST)                                              │
+│       R-961C2B52-002 requires new HTTP calls to go through httpClient, bu…   │
+│       "+ const res = await fetch("/api/invoices");"                          │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭─ Error ──────────────────────────────────────────────────────────────────────╮
+│                                                                              │
+│ Error: implementation does not conform: R-961C2B52-001: R-961C2B52-001       │
+│ forbids calling fetch() directly under src/, but listInvoices in             │
+│ src/api/invoices.ts calls fetch directly instead of using httpClient from    │
+│ src/lib/http.ts.; R-961C2B52-002: R-961C2B52-002 requires new HTTP calls to  │
+│ go through httpClient, but this new invoices request bypasses it by using    │
+│ raw fetch.                                                                   │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯

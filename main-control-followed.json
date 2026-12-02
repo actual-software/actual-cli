@@ -1,0 +1,10 @@
+{
+  "status": "conforming",
+  "verdicts": [
+    {
+      "rule_id": "R-961C2B52-002",
+      "verdict": "followed",
+      "reason": "R-961C2B52-002: the new listInvoices HTTP call goes through httpClient imported from ../lib/http rather than a direct call."
+    }
+  ]
+}

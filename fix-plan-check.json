@@ -1,0 +1,12 @@
+[
+  {
+    "rule_id": "R-961C2B52-001",
+    "verdict": "conflicting",
+    "reason": "The invoice listing code in src/api/invoices.ts makes a raw network request instead of using the shared HTTP client, so it bypasses whatever that client centralizes for API calls, and the plan gives no sign this was intended."
+  },
+  {
+    "rule_id": "R-961C2B52-002",
+    "verdict": "conflicting",
+    "reason": "The new invoices request is a fresh HTTP call that skips the shared client, so it loses the common handling that other API calls get, and nothing in the plan says this was deliberate."
+  }
+]

@@ -1,0 +1,15 @@
+{
+  "status": "conforming",
+  "verdicts": [
+    {
+      "rule_id": "R-961C2B52-001",
+      "verdict": "followed",
+      "reason": "R-961C2B52-001: the new invoices API module imports httpClient from the shared lib instead of calling fetch() directly."
+    },
+    {
+      "rule_id": "R-961C2B52-002",
+      "verdict": "followed",
+      "reason": "R-961C2B52-002: the new HTTP call to /api/invoices goes through httpClient."
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+$ # Codex Stop on a change that breaks the ADR (impl-check --codex-hook --codex-ask), stopReason:
+Actual AI stopped this turn.
+Your changes break an architecture decision: "API calls go through the shared http client".
+docs/adr/961c2b52-6896-47d8-a8f2-ec5c5a20be6a-api-calls-go-through-the-shared-http-client.md
+  ✗ MUST NOT: Code under src/ calls fetch() directly; it uses httpClient from src/lib/http.ts. (R-961C2B52-001)
+    src/api/invoices.ts:2: "const res = await fetch("/api/invoices");"
+    Why: R-961C2B52-001 forbids calling fetch() directly under src/, but the new listInvoices in src/api/invoices.ts calls fetch directly instead of using httpClient from src/lib/http.ts.
+  ✗ MUST: New HTTP calls go through httpClient. (R-961C2B52-002)
+    src/api/invoices.ts:2: "const res = await fetch("/api/invoices");"
+    Why: R-961C2B52-002 requires new HTTP calls to go through httpClient, but this new call to /api/invoices bypasses it by using raw fetch.
+
+Reply `fix it` and Codex will change the code to follow your ADRs. To keep your changes, reply `actual override all accepted`, or a rule id from the list in place of `all`. In place of `accepted` you can say why: `misread` (the check got it wrong), `not-here` (the ADR doesn't apply here), `adr-wrong` (the ADR should change) or `adr-outdated` (the ADR is out of date).
+
+$ # The user replies: actual override all not-here
+{
+  "continue": false,
+  "stopReason": "Actual AI: exception recorded for \"API calls go through the shared http client\" (R-961C2B52-001, R-961C2B52-002) (reason: the ADR doesn't apply here). They won't block again this session, and the agent's work stays as it is."
+}
+
+$ # End-of-turn line (session summary --codex-hook):
+Actual AI: 0 of 1 ADR added to context · checks: 1 exception
