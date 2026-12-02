@@ -1928,7 +1928,20 @@ fn exec_override_hook_with(args: &PlanCheckOverrideArgs, raw: &str) -> Option<St
         };
         let mut locations = session.plan.locations.clone();
         locations.extend(session.diff.locations.clone());
-        let conflicts = conflict_copy::from_keys(&keys, &rules_dir, &root, &locations);
+        let mut conflicts = conflict_copy::from_keys(&keys, &rules_dir, &root, &locations);
+        for conflict in &mut conflicts {
+            let state = match args.gate {
+                Some(OverrideGateArg::Plan) => &session.plan,
+                Some(OverrideGateArg::Impl) => &session.diff,
+                None if session.diff.is_blocking(&conflict.key) => &session.diff,
+                None => &session.plan,
+            };
+            conflict.reason = state
+                .reasons
+                .get(&conflict.key)
+                .cloned()
+                .unwrap_or_default();
+        }
         let rules: Vec<serde_json::Value> = conflicts
             .iter()
             .map(|c| {
@@ -1943,6 +1956,7 @@ fn exec_override_hook_with(args: &PlanCheckOverrideArgs, raw: &str) -> Option<St
                     "line": location.map(|l| l.line),
                     "earlier_turn": location.map(|l| l.earlier_turn),
                     "url": c.url,
+                    "reason": conflict_copy::display(&c.reason, 240),
                 })
             })
             .collect();
@@ -3149,6 +3163,7 @@ pub(super) fn finish_hook(run: &HookRun<'_>, session: &mut GovernanceSession, ou
             let state = session.loop_state_mut(run.kind);
             state.blocking.clear();
             state.locations.clear();
+            state.reasons.clear();
             state.pending = None;
             if let Some(session_id) = run.session_id {
                 #[cfg(feature = "telemetry")]
@@ -3157,6 +3172,7 @@ pub(super) fn finish_hook(run: &HookRun<'_>, session: &mut GovernanceSession, ou
                     let state = s.loop_state_mut(run.kind);
                     state.blocking.clear();
                     state.locations.clear();
+                    state.reasons.clear();
                     #[cfg(feature = "telemetry")]
                     {
                         state.end_blocks(|_| Some(governance_session::Resolution::NotRechecked));
@@ -3243,6 +3259,7 @@ fn finish_verdicts(
             // nothing blocks -- not a round, but the gate's latest decision.
             state.blocking.clear();
             state.locations.clear();
+            state.reasons.clear();
             state.pending = None;
         }
     }
@@ -3286,6 +3303,12 @@ fn finish_verdicts(
         );
         let state = session.loop_state_mut(kind);
         for conflict in &conflicts {
+            if session_id.is_some() && !conflict.reason.is_empty() {
+                state.reasons.insert(
+                    conflict.key.clone(),
+                    conflict_copy::display(&conflict.reason, 240),
+                );
+            }
             if let Some(location) = &conflict.location {
                 state
                     .locations
@@ -6325,6 +6348,12 @@ pub(crate) mod tests {
         );
         let key = governance_session::key("cross-cutting-token-signing-1c57", "R-A-002");
         assert_eq!(stored.diff.locations[&key].line, 2);
+        assert_eq!(stored.diff.reasons[&key], "logs it");
+        finish_hook(&run, &mut session, Outcome::NothingApplies);
+        assert!(governance_session::load("s-old", &rules_dir)
+            .diff
+            .reasons
+            .is_empty());
     }
 
     /// A conflict the judge gave no reason for still says what it conflicts
@@ -7783,6 +7812,19 @@ pub(crate) mod tests {
         let mut session = governance_session::load("sess-l1", &rules_dir);
         session.plan.record_denial(&plan_only);
         session.diff.record_denial(&impl_only);
+        session.plan.reasons.insert(
+            plan_only.clone(),
+            "Shared secrets let verifiers sign tokens.".into(),
+        );
+        session.diff.reasons.insert(
+            impl_only.clone(),
+            "Logging the key exposes signing authority.".into(),
+        );
+        // The other gate must not replace the requested gate's explanation.
+        session
+            .diff
+            .reasons
+            .insert(plan_only.clone(), "Not the plan reason".into());
         session.diff.locations.insert(
             impl_only.clone(),
             governance_session::Location {
@@ -7813,10 +7855,11 @@ pub(crate) mod tests {
                     "key": plan_only, "rule_id": "R-A-001", "title": title, "level": "MUST",
                     "statement": "sign with RS256.", "file": null, "line": null,
                     "earlier_turn": null, "url": null,
+                    "reason": "Shared secrets let verifiers sign tokens.",
                 }],
                 "question": format!(
                     "This plan breaks an architecture decision: \"{title}\".\n  \
-                     ✗ MUST: sign with RS256. (R-A-001)\nWhat should happen?"
+                     ✗ MUST: sign with RS256. (R-A-001)\n    Why: Shared secrets let verifiers sign tokens.\nWhat should happen?"
                 ),
             })
         );
@@ -7829,10 +7872,11 @@ pub(crate) mod tests {
                     "key": impl_only, "rule_id": "R-A-002", "title": title,
                     "level": "MUST NOT", "statement": "log the raw signing key.",
                     "file": "src/keys.ts", "line": 7, "earlier_turn": false, "url": null,
+                    "reason": "Logging the key exposes signing authority.",
                 }],
                 "question": format!(
                     "Your changes break an architecture decision: \"{title}\".\n  \
-                     ✗ MUST NOT: log the raw signing key. (R-A-002)  src/keys.ts:7\n\
+                     ✗ MUST NOT: log the raw signing key. (R-A-002)  src/keys.ts:7\n    Why: Logging the key exposes signing authority.\n\
                      What should happen?"
                 ),
             })
@@ -10192,7 +10236,7 @@ pub(crate) mod tests {
         assert_eq!(
             q["question"],
             "Your changes break an architecture decision: (R-A-001).\n  \
-             ✗ MUST: sign with RS256. (R-A-001)\n  ✗ MUST: sign with RS256. (R-A-002)\n\
+             ✗ MUST: sign with RS256. (R-A-001)\n    Why: signs with HS256\n  ✗ MUST: sign with RS256. (R-A-002)\n    Why: logs it\n\
              What should happen?"
         );
         assert_eq!(
@@ -10504,7 +10548,7 @@ pub(crate) mod tests {
         assert_eq!(
             q["question"],
             "This plan breaks an architecture decision: (R-A-001).\n  \
-             ✗ MUST: sign with RS256. (R-A-001)\nWhat should happen?"
+             ✗ MUST: sign with RS256. (R-A-001)\n    Why: signs with HS256\nWhat should happen?"
         );
         assert_eq!(
             q["options"][0]["label"],

@@ -176,6 +176,9 @@ pub struct LoopState {
     /// with no entry was not located (a plan, or a quote not in the diff).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub locations: BTreeMap<String, Location>,
+    /// The latest judge's bounded, display-safe explanation per blocking rule.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub reasons: BTreeMap<String, String>,
 }
 
 /// Where a conflict is: a changed file and the new-side line the judge's
@@ -392,6 +395,7 @@ impl LoopState {
         self.rounds += 1;
         self.blocking.clear();
         self.locations.clear();
+        self.reasons.clear();
         self.pending = None;
     }
 

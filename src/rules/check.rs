@@ -391,7 +391,7 @@ pub fn output_schema(rules: usize) -> String {
             },
             "reason": {
                 "type": "string",
-                "description": "One sentence naming the rule id and what in the provided material it applies to. Omitted for not_applicable."
+                "description": "One sentence naming the rule id and what in the provided material it applies to. For conflicting or requires_decision, explain why the quoted change breaks the rule, tracing the underlying choice and its consequence only as far as the evidence supports. Omitted for not_applicable."
             }
         },
         "required": ["verdict"],
@@ -526,6 +526,10 @@ pub fn build_prompt(kind: ArtifactKind, text: &str, rules: &[RuleForJudging]) ->
          more. If no line shows it, the verdict is `not_applicable`. For those three \
          verdicts, also give a one-sentence reason naming the rule id and what in {verb} it \
          applies to.\n\
+         For `conflicting` or `requires_decision`, make that sentence explain why the quoted \
+         change breaks the rule: summarize the underlying choice and its consequence, in the \
+         spirit of five whys, not just a restatement of the verdict. Use only evidence in the \
+         provided material; do not invent motives or missing history.\n\
          For a rule that is `not_applicable`, give the verdict alone, with no span or \
          reason. Judge only the rules listed, and give exactly one verdict for every \
          number.\n\
@@ -1139,6 +1143,10 @@ mod tests {
             "being met: a single line, never more. If no line shows it, the verdict is ",
             "`not_applicable`. For those three verdicts, also give a one-sentence reason ",
             "naming the rule id and what in the plan it applies to.\n",
+            "For `conflicting` or `requires_decision`, make that sentence explain why the quoted ",
+            "change breaks the rule: summarize the underlying choice and its consequence, in the ",
+            "spirit of five whys, not just a restatement of the verdict. Use only evidence in the ",
+            "provided material; do not invent motives or missing history.\n",
             "For a rule that is `not_applicable`, give the verdict alone, with no span or ",
             "reason. Judge only the rules listed, and give exactly one verdict for every ",
             "number.\n",
