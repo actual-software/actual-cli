@@ -29,6 +29,17 @@
 
 use super::plan_check_hook;
 
+/// Set to `codex` by the plugin's Codex hooks on every command they run.
+pub const HOOK_HOST_ENV: &str = "ACTUAL_HOOK_HOST";
+
+/// Variables Claude Code sets on its hooks and on the commands its shell tool
+/// runs.
+pub const CLAUDE_CODE_MARKERS: [&str; 2] = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"];
+
+/// Variables Codex sets on the commands its shell tool runs (observed on Codex
+/// CLI 0.167.0). A Codex hook runs without them.
+pub const CODEX_SHELL_MARKERS: [&str; 2] = ["CODEX_THREAD_ID", "CODEX_SESSION_ID"];
+
 /// The coding agent whose hook envelope a command is reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookHost {

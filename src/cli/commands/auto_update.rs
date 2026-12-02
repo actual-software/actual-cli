@@ -120,7 +120,8 @@ fn look_up_latest(context: &Context) -> Option<String> {
 /// reports its version runs `update --auto` itself, so it starts nothing.
 pub fn for_older_plugins(command: &crate::cli::args::Command) {
     use crate::cli::args::{AdrAction, Command, RulesAction};
-    let codex_host = std::env::var_os("ACTUAL_HOOK_HOST").as_deref() == Some("codex".as_ref());
+    let codex_host = std::env::var_os(crate::cli::commands::hook_host::HOOK_HOST_ENV).as_deref()
+        == Some("codex".as_ref());
     let agent = match command {
         Command::Rules(rules) => match &rules.action {
             RulesAction::Brief(args) if args.claude_session_start => PluginAgent::Claude,

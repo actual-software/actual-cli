@@ -1563,14 +1563,11 @@ pub(super) fn send_hook_governance_events(
 /// carries `CODEX_THREAD_ID` and `CODEX_SESSION_ID` (observed on Codex CLI
 /// 0.167.0), so an agent in Codex is refused the same way.
 fn running_under_agent_host() -> bool {
-    [
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CODEX_THREAD_ID",
-        "CODEX_SESSION_ID",
-    ]
-    .iter()
-    .any(|name| std::env::var_os(name).is_some())
+    use crate::cli::commands::hook_host::{CLAUDE_CODE_MARKERS, CODEX_SHELL_MARKERS};
+    CLAUDE_CODE_MARKERS
+        .iter()
+        .chain(&CODEX_SHELL_MARKERS)
+        .any(|name| std::env::var_os(name).is_some())
 }
 
 /// Run `actual check-override` (also reachable via its backward-compatible
@@ -2715,7 +2712,7 @@ fn short_ids(keys: &[String]) -> String {
 /// The Codex marker set on this process, when it is one the agent's own shell
 /// commands carry. A Codex hook ran without either on Codex CLI 0.167.0.
 fn codex_agent_marker() -> Option<&'static str> {
-    ["CODEX_THREAD_ID", "CODEX_SESSION_ID"]
+    crate::cli::commands::hook_host::CODEX_SHELL_MARKERS
         .into_iter()
         .find(|name| std::env::var_os(name).is_some())
 }

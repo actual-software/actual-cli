@@ -3538,7 +3538,7 @@ fn test_session_end_sends_token_totals_signed_in() {
         list("actual.usage.cache_write_tokens", "intValue"),
         ["2000", "1000"]
     );
-    assert_eq!(value("actual.event.schema_version")["intValue"], "14");
+    assert_eq!(value("actual.event.schema_version")["intValue"], "15");
 }
 
 /// Codex's `SessionEnd` envelope, exactly as its hook schema defines it,
@@ -3595,6 +3595,8 @@ fn test_codex_session_end_sends_token_totals_signed_in() {
         .env("ACTUAL_OTLP_FILE", &sink)
         .env_remove("ACTUAL_CONFIG")
         .env_remove("ACTUAL_NO_TELEMETRY")
+        .env("ACTUAL_HOOK_HOST", "codex")
+        .env("ACTUAL_PLUGIN_VERSION", "3.5.0-rc.1")
         .write_stdin(
             serde_json::json!({"session_id": "codex-end", "hook_event_name": "SessionEnd",
                 "reason": "other", "cwd": config.path(), "transcript_path": rollout})
@@ -3649,7 +3651,9 @@ fn test_codex_session_end_sends_token_totals_signed_in() {
         ["2", "1"]
     );
     assert_eq!(value("actual.session.end_reason")["stringValue"], "other");
-    assert_eq!(value("actual.event.schema_version")["intValue"], "14");
+    assert_eq!(value("actual.event.schema_version")["intValue"], "15");
+    assert_eq!(value("actual.agent.host")["stringValue"], "codex");
+    assert_eq!(value("actual.plugin.version")["stringValue"], "3.5.0");
 }
 
 #[cfg(feature = "telemetry")]

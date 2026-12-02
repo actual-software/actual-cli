@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Every OpenTelemetry event says what started the run that recorded it: `actual.plugin.version`, the plugin release the plugin reports in `ACTUAL_PLUGIN_VERSION` as its three numbers (empty for a run the plugin didn't start); `actual.agent.host`, the coding agent the run was started under, from variables those agents set (`claude-code`, `codex`, `cursor`, or `other` for a terminal, CI or an agent that sets none of them); and `actual.install.channel`, how `actual` was installed (`homebrew`, `npm`, `bun`, `pnpm` or `other`, as `actual version --json` names it). Each is a fixed word or a version's three numbers, never a path or any other text from a variable, and turning telemetry off stops them with the rest. `actual.event.schema_version` is now `15`. See `PRIVACY.md` and [docs.actual.ai/resources/privacy-and-telemetry](https://docs.actual.ai/resources/privacy-and-telemetry)
+
 ## [0.20.1] - 2026-12-02
 
 ### Fixed
