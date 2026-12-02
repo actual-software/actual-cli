@@ -238,6 +238,8 @@ impl Wanted {
 /// The ADR files in other tools' folders under `root`, each with where
 /// [`plan`] would move it.
 pub fn find(root: &Path) -> Elsewhere {
+    #[cfg(test)]
+    tests::FINDS.with(|finds| finds.set(finds.get() + 1));
     let mut found = Elsewhere::default();
     let mut wanted = Wanted::default();
     match config(root, ADR_DIR_FILE, &mut found.notes, |text| {
@@ -929,9 +931,22 @@ pub fn paths(files: &[ElsewhereFile]) -> HashSet<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use tempfile::tempdir;
+
+    thread_local! {
+        /// How many times this thread has looked through other tools' folders.
+        pub(crate) static FINDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The looks through other tools' folders on this thread since the last
+    /// call.
+    pub(crate) fn finds() -> usize {
+        FINDS.with(|finds| finds.replace(0))
+    }
 
     fn write(root: &Path, path: &str, text: &str) {
         let path = root.join(path);

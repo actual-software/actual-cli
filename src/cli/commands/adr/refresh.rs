@@ -249,12 +249,17 @@ pub(super) fn refresh(
                     // under `docs/adr/` say whether none governs, and only
                     // their conversion, or the move of other tools' ADRs,
                     // is worth recommending: `--push` and `create` need
-                    // the connected repository.
-                    let governing = (!scan.unnormalized.is_empty() || !elsewhere().is_empty())
-                        .then(|| Governing {
-                            origin: Origin::DocsAdr,
-                            any: scan.decisions.iter().any(|doc| doc.governs),
-                        });
+                    // the connected repository. Other tools' folders are
+                    // read only for a recommendation that would be news.
+                    let found = Governing {
+                        origin: Origin::DocsAdr,
+                        any: scan.decisions.iter().any(|doc| doc.governs),
+                    };
+                    let governing = (!scan.unnormalized.is_empty()
+                        || (!args.full
+                            && found.none_is_news(record.governing)
+                            && !elsewhere().is_empty()))
+                    .then_some(found);
                     no_repo = Some(lookup.reason.clone());
                     repo = None;
                     unresolved = Some(lookup);
@@ -3141,8 +3146,10 @@ mod tests {
         );
         write(root, "doc/adr/0002-use-kafka.md", "# 2. Use Kafka\n");
         write(root, "decisions/0001-use-redis.md", "# Use Redis\n");
+        elsewhere::tests::finds();
 
         let first = refresh(root, &args(None), TODAY, Some(&records));
+        assert_eq!(elsewhere::tests::finds(), 1);
         assert_eq!(first.recommendation, Some(NORMALIZE), "{first:?}");
         assert_eq!(
             first.message.as_deref(),
@@ -3156,9 +3163,11 @@ mod tests {
             )
         );
         assert!(json_text(&first).contains("\"recommendation\": \"normalize\""));
-        // Said once, like the other recommendations.
+        // Said once, like the other recommendations, and the folders aren't
+        // read again for a recommendation that isn't news.
         let second = refresh(root, &args(None), TODAY, Some(&records));
         assert_eq!(second.recommendation, None, "{second:?}");
+        assert_eq!(elsewhere::tests::finds(), 0);
 
         // Files under docs/adr/ in another format lead, and `--move` joins
         // their command.
@@ -3204,8 +3213,17 @@ mod tests {
             "architecture/decisions/0001-use-kafka.md",
             "# Use Kafka\n",
         );
+        elsewhere::tests::finds();
+
+        // A background read recommends nothing, so it doesn't look through
+        // other tools' folders, though the recommendation would be news.
+        let mut full = args(Some(&server));
+        full.full = true;
+        assert_eq!(refresh(root, &full, TODAY, dir).recommendation, None);
+        assert_eq!(elsewhere::tests::finds(), 0);
 
         let first = refresh(root, &args(Some(&server)), TODAY, dir);
+        assert_eq!(elsewhere::tests::finds(), 1);
         assert!(first.kept, "{first:?}");
         assert_eq!(first.recommendation, Some(NORMALIZE), "{first:?}");
         assert!(
@@ -3221,8 +3239,18 @@ mod tests {
             ),
             "{first:?}"
         );
+        // Once said, it isn't news, and once a decision governs there's
+        // nothing to recommend, so neither refresh looks again.
         let second = refresh(root, &args(Some(&server)), TODAY, dir);
         assert_eq!(second.recommendation, None, "{second:?}");
+        write(
+            root,
+            "docs/adr/a.md",
+            &decision_file(ID, "accepted", "Use Postgres", "MUST: Use Postgres."),
+        );
+        let governed = refresh(root, &args(Some(&server)), TODAY, dir);
+        assert_eq!(governed.recommendation, None, "{governed:?}");
+        assert_eq!(elsewhere::tests::finds(), 0);
         reads.assert();
     }
 
