@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The **Why** under each broken rule in a check's feedback and the override dialog no longer opens with the rule id and restates the rule printed above it: it names the code and says what breaking the rule costs. `actual impl-check` and `actual plan-check` now print each broken rule's statement above that line. See [Overrides](https://docs.actual.ai/guides/overrides)
+
 ## [0.19.2] - 2026-12-02
 
 ### Changed
