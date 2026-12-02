@@ -2,9 +2,7 @@
 # what a tag publishes needs a review from one of these owners: the version bump
 # in Cargo.toml, the release pipeline with its signing tool and keys, and every
 # workflow, since a new workflow on main could use the release-tag environment
-# and its app key. Every other change can merge without one. See the last copy
-# of docs/CLI_DISTRIBUTION.md:
-# https://github.com/actual-software/actual-cli/blob/1724271006bc5573b2d973f5f0bd9d5734731f0b/docs/CLI_DISTRIBUTION.md
+# and its app key. Every other change can merge without one.
 /Cargo.toml @austinborn @backlineint @benw5483 @audiojak @davidmiuraactualai @max-winderbaum
 /.github/workflows/ @austinborn @backlineint @benw5483 @audiojak @davidmiuraactualai @max-winderbaum
 /.github/workflows/tag-release.yml @austinborn @backlineint @benw5483 @audiojak @davidmiuraactualai @max-winderbaum
