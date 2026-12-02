@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `actual adr check` warns of a policy that repeats another policy of the same decision ("Policy 3 repeats policy 1; remove one of them.", or that it repeats one at another level), and of a policy that states no requirement, such as a scope or exception item read as a policy (`MUST: All Python modules under backend/activities/`): "Policy 2 states no requirement (…)". A statement states no requirement when it is a scope or exception label, ends in a colon, or, with code spans and paths set aside, has no verb or modal among its words. Both are warnings, in each file's `warnings`, and the file still passes, since Actual AI saves them. See [Write and draft decisions](https://docs.actual.ai/guides/write-and-draft-decisions#check-decision-files)
+
 ### Fixed
 - Signed in, in a checkout with no connected repository (no `origin` remote, or one Actual AI doesn't know), `actual adr create` with no `--repo`, and `actual adr publish` and `actual adr update` of an id a file under `docs/adr/` carries, work on the files as they do signed out, so a draft `actual adr normalize` wrote can be published. Each prints one line on stderr saying the decisions stay in `docs/adr/` and how to save them in Actual AI. Before, `create` exited 2 asking for `--repo`, and `publish` looked only in Actual AI and said no decision had the id. `create --file`, `--all`, `--status draft` and `--allow-duplicate` still need a connected repository and exit 2 saying what to do instead; a remote that matches several connected repositories still asks for `--repo`. See [Write and draft decisions](https://docs.actual.ai/guides/write-and-draft-decisions#signed-in-with-no-connected-repository)
 
