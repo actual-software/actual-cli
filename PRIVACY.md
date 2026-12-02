@@ -874,7 +874,8 @@ with a `User-Agent: actual-cli/<version>` header, made by a background process
 so the command never waits for it. It carries no account, repository, file or
 telemetry data; like any web request, it shows npm your IP address.
 `actual version --check` and `actual self-update` make the same request when
-you run them. The answer, the latest version and the oldest supported one, is
+you run them, and so does `actual update --auto` each time a Claude Code or
+Codex session starts, except within an hour of a request that got no answer. The answer, the latest version and the oldest supported one, is
 kept in `~/.actualai/actual/update-check.yaml`.
 
 A release build also makes that request before a command, waiting at most 1.5
@@ -896,22 +897,30 @@ after any hooks of your own, which it leaves where they are. Once Codex no
 longer has the plugin, or has it turned off, the next run removes those
 hooks; the copy stays, unused.
 
-On a Homebrew or npm install, `actual self-update` runs `brew update` and
-`brew upgrade`, or `npm install -g`, once you confirm or with `--yes`. Those
-tools then contact the servers they're configured to use, under their own
-settings, including Homebrew's analytics and npm's registry credentials;
-`actual` adds nothing to their requests.
+On a Homebrew, npm, bun or pnpm install, `actual self-update` runs `brew
+update` and `brew upgrade`, `npm install -g`, `bun add -g` or `pnpm add -g`,
+once you confirm or with `--yes`; to find bun's or pnpm's global install it
+first runs `bun pm bin -g`, or `pnpm root -g` and `pnpm bin -g`. Those tools
+then contact the servers they're configured to use, under their own settings,
+including Homebrew's analytics and the registry credentials npm, bun and pnpm
+use; `actual` adds nothing to their requests. On a Mac, after bun upgrades
+actual, when bun lists the `@actualai/actual-darwin-<arch>` package's install
+script as untrusted, it runs `bun pm -g trust` for that one package, which adds
+it to `trustedDependencies` in bun's global `package.json`: that script signs
+the binary ad hoc, and bun runs it on later installs of that package.
 
 `actual update --auto` does both without asking: when the plugin's hooks start
 a Claude Code or Codex session, when a plugin from an older release runs its
 session-start brief or ADR refresh (at most once a day), and once a day after a command you run at a
 terminal. When a newer CLI release is out, it upgrades actual as `actual
-self-update --yes` does, at most once a day for each release, then updates the
+self-update --yes` does (once a day for each release, an hour after a try that
+failed, and at the next session after one that was refused), then updates the
 plugin at most once a day. It doesn't run under CI, inside a command `actual`
 started, or as root.
 
 None of these commands sends a telemetry event: they change only the CLI's own
-files, the coding agents' plugin files and Codex's hooks file, never a
+files, the coding agents' plugin files, Codex's hooks file and, on a Mac, bun's
+trusted packages as above, never a
 repository or its decisions; most of their runs happen where no one is
 watching for them to finish; and an upgrade shows in the CLI version that
 later events already carry.
@@ -928,7 +937,7 @@ not the supported-version check before a command. See [the update notice](https:
 | PostHog (via the `api-service.api.prod.actual.ai` proxy only) | Plan-governance events, forwarded server-side | N/A -- the CLI never contacts PostHog directly |
 | `app.actual.ai`, Actual's sign-in server, unless `actual login --api-url`, `actual mint-token --issuer` or `ACTUAL_AUTH_URL` names another address | Sign-in requests, with no repository or project data. `actual login` sends a one-time code and then the access token it gets back, after opening the sign-in page in your browser. `actual logout` sends the token it revokes, and `actual mint-token` sends a signed service-account assertion. Renewing an access token that expires within a minute sends your refresh token, which `actual advisor`, `actual auth create-token` and the telemetry uploader do for you | HTTPS (enforced; plain HTTP only to localhost) |
 | `files.pythonhosted.org`, PyPI's file host | A download of the `semgrep-core` scanner: a fixed file for your OS and CPU, requested by `actual adr-bot` when the CLI has no copy of its own, even if you've installed Semgrep yourself, and kept on your machine afterwards. It carries no account or repository data; like any web request, it shows PyPI your IP address. Turning telemetry off doesn't stop it | HTTPS |
-| `registry.npmjs.org` | A request for the latest and oldest supported CLI versions: at most once a day in the background, each time you run `actual version --check` or `actual self-update`, when `actual update --auto` finds no answer from the last day, and in a release build before a command when the cached answer is a week old or says this version is unsupported (at most hourly while it fails, also with update checks off); no account or repository data | HTTPS |
+| `registry.npmjs.org` | A request for the latest and oldest supported CLI versions: at most once a day in the background, each time you run `actual version --check` or `actual self-update`, each time `actual update --auto` runs (when a coding agent's session starts) unless a request within the last hour got no answer, and in a release build before a command when the cached answer is a week old or says this version is unsupported (at most hourly while it fails, also with update checks off); no account or repository data | HTTPS |
 | `github.com` (the actual-releases mirror, which redirects each download to GitHub's file host) | Only when `actual self-update`, or `actual update --auto`, upgrades a hand-downloaded copy to a newer release: downloads of that release's `SHA256SUMS`, its signature and your platform's archive; no account or repository data | HTTPS |
 | Your AI provider (Anthropic, OpenAI or Cursor) | ADR content + repo context for tailoring, plan or diff text + rule text for `plan-check`, `impl-check` and `rules select`, and, for `actual models`, a request for the model list that holds only your API key | HTTPS for the API runners, including tailoring's `codex-cli` retry through `openai-api`, and for `actual models`; the tool's own connection for `claude`, `codex` and `cursor-agent` |
 | The OTLP logs endpoint: `/v1/logs` on `api_url` in release builds, or the one you set | ADR context, use, breach and override events, check events and session-end events, plus your sign-in's access token when the endpoint is at the address `actual advisor` uses and you're signed in | OTLP/HTTP with binary protobuf over HTTPS (enforced; plain HTTP only to localhost) |

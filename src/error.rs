@@ -250,7 +250,7 @@ pub enum ActualError {
         hint: Option<String>,
     },
 
-    /// The Homebrew or npm command `actual self-update` ran failed. Exits
+    /// The Homebrew, npm, bun or pnpm command `actual self-update` ran failed. Exits
     /// with that command's own status, 1 when a signal stopped it.
     #[error("{message}")]
     SelfUpdateToolFailed { message: String, code: i32 },

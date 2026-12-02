@@ -1,8 +1,8 @@
 //! `actual self-update`: replace a copy of `actual` someone downloaded by
 //! hand with the latest release, once the release's signature checks out.
 //!
-//! Homebrew and npm keep a record of the files they install, so for their
-//! global installs it runs that tool's upgrade instead, after asking the
+//! Homebrew, npm, bun and pnpm keep a record of the files they install, so
+//! for their global installs it runs that tool's upgrade instead, after asking the
 //! person at the terminal, or at once with `--yes`; with no one there to ask
 //! and no `--yes`, it prints the command. A build from source gets cargo's
 //! command. It never writes where only an administrator can, never runs
@@ -29,6 +29,9 @@ const DOWNLOAD_BASE: &str = "https://github.com/actual-software/actual-releases/
 
 /// The one file in each release archive.
 const BINARY: &str = "actual";
+
+/// The npm package every Node package manager installs actual from.
+const PACKAGE: &str = "@actualai/actual";
 
 const LOCK_FILENAME: &str = "self-update.lock";
 const STAGING_PREFIX: &str = ".actual-self-update-";
@@ -65,26 +68,32 @@ struct Setup<'a> {
     interactive: bool,
     /// Where that question is asked.
     terminal: &'a dyn TerminalIO,
-    /// The `PATH` that npm, and each command Homebrew and npm run, is found on.
+    /// The `PATH` that npm, bun and pnpm, and each command a package manager
+    /// runs, are found on.
     path: OsString,
     /// `--yes`: upgrade without asking, also with no terminal to ask in.
     yes: bool,
     /// The cache says this release is below the oldest one supported, so
     /// actual refuses to run anything else until it is upgraded.
     below_minimum: bool,
+    /// The latest release, when `actual update --auto` just looked it up, so
+    /// it isn't asked for twice.
+    latest: Option<&'a str>,
 }
 
 pub fn exec(args: &SelfUpdateArgs) -> Result<(), ActualError> {
-    exec_with(args.yes, false, &mut std::io::stdout())
+    exec_with(args.yes, None, &mut std::io::stdout())
 }
 
-/// `actual self-update --yes` for `actual update --auto`: never asks, shows
-/// no progress bar, and reports on stderr.
-pub(crate) fn auto() -> Result<(), ActualError> {
-    exec_with(true, true, &mut std::io::stderr())
+/// `actual self-update --yes` for `actual update --auto`, which found
+/// `latest`: never asks, shows no progress bar, and reports on stderr.
+pub(crate) fn auto(latest: &str) -> Result<(), ActualError> {
+    exec_with(true, Some(latest), &mut std::io::stderr())
 }
 
-fn exec_with(yes: bool, unattended: bool, out: &mut dyn Write) -> Result<(), ActualError> {
+/// `auto` holds the latest release `actual update --auto` found.
+fn exec_with(yes: bool, auto: Option<&str>, out: &mut dyn Write) -> Result<(), ActualError> {
+    let unattended = auto.is_some();
     let keys = release_verify::committed_keys().map_err(|message| failed(message, None))?;
     let terminal = RealTerminal::default();
     let registry_url = update_check::registry_url();
@@ -113,6 +122,7 @@ fn exec_with(yes: bool, unattended: bool, out: &mut dyn Write) -> Result<(), Act
         path: std::env::var_os("PATH").unwrap_or_default(),
         yes,
         below_minimum: minimum.is_some_and(|m| update_check::is_newer(&m, CURRENT_VERSION)),
+        latest: auto,
     };
     run(&setup, out, &mut std::io::stderr())
 }
@@ -267,6 +277,20 @@ fn newer_release(setup: &Setup, out: &mut dyn Write) -> Result<Option<String>, A
 enum PackageManager {
     Homebrew,
     Npm,
+    Bun,
+    Pnpm,
+}
+
+/// The global install of a package manager that holds the running binary.
+struct GlobalInstall {
+    /// Where its commands run: Homebrew's and npm's prefix, bun's global
+    /// directory, pnpm's global root.
+    prefix: PathBuf,
+    /// The directory it rewrites to upgrade actual, which this user must be
+    /// able to write.
+    dir: PathBuf,
+    /// The `actual` it puts on `PATH`, which reports the version installed.
+    linked: PathBuf,
 }
 
 impl PackageManager {
@@ -274,6 +298,8 @@ impl PackageManager {
         match channel {
             Channel::Homebrew => Some(Self::Homebrew),
             Channel::Npm => Some(Self::Npm),
+            Channel::Bun => Some(Self::Bun),
+            Channel::Pnpm => Some(Self::Pnpm),
             Channel::Other => None,
         }
     }
@@ -282,6 +308,8 @@ impl PackageManager {
         match self {
             Self::Homebrew => Channel::Homebrew,
             Self::Npm => Channel::Npm,
+            Self::Bun => Channel::Bun,
+            Self::Pnpm => Channel::Pnpm,
         }
     }
 
@@ -289,52 +317,120 @@ impl PackageManager {
         self.channel().label()
     }
 
-    /// Its own upgrade command, for anywhere no one can answer.
+    /// Its own upgrade command, for a person to run.
     fn command(self) -> &'static str {
         self.channel()
             .upgrade_command()
-            .expect("Homebrew and npm have an upgrade command")
+            .expect("every package manager has an upgrade command")
     }
 
-    /// The prefix of the global install that holds `exe`, and the directory
-    /// there it rewrites to upgrade actual: `<prefix>/Cellar/actual` for
-    /// Homebrew's `<prefix>/Cellar/actual/<version>/bin/actual`, and
-    /// `<prefix>/lib/node_modules/@actualai` for npm's. Each links
-    /// `<prefix>/bin/actual` into that directory. A project's own
-    /// `node_modules`, npx's cache, and pnpm's and bun's global directories
-    /// don't, so they get `None`, and so does anything that only looks like
-    /// one.
-    fn global_install(self, exe: &Path) -> Option<(PathBuf, PathBuf)> {
+    /// The global install that holds `exe`, or `None` when `exe` is some
+    /// other copy. Homebrew's binary is `<prefix>/Cellar/actual/<version>/
+    /// bin/actual`, and npm's is under `<prefix>/lib/node_modules/@actualai`;
+    /// each links `<prefix>/bin/actual` there. bun's global directory can be
+    /// anywhere, so bun says where its `bin` is (`bun pm bin -g`), and its
+    /// `actual` there must link into the `node_modules` holding `exe`. pnpm
+    /// says where its global packages are (`pnpm root -g`), whose actual must
+    /// lead to `exe` (see [`pnpm_installed`]), and where its `bin` is
+    /// (`pnpm bin -g`), whose `actual` is a script rather than a link. A project's own `node_modules`, and npx's,
+    /// bunx's and pnpm dlx's caches, get `None`, and so does anything that
+    /// only looks like one. bun and pnpm run from the folder that holds
+    /// `exe`'s `node_modules`, never a project the person happens to be in.
+    fn global_install(
+        self,
+        exe: &Path,
+        path: &OsStr,
+    ) -> Result<Option<GlobalInstall>, ActualError> {
+        let Some(modules) = update_check::outermost_node_modules(exe) else {
+            return Ok(self.prefixed_install(exe));
+        };
+        let home = modules.parent().unwrap_or(modules);
+        let found = match self {
+            Self::Homebrew | Self::Npm => return Ok(self.prefixed_install(exe)),
+            Self::Bun => {
+                let linked = self.ask(&["pm", "bin", "-g"], home, path)?.join(BINARY);
+                let dir = modules.join("@actualai");
+                std::fs::canonicalize(&linked)
+                    .is_ok_and(|real| real.starts_with(&dir))
+                    .then(|| GlobalInstall {
+                        prefix: home.to_path_buf(),
+                        dir,
+                        linked,
+                    })
+            }
+            Self::Pnpm => {
+                let root = std::fs::canonicalize(self.ask(&["root", "-g"], home, path)?).ok();
+                let linked = self.ask(&["bin", "-g"], home, path)?.join(BINARY);
+                root.filter(|root| pnpm_installed(root, exe) && linked.is_file())
+                    .map(|root| GlobalInstall {
+                        prefix: root.clone(),
+                        dir: root,
+                        linked,
+                    })
+            }
+        };
+        Ok(found)
+    }
+
+    /// Homebrew's and npm's global install: see [`Self::global_install`].
+    fn prefixed_install(self, exe: &Path) -> Option<GlobalInstall> {
         let (prefix, dir) = match self {
             Self::Homebrew => {
                 let rack = exe.ancestors().find(|dir| dir.ends_with("Cellar/actual"))?;
                 (rack.parent()?.parent()?, rack.to_path_buf())
             }
             Self::Npm => {
-                let named = |name: &'static str| {
-                    move |dir: &&Path| dir.file_name() == Some(OsStr::new(name))
-                };
-                let modules = exe.ancestors().filter(named("node_modules")).last()?;
-                let lib = modules.parent().filter(named("lib"))?;
+                let modules = update_check::outermost_node_modules(exe)?;
+                let lib = modules
+                    .parent()
+                    .filter(|dir| dir.file_name() == Some(OsStr::new("lib")))?;
                 (lib.parent()?, modules.join("@actualai"))
             }
+            Self::Bun | Self::Pnpm => return None,
         };
-        let linked = std::fs::canonicalize(prefix.join("bin").join(BINARY)).ok()?;
-        linked
+        let linked = prefix.join("bin").join(BINARY);
+        std::fs::canonicalize(&linked)
+            .ok()?
             .starts_with(&dir)
-            .then(|| (prefix.to_path_buf(), dir))
+            .then(|| GlobalInstall {
+                prefix: prefix.to_path_buf(),
+                dir,
+                linked,
+            })
     }
 
-    /// The commands that upgrade the global install under `prefix`, each a
-    /// program and its arguments, never through a shell. Homebrew's own
-    /// `brew`, so a Mac with Homebrew in both `/usr/local` and
-    /// `/opt/homebrew` upgrades the one that holds this copy. npm from
-    /// `PATH`, told this install's prefix, so it replaces this copy whichever
-    /// node it belongs to.
-    fn steps(self, prefix: &Path) -> Vec<Vec<OsString>> {
+    /// The directory bun or pnpm prints for `args`, run from `dir`.
+    fn ask(self, args: &[&str], dir: &Path, path: &OsStr) -> Result<PathBuf, ActualError> {
+        let label = self.label();
+        let output = tool_output(label, args, dir, path).filter(|output| output.status.success());
+        let printed = output
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .filter(|printed| !printed.is_empty());
+        printed.map(PathBuf::from).ok_or_else(|| {
+            refused(
+                format!(
+                    "actual was installed with {label}, but `{label} {}` didn't run here. Upgrade it with {label} yourself:",
+                    args.join(" ")
+                ),
+                self.command(),
+            )
+        })
+    }
+
+    /// The commands that upgrade `install` to `latest`, each a program and
+    /// its arguments, never through a shell. Homebrew's own `brew`, so a Mac
+    /// with Homebrew in both `/usr/local` and `/opt/homebrew` upgrades the one
+    /// that holds this copy. npm from `PATH`, told this install's prefix, so
+    /// it replaces this copy whichever node it belongs to. bun and pnpm from
+    /// `PATH`, asked for a release newer than this one and no newer than
+    /// `latest`: `@latest` would let a minimum release age they're set to keep
+    /// (pnpm's default) pick an older release than this one, and naming the
+    /// version alone would get past that age.
+    fn steps(self, install: &GlobalInstall, latest: &str) -> Vec<Vec<OsString>> {
+        let range = || format!("{PACKAGE}@>{CURRENT_VERSION} <={latest}").into();
         match self {
             Self::Homebrew => {
-                let brew = prefix.join("bin").join("brew");
+                let brew = install.prefix.join("bin").join("brew");
                 vec![
                     vec![brew.clone().into(), "update".into()],
                     vec![
@@ -349,9 +445,11 @@ impl PackageManager {
                 "install".into(),
                 "-g".into(),
                 "--prefix".into(),
-                prefix.into(),
-                "@actualai/actual@latest".into(),
+                install.prefix.clone().into(),
+                format!("{PACKAGE}@latest").into(),
             ]],
+            Self::Bun => vec![vec!["bun".into(), "add".into(), "-g".into(), range()]],
+            Self::Pnpm => vec![vec!["pnpm".into(), "add".into(), "-g".into(), range()]],
         }
     }
 
@@ -359,7 +457,7 @@ impl PackageManager {
     fn warning(self) -> Option<&'static str> {
         match self {
             Self::Homebrew => None,
-            Self::Npm => Some("Close any Claude Code or Codex session that uses actual first, or its checks can fail while npm runs."),
+            Self::Npm | Self::Bun | Self::Pnpm => Some("Close any Claude Code or Codex session that uses actual first, or its checks can fail while the upgrade runs."),
         }
     }
 
@@ -380,13 +478,96 @@ impl PackageManager {
                 format!("{place}, where npm keeps it. Have npm install into a folder you own with npm config set prefix ~/.local, put ~/.local/bin first on your PATH, then reinstall:"),
                 self.command(),
             ),
+            Self::Bun | Self::Pnpm => refused(
+                format!(
+                    "{place}, where {} keeps it. Run actual self-update as the user who installed it.",
+                    self.label()
+                ),
+                self.command(),
+            ),
         }
     }
 }
 
-/// Upgrade a global Homebrew or npm install with that package manager once
-/// the person at the terminal agrees, or with no one there to ask, print its
-/// command. Exits with the package manager's status when it fails.
+/// Whether pnpm's global packages under `root` (`pnpm root -g`) hold `exe`:
+/// their `@actualai/actual` leads to a platform package beside it whose
+/// binary is `exe`. pnpm 9 and 10 link `<root>/@actualai/actual` into a
+/// `.pnpm` folder next to `root`; from pnpm 11 each global install is a
+/// folder under `root` whose `node_modules/@actualai/actual` links into pnpm's
+/// store, so `exe` needn't be under `root` at all.
+fn pnpm_installed(root: &Path, exe: &Path) -> bool {
+    let Some(platform) = exe
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+    else {
+        return false;
+    };
+    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let installs = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join("node_modules"));
+    std::iter::once(root.to_path_buf())
+        .chain(installs)
+        .filter_map(|modules| std::fs::canonicalize(modules.join(PACKAGE)).ok())
+        .filter_map(|package| {
+            std::fs::canonicalize(package.with_file_name(platform).join("bin").join(BINARY)).ok()
+        })
+        .any(|binary| binary == exe)
+}
+
+/// Runs `tool` with `args` in `dir`, with no input, for its output.
+fn tool_output(
+    tool: &str,
+    args: &[&str],
+    dir: &Path,
+    path: &OsStr,
+) -> Option<std::process::Output> {
+    std::process::Command::new(tool)
+        .args(args)
+        .current_dir(dir)
+        .env("PATH", path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+}
+
+/// bun doesn't run a package's install script until it's trusted, and the
+/// macOS platform package's signs the binary ad hoc. So a bun upgrade on a
+/// Mac also trusts that package, named here, when bun lists it as untrusted.
+fn bun_platform_package(manager: PackageManager, setup: &Setup) -> Option<String> {
+    archive_for(setup.os, setup.arch)
+        .filter(|_| manager == PackageManager::Bun && setup.os == "macos")
+        .and_then(|archive| archive.strip_suffix(".tar.gz"))
+        .map(|name| format!("@actualai/{name}"))
+}
+
+/// Trust `package` (see [`bun_platform_package`]) when bun lists it as
+/// untrusted. The binary runs without it, so this never fails the upgrade.
+fn trust_platform_package(
+    setup: &Setup,
+    install: &GlobalInstall,
+    package: &str,
+    err: &mut dyn Write,
+) {
+    let run = |args: &[&str]| tool_output("bun", args, &install.prefix, &setup.path);
+    let untrusted = run(&["pm", "-g", "untrusted"])
+        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains(package));
+    if untrusted
+        && !run(&["pm", "-g", "trust", package]).is_some_and(|output| output.status.success())
+    {
+        let _ = writeln!(
+            err,
+            "actual is upgraded. To finish setting it up on this Mac, run: bun pm -g trust {package}"
+        );
+    }
+}
+
+/// Upgrade a global install with its package manager once the person at the
+/// terminal agrees, or with no one there to ask, print its command. Exits
+/// with the package manager's status when it fails.
 fn delegate(
     setup: &Setup,
     exe: &Path,
@@ -401,13 +582,13 @@ fn delegate(
             manager.command(),
         ));
     }
-    let (prefix, dir) = manager.global_install(exe).ok_or_else(|| {
+    let install = manager.global_install(exe, &setup.path)?.ok_or_else(|| {
         refused(
             format!(
-                "actual self-update upgrades only the copy {label} links into its bin directory, and {} isn't that copy.",
+                "actual self-update upgrades only your global {label} install of actual, not the copy at {}.",
                 exe.display()
             ),
-            "Upgrade it with the tool that put it there.",
+            "Upgrade that copy with the tool that put it there.",
         )
     })?;
     let Some(latest) = newer_release(setup, out)? else {
@@ -415,18 +596,25 @@ fn delegate(
     };
     let probe = tempfile::Builder::new()
         .prefix(STAGING_PREFIX)
-        .tempfile_in(&dir)
-        .map_err(|_| manager.unwritable(&dir, &latest))?;
+        .tempfile_in(&install.dir)
+        .map_err(|_| manager.unwritable(&install.dir, &latest))?;
     check_not_root((setup.owner)(probe.path())?)?;
     drop(probe);
 
-    let steps = manager.steps(&prefix);
+    let steps = manager.steps(&install, &latest);
     let plan = format!(
         "actual {latest} is out (you have {CURRENT_VERSION}). To upgrade, actual self-update runs:"
     );
     writeln!(err, "{plan}")?;
     for step in &steps {
         writeln!(err, "  {}", shown(step))?;
+    }
+    let trust = bun_platform_package(manager, setup);
+    if let Some(package) = &trust {
+        writeln!(
+            err,
+            "  bun pm -g trust {package}   (if bun lists it as untrusted)"
+        )?;
     }
     if let Some(warning) = manager.warning() {
         writeln!(err, "{warning}")?;
@@ -437,8 +625,9 @@ fn delegate(
         return Err(ActualError::UserCancelled);
     }
     let _lock = lock(setup.lock_path.as_deref(), err)?;
-    // npm removes the old binary before it writes the new one, so a run that
-    // waited may find no file at all: that also means another run upgraded it.
+    // npm, bun and pnpm remove the old binary before or after they write the
+    // new one, so a run that waited may find no file at all: that also means
+    // another run upgraded it.
     if identity(exe).ok() != Some(before) {
         let upgraded = "Another actual self-update upgraded actual while this one waited.";
         writeln!(out, "{upgraded}")?;
@@ -449,7 +638,7 @@ fn delegate(
         let mut command = std::process::Command::new(&step[0]);
         command
             .args(&step[1..])
-            .current_dir(&prefix)
+            .current_dir(&install.prefix)
             .env("PATH", &setup.path);
         // With no one at the terminal, its output is a report, kept off
         // stdout, which a hook or script reads.
@@ -474,9 +663,12 @@ fn delegate(
             });
         }
     }
+    if let Some(package) = &trust {
+        trust_platform_package(setup, &install, package, err);
+    }
 
-    let linked = prefix.join("bin").join(BINARY);
-    match installed_version(&linked, &setup.path) {
+    let linked = &install.linked;
+    match installed_version(linked, &setup.path) {
         Some(now) if update_check::is_newer(&now, CURRENT_VERSION) => {
             let updated = format!(
                 "Updated actual at {} from {CURRENT_VERSION} to {now} with {label}.",
@@ -496,10 +688,20 @@ fn delegate(
     }
 }
 
-/// A command as the person is shown it.
+/// A command as the person is shown it, as they could paste it into a shell:
+/// an argument a shell would split or read differently, such as bun's and
+/// pnpm's version range, is in single quotes.
 fn shown(step: &[OsString]) -> String {
     step.iter()
-        .map(|arg| arg.to_string_lossy())
+        .map(|arg| {
+            let arg = arg.to_string_lossy();
+            let plain = |c: char| c.is_ascii_alphanumeric() || "@/._=:+-".contains(c);
+            if arg.chars().all(plain) {
+                arg.into_owned()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -534,6 +736,9 @@ fn archive_for(os: &str, arch: &str) -> Option<&'static str> {
 /// The latest version npm has, the same lookup the daily notice makes, so
 /// the release this installs is the one the notice announced.
 fn latest_version(setup: &Setup) -> Result<String, ActualError> {
+    if let Some(latest) = setup.latest {
+        return Ok(latest.to_string());
+    }
     // Below the minimum the lookup goes out whatever the configuration says,
     // as the version gate's does.
     let latest = if setup.below_minimum {
@@ -902,6 +1107,7 @@ mod tests {
                 path: OsString::new(),
                 yes: false,
                 below_minimum: false,
+                latest: None,
             }
         }
 
@@ -1870,7 +2076,7 @@ mod tests {
                     s.interactive = true;
                     s.terminal = yes;
                 },
-                &format!("upgrades only the copy {label} links into its bin directory"),
+                &format!("upgrades only your global {label} install of actual, not the copy at"),
             );
             assert!(
                 err.to_string().contains(&exe.display().to_string()),
@@ -1878,6 +2084,344 @@ mod tests {
             );
         }
         assert_eq!(g.runs(), Vec::<String>::new());
+    }
+
+    /// Where pnpm puts a global install, as pnpm 9.15, 12.0 and 11.29 (and
+    /// 12.25) do: `pnpm root -g`, the `node_modules` linking
+    /// `@actualai/actual`, and the folders holding actual's package and its
+    /// platform package, under the data directory.
+    const PNPM_LAYOUTS: [[&str; 4]; 3] = [
+        [
+            "pnpm/global/5/node_modules",
+            "pnpm/global/5/node_modules",
+            "pnpm/global/5/.pnpm/@actualai+actual@0.19.1/node_modules",
+            "pnpm/global/5/.pnpm/@actualai+actual-linux-x64@0.19.1/node_modules",
+        ],
+        [
+            "pnpm/global/v11",
+            "pnpm/global/v11/3f2a-0/node_modules",
+            "pnpm/global/v11/3f2a-0/node_modules/.pnpm/@actualai+actual@0.19.1/node_modules",
+            "pnpm/global/v11/3f2a-0/node_modules/.pnpm/@actualai+actual-linux-x64@0.19.1/node_modules",
+        ],
+        [
+            "pnpm/global/v11",
+            "pnpm/global/v11/6514d-0/node_modules",
+            "pnpm/store/v11/links/@actualai/actual/0.19.1/e668/node_modules",
+            "pnpm/store/v11/links/@actualai/actual-linux-x64/0.19.1/748d/node_modules",
+        ],
+    ];
+
+    /// A bun or pnpm global install laid out as those tools lay one out, with
+    /// fake `bun` and `pnpm` on the run's `PATH` that log each run with the
+    /// directory it ran in. bun's global directory is `global`, beside a
+    /// `bun.lock`, and its `bin` (`bun pm bin -g`) elsewhere, linking to the
+    /// launcher; pnpm's binary sits in its store, laid out as in
+    /// [`PNPM_LAYOUTS`], and its `bin` holds a script that runs it.
+    struct Node {
+        g: Global,
+        exe: PathBuf,
+        bin: PathBuf,
+        global: PathBuf,
+    }
+
+    impl Node {
+        fn bun(global: &str) -> Self {
+            let g = Global::new(Channel::Npm);
+            let base = g.prefix.parent().unwrap().to_path_buf();
+            let global = base.join(global);
+            let exe = global.join("node_modules/@actualai/actual-linux-x64/bin/actual");
+            let launcher = global.join("node_modules/@actualai/actual/bin/actual.js");
+            let bin = base.join(".bun/bin");
+            for dir in [exe.parent().unwrap(), launcher.parent().unwrap(), &bin] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            std::fs::write(global.join("bun.lock"), "{}").unwrap();
+            write_executable_script(&exe, Global::reporting(CURRENT_VERSION).as_bytes());
+            write_executable_script(
+                &launcher,
+                format!("#!/bin/sh\nexec '{}' \"$@\"\n", exe.display()).as_bytes(),
+            );
+            std::os::unix::fs::symlink(&launcher, bin.join(BINARY)).unwrap();
+            Self {
+                g,
+                exe,
+                bin,
+                global,
+            }
+        }
+
+        /// pnpm's global install laid out as `layout` of [`PNPM_LAYOUTS`].
+        fn pnpm(layout: [&str; 4]) -> Self {
+            let [root, modules, package, platform] = layout;
+            let g = Global::new(Channel::Npm);
+            let base = g.prefix.parent().unwrap().to_path_buf();
+            let global = base.join(root);
+            let package = base.join(package).join(PACKAGE);
+            let platform = base.join(platform).join("@actualai/actual-linux-x64");
+            let exe = platform.join("bin/actual");
+            let bin = base.join("pnpm/bin");
+            let link = base.join(modules).join(PACKAGE);
+            for dir in [
+                exe.parent().unwrap(),
+                &package,
+                link.parent().unwrap(),
+                &bin,
+            ] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            std::os::unix::fs::symlink(&package, &link).unwrap();
+            std::os::unix::fs::symlink(&platform, package.with_file_name("actual-linux-x64"))
+                .unwrap();
+            write_executable_script(&exe, Global::reporting(CURRENT_VERSION).as_bytes());
+            write_executable_script(
+                &bin.join(BINARY),
+                format!("#!/bin/sh\nexec '{}' \"$@\"\n", exe.display()).as_bytes(),
+            );
+            Self {
+                g,
+                exe,
+                bin,
+                global,
+            }
+        }
+
+        /// A fake `name` that logs `cwd: args`, answers the directory
+        /// queries, and runs `add` as `on_add`.
+        fn tool(&self, name: &str, on_add: &str, extra: &str) {
+            let body = format!(
+                "echo \"$(pwd): $*\" >> '{log}.cwd'\ncase \"$*\" in\n  'pm bin -g') echo '{bin}' ;;\n  'bin -g') echo '{bin}' ;;\n  'root -g') echo '{global}' ;;\n  add*) {on_add} ;;\n{extra}\nesac",
+                log = self.g.log.display(),
+                bin = self.bin.display(),
+                global = self.global.display(),
+            );
+            self.g.tool(&self.g.path_dir, name, &body);
+        }
+
+        fn upgrades(&self) -> String {
+            format!(
+                "printf '{}' > '{}'",
+                Global::reporting(FUTURE).replace('\n', "\\n"),
+                self.exe.display()
+            )
+        }
+
+        fn cwds(&self) -> Vec<String> {
+            std::fs::read_to_string(format!("{}.cwd", self.g.log.display()))
+                .map(|log| log.lines().map(str::to_string).collect())
+                .unwrap_or_default()
+        }
+
+        fn setup<'a>(&'a self, f: &'a Fixture, terminal: &'a MockTerminal) -> Setup<'a> {
+            let mut setup = self.g.setup(f, terminal);
+            setup.exe = Some(self.exe.clone());
+            setup.interactive = false;
+            setup.yes = true;
+            setup
+        }
+    }
+
+    #[test]
+    fn upgrades_a_bun_install_wherever_its_global_dir_is() {
+        let _env = quiet_env();
+        // bun's default global directory, and one set to the home directory.
+        for global in [".bun/install/global", "home"] {
+            let mut f = Fixture::new();
+            let registry = f.latest(FUTURE, 1);
+            let n = Node::bun(global);
+            n.tool("bun", &n.upgrades(), "");
+            let nobody = MockTerminal::new(vec![]);
+            // From inside a project, whose bun settings must not apply.
+            let (result, out, err) = update(&n.setup(&f, &nobody));
+
+            result.unwrap();
+            let range = format!("@actualai/actual@>{CURRENT_VERSION} <={FUTURE}");
+            let global = std::fs::canonicalize(&n.global).unwrap();
+            assert_eq!(
+                n.cwds(),
+                [
+                    format!("{}: pm bin -g", global.display()),
+                    format!("{}: add -g {range}", global.display()),
+                ]
+            );
+            assert!(err.contains(&format!("  bun add -g '{range}'\n")), "{err}");
+            assert_eq!(
+                out,
+                format!(
+                    "Updated actual at {} from {CURRENT_VERSION} to {FUTURE} with bun.\n",
+                    n.bin.join(BINARY).display()
+                )
+            );
+            registry.assert();
+        }
+    }
+
+    #[test]
+    fn update_auto_upgrades_to_the_release_it_found_without_asking_again() {
+        let _env = quiet_env();
+        let mut f = Fixture::new();
+        let registry = f.latest("0.0.1", 0);
+        let n = Node::bun("home");
+        n.tool("bun", &n.upgrades(), "");
+        let nobody = MockTerminal::new(vec![]);
+        let mut setup = n.setup(&f, &nobody);
+        setup.latest = Some(FUTURE);
+
+        let (result, out, _) = update(&setup);
+
+        result.unwrap();
+        assert!(out.contains(&format!("to {FUTURE} with bun")), "{out}");
+        registry.assert();
+    }
+
+    #[test]
+    fn on_a_mac_trusts_the_platform_package_only_when_bun_lists_it() {
+        let _env = quiet_env();
+        for listed in [true, false] {
+            let mut f = Fixture::new();
+            f.latest(FUTURE, 1);
+            let n = Node::bun("home");
+            let untrusted = if listed {
+                "./node_modules/@actualai/actual-darwin-arm64 @1.0.0"
+            } else {
+                "Found 0 untrusted dependencies with scripts."
+            };
+            // bun's trust exits 1 when it ran no script.
+            n.tool(
+                "bun",
+                &n.upgrades(),
+                &format!("  'pm -g untrusted') echo '{untrusted}' ;;\n  'pm -g trust'*) exit 1 ;;"),
+            );
+            let nobody = MockTerminal::new(vec![]);
+            let mut setup = n.setup(&f, &nobody);
+            setup.os = "macos";
+            setup.arch = "aarch64";
+
+            let (result, out, err) = update(&setup);
+
+            result.unwrap();
+            assert!(out.contains(&format!("to {FUTURE} with bun")), "{out}");
+            let runs: Vec<String> = n
+                .cwds()
+                .into_iter()
+                .map(|run| run.split(": ").nth(1).unwrap().to_string())
+                .collect();
+            let trust = "pm -g trust @actualai/actual-darwin-arm64".to_string();
+            assert_eq!(runs.contains(&trust), listed, "{runs:?}");
+            assert!(runs.contains(&"pm -g untrusted".to_string()), "{runs:?}");
+            // Listed in the plan before anything runs, whether or not it's needed.
+            let planned = "  bun pm -g trust @actualai/actual-darwin-arm64   (if bun lists it as untrusted)\n";
+            assert!(
+                matches!(
+                    (err.find(planned), err.find("Close any Claude Code")),
+                    (Some(plan), Some(warning)) if plan < warning
+                ),
+                "{err}"
+            );
+            assert_eq!(
+                err.contains("To finish setting it up on this Mac"),
+                listed,
+                "{err}"
+            );
+        }
+        // Off a Mac, bun isn't asked about scripts at all.
+        let mut f = Fixture::new();
+        f.latest(FUTURE, 1);
+        let n = Node::bun("home");
+        n.tool("bun", &n.upgrades(), "");
+        let nobody = MockTerminal::new(vec![]);
+        let (result, _, err) = update(&n.setup(&f, &nobody));
+        result.unwrap();
+        assert_eq!(n.cwds().len(), 2);
+        assert!(!err.contains("trust"), "{err}");
+    }
+
+    #[test]
+    fn upgrades_a_pnpm_install_with_a_newer_release_than_this_one() {
+        let _env = quiet_env();
+        for layout in PNPM_LAYOUTS {
+            let mut f = Fixture::new();
+            let registry = f.latest(FUTURE, 1);
+            let n = Node::pnpm(layout);
+            n.tool("pnpm", &n.upgrades(), "");
+            let nobody = MockTerminal::new(vec![]);
+
+            let (result, out, err) = update(&n.setup(&f, &nobody));
+
+            result.unwrap_or_else(|e| panic!("{layout:?}: {e}"));
+            let range = format!("@actualai/actual@>{CURRENT_VERSION} <={FUTURE}");
+            let runs: Vec<String> = n
+                .cwds()
+                .into_iter()
+                .map(|run| run.split(": ").nth(1).unwrap().to_string())
+                .collect();
+            assert_eq!(runs, ["root -g", "bin -g", &format!("add -g {range}")]);
+            assert!(err.contains(&format!("  pnpm add -g '{range}'\n")), "{err}");
+            assert_eq!(
+                out,
+                format!(
+                    "Updated actual at {} from {CURRENT_VERSION} to {FUTURE} with pnpm.\n",
+                    n.bin.join(BINARY).display()
+                )
+            );
+            registry.assert();
+        }
+    }
+
+    #[test]
+    fn leaves_a_bun_or_pnpm_copy_outside_their_global_install() {
+        let _env = quiet_env();
+        // A project's own node_modules, which bun installed, beside a bun.lock:
+        // `bun pm bin -g` links to the global install, not here.
+        let bun = Node::bun(".bun/install/global");
+        let project = bun.global.parent().unwrap().join("project");
+        let local = project.join("node_modules/@actualai/actual-linux-x64/bin/actual");
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(project.join("bun.lock"), "{}").unwrap();
+        std::fs::write(&local, b"").unwrap();
+        bun.tool("bun", "exit 1", "");
+        // A project's pnpm store, which `pnpm root -g` doesn't lead to.
+        let pnpm = Node::pnpm(PNPM_LAYOUTS[0]);
+        let elsewhere = project.join("node_modules/.pnpm/@actualai+actual-linux-x64@0.19.1/node_modules/@actualai/actual-linux-x64/bin/actual");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::write(&elsewhere, b"").unwrap();
+        pnpm.tool("pnpm", "exit 1", "");
+        for (n, exe, label) in [(&bun, local, "bun"), (&pnpm, elsewhere, "pnpm")] {
+            let mut f = Fixture::new();
+            f.latest(FUTURE, 0);
+            let nobody = MockTerminal::new(vec![]);
+            let mut setup = n.setup(&f, &nobody);
+            setup.exe = Some(exe);
+            let err = update(&setup).0.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("upgrades only your global {label} install")),
+                "{err}"
+            );
+            assert!(
+                !n.cwds().iter().any(|run| run.contains(": add")),
+                "{:?}",
+                n.cwds()
+            );
+        }
+    }
+
+    #[test]
+    fn names_the_tool_it_could_not_run_and_its_command() {
+        let _env = quiet_env();
+        let mut f = Fixture::new();
+        f.latest(FUTURE, 0);
+        let n = Node::bun("home");
+        // No bun on PATH.
+        let nobody = MockTerminal::new(vec![]);
+
+        let err = update(&n.setup(&f, &nobody)).0.unwrap_err();
+
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string().contains("`bun pm bin -g` didn't run here"),
+            "{err}"
+        );
+        assert_eq!(err.hint().unwrap(), "bun add -g @actualai/actual@latest");
     }
 
     #[test]

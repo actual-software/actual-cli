@@ -492,8 +492,8 @@ pub enum Command {
     /// Upgrade actual to the latest release
     ///
     /// A hand-downloaded copy is replaced once the release's signature checks
-    /// out against the keys built into actual. A Homebrew or npm install is
-    /// upgraded by running that tool after you confirm, or at once with
+    /// out against the keys built into actual. A Homebrew, npm, bun or pnpm
+    /// install is upgraded by running that tool after you confirm, or at once with
     /// `--yes`; with no terminal to ask in and no `--yes`, its command is
     /// printed. A build from source gets cargo's command. See
     /// https://docs.actual.ai/install-cli#self-update.

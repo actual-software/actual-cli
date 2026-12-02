@@ -1,7 +1,7 @@
 //! The once-a-day update notice, and the facts `actual version` reports.
 //!
 //! The running binary's own path names the channel that installed it. The
-//! notice points every release build, from Homebrew, npm or a download, at
+//! notice points every release build, from Homebrew, npm, bun, pnpm or a download, at
 //! `actual self-update`, and a build from source at cargo; `actual version
 //! --json` names the package manager's own command for scripts and agents.
 //! The check itself never replaces the binary.
@@ -49,6 +49,9 @@ pub const RELEASE_URL: &str = "https://github.com/actual-software/actual-release
 /// What upgrades a release build that no package manager owns.
 pub const SELF_UPDATE_COMMAND: &str = "actual self-update";
 
+/// [`SELF_UPDATE_COMMAND`] with no one there to answer its question.
+pub const SELF_UPDATE_YES_COMMAND: &str = "actual self-update --yes";
+
 /// Builds actual from source, replacing any copy built that way. It names the
 /// package, since the repository holds another one with a binary and cargo
 /// won't choose between them.
@@ -79,33 +82,60 @@ const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VE
 pub enum Channel {
     Homebrew,
     Npm,
+    Bun,
+    Pnpm,
     Other,
 }
 
 impl Channel {
     /// Classify a binary path. Homebrew keeps the binary under
-    /// `Cellar/actual/<version>/`, and npm under the platform package
-    /// `node_modules/@actualai/actual-<os>-<arch>/`.
+    /// `Cellar/actual/<version>/`, and npm, bun and pnpm under the platform
+    /// package `node_modules/@actualai/actual-<os>-<arch>/`, pnpm inside its
+    /// store: a `.pnpm` folder up to pnpm 10, and `links/@actualai/` in the
+    /// global virtual store pnpm 11 uses. Only the files beside it tell bun's
+    /// from npm's: see [`Channel::of_executable`].
     pub fn from_path(path: &Path) -> Self {
         let path = path.to_string_lossy();
         if path.contains("/Cellar/actual/") {
             Channel::Homebrew
-        } else if path.contains("/node_modules/@actualai/actual-") {
-            Channel::Npm
-        } else {
+        } else if !path.contains("/node_modules/@actualai/actual-") {
             Channel::Other
+        } else if path.contains("/.pnpm/") || path.contains("/links/@actualai/actual-") {
+            Channel::Pnpm
+        } else {
+            Channel::Npm
         }
     }
 
     /// Classify an executable, following symlinks when its own path names no
     /// channel: Homebrew starts the binary through a link in its `bin`
-    /// directory, and macOS reports the link rather than its target.
+    /// directory, and macOS reports the link rather than its target. A
+    /// `node_modules` that bun installed sits beside its `bun.lock` (or the
+    /// older `bun.lockb`), wherever bun's global directory is configured to be.
     pub fn of_executable(exe: &Path) -> Self {
-        match Self::from_path(exe) {
-            Channel::Other => {
-                std::fs::canonicalize(exe).map_or(Channel::Other, |real| Self::from_path(&real))
-            }
-            found => found,
+        let (path, channel) = match Self::from_path(exe) {
+            Channel::Other => match std::fs::canonicalize(exe) {
+                Ok(real) => {
+                    let channel = Self::from_path(&real);
+                    (real, channel)
+                }
+                Err(_) => return Channel::Other,
+            },
+            found => (exe.to_path_buf(), found),
+        };
+        let beside_bun_lock = || {
+            outermost_node_modules(&path)
+                .and_then(Path::parent)
+                .is_some_and(|dir| {
+                    ["bun.lock", "bun.lockb"]
+                        .iter()
+                        .any(|f| dir.join(f).exists())
+                })
+        };
+        if channel == Channel::Npm && beside_bun_lock() {
+            Channel::Bun
+        } else {
+            channel
         }
     }
 
@@ -123,6 +153,14 @@ impl Channel {
         match self {
             Channel::Homebrew => Some("brew update && brew upgrade actual-software/actual/actual"),
             Channel::Npm => Some("npm install -g @actualai/actual@latest"),
+            Channel::Bun => Some("bun add -g @actualai/actual@latest"),
+            // pnpm 11 holds back releases under a day old, so `@latest` on a
+            // release day can pick an older one than this; a floor can't.
+            Channel::Pnpm => Some(concat!(
+                "pnpm add -g '@actualai/actual@>=",
+                env!("CARGO_PKG_VERSION"),
+                "'"
+            )),
             Channel::Other => None,
         }
     }
@@ -135,8 +173,15 @@ impl Channel {
     }
 
     fn unattended_upgrade_for(self, release_build: bool) -> Option<&'static str> {
-        self.upgrade_command()
-            .or_else(|| release_build.then_some(SELF_UPDATE_COMMAND))
+        match self {
+            // `actual self-update --yes` asks bun or pnpm for a version newer
+            // than this one, so their minimum release age can't make it install
+            // an older one, as `@latest` can.
+            Channel::Bun | Channel::Pnpm => Some(SELF_UPDATE_YES_COMMAND),
+            _ => self
+                .upgrade_command()
+                .or_else(|| release_build.then_some(SELF_UPDATE_COMMAND)),
+        }
     }
 
     /// The command the notice and `actual version` print for this binary.
@@ -144,7 +189,7 @@ impl Channel {
         self.upgrade_hint_for(RELEASE_BUILD)
     }
 
-    /// `actual self-update`, which upgrades Homebrew and npm installs through
+    /// `actual self-update`, which upgrades Homebrew, npm, bun and pnpm installs through
     /// their package manager and replaces a release build no package manager
     /// owns, or cargo's command for a build from source, which it refuses.
     fn upgrade_hint_for(self, release_build: bool) -> &'static str {
@@ -159,9 +204,19 @@ impl Channel {
         match self {
             Channel::Homebrew => "Homebrew",
             Channel::Npm => "npm",
-            Channel::Other => "not Homebrew or npm",
+            Channel::Bun => "bun",
+            Channel::Pnpm => "pnpm",
+            Channel::Other => "not Homebrew, npm, bun or pnpm",
         }
     }
+}
+
+/// The outermost `node_modules` directory `path` is in: npm's
+/// `<prefix>/lib/node_modules`, bun's global directory's, or a project's.
+pub(crate) fn outermost_node_modules(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .filter(|dir| dir.file_name() == Some(std::ffi::OsStr::new("node_modules")))
+        .last()
 }
 
 /// True when update checks are turned off: `ACTUAL_NO_UPDATE_CHECK` set to any
@@ -538,11 +593,13 @@ pub(crate) fn look_up_regardless(url: &str, cache_path: Option<&Path>) -> Latest
     }
 }
 
-/// The latest release for `actual update --auto`: the cached one when a
-/// lookup started within the day, otherwise a new lookup, whose attempt is
-/// recorded first, so an offline machine asks once a day, as the daily notice
-/// does. `None` with update checks off, a configuration that couldn't load,
-/// or no answer.
+/// The latest release for `actual update --auto`, which a session start
+/// runs: asked of the registry every time, so a release published since the
+/// last lookup is found at once. Within an hour of an attempt that got no
+/// answer (`checked_at` later than `fetched_at`), it asks nothing, so an
+/// offline machine doesn't wait out the lookup at every session start. The
+/// attempt is recorded first. `None` with update checks off, a configuration
+/// that couldn't load, no answer, or inside that hour.
 pub(crate) fn fresh_latest(
     config: Option<&Config>,
     url: &str,
@@ -552,8 +609,12 @@ pub(crate) fn fresh_latest(
     if let Some(path) = cache_path {
         let _lock = lock_cache(path)?;
         let mut cache = load_cache(path);
-        if within_a_day(cache.checked_at, now) {
-            return cache.latest_version;
+        let unanswered = cache.checked_at.filter(|checked| {
+            cache.fetched_at.is_none_or(|fetched| fetched < *checked)
+                && now.signed_duration_since(*checked) < chrono::TimeDelta::hours(1)
+        });
+        if unanswered.is_some() {
+            return None;
         }
         cache.checked_at = Some(now);
         save_cache(path, &cache);
@@ -758,54 +819,50 @@ mod tests {
     // ---- channel ----
 
     #[test]
-    fn fresh_latest_reads_a_lookup_from_the_last_day_and_otherwise_asks() {
+    fn fresh_latest_asks_every_time_except_within_an_hour_of_no_answer() {
         // Other tests set the opt-out variable, which turns lookups off.
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let _opt_out = EnvGuard::remove(OPT_OUT_ENV);
         let dir = tempdir().unwrap();
         let cache = dir.path().join(CACHE_FILENAME);
         let now = Utc::now();
-        let tags = DistTags {
-            latest: "9.0.0".into(),
-            minimum: None,
-        };
-        record_tags(&cache, &tags, now - chrono::Duration::hours(2));
         let config = Config::default();
-        // The cached answer, with no request: the URL goes nowhere.
-        assert_eq!(
-            fresh_latest(Some(&config), "http://127.0.0.1:9/", Some(&cache), now).as_deref(),
-            Some("9.0.0")
-        );
-        // A day later it asks, and no answer means none; the attempt holds
-        // the next ask off for a day, keeping the release it knew.
-        let later = now + chrono::Duration::hours(30);
-        assert_eq!(
-            fresh_latest(None, "http://127.0.0.1:9/", Some(&cache), later),
-            None
-        );
-        assert_eq!(
-            fresh_latest(None, "http://127.0.0.1:9/", Some(&cache), later).as_deref(),
-            Some("9.0.0")
-        );
-        // A lookup that answers is recorded and returned.
         let mut server = mockito::Server::new();
         let mock = server
             .mock("GET", "/tags")
             .with_body(r#"{"latest":"9.1.0"}"#)
-            .expect(2)
+            .expect(3)
             .create();
         let url = format!("{}/tags", server.url());
-        let next_day = later + chrono::Duration::hours(30);
+        // An answer from ten minutes ago is asked again, so a release
+        // published since is found.
+        record_latest(&cache, "9.0.0", now - chrono::Duration::minutes(10));
         assert_eq!(
-            fresh_latest(Some(&config), &url, Some(&cache), next_day).as_deref(),
+            fresh_latest(Some(&config), &url, Some(&cache), now).as_deref(),
             Some("9.1.0")
         );
-        // With no cache to hold the day's attempt, it asks every time.
+        // With no cache to record attempts in, it asks too.
         assert_eq!(
-            fresh_latest(Some(&config), &url, None, next_day).as_deref(),
+            fresh_latest(Some(&config), &url, None, now).as_deref(),
+            Some("9.1.0")
+        );
+        // No answer is none, even with a newer release cached, and the
+        // attempt holds the next ask off for an hour: the URL goes nowhere
+        // and would wait out its timeout.
+        let later = now + chrono::Duration::minutes(5);
+        assert_eq!(
+            fresh_latest(Some(&config), "http://127.0.0.1:9/", Some(&cache), later),
+            None
+        );
+        let held = later + chrono::Duration::minutes(59);
+        assert_eq!(fresh_latest(Some(&config), &url, Some(&cache), held), None);
+        let past = later + chrono::Duration::minutes(61);
+        assert_eq!(
+            fresh_latest(Some(&config), &url, Some(&cache), past).as_deref(),
             Some("9.1.0")
         );
         mock.assert();
+        assert_eq!(fresh_latest(None, &url, Some(&cache), past), None);
         let unlockable = dir.path().join("file");
         std::fs::write(&unlockable, "").unwrap();
         assert_eq!(
@@ -830,6 +887,20 @@ mod tests {
             (
                 "/home/me/.nvm/versions/node/v20.0.0/lib/node_modules/@actualai/actual-linux-x64/bin/actual",
                 Channel::Npm,
+            ),
+            (
+                "/home/me/.local/share/pnpm/global/v11/3f2a-18ed-0/node_modules/.pnpm/@actualai+actual-linux-x64@0.19.1/node_modules/@actualai/actual-linux-x64/bin/actual",
+                Channel::Pnpm,
+            ),
+            // pnpm 9 and 10.
+            (
+                "/home/me/.local/share/pnpm/global/5/.pnpm/@actualai+actual-darwin-arm64@0.19.1/node_modules/@actualai/actual-darwin-arm64/bin/actual",
+                Channel::Pnpm,
+            ),
+            // pnpm 11 on, in its global virtual store.
+            (
+                "/home/me/.local/share/pnpm/store/v11/links/@actualai/actual-linux-x64/0.19.1/748dd7fa/node_modules/@actualai/actual-linux-x64/bin/actual",
+                Channel::Pnpm,
             ),
             ("/usr/local/bin/actual", Channel::Other),
             ("/home/me/.cargo/bin/actual", Channel::Other),
@@ -863,6 +934,31 @@ mod tests {
         // classifies.
         let npm = Path::new("/nowhere/node_modules/@actualai/actual-linux-x64/bin/actual");
         assert_eq!(Channel::of_executable(npm), Channel::Npm);
+    }
+
+    #[test]
+    fn channel_of_executable_finds_bun_by_its_lockfile_wherever_its_global_dir_is() {
+        let home = tempdir().unwrap();
+        let platform = "node_modules/@actualai/actual-darwin-arm64/bin/actual";
+        // bun's default global directory, and one set to the home directory.
+        for global in [
+            home.path().join(".bun/install/global"),
+            home.path().to_path_buf(),
+        ] {
+            std::fs::create_dir_all(&global).unwrap();
+            let exe = global.join(platform);
+            assert_eq!(Channel::of_executable(&exe), Channel::Npm);
+            std::fs::write(global.join("bun.lock"), "{}").unwrap();
+            assert_eq!(Channel::of_executable(&exe), Channel::Bun);
+            std::fs::remove_file(global.join("bun.lock")).unwrap();
+            std::fs::write(global.join("bun.lockb"), "").unwrap();
+            assert_eq!(Channel::of_executable(&exe), Channel::Bun);
+            std::fs::remove_file(global.join("bun.lockb")).unwrap();
+        }
+        // npm's global node_modules is in `lib`, which holds no lockfile.
+        let npm = home.path().join("prefix/lib").join(platform);
+        std::fs::create_dir_all(home.path().join("prefix/lib")).unwrap();
+        assert_eq!(Channel::of_executable(&npm), Channel::Npm);
     }
 
     #[test]
@@ -944,16 +1040,55 @@ mod tests {
         assert_eq!(Channel::Other.upgrade_hint(), CARGO_COMMAND);
         assert_eq!(Channel::Homebrew.label(), "Homebrew");
         assert_eq!(Channel::Npm.label(), "npm");
-        assert_eq!(Channel::Other.label(), "not Homebrew or npm");
+        assert_eq!(Channel::Other.label(), "not Homebrew, npm, bun or pnpm");
+        assert_eq!(Channel::Bun.label(), "bun");
+        assert_eq!(Channel::Pnpm.label(), "pnpm");
+        assert_eq!(
+            Channel::Bun.upgrade_command(),
+            Some("bun add -g @actualai/actual@latest")
+        );
+        assert_eq!(
+            Channel::Pnpm.upgrade_command(),
+            Some(format!("pnpm add -g '@actualai/actual@>={CURRENT_VERSION}'").as_str())
+        );
+        // With no one to ask, self-update picks a release newer than this
+        // one, which `@latest` under a minimum release age may not.
+        for channel in [Channel::Bun, Channel::Pnpm] {
+            for release_build in [true, false] {
+                assert_eq!(
+                    channel.unattended_upgrade_for(release_build),
+                    Some("actual self-update --yes")
+                );
+                assert_eq!(
+                    channel.upgrade_hint_for(release_build),
+                    "actual self-update"
+                );
+            }
+        }
     }
 
     #[test]
     fn channel_serializes_in_lowercase() {
-        let names: Vec<String> = [Channel::Homebrew, Channel::Npm, Channel::Other]
-            .iter()
-            .map(|c| serde_json::to_string(c).unwrap())
-            .collect();
-        assert_eq!(names, ["\"homebrew\"", "\"npm\"", "\"other\""]);
+        let names: Vec<String> = [
+            Channel::Homebrew,
+            Channel::Npm,
+            Channel::Bun,
+            Channel::Pnpm,
+            Channel::Other,
+        ]
+        .iter()
+        .map(|c| serde_json::to_string(c).unwrap())
+        .collect();
+        assert_eq!(
+            names,
+            [
+                "\"homebrew\"",
+                "\"npm\"",
+                "\"bun\"",
+                "\"pnpm\"",
+                "\"other\""
+            ]
+        );
     }
 
     // ---- opt-out ----
