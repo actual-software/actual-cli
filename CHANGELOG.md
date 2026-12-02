@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Signed in, in a checkout whose `origin` remote is a GitHub repository that isn't connected to your organization, the CLI says where to add it: `actual adr refresh`, `create`, `update`, `publish`, `list` and `discover` end their "not a connected repository" reason with "add it in Actual AI at <https://app.actual.ai/settings?section=repositories&add=owner/name&org=…>, then run `actual adr refresh --full`" (your sign-in's app in place of `app.actual.ai`), and `actual login` run in that checkout ends with "Add owner/name in Actual AI to use its decisions here: …" on stderr. The link opens Settings → Repositories in the organization the CLI is signed in to, with the repository picked. Only a remote on github.com whose owner and name are plain GitHub names gets a link; other remotes read as before. `actual adr refresh --full`, now listed in its help, looks the repository up again at once instead of reusing a lookup from the last ten minutes, so a repository you just added is read. See [Sign in](https://docs.actual.ai/sign-in#sign-in-from-your-terminal) and [Write and draft decisions](https://docs.actual.ai/guides/write-and-draft-decisions#keep-the-rule-files-in-step)
+
 ## [0.19.2] - 2026-12-02
 
 ### Changed

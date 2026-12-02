@@ -167,14 +167,28 @@ pub(super) fn decision_url(app: &str, repo_id: &str, adr_id: &str) -> Option<Str
         .rev()
         .collect();
     let hex = short.len() == 7 && short.chars().all(|c| c.is_ascii_hexdigit());
-    let app = app.trim_end_matches('/');
-    let web = app.starts_with("https://") || app.starts_with("http://localhost");
-    (hex && web).then(|| {
+    let app = web_app(app)?;
+    hex.then(|| {
         format!(
             "{app}/decisions/{repo_id}?tab=active&decision={}",
             short.to_ascii_lowercase()
         )
     })
+}
+
+/// `app` without its trailing slash when a link may point there: https, or
+/// http on this machine (local development). Anything else gets no link.
+fn web_app(app: &str) -> Option<&str> {
+    let app = app.trim_end_matches('/');
+    (app.starts_with("https://") || crate::net::is_loopback_http_url(app)).then_some(app)
+}
+
+/// The Actual AI web app links point to: the one the sign-in stored
+/// (`stored`), else the one `actual login` signs in to. `None` when that
+/// isn't an app a link may point to ([`web_app`]).
+pub(crate) fn app_url(stored: Option<String>) -> Option<String> {
+    let app = stored.or_else(|| crate::auth::oauth::resolve_auth_url(None).ok())?;
+    web_app(&app).map(str::to_string)
 }
 
 /// [`decision_url`] for checkout `root`, from the repository its last
@@ -185,9 +199,7 @@ fn checkout_urls(root: &Path) -> impl Fn(Option<&str>) -> Option<String> + '_ {
     let repo = credentials
         .as_ref()
         .and_then(|_| super::adr::refresh::connected_repo_id(root));
-    let app = credentials
-        .and_then(|c| c.auth_url)
-        .or_else(|| crate::auth::oauth::resolve_auth_url(None).ok());
+    let app = app_url(credentials.and_then(|c| c.auth_url));
     let local = std::sync::OnceLock::new();
     move |id| {
         let id = id?;

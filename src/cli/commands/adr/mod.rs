@@ -40,7 +40,7 @@ use crate::auth::store;
 use crate::cli::args::{AdrAction, AdrApiOptions, AdrArgs, AdrContentArgs};
 use crate::cli::commands::advisor::{
     match_remote_to_repos, origin_remote_url, parse_git_remote_url, qualified_name,
-    resolve_repo_name,
+    resolve_repo_name, RepoRemote,
 };
 use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::ui::theme;
@@ -143,10 +143,16 @@ fn unconnected_note(command: &str, reason: &str) -> String {
     } else {
         ""
     };
+    // A reason that says where to add the repository already says how.
+    let connect = if reason.contains(ADD_AT) {
+        "add the repository"
+    } else {
+        "connect the repository in Actual AI"
+    };
     format!(
         "{} No connected repository in Actual AI for this checkout: {}. `actual adr {command}` \
          works on the files under {DECISION_DIR}/, as it does signed out, and decisions stay \
-         there; connect the repository in Actual AI{repo_flag} to save them there.",
+         there; {connect}{repo_flag} to save them there.",
         theme::hint("adr"),
         sanitize_server_text(reason)
     )
@@ -193,6 +199,8 @@ fn json_text<T: serde::Serialize>(value: &T) -> String {
 struct Session {
     client: ActualApiClient,
     org_id: String,
+    /// The Actual AI web app, for links ([`super::conflict_copy::app_url`]).
+    app: Option<String>,
 }
 
 /// The stored sign-in, renewed if it is about to expire.
@@ -203,6 +211,7 @@ async fn session(api: &AdrApiOptions) -> Result<Session, ActualError> {
         .with_bearer(&creds.access_token);
     Ok(Session {
         client,
+        app: super::conflict_copy::app_url(creds.auth_url.clone()),
         org_id: creds.organization_id,
     })
 }
@@ -266,12 +275,86 @@ async fn pick_repo(
             id: one.repo_unique_id.clone(),
             label: qualified_name(one),
         }),
-        [] => RepoPick::Unresolved(format!("{} is not a connected repository", remote.slug())),
+        [] => RepoPick::Unresolved(not_connected(session, &url, &remote)),
         many => RepoPick::Ambiguous(format!(
             "{} matches {} connected repositories",
             remote.slug(),
             many.len()
         )),
+    })
+}
+
+/// How a reason ([`not_connected`]) starts the link that adds the repository.
+const ADD_AT: &str = "add it in Actual AI at <";
+
+/// Why `remote` has no connected repository, with where to add it and how to
+/// read its decisions at once after, when it can be added: a repository on github.com, which Settings → Repositories in
+/// Actual AI lists once the GitHub App can read it. The link is in angle
+/// brackets, so the punctuation a caller puts after the reason stays out of it.
+fn not_connected(session: &Session, url: &str, remote: &RepoRemote) -> String {
+    let reason = format!("{} is not a connected repository", remote.slug());
+    match session
+        .app
+        .as_deref()
+        .and_then(|app| add_repo_link(app, &session.org_id, url, remote))
+    {
+        Some(link) => {
+            format!("{reason}; {ADD_AT}{link}>, then run `actual adr refresh --full`")
+        }
+        None => reason,
+    }
+}
+
+/// The page that adds `remote` to organization `org_id` in the Actual AI web
+/// app `app`: `/settings?section=repositories&add=<owner>/<name>&org=<id>`,
+/// which the web app keeps accepting. `None` unless the origin remote `url`
+/// is on github.com and owner and name are plain GitHub names, so nothing
+/// the remote says beyond them reaches the link.
+fn add_repo_link(app: &str, org_id: &str, url: &str, remote: &RepoRemote) -> Option<String> {
+    let host = match url.split_once("://") {
+        Some(_) => url::Url::parse(url).ok()?.host_str()?.to_ascii_lowercase(),
+        // scp form, `[user@]host:owner/name`.
+        None => {
+            let (host, _) = url.split_once(':')?;
+            let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+            (!host.contains('/')).then(|| host.to_ascii_lowercase())?
+        }
+    };
+    let plain = |part: &str| {
+        !matches!(part, "." | "..")
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    Uuid::parse_str(org_id).ok()?;
+    let slug = remote.slug();
+    (host == "github.com" && slug.split('/').all(plain))
+        .then(|| format!("{app}/settings?section=repositories&add={slug}&org={org_id}"))
+}
+
+/// For `actual login`: a line saying where to add the repository the checkout
+/// at `dir` is, when its origin is on github.com and no repository connected
+/// to the organization `creds` signed in to is it. Quick and best effort: no
+/// origin, a connected one, or any failure gives `None`, and login goes on.
+pub(crate) async fn add_repo_hint(creds: &store::StoredCredentials, dir: &Path) -> Option<String> {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let app = super::conflict_copy::app_url(creds.auth_url.clone())?;
+    let url = origin_remote_url(dir).await?;
+    let remote = parse_git_remote_url(&url)?;
+    let link = add_repo_link(&app, &creds.organization_id, &url, &remote)?;
+    let client = ActualApiClient::new_with_timeout(&resolve_api_url(None), WAIT, WAIT)
+        .ok()?
+        .with_bearer(&creds.access_token);
+    let repos = client
+        .list_connected_repos(&creds.organization_id)
+        .await
+        .ok()?;
+    match_remote_to_repos(&remote, &repos).is_empty().then(|| {
+        format!(
+            "{} Add {} in Actual AI to use its decisions here: {link}",
+            theme::hint("adr"),
+            remote.slug()
+        )
     })
 }
 
@@ -550,6 +633,14 @@ mod tests {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempdir().unwrap();
         let _guards = sign_in(tmp.path());
+        // The app the sign-in stored names the add link, not the default.
+        let _app = EnvGuard::remove("ACTUAL_AUTH_URL");
+        let creds = store::load().unwrap().unwrap();
+        store::save(&StoredCredentials {
+            auth_url: Some("https://app.staging.actual.ai/".to_string()),
+            ..creds
+        })
+        .unwrap();
         let mut server = mockito::Server::new();
         let _repos = server
             .mock("GET", "/v1/connected-repos")
@@ -608,7 +699,11 @@ mod tests {
         );
         assert_eq!(
             pick(None, other.path()).unwrap(),
-            RepoPick::Unresolved("someone/elsewhere is not a connected repository".to_string())
+            RepoPick::Unresolved(format!(
+                "someone/elsewhere is not a connected repository; add it in Actual AI at \
+                 <https://app.staging.actual.ai/settings?section=repositories\
+                 &add=someone/elsewhere&org={ORG}>, then run `actual adr refresh --full`"
+            ))
         );
         let shared = tempdir().unwrap();
         git_repo(shared.path(), Some("https://github.com/third/web.git"));
@@ -633,6 +728,12 @@ mod tests {
              signed out, and decisions stay there; connect the repository in Actual AI or pass \
              `--repo` to save them there."
         ));
+        let linked = unconnected_note(
+            "create",
+            &format!("a/b is not a connected repository; {ADD_AT}https://x/settings>"),
+        );
+        assert!(linked.contains("; add the repository or pass `--repo` to save them there."));
+        assert!(!linked.contains("connect the repository in Actual AI"));
         let publish = unconnected_note("publish", "a/b is not a connected repository");
         assert!(publish.contains("`actual adr publish` works on the files"));
         assert!(publish.contains("connect the repository in Actual AI to save them there."));
@@ -655,11 +756,106 @@ mod tests {
             .adr_id
     }
 
+    /// Only an origin on github.com whose owner and name are plain GitHub
+    /// names gets a link, and the link keeps their case.
+    #[test]
+    fn add_repo_link_is_only_for_plain_github_remotes() {
+        let link = |url: &str| {
+            let remote = parse_git_remote_url(url).unwrap();
+            add_repo_link("https://app.actual.ai", ORG, url, &remote)
+        };
+        let to = |slug: &str| {
+            Some(format!(
+                "https://app.actual.ai/settings?section=repositories&add={slug}&org={ORG}"
+            ))
+        };
+        assert_eq!(
+            link("git@github.com:My-Org/repo.name.git"),
+            to("My-Org/repo.name")
+        );
+        assert_eq!(link("https://github.com/a_b/c"), to("a_b/c"));
+        assert_eq!(link("https://GitHub.com/a/b/"), to("a/b"));
+        assert_eq!(link("ssh://git@github.com:22/a/b.git"), to("a/b"));
+        for other in [
+            "git@gitlab.com:a/b.git",
+            "https://github.com.evil.io/a/b",
+            "git@notgithub.com:a/b",
+            "https://gitlab.com/github.com/x",
+            "https://github.com/x/y&section=plan",
+            "https://github.com/x/..",
+        ] {
+            assert_eq!(link(other), None, "{other}");
+        }
+        let remote = parse_git_remote_url("git@github.com:a/b").unwrap();
+        assert_eq!(
+            add_repo_link(
+                "https://app.actual.ai",
+                "not-a-uuid",
+                "git@github.com:a/b",
+                &remote
+            ),
+            None
+        );
+    }
+
+    /// After login, a GitHub checkout that isn't connected gets one line with
+    /// its link; a connected one, or a lookup that fails, gets none.
+    #[test]
+    fn add_repo_hint_names_an_unconnected_github_checkout() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let _app = EnvGuard::remove("ACTUAL_AUTH_URL");
+        let mut server = mockito::Server::new();
+        let _api = EnvGuard::set("ACTUAL_API_URL", &server.url());
+        let creds = store::load().unwrap().unwrap();
+        let rt = runtime().unwrap();
+        let hint = |dir: &Path| {
+            rt.block_on(add_repo_hint(&creds, dir))
+                .map(|line| console::strip_ansi_codes(&line).into_owned())
+        };
+        let elsewhere = tempdir().unwrap();
+        git_repo(
+            elsewhere.path(),
+            Some("https://github.com/someone/elsewhere.git"),
+        );
+        let connected = tempdir().unwrap();
+        git_repo(
+            connected.path(),
+            Some("git@github.com:actual-software/actual-cli.git"),
+        );
+
+        let repos = server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        let line = hint(elsewhere.path()).unwrap();
+        assert!(
+            line.ends_with(&format!(
+                "Add someone/elsewhere in Actual AI to use its decisions here: \
+                 https://app.actual.ai/settings?section=repositories&add=someone/elsewhere&org={ORG}"
+            )),
+            "{line}"
+        );
+        assert_eq!(hint(connected.path()), None);
+        repos.remove();
+
+        let _down = server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(mockito::Matcher::Any)
+            .with_status(500)
+            .create();
+        assert_eq!(hint(elsewhere.path()), None);
+    }
+
     #[test]
     fn unconnected_picks_create_and_the_ids_this_checkout_has_files_for() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempdir().unwrap();
         let _guards = sign_in(tmp.path());
+        let _app = EnvGuard::remove("ACTUAL_AUTH_URL");
         let mut server = mockito::Server::new();
         let _repos = server
             .mock("GET", "/v1/connected-repos")
@@ -722,7 +918,11 @@ mod tests {
             unconnected(&action(&["create", "T"]), elsewhere.path()).unwrap(),
             Some((
                 "create",
-                "someone/elsewhere is not a connected repository".to_string()
+                format!(
+                    "someone/elsewhere is not a connected repository; add it in Actual AI at \
+                     <https://app.actual.ai/settings?section=repositories&add=someone/elsewhere\
+                     &org={ORG}>, then run `actual adr refresh --full`"
+                )
             ))
         );
 

@@ -1257,9 +1257,10 @@ pub struct AdrRefreshArgs {
     )]
     pub timeout_ms: u64,
 
-    /// Read every decision, not only those changed since the last read: the
-    /// background read a cut-off refresh starts.
-    #[arg(long, hide = true)]
+    /// Read every decision again, and look up this checkout's repository
+    /// again at once, as after adding it in Actual AI. Also the background
+    /// read a cut-off refresh starts.
+    #[arg(long)]
     pub full: bool,
 
     #[command(flatten)]

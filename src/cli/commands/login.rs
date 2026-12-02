@@ -7,6 +7,8 @@
 use crate::auth::oauth::{self, OAuthConfig, DEFAULT_LOGIN_TIMEOUT};
 use crate::auth::store::{self, StoredCredentials};
 use crate::cli::args::LoginArgs;
+use crate::cli::commands::adr::add_repo_hint;
+use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::commands::whoami::server_row;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
@@ -30,7 +32,19 @@ pub fn exec(args: &LoginArgs) -> Result<(), ActualError> {
 
     store::save(&creds)?;
     print_success(&creds);
+    hint_add_repo(&creds);
     Ok(())
+}
+
+/// Says on stderr where to add this checkout's repository when it isn't in
+/// the organization yet ([`add_repo_hint`]), so its decisions reach the agent.
+fn hint_add_repo(creds: &StoredCredentials) {
+    let hint = build_runtime()
+        .ok()
+        .and_then(|rt| rt.block_on(add_repo_hint(creds, &resolve_cwd())));
+    if let Some(line) = hint {
+        eprintln!("{line}");
+    }
 }
 
 /// Browserless device-authorization login (`actual login --device`, RFC 8628).
@@ -41,6 +55,7 @@ fn exec_device(base_url: String) -> Result<(), ActualError> {
     let creds = build_runtime()?.block_on(oauth::device_login(&cfg, &print_device_prompt))?;
     store::save(&creds)?;
     print_success(&creds);
+    hint_add_repo(&creds);
     Ok(())
 }
 

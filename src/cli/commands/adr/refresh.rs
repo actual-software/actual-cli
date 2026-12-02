@@ -671,6 +671,7 @@ async fn read_decisions(
             .map_err(|e| Unread::failed(unread(e)))?
             .with_bearer(&creds.access_token),
         org_id: creds.organization_id.clone(),
+        app: super::super::conflict_copy::app_url(creds.auth_url.clone()),
     };
     let remote = origin_remote_url(root).await.unwrap_or_default();
     let reuse = cached.repo.filter(|repo| {
@@ -680,8 +681,10 @@ async fn read_decisions(
         Some(repo) => repo.repo_id.clone(),
         None => {
             let now = Utc::now();
+            // `--full` looks again, so a repository added a moment ago is read at once.
             if let Some(last) = cached.unresolved.filter(|last| {
-                last.org_id == session.org_id
+                !cached.full
+                    && last.org_id == session.org_id
                     && last.remote == remote
                     && now - last.at < RECHECK_UNRESOLVED
             }) {
@@ -2570,6 +2573,7 @@ mod tests {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let config = tempdir().unwrap();
         let _guards = sign_in(config.path());
+        let _app = EnvGuard::remove("ACTUAL_AUTH_URL");
         let tmp = tempdir().unwrap();
         let root = tmp.path();
         git_repo(root, Some("git@github.com:someone/elsewhere.git"));
@@ -2579,7 +2583,7 @@ mod tests {
             .match_query(Matcher::Any)
             .with_status(200)
             .with_body(CONNECTED)
-            .expect(3)
+            .expect(4)
             .create();
         let reads = server
             .mock("GET", "/v1/gcp/product/decisions")
@@ -2595,10 +2599,13 @@ mod tests {
         assert!(first.kept);
         assert_eq!(
             first.problems,
-            [
+            [format!(
                 "No connected repository to read decisions for: someone/elsewhere is not a \
-              connected repository, so the rule files were left as they are."
-            ]
+                     connected repository; add it in Actual AI at \
+                     <https://app.actual.ai/settings?section=repositories&add=someone/elsewhere\
+                     &org={ORG}>, then run `actual adr refresh --full`, so the rule files were \
+                     left as they are."
+            )]
         );
         let lookup = load(&records, root).unresolved.unwrap();
         assert_eq!(lookup.org_id, ORG);
@@ -2608,6 +2615,14 @@ mod tests {
         assert!(second.kept && second.problems.is_empty(), "{second:?}");
         assert_eq!(render(&second), "");
         assert_eq!(load(&records, root).unresolved, Some(lookup.clone()));
+
+        // `--full`, as after adding the repository, looks again at once.
+        let full = AdrRefreshArgs {
+            full: true,
+            ..args(Some(&server))
+        };
+        assert!(refresh(root, &full, TODAY, dir).kept);
+        let lookup = load(&records, root).unresolved.unwrap();
 
         // Once it's old, the refresh looks again, and finding the same says
         // nothing new.
