@@ -905,4 +905,35 @@ mod tests {
         let offline = add_error(&RepoWriteError::Unavailable("HTTP 502".to_string()), name);
         assert!(!offline.to_string().contains("HTTP"), "{offline}");
     }
+
+    #[test]
+    fn a_pending_add_is_announced_only_for_the_add_that_made_the_repository() {
+        let repo = ConnectedRepository {
+            repo_unique_id: "22222222-2222-4222-8222-222222222222".to_string(),
+            name: "api".to_string(),
+            external_owner: "acme".to_string(),
+            url: "https://github.com/acme/api".to_string(),
+            root_commit: None,
+        };
+        let pending = |org: &str, id: Option<&str>, ago: Option<i64>| PendingAdd {
+            line: None,
+            org_id: org.to_string(),
+            repo_unique_id: id.map(str::to_string),
+            sent_at: ago.map(|hours| Utc::now() - chrono::TimeDelta::hours(hours)),
+        };
+        // Cut off before the answer, or answered with this repository.
+        assert!(pending("org-a", None, Some(1)).made("org-a", &repo));
+        assert!(pending("org-a", Some(&repo.repo_unique_id), Some(1)).made("org-a", &repo));
+        // Another organization's add, another repository, an old add, or a
+        // record from before adds were dated: never announced.
+        assert!(!pending("org-a", None, Some(1)).made("org-b", &repo));
+        assert!(!pending(
+            "org-a",
+            Some("33333333-3333-4333-8333-333333333333"),
+            Some(1)
+        )
+        .made("org-a", &repo));
+        assert!(!pending("org-a", None, Some(25)).made("org-a", &repo));
+        assert!(!pending("org-a", None, None).made("org-a", &repo));
+    }
 }
