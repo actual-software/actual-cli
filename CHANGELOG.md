@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `actual adr check` warns of a policy that repeats another policy of the same decision ("Policy 3 repeats policy 1; remove one of them.", or that it repeats one at another level), and of a policy that states no requirement, such as a scope or exception item read as a policy (`MUST: All Python modules under backend/activities/`): "Policy 2 states no requirement (…)". A statement states no requirement when it is a scope or exception label, ends in a colon, or, with code spans and paths set aside, has no verb or modal among its words. Both are warnings, in each file's `warnings`, and the file still passes, since Actual AI saves them. See [Write and draft decisions](https://docs.actual.ai/guides/write-and-draft-decisions#check-decision-files)
+
 ### Fixed
 - `actual mint-token` says "isn't available on Actual AI yet" (exit 2) and points to `actual auth create-token` when the server doesn't issue service-account tokens, which app.actual.ai doesn't yet. Before, it failed with an HTTP 400 (exit 3), and only after you supplied a key. It starts working without a new release once Actual AI offers them. `actual mint-token --help` says it isn't available yet. See [Unattended agents and CI](https://docs.actual.ai/guides/unattended-agents-and-ci#personal-access-tokens)
 

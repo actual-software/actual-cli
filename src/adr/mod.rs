@@ -4,6 +4,8 @@
 //! * [`context_file`] reads and writes a decision's Context File, the
 //!   markdown body of a decision doc and what a create sends.
 //! * [`save_check`] is the check Actual AI runs before it saves a decision.
+//! * [`policy_lint`] finds policies a save accepts but no check can enforce:
+//!   repeats, and statements that state no requirement.
 //! * [`overlap`] finds likely duplicates by word overlap, with no model call.
 //! * [`names`], [`header`] and [`rule_body`] lay out the two files a
 //!   decision has in a repository, as the repository sync names them.
@@ -28,6 +30,7 @@ pub mod names;
 pub mod normalize;
 pub mod overlap;
 pub mod pair;
+pub mod policy_lint;
 pub mod provenance;
 pub mod refresh;
 pub mod rule_body;
