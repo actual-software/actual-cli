@@ -25,6 +25,7 @@ use crate::adr::names::{decision_doc_file_name, rule_file_name};
 use crate::adr::normalize::{self, Extraction, Plan, Question, Read, Settings};
 use crate::adr::overlap::ExistingDecision;
 use crate::adr::pair::Decision;
+use crate::adr::refresh::in_drafts;
 use crate::adr::save_check::check_document;
 use crate::api::adr_types::SaveStatus;
 use crate::cli::args::{AdrApiOptions, AdrCreateArgs, AdrDiscoverArgs, AdrNormalizeArgs};
@@ -804,6 +805,27 @@ struct Prepared {
     by_model: bool,
 }
 
+/// Refuse a named file under `docs/adr/drafts/`: work in progress `actual
+/// adr refresh` leaves out, and discovery with it. A name that doesn't
+/// resolve is left for [`targets`] to refuse.
+fn refuse_drafts(root: &Path, files: &[PathBuf]) -> Result<(), ActualError> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    for file in files {
+        let Ok(path) = root.join(file).canonicalize() else {
+            continue;
+        };
+        if in_drafts(Path::new(&relative(&root, &path))) {
+            return Err(ActualError::InvalidArgument(format!(
+                "{} is under {DECISION_DIR}/drafts/, work in progress the refresh leaves out, \
+                 so `actual adr normalize` leaves it out too. Move it into {DECISION_DIR}/ to \
+                 normalize it.",
+                file.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn run_normalize<R: StructuredRunner>(
     args: &AdrNormalizeArgs,
     root: &Path,
@@ -813,6 +835,7 @@ async fn run_normalize<R: StructuredRunner>(
     progress: &Progress,
     resolve: impl FnOnce() -> Result<Model<R>, String>,
 ) -> Result<NormalizeReport, ActualError> {
+    refuse_drafts(root, &args.files)?;
     let extracted = read_keyed(args.extracted.as_deref())?;
     let answers = read_keyed(args.answers.as_deref())?;
     let keyed = |map: &HashMap<String, Extraction>, rel: &str, abs: &Path| {
@@ -2083,6 +2106,58 @@ mod tests {
         // An argument error: exit 2, and no hint pointing at config.yaml.
         assert_eq!(err.exit_code(), 2);
         assert!(!err.hint().unwrap_or_default().contains("config.yaml"));
+    }
+
+    #[test]
+    fn discover_and_normalize_leave_drafts_out_as_refresh_does() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("src/lib.rs"), "");
+        adr(root, "0007-use-postgres.md", NYGARD);
+        let kafka = "# 9. Use Kafka\n\n## Status\n\nAccepted\n\n## Context\n\nEvents.\n\n\
+                     ## Decision\n\n- Services MUST publish events to Kafka.\n";
+        let draft = adr(root, "drafts/0009-use-kafka.md", kafka);
+        let unmanaged = "docs/adr/0007-use-postgres.md";
+
+        let report = block(run_discover(true, None, &AdrApiOptions::default(), root));
+        let listed: Vec<&Path> = report.entries.iter().map(|e| e.path.as_path()).collect();
+        assert_eq!(listed, [Path::new(unmanaged)]);
+        assert_eq!(report.counts["unmanaged"], 1);
+        let scan = crate::adr::refresh::scan_docs(root, TODAY);
+        let unnormalized: Vec<&str> = scan.unnormalized.iter().map(|u| u.path.as_str()).collect();
+        assert_eq!(unnormalized, [unmanaged]);
+
+        let mut all = args(&[]);
+        all.dry_run = true;
+        let shown = run(&all, root, None, None).unwrap();
+        all.dry_run = false;
+        let written = run(&all, root, None, None).unwrap();
+        for (report, outcome) in [(&shown, Outcome::WouldWrite), (&written, Outcome::Written)] {
+            let files: Vec<(&str, Outcome)> = report
+                .files
+                .iter()
+                .map(|f| (f.path.as_str(), f.outcome))
+                .collect();
+            assert_eq!(files, [(unmanaged, outcome)]);
+        }
+        assert_eq!(std::fs::read_to_string(&draft).unwrap(), kafka);
+        assert_eq!(std::fs::read_dir(root.join(RULES_DIR)).unwrap().count(), 1);
+
+        // Named, by its path from the root or in full: refused, nothing written.
+        let named = root.join("docs/adr/drafts/0009-use-kafka.md");
+        for name in ["docs/adr/drafts/0009-use-kafka.md", named.to_str().unwrap()] {
+            let err = run(&args(&[name]), root, None, None).unwrap_err();
+            assert!(
+                err.to_string().starts_with(&format!(
+                    "Argument error: {name} is under docs/adr/drafts/, work in progress the \
+                     refresh leaves out"
+                )),
+                "{err}"
+            );
+            assert_eq!(err.exit_code(), 2);
+        }
+        assert_eq!(std::fs::read_to_string(&draft).unwrap(), kafka);
+        assert_eq!(std::fs::read_dir(root.join(RULES_DIR)).unwrap().count(), 1);
     }
 
     #[test]
