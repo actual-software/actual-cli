@@ -281,16 +281,55 @@ impl Checkout {
 
 /// Each remote's name and URL, as one git run reads them from the config.
 async fn remotes(dir: &Path) -> Vec<(String, String)> {
-    git(dir, &["config", "--get-regexp", r"^remote\..*\.url$"])
-        .await
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let (key, url) = line.split_once(' ')?;
-            let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
-            Some((name.to_string(), url.trim().to_string()))
-        })
+    let config = git(
+        dir,
+        &[
+            "config",
+            "--get-regexp",
+            r"^(remote\..*\.url|url\..*\.insteadof)$",
+        ],
+    )
+    .await
+    .unwrap_or_default();
+    remotes_from_config(&config)
+}
+
+/// The remotes `git config --get-regexp` printed, each URL rewritten by
+/// the longest `url.<base>.insteadOf` prefix it starts with, as
+/// `git remote get-url` rewrites it.
+fn remotes_from_config(config: &str) -> Vec<(String, String)> {
+    let mut rewrites: Vec<(&str, &str)> = Vec::new();
+    let mut remotes = Vec::new();
+    for line in config.lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let value = value.trim();
+        if let Some(base) = key
+            .strip_prefix("url.")
+            .and_then(|rest| rest.strip_suffix(".insteadof"))
+        {
+            rewrites.push((value, base));
+        } else if let Some(name) = key
+            .strip_prefix("remote.")
+            .and_then(|rest| rest.strip_suffix(".url"))
+        {
+            remotes.push((name.to_string(), value.to_string()));
+        }
+    }
+    remotes
+        .into_iter()
         .filter(|(_, url)| !url.is_empty())
+        .map(|(name, url)| {
+            let url = rewrites
+                .iter()
+                .filter(|(prefix, _)| !prefix.is_empty() && url.starts_with(prefix))
+                .max_by_key(|(prefix, _)| prefix.len())
+                .map_or(url.clone(), |(prefix, base)| {
+                    format!("{base}{}", &url[prefix.len()..])
+                });
+            (name, url)
+        })
         .collect()
 }
 
@@ -924,5 +963,26 @@ mod tests {
         assert_eq!(named("/x/a+b  c"), "a-b-c");
         assert_eq!(named("/x/día"), "d-a");
         assert_eq!(named("/x/@@@"), "repository");
+    }
+
+    #[test]
+    fn remotes_follow_insteadof_rewrites_as_git_does() {
+        let config = "url.git@github.com:.insteadof gh:\n\
+                      url.https://gitlab.com/acme/.insteadof gl:acme/\n\
+                      url.https://gitlab.com/.insteadof gl:\n\
+                      remote.origin.url gh:acme/api\n\
+                      remote.upstream.url gl:acme/platform/api.git\n\
+                      remote.other.url git@bitbucket.org:x/y.git";
+        assert_eq!(
+            remotes_from_config(config),
+            [
+                ("origin".to_string(), "git@github.com:acme/api".to_string()),
+                (
+                    "upstream".to_string(),
+                    "https://gitlab.com/acme/platform/api.git".to_string()
+                ),
+                ("other".to_string(), "git@bitbucket.org:x/y.git".to_string()),
+            ]
+        );
     }
 }
