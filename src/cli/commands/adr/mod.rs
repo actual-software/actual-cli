@@ -758,6 +758,108 @@ mod tests {
         );
     }
 
+    /// An address nothing listens on.
+    fn closed_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
+    /// Only the server's answer that the repository isn't connected takes the
+    /// files' pathway. A lookup or a sign-in renewal that fails stops the
+    /// command with its error.
+    #[test]
+    fn unconnected_stops_on_a_failed_lookup_instead_of_taking_the_files() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let checkout = tempdir().unwrap();
+        git_repo(
+            checkout.path(),
+            Some("git@github.com:actual-software/actual-cli.git"),
+        );
+        let create = action(&["create", "T"]);
+        let exit_code = |api_url: &str, case: &str| {
+            let _api = EnvGuard::set("ACTUAL_API_URL", api_url);
+            match unconnected(&create, checkout.path()) {
+                Err(err) => err.exit_code(),
+                Ok(pick) => panic!("{case}: expected an error, got {pick:?}"),
+            }
+        };
+
+        assert_eq!(exit_code(&closed_url(), "connection refused"), 3);
+        for (status, body, case, code) in [
+            (500, r#"{"error":"internal","message":"boom"}"#, "500", 3),
+            (503, "", "503", 3),
+            (200, "<html>Sign in</html>", "non-JSON 200", 3),
+            (401, "", "401", 2),
+        ] {
+            let mut server = mockito::Server::new();
+            let _repos = server
+                .mock("GET", "/v1/connected-repos")
+                .match_query(mockito::Matcher::Any)
+                .with_status(status)
+                .with_body(body)
+                .create();
+            assert_eq!(exit_code(&server.url(), case), code, "{case}");
+        }
+
+        // An expired sign-in whose renewal fails never reaches a lookup that
+        // would answer "not connected".
+        let mut server = mockito::Server::new();
+        let lookup = server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(r#"{"repositories":[]}"#)
+            .expect(0)
+            .create();
+        let mut auth = mockito::Server::new();
+        let _turned_down = auth
+            .mock("POST", "/api/oauth/token")
+            .with_status(400)
+            .with_body(r#"{"error":"invalid_grant"}"#)
+            .create();
+        for (auth_url, case, code) in [
+            (closed_url(), "auth server unreachable", 3),
+            (auth.url(), "renewal turned down", 2),
+        ] {
+            let mut creds = store::load().unwrap().unwrap();
+            creds.expires_at = Some(chrono::Utc::now() - chrono::Duration::hours(1));
+            creds.refresh_token = "refresh".to_string();
+            creds.auth_url = Some(auth_url);
+            store::save(&creds).unwrap();
+            assert_eq!(exit_code(&server.url(), case), code, "{case}");
+        }
+        lookup.assert();
+    }
+
+    #[test]
+    fn pick_repo_stops_on_a_lookup_that_times_out() {
+        // Connections queue in the backlog and are never answered.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = ActualApiClient::new_with_timeout(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(300),
+        )
+        .unwrap()
+        .with_bearer("tok");
+        let session = Session {
+            client,
+            org_id: ORG.to_string(),
+        };
+        let checkout = tempdir().unwrap();
+        git_repo(
+            checkout.path(),
+            Some("git@github.com:actual-software/actual-cli.git"),
+        );
+        let err = runtime()
+            .unwrap()
+            .block_on(pick_repo(&session, None, checkout.path()))
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 3, "{err:?}");
+    }
+
     #[test]
     fn signed_in_with_no_connected_repository_works_on_the_files() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
