@@ -15,7 +15,7 @@ in and on who processes it. This notice is explicit about both:
   carry your sign-in's access token, which names your account as well as the
   organization you signed in to, so Actual can tie them to that organization.
   With the `ACTUAL_TOKEN` environment variable set to a personal access token,
-  as on an Amp orb, you count as logged in the same way, so those events,
+  as on a CI runner, you count as logged in the same way, so those events,
   hooks' included, are identity-linked too.
 - **Logged-out events are pseudonymous, not anonymous.** A logged-out run sends
   no account credential, but it still carries the installation's persistent

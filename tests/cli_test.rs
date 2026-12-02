@@ -4747,7 +4747,7 @@ const PAT: &str = "actl_pat_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn pat_identity() -> String {
     serde_json::json!({
-        "id": "tok-1", "name": "amp-orbs", "organization_id": "org-pat",
+        "id": "tok-1", "name": "ci", "organization_id": "org-pat",
         "member_id": "member-pat", "email": null, "scopes": ["adr:query", "adr:review"],
         "expires_at": "2099-01-01T00:00:00Z",
     })

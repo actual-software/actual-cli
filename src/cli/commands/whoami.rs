@@ -524,7 +524,7 @@ mod tests {
             .unwrap();
         let text = format_token_identity("actl_pat_x", identity);
         let header = format!(
-            "{} Signed in to {} with ACTUAL_TOKEN (amp-orbs)\n",
+            "{} Signed in to {} with ACTUAL_TOKEN (ci)\n",
             theme::success(&theme::SUCCESS),
             theme::success("Actual AI")
         );
