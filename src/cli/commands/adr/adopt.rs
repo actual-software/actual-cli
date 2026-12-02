@@ -623,9 +623,9 @@ fn read_keyed(path: Option<&Path>) -> Result<HashMap<String, Extraction>, Actual
         return Ok(HashMap::new());
     };
     let text = std::fs::read_to_string(path)
-        .map_err(|e| ActualError::ConfigError(format!("{}: {e}", path.display())))?;
+        .map_err(|e| ActualError::InvalidArgument(format!("{}: {e}", path.display())))?;
     serde_json::from_str(&text).map_err(|e| {
-        ActualError::ConfigError(format!(
+        ActualError::InvalidArgument(format!(
             "{} isn't a JSON object of extractions keyed by path: {e}",
             path.display()
         ))
@@ -661,7 +661,7 @@ fn targets(
                 root.join(file)
             };
             by_path.remove(&canonical(&path)).ok_or_else(|| {
-                ActualError::ConfigError(format!(
+                ActualError::InvalidArgument(format!(
                     "{} isn't a markdown file under {}/{DECISION_DIR}/",
                     file.display(),
                     root.display()
@@ -2076,9 +2076,13 @@ mod tests {
 
         let err = run(&args(&["docs/adr/nope.md"]), root, None, None).unwrap_err();
         assert!(
-            err.to_string().contains("isn't a markdown file under"),
+            err.to_string()
+                .starts_with("Argument error: docs/adr/nope.md isn't a markdown file under"),
             "{err}"
         );
+        // An argument error: exit 2, and no hint pointing at config.yaml.
+        assert_eq!(err.exit_code(), 2);
+        assert!(!err.hint().unwrap_or_default().contains("config.yaml"));
     }
 
     #[test]

@@ -168,7 +168,7 @@ fn render_index_json(resolved: &ResolvedIndex) -> String {
 
 pub fn exec_select(args: &RulesSelectArgs) -> Result<(), ActualError> {
     if args.files.is_empty() && args.plan.iter().all(|p| p.trim().is_empty()) {
-        return Err(ActualError::ConfigError(
+        return Err(ActualError::InvalidArgument(
             "rules select needs a PLAN or at least one --file".to_string(),
         ));
     }
@@ -1010,7 +1010,7 @@ pub(crate) fn ablated_weights(ablate: &[String]) -> Result<Weights, ActualError>
             .iter()
             .find(|field| field.as_str() == name.to_ascii_lowercase())
             .ok_or_else(|| {
-                ActualError::ConfigError(format!(
+                ActualError::InvalidArgument(format!(
                     "unknown signal `{name}`; expected one of: {}",
                     Field::ALL
                         .iter()
@@ -1029,10 +1029,10 @@ pub(crate) fn ablated_weights(ablate: &[String]) -> Result<Weights, ActualError>
 /// is half the fix.
 pub(crate) fn load_golden_set(path: &Path) -> Result<Vec<GoldenCase>, ActualError> {
     let text = std::fs::read_to_string(path).map_err(|e| {
-        ActualError::ConfigError(format!("failed to read golden set {}: {e}", path.display()))
+        ActualError::InvalidArgument(format!("failed to read golden set {}: {e}", path.display()))
     })?;
     serde_json::from_str(&text).map_err(|e| {
-        ActualError::ConfigError(format!(
+        ActualError::InvalidArgument(format!(
             "failed to parse golden set {}: {e}",
             path.display()
         ))
@@ -2794,7 +2794,8 @@ mod tests {
                 plan,
                 ..select_args(root.path(), 5)
             };
-            assert!(exec_select(&args).is_err());
+            let err = exec_select(&args).unwrap_err();
+            assert!(matches!(err, ActualError::InvalidArgument(_)), "{err:?}");
         }
     }
 
@@ -3140,6 +3141,7 @@ mod tests {
     #[test]
     fn test_ablated_weights_rejects_an_unknown_signal() {
         let err = ablated_weights(&["nonsense".to_string()]).unwrap_err();
+        assert!(matches!(err, ActualError::InvalidArgument(_)), "{err:?}");
         assert!(err.to_string().contains("unknown signal `nonsense`"));
         assert!(err.to_string().contains("path-terms"));
     }
@@ -3156,6 +3158,10 @@ mod tests {
     #[test]
     fn test_load_golden_set_names_the_file_it_could_not_read_or_parse() {
         let missing = load_golden_set(Path::new("/no/such/golden.json")).unwrap_err();
+        assert!(
+            matches!(missing, ActualError::InvalidArgument(_)),
+            "{missing:?}"
+        );
         assert!(missing.to_string().contains("failed to read golden set"));
         assert!(missing.to_string().contains("golden.json"));
 
