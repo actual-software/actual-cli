@@ -431,7 +431,8 @@ jobs:
   # publish job's OIDC token can't sign. The service account it becomes can
   # sign with release-signing-primary and nothing else (on-prem gcp-staging
   # stage-1-core, actual-cli-release-signing.tf). If it fails, the release
-  # stays published and unsigned, and the job opens an issue saying so.
+  # stays on GitHub and Homebrew unsigned, npm waits for the signature, and
+  # the job opens an issue saying so.
   sign-release:
     name: Sign Release
     needs: [check-stable, github-release]
@@ -498,7 +499,7 @@ jobs:
         run: |
           gh issue create --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME is published but not signed" \
-            --body "The Sign Release job failed in $RUN_URL, so $GITHUB_REF_NAME has no SHA256SUMS.minisig and hand-downloaded copies can't self-update to it. Re-run the failed job, or have a member of the signing group sign it by hand (docs/RELEASE_SIGNING.md#signing-by-hand)."
+            --body "The Sign Release job failed in $RUN_URL, so $GITHUB_REF_NAME has no SHA256SUMS.minisig: hand-downloaded copies can't self-update to it, and npm doesn't have it. Re-run the failed jobs, or have a member of the signing group sign it by hand (docs/RELEASE_SIGNING.md#signing-by-hand) and then re-run Publish to npm."
 
   update-homebrew-tap:
     name: Update Homebrew Tap
@@ -643,10 +644,22 @@ jobs:
           path: ${{ runner.temp }}/npm-packages/
           if-no-files-found: error
 
+  # npm is the channel `actual update --auto` reads, so it gets a release only
+  # once both release pages carry its signature file (this checks that the
+  # file is there; a hand-downloaded copy verifies it before it upgrades). It runs after a failed Sign Release too, and
+  # stops at the signature check; once someone signs by hand, re-running this
+  # job publishes. It stays outside the release-signing environment, so its
+  # OIDC token can never sign.
+  #
+  # Publishing the root package moves `latest`. A root package whose platform
+  # packages npm doesn't serve yet installs without its binary, so the root
+  # goes out only once every platform package downloads from the registry and
+  # the registry's CDN has had time to drop metadata it cached before them.
+  # Every publish skips a version npm already has, so a re-run carries on.
   publish-npm:
     name: Publish to npm
-    needs: [check-stable, npm-packages]
-    if: needs.check-stable.outputs.publish == 'true'
+    needs: [check-stable, npm-packages, sign-release]
+    if: ${{ !cancelled() && needs.check-stable.outputs.publish == 'true' && needs.npm-packages.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -654,6 +667,17 @@ jobs:
     env:
       VERSION: ${{ needs.check-stable.outputs.version }}
     steps:
+      - name: Check both release pages carry the signature
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for repo in "$GITHUB_REPOSITORY" actual-software/actual-releases; do
+            if ! gh release view "$GITHUB_REF_NAME" --repo "$repo" --json assets --jq '.assets[].name' | grep -qx SHA256SUMS.minisig; then
+              echo "::error::$repo's $GITHUB_REF_NAME release has no SHA256SUMS.minisig, so npm doesn't get it yet. Sign it (docs/RELEASE_SIGNING.md), then re-run this job."
+              exit 1
+            fi
+          done
+
       - name: Set up Node.js
         uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f  # v6.3.0
         with:
@@ -680,14 +704,87 @@ jobs:
       - name: Publish platform packages
         run: |
           for pkg in actual-darwin-arm64 actual-darwin-x64 actual-linux-x64 actual-linux-arm64; do
-            echo "Publishing @actualai/$pkg..."
-            (cd npm/$pkg && npm publish --access public)
+            if npm view "@actualai/$pkg@$VERSION" version --prefer-online >/dev/null 2>&1; then
+              echo "@actualai/$pkg@$VERSION is already on npm"
+            else
+              echo "Publishing @actualai/$pkg..."
+              (cd "npm/$pkg" && npm publish --access public)
+            fi
           done
+          echo "PLATFORMS_PUBLISHED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
+      # `npm pack` fetches each package the way an install does and checks it
+      # against the integrity hash the registry holds. The registry's CDN
+      # keeps a package's metadata up to 300 s (cache-control max-age), so a
+      # place that cached it before the publish may not list the version yet:
+      # the root waits that long after the platform packages went out.
+      - name: Wait until npm serves the platform packages
+        env:
+          NPM_WAIT_SECONDS: '900'
+          CDN_MAX_AGE_SECONDS: '300'
+        run: |
+          start=$(date +%s)
+          served="$RUNNER_TEMP/served"
+          mkdir -p "$served"
+          for pkg in actual-darwin-arm64 actual-darwin-x64 actual-linux-x64 actual-linux-arm64; do
+            until npm pack "@actualai/$pkg@$VERSION" --prefer-online --pack-destination "$served" >/dev/null 2>&1; do
+              if [ $(( $(date +%s) - start )) -ge "$NPM_WAIT_SECONDS" ]; then
+                echo "::error::npm doesn't serve @actualai/$pkg@$VERSION after ${NPM_WAIT_SECONDS}s, so @actualai/actual, which moves latest, wasn't published. Re-run this job."
+                exit 1
+              fi
+              sleep 10
+            done
+            echo "npm serves @actualai/$pkg@$VERSION"
+          done
+          left=$(( ${PLATFORMS_PUBLISHED_AT:-$start} + CDN_MAX_AGE_SECONDS - $(date +%s) ))
+          if [ "$left" -gt 0 ]; then
+            echo "Waiting ${left}s for metadata the registry's CDN cached before the publish to expire"
+            sleep "$left"
+          fi
 
       - name: Publish root package
         run: |
-          echo "Publishing @actualai/actual..."
-          cd npm/actual && npm publish --access public
+          if npm view "@actualai/actual@$VERSION" version --prefer-online >/dev/null 2>&1; then
+            echo "@actualai/actual@$VERSION is already on npm"
+          else
+            echo "Publishing @actualai/actual..."
+            cd npm/actual && npm publish --access public
+          fi
+
+  # A fresh global install of the release, as `npm i -g @actualai/actual@latest`
+  # makes one, must run and report the release. It runs code from the
+  # registry, so it runs here, in a job that can't publish, not in publish-npm.
+  # A failure here comes after `latest` moved: it says the release needs a fix.
+  npm-install-check:
+    name: Check the npm install
+    needs: [check-stable, publish-npm]
+    if: needs.check-stable.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.check-stable.outputs.version }}
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f  # v6.3.0
+        with:
+          node-version: '24'
+
+      - name: Install the release globally and run it
+        env:
+          NPM_WAIT_SECONDS: '600'
+        run: |
+          start=$(date +%s)
+          until prefix=$(mktemp -d) \
+            && npm install -g --prefer-online --prefix "$prefix" "@actualai/actual@$VERSION" >/dev/null 2>&1 \
+            && [ "$("$prefix/bin/actual" --version 2>&1)" = "actual $VERSION" ]; do
+            if [ $(( $(date +%s) - start )) -ge "$NPM_WAIT_SECONDS" ]; then
+              echo "::error::A fresh npm install of @actualai/actual@$VERSION doesn't run: $("$prefix/bin/actual" --version 2>&1)"
+              exit 1
+            fi
+            sleep 15
+          done
+          echo "A fresh npm install of @actualai/actual@$VERSION prints: actual $VERSION"
 
   signing-tool:
     name: Signing Tool
