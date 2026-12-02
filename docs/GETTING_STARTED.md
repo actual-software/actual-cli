@@ -1,3 +1,0 @@
-# actual — Getting Started
-
-This guide moved to docs.actual.ai, split across the [Quickstart](https://docs.actual.ai/quickstart), [Install the plugin](https://docs.actual.ai/install-plugin), [Install the CLI](https://docs.actual.ai/install-cli), [Sign in](https://docs.actual.ai/sign-in), [Write and draft decisions](https://docs.actual.ai/guides/write-and-draft-decisions), [Run the checks yourself](https://docs.actual.ai/concepts/plan-and-change-checks#run-the-checks-yourself), the [CLI reference](https://docs.actual.ai/cli/overview), [Configuration keys](https://docs.actual.ai/cli/configuration-keys) and [Environment variables](https://docs.actual.ai/cli/environment-variables).

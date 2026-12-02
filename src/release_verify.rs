@@ -1,4 +1,5 @@
-//! Checks a release the way docs/RELEASE_SIGNING.md tells a person to:
+//! Checks a release the way
+//! <https://docs.actual.ai/install-cli#check-a-download> tells a person to:
 //! `SHA256SUMS.minisig` against a key committed in `release-keys/` first,
 //! then an archive against the SHA-256 that `SHA256SUMS` lists for it.
 

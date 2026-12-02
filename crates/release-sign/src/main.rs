@@ -1,6 +1,7 @@
 //! Signs a published actual-cli release's SHA256SUMS with the org's Cloud KMS
-//! key. docs/RELEASE_SIGNING.md covers when to run it, and the one-time setup
-//! of the signing keys is in the team's internal docs.
+//! key. The last copy of docs/RELEASE_SIGNING.md covers when to run it,
+//! <https://github.com/actual-software/actual-cli/blob/1724271006bc5573b2d973f5f0bd9d5734731f0b/docs/RELEASE_SIGNING.md>,
+//! and the one-time setup of the signing keys is in the team's internal docs.
 
 mod github;
 mod keys;
@@ -25,7 +26,7 @@ use crate::minisign::{Signer, TrustedKey};
 #[derive(Parser)]
 #[command(
     name = "release-sign",
-    about = "Sign actual-cli releases with the org's Cloud KMS key (see docs/RELEASE_SIGNING.md)"
+    about = "Sign actual-cli releases with the org's Cloud KMS key (see https://github.com/actual-software/actual-cli/blob/1724271006bc5573b2d973f5f0bd9d5734731f0b/docs/RELEASE_SIGNING.md)"
 )]
 struct Cli {
     #[command(subcommand)]
