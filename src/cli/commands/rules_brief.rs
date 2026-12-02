@@ -332,7 +332,7 @@ fn emit(reply: Option<String>) {
 /// diffable in a test.
 fn exec_direct(args: &RulesBriefArgs) -> Result<(), ActualError> {
     let Some(file) = args.file.clone() else {
-        return Err(ActualError::ConfigError(
+        return Err(ActualError::InvalidArgument(
             "rules brief needs --file, or --claude-hook with an envelope on stdin".to_string(),
         ));
     };
@@ -1214,6 +1214,18 @@ mod tests {
             max_session_chars: None,
             no_brief_notice: false,
         }
+    }
+
+    #[test]
+    fn test_direct_mode_without_a_file_is_an_argument_error() {
+        let root = tempfile::tempdir().unwrap();
+        let args = RulesBriefArgs {
+            claude_hook: false,
+            ..args(root.path())
+        };
+        let err = exec_direct(&args).unwrap_err();
+        assert!(matches!(err, ActualError::InvalidArgument(_)), "{err:?}");
+        assert_eq!(err.exit_code(), 2);
     }
 
     fn envelope(root: &Path, event: &str, tool: &str, file: &str) -> String {

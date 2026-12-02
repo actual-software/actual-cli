@@ -77,6 +77,14 @@ pub enum ActualError {
     #[error("Config error: {0}")]
     ConfigError(String),
 
+    /// A command-line argument the command can't use: a file that isn't one
+    /// it acts on, a flag value it doesn't know, or a missing argument.
+    /// Its own variant rather than [`Self::ConfigError`], whose hint points at
+    /// `config.yaml`, which has nothing to do with it. Exit 2, as for an
+    /// argument the command line parser refuses.
+    #[error("Argument error: {0}")]
+    InvalidArgument(String),
+
     #[error("Runner timed out after {seconds}s")]
     RunnerTimeout { seconds: u64 },
 
@@ -280,7 +288,8 @@ impl ActualError {
             | Self::SelfUpdateRefused { .. }
             | Self::AdrAccessDenied { .. }
             | Self::AdrRepoRequired(_)
-            | Self::AdrPathway(_) => 2,
+            | Self::AdrPathway(_)
+            | Self::InvalidArgument(_) => 2,
             Self::CreditBalanceTooLow { .. } => 3,
             Self::ApiError(_)
             | Self::ApiResponseError { .. }
@@ -331,6 +340,9 @@ impl ActualError {
             Self::ConfigError(_) => {
                 Some(Cow::Borrowed("Check ~/.actualai/actual/config.yaml"))
             }
+            Self::InvalidArgument(_) => Some(Cow::Borrowed(
+                "Check the command's arguments; `--help` lists them",
+            )),
             Self::RunnerTimeout { .. } => Some(Cow::Borrowed(
                 "Set `invocation_timeout_secs` in ~/.actualai/actual/config.yaml to increase the limit",
             )),
@@ -829,6 +841,18 @@ mod tests {
                 "Set CURSOR_API_KEY or run: cursor-agent login"
             ))
         );
+    }
+
+    #[test]
+    fn test_invalid_argument_is_its_own_error_and_exits_2() {
+        let error = ActualError::InvalidArgument("x isn't a file".to_string());
+        assert_eq!(error.to_string(), "Argument error: x isn't a file");
+        assert_eq!(error.exit_code(), 2);
+        assert_eq!(
+            error.hint().as_deref(),
+            Some("Check the command's arguments; `--help` lists them")
+        );
+        assert!(!error.is_model_error());
     }
 
     #[test]
