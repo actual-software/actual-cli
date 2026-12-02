@@ -40,7 +40,7 @@ timestamp:<seconds since the Unix epoch>	file:SHA256SUMS	tag:<tag>
 
 The release workflow's `Sign Release` job runs `release-sign` once both release pages are published. Google Cloud trusts the job through Workload Identity Federation, only for `release.yml` pushed as a `v*` tag of this repository and only in the `release-signing` environment, and the service account it becomes can sign with the primary key and nothing else. The job makes the same checks a person's run does (below), signs, and uploads `SHA256SUMS.minisig` to both pages.
 
-If that job fails, the release stays published but unsigned, and the job opens an issue saying so. Re-run the failed job, or have one member of the signing group sign it by hand.
+If that job fails, the release stays on GitHub and in the Homebrew tap unsigned, and the job opens an issue saying so. npm doesn't get it: `Publish to npm` starts only once both release pages carry `SHA256SUMS.minisig`. Re-run the failed jobs, which runs `Sign Release` and then `Publish to npm`, or have one member of the signing group sign it by hand and then re-run `Publish to npm`.
 
 ### Signing by hand
 
