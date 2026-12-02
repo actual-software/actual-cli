@@ -343,11 +343,14 @@ mod tests {
     pub(super) const REPO: &str = "22222222-2222-4222-8222-222222222222";
 
     /// A signed-in session whose token expires in an hour, saved under a
-    /// temporary config directory the guards point at.
-    pub(super) fn sign_in(dir: &Path) -> (EnvGuard, EnvGuard, EnvGuard) {
+    /// temporary config directory the guards point at. `ACTUAL_TOKEN` and
+    /// `CI` are cleared, as at a person's terminal, so a CI runner neither
+    /// signs in another way nor turns off adding.
+    pub(super) fn sign_in(dir: &Path) -> (EnvGuard, EnvGuard, EnvGuard, EnvGuard) {
         let g1 = EnvGuard::remove("ACTUAL_CONFIG");
         let g2 = EnvGuard::set("ACTUAL_CONFIG_DIR", dir.to_str().unwrap());
         let g3 = EnvGuard::remove("ACTUAL_TOKEN");
+        let g4 = EnvGuard::remove("CI");
         store::save(&StoredCredentials {
             access_token: "tok".to_string(),
             refresh_token: String::new(),
@@ -361,7 +364,7 @@ mod tests {
             auth_url: None,
         })
         .unwrap();
-        (g1, g2, g3)
+        (g1, g2, g3, g4)
     }
 
     pub(super) fn api(server: &mockito::Server) -> AdrApiOptions {
