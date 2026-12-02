@@ -25,7 +25,7 @@ use crate::minisign::{Signer, TrustedKey};
 #[derive(Parser)]
 #[command(
     name = "release-sign",
-    about = "Sign actual-cli releases with the org's Cloud KMS key (see https://github.com/actual-software/actual-cli/blob/1724271006bc5573b2d973f5f0bd9d5734731f0b/docs/RELEASE_SIGNING.md)"
+    about = "Sign actual-cli releases with the org's Cloud KMS key (see docs/RELEASE_SIGNING.md)"
 )]
 struct Cli {
     #[command(subcommand)]
