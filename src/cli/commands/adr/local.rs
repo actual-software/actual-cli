@@ -50,7 +50,7 @@ pub(super) fn exec_create(args: &AdrCreateArgs) -> Result<(), ActualError> {
 /// `create` signed in when the checkout has no connected repository: the
 /// signed-out create, refusing what only a connected repository can take.
 pub(super) fn exec_create_unconnected(args: &AdrCreateArgs) -> Result<(), ActualError> {
-    refuse_unconnected_flags(args)?;
+    refuse_unconnected_flags(args, super::interactive())?;
     create_and_report(args)
 }
 
@@ -106,7 +106,11 @@ fn refuse_signed_in_flags(args: &AdrCreateArgs) -> Result<(), ActualError> {
 /// Refuse the flags that need a connected repository, signed in in a
 /// checkout that has none, each with what to do instead. `--repo` never gets
 /// here: it picks the repository.
-fn refuse_unconnected_flags(args: &AdrCreateArgs) -> Result<(), ActualError> {
+/// With no one at a terminal, as from an agent's shell, it also refuses a
+/// create with no `--status`: signed in, an agent's create saves a draft for
+/// a person to publish, and here it would write an accepted decision the
+/// checks enforce at once.
+fn refuse_unconnected_flags(args: &AdrCreateArgs, interactive: bool) -> Result<(), ActualError> {
     let refusal = if args.file.is_some() {
         "`--file` sends a decision file to this checkout's repository in Actual AI, and it \
          has none, so the file stays in docs/adr/, where it needs no sending: `actual adr \
@@ -119,12 +123,17 @@ fn refuse_unconnected_flags(args: &AdrCreateArgs) -> Result<(), ActualError> {
          each accepted one. Pass `--repo` to send them to a connected repository."
     } else if args.status == Some(SaveStatus::Draft) {
         "`--status draft` saves a draft in this checkout's repository in Actual AI, and it \
-         has none. In docs/adr/ `create` writes an accepted decision, so leave `--status` \
-         out, or pass `--repo` to save a draft in a connected repository."
+         has none. In docs/adr/ `create` writes an accepted decision, so pass `--status \
+         accepted` for that, or `--repo` to save a draft in a connected repository."
     } else if args.allow_duplicate {
         "`--allow-duplicate` lets Actual AI save a decision that looks like one it holds, and \
          this checkout has no repository there. In docs/adr/ `create` compares with nothing, \
          so leave it out; `actual adr check` lists likely duplicates."
+    } else if args.status.is_none() && !interactive {
+        "This checkout has no repository in Actual AI, so `create` can't save a draft there \
+         for a person to publish. Passing `--status accepted` writes an accepted decision to \
+         docs/adr/ that the checks enforce at once; ask the person first. Or pass `--repo` to \
+         save a draft in a connected repository."
     } else {
         return Ok(());
     };
@@ -892,7 +901,12 @@ mod tests {
             (all, "`--all`"),
             (draft, "`--status draft`"),
             (duplicate, "`--allow-duplicate`"),
+            (
+                new_args("T", &["MUST: x"], &[]),
+                "This checkout has no repository",
+            ),
         ] {
+            // A test's stdin isn't a terminal, as an agent's shell isn't.
             let err = exec_create_unconnected(&args).unwrap_err();
             assert!(
                 matches!(&err, ActualError::AdrPathway(m)
@@ -908,7 +922,9 @@ mod tests {
             status: Some(SaveStatus::Accepted),
             ..new_args("T", &["MUST: x"], &[])
         };
-        refuse_unconnected_flags(&accepted).unwrap();
+        refuse_unconnected_flags(&accepted, false).unwrap();
+        // At a terminal, a person's create with no `--status` writes one.
+        refuse_unconnected_flags(&new_args("T", &["MUST: x"], &[]), true).unwrap();
     }
 
     #[test]

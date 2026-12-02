@@ -769,14 +769,36 @@ mod tests {
         let repo = tempdir().unwrap();
         let root = repo.path();
 
-        // `create` writes an accepted file and its rule file, as signed out,
-        // `--deciders` included.
+        // With no one at a terminal (a test's stdin isn't one) and no
+        // `--status`, `create` writes nothing: an agent's create would save a
+        // draft signed in, and here it would be an enforced decision.
+        let err = exec_signed_in_at(
+            &action(&[
+                "create",
+                "Use Redis",
+                "--policy",
+                "MUST: Use Redis for caching.",
+            ]),
+            root,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, ActualError::AdrPathway(m) if m.contains("--status accepted")),
+            "{err:?}"
+        );
+        assert_eq!(err.exit_code(), 2);
+        assert!(files::discover(root).decisions.is_empty());
+
+        // `--status accepted` writes an accepted file and its rule file, as
+        // signed out, `--deciders` included.
         exec_signed_in_at(
             &action(&[
                 "create",
                 "Use Redis",
                 "--policy",
                 "MUST: Use Redis for caching.",
+                "--status",
+                "accepted",
                 "--deciders",
                 "Ana",
                 "--root",
