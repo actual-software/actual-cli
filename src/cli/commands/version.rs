@@ -201,7 +201,7 @@ mod tests {
         );
         let text = render(Channel::Other, &Latest::NotRequested, false);
         assert!(
-            text.contains("Installed via:  not Homebrew or npm"),
+            text.contains("Installed via:  not Homebrew, npm, bun or pnpm"),
             "{text}"
         );
         assert!(

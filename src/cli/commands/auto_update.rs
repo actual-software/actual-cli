@@ -49,6 +49,9 @@ const PLACEHOLDER: &str = "${ACTUAL_CODEX_PLUGIN}";
 /// How long a copy that is no longer current is kept, for the Codex threads
 /// still running its scripts.
 const KEEP: Duration = Duration::from_secs(24 * 3600);
+/// A failed upgrade is recorded this long before it happened, so the next try
+/// comes an hour later, not a day ([`claim`] waits a day from the stamp).
+const RETRY_AFTER_FAILURE: chrono::TimeDelta = chrono::TimeDelta::hours(23);
 
 /// What `actual update --auto` reads from the machine it runs on.
 struct Context {
@@ -65,8 +68,9 @@ struct Context {
     now: DateTime<Utc>,
     /// The latest release, looked up when the CLI step asks.
     latest: fn(&Context) -> Option<String>,
-    /// Upgrade actual: [`crate::cli::commands::self_update::auto`].
-    upgrade: fn() -> Result<(), ActualError>,
+    /// Upgrade actual to the latest release found:
+    /// [`crate::cli::commands::self_update::auto`].
+    upgrade: fn(&str) -> Result<(), ActualError>,
 }
 
 pub fn exec(args: &UpdateArgs) -> Result<(), ActualError> {
@@ -250,12 +254,32 @@ fn run(context: &Context, agent: Option<PluginAgent>, err: &mut dyn Write) {
         let _ = writeln!(err, "Another actual update is already running.");
         return;
     };
-    // At most one try a day for each release, so a channel that doesn't have
-    // it yet isn't asked again at every session start.
+    // One try for each release, so a channel that doesn't have it yet isn't
+    // asked again at every session start: the next is a day later, or an hour
+    // after a try that failed, since npm's registry can take minutes to offer
+    // a release it just published. A refused try (a copy no package manager
+    // owns, say) leaves no stamp, so the session after it's fixed upgrades.
     let upgraded = (context.latest)(context)
         .filter(|latest| update_check::is_newer(latest, CURRENT_VERSION))
-        .filter(|latest| claim(&context.dir, &format!("cli-{latest}.stamp"), context.now))
-        .is_some_and(|_| report((context.upgrade)(), err));
+        .map(|latest| (format!("cli-{latest}.stamp"), latest))
+        .filter(|(stamp, _)| claim(&context.dir, stamp, context.now))
+        .is_some_and(|(stamp, latest)| {
+            let result = (context.upgrade)(&latest);
+            match &result {
+                Ok(()) => {}
+                Err(ActualError::SelfUpdateRefused { .. }) => {
+                    let _ = std::fs::remove_file(context.dir.join(&stamp));
+                }
+                Err(_) => {
+                    let retry = context.now - RETRY_AFTER_FAILURE;
+                    let _ = crate::config::paths::write_secure(
+                        &context.dir.join(&stamp),
+                        retry.to_rfc3339().as_bytes(),
+                    );
+                }
+            }
+            report(result, err)
+        });
     let setup = plugin_update::Setup {
         path: context.path.clone(),
         dir: context.dir.clone(),
@@ -1168,11 +1192,11 @@ exit 0
             root: false,
             now: Utc::now(),
             latest,
-            upgrade: || {
+            upgrade: |_| {
                 UPGRADES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Err(ActualError::SelfUpdateRefused {
+                Err(ActualError::SelfUpdateFailed {
                     message: "brew upgrade failed".into(),
-                    hint: "Try again later.".into(),
+                    hint: Some("Try again later.".into()),
                 })
             },
         }
@@ -1266,8 +1290,8 @@ exit 0
         assert_eq!(m.hooks()["hooks"], json!({"Stop": [user_group("guard")]}));
         assert!(m.dir().join("codex-plugin/1.15.0").exists());
 
-        // A new actual tries again only the next day, and the plugin step
-        // follows an upgrade whatever its own stamp says.
+        // A new actual that failed tries again later, and the
+        // plugin step follows an upgrade whatever its own stamp says.
         run_once(&context, Some(PluginAgent::Claude));
         let later = Context {
             now: context.now + chrono::Duration::hours(25),
@@ -1288,6 +1312,55 @@ exit 0
         };
         assert!(!report(Err(failure), &mut err));
         assert_eq!(String::from_utf8(err).unwrap(), "no luck\n");
+    }
+
+    static TRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// How many times `upgrade` ran in four session starts: now, 30 minutes
+    /// later, 61 minutes later, and the next day.
+    fn tries(upgrade: fn(&str) -> Result<(), ActualError>) -> Vec<usize> {
+        let m = Machine::new();
+        let start = Utc::now();
+        [0, 30, 61, 24 * 60 + 70]
+            .into_iter()
+            .map(|minutes| {
+                let before = TRIES.load(std::sync::atomic::Ordering::SeqCst);
+                let session = Context {
+                    now: start + chrono::Duration::minutes(minutes),
+                    ..context(&m, |_| Some("999.0.0".into()))
+                };
+                run_once(&Context { upgrade, ..session }, Some(PluginAgent::Claude));
+                TRIES.load(std::sync::atomic::Ordering::SeqCst) - before
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_release_is_tried_once_a_day_an_hour_after_a_failure_and_again_after_a_refusal() {
+        // Each `Machine` holds the environment lock, so no other test runs
+        // an upgrade while `tries` counts.
+        fn upgraded(latest: &str) -> Result<(), ActualError> {
+            assert_eq!(latest, "999.0.0");
+            TRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn failed(_: &str) -> Result<(), ActualError> {
+            TRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(ActualError::SelfUpdateToolFailed {
+                message: "bun add -g failed".into(),
+                code: 1,
+            })
+        }
+        fn refused(_: &str) -> Result<(), ActualError> {
+            TRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(ActualError::SelfUpdateRefused {
+                message: "not that copy".into(),
+                hint: "Upgrade it yourself.".into(),
+            })
+        }
+        assert_eq!(tries(upgraded), [1, 0, 0, 1]);
+        assert_eq!(tries(failed), [1, 0, 1, 1]);
+        assert_eq!(tries(refused), [1, 1, 1, 1]);
     }
 
     #[test]
@@ -1359,7 +1432,7 @@ exit 0
         let m = Machine::new();
         agent(&m, "claude", &claude_list("1.14.1"), None);
         let mut context = context(&m, |_| Some("999.0.0".into()));
-        context.upgrade = || Ok(());
+        context.upgrade = |_| Ok(());
         run_once(&context, Some(PluginAgent::Claude));
         // A newer release still: its own stamp lets it try once more.
         context.latest = |_| Some("999.1.0".into());
@@ -1517,7 +1590,7 @@ exit 0
         let _off = EnvGuard::set(update_check::OPT_OUT_ENV, "1");
         // With update checks off, neither looks anything up.
         assert_eq!(look_up_latest(&context(&m, |_| None)), None);
-        assert!(crate::cli::commands::self_update::auto().is_err());
+        assert!(crate::cli::commands::self_update::auto("999.0.0").is_err());
         for argv in [
             vec!["actual", "rules", "brief", "--claude-session-start"],
             vec!["actual", "rules", "brief", "--codex-session-start"],
