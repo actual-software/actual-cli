@@ -257,3 +257,81 @@ fn mint_token_rejects_non_uuid_principal() {
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("UUID"));
 }
+
+/// The binary's HTTPS requests offer the hybrid post-quantum key exchange
+/// X25519MLKEM768 first, which needs the aws-lc-rs provider `main` installs:
+/// without it reqwest and ureq quietly fall back to ring, which offers only
+/// classical groups. mint-token is just a request to a URL the test chooses;
+/// the listener reads the ClientHello and never finishes the handshake.
+#[test]
+fn https_requests_offer_hybrid_post_quantum_key_exchange_first() {
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let issuer = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_actual"))
+        .env("ACTUAL_SERVICE_ACCOUNT_KEY", ec_private_key_pem())
+        .env("ACTUAL_NO_TELEMETRY", "1")
+        .args([
+            "mint-token",
+            "--service-account-id",
+            SERVICE_ACCOUNT_UUID,
+            "--kid",
+            "test-key-1",
+            "--alg",
+            "es256",
+            "--issuer",
+            &issuer,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let exited = child.try_wait().unwrap();
+                assert!(
+                    exited.is_none() && Instant::now() < deadline,
+                    "actual made no connection (exit: {exited:?})"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut acceptor = rustls::server::Acceptor::default();
+    let accepted = loop {
+        acceptor.read_tls(&mut stream).unwrap();
+        if let Some(accepted) = acceptor.accept().map_err(|(e, _)| e).unwrap() {
+            break accepted;
+        }
+    };
+    let groups = accepted.client_hello().named_groups().unwrap().to_vec();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert_eq!(
+        groups.first(),
+        Some(&rustls::NamedGroup::X25519MLKEM768),
+        "offered {groups:?}"
+    );
+    assert!(
+        groups.contains(&rustls::NamedGroup::X25519),
+        "offered {groups:?}"
+    );
+}

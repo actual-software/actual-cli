@@ -36,6 +36,7 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "rsa",
+ "rustls",
  "self_update",
  "semver",
  "serde",

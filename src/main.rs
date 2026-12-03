@@ -5,6 +5,13 @@ use actual_cli::{handle_result, run, update_check, version_gate, Cli, Command};
 use clap::Parser;
 
 fn main() {
+    // Before any connection: every TLS client here (reqwest, and self-update's
+    // ureq) takes the process default, and aws-lc-rs offers the hybrid
+    // post-quantum key exchange X25519MLKEM768 first. Without it they fall back
+    // to ring, which has no ML-KEM.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("nothing installs a TLS provider before main");
     let cli = Cli::parse();
     init_logging(&cli);
     actual_cli::cli::commands::auto_update::for_older_plugins(&cli.command);
