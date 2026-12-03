@@ -25,6 +25,10 @@ tokio = { version = "1", features = ["full"] }
 
 # HTTP client
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], default-features = false }
+# TLS crypto: aws-lc-rs, which main() installs as the process default so reqwest
+# and self-update's ureq both offer the hybrid post-quantum key exchange
+# X25519MLKEM768 first. Their own ring provider has no ML-KEM.
+rustls = "0.23"
 # URL parsing (reqwest's own dependency) — used to match loopback hosts exactly
 # rather than by string prefix, so the HTTPS transport guard cannot be bypassed.
 url = "2"
@@ -82,7 +86,7 @@ futures-util = "0.3"
 
 # `actual self-update`: downloads, unpacks and renames a release binary into
 # place. Its ureq client rather than its reqwest one: that is reqwest 0.13,
-# which would build aws-lc-sys alongside the reqwest 0.12 above.
+# which would build a second reqwest alongside the 0.12 above.
 self_update = { version = "1.3", default-features = false, features = [
     "ureq",
     "rustls",

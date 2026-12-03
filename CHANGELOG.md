@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - An `other` override's `actual.override.reason_text` now also loses email addresses, which become `[redacted]`, and home directories (`/home/<name>`, `/Users/<name>`, `C:\Users\<name>`), which become `~`. `actual.event.schema_version` is now `16`. See `PRIVACY.md`
 
+### Security
+- `actual`'s own HTTPS requests, to Actual AI, the Anthropic and OpenAI API runners, the npm registry and the release downloads `actual self-update` makes for a downloaded binary, now offer the hybrid post-quantum key exchange X25519MLKEM768 first and use it with any server that supports it, so that traffic can't be recorded now and decrypted later by a quantum computer. A server without it still gets X25519, with no extra round trip. Tools `actual` runs, such as Claude Code, Codex, Cursor, git, Homebrew and npm, make their own connections and are unchanged
+
 ## [0.20.1] - 2026-12-02
 
 ### Fixed
