@@ -74,6 +74,10 @@ _spec.loader.exec_module(label_golden)
 NO_THINKING = {"thinking": False}
 LOW_EFFORT = {"effort": "low"}
 
+# The model the codex arms that name one run on. Unset, codex uses the model in
+# its own config, so the table does not go stale as models are retired.
+CODEX_MODEL = os.environ.get("ACTUAL_EVAL_CODEX_MODEL") or None
+
 # name -> (kind, runner or judge spec, model, settings)
 ARMS = {
     "index": ("index", None, None, {}),
@@ -86,8 +90,7 @@ ARMS = {
     "catalogue-haiku-nothink": ("catalogue", "claude:haiku", None, NO_THINKING),
     "compact-haiku": ("compact", "claude", "haiku", NO_THINKING),
     "compact-sonnet": ("compact", "claude", "sonnet", NO_THINKING),
-    "compact-gpt-sol": ("compact", "codex", "gpt-6.2-sol", LOW_EFFORT),
-    "compact-gpt-luna": ("compact", "codex", "gpt-6-luna", LOW_EFFORT),
+    "compact-gpt": ("compact", "codex", CODEX_MODEL, LOW_EFFORT),
     # The shipped stage 2 with nothing named: the CLI's own model defaults and
     # tuning. Run these against a build that has them.
     "stage2-claude": ("rank", "claude-cli", None, {}),
@@ -107,7 +110,13 @@ ARMS = {
 # means no rule applies, and the arm returns none.
 COMPACT_CANDIDATES = 30
 COMPACT_KEEP = 6
-DEFAULT_ARMS = list(ARMS)
+# What `--arm` omitted runs: the index and the stage 2 the CLI ships, on each of
+# the queries a hook sends. The rest are experiments, named with --arm.
+DEFAULT_ARMS = [
+    "index", "stage2-claude", "stage2-codex",
+    "diff-index", "diff-stage2-claude", "diff-stage2-codex",
+    "body-index", "body-stage2-claude", "body-stage2-codex",
+]
 CATALOGUE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -278,10 +287,12 @@ def ask_codex_text(model, prompt, effort):
         out_file = os.path.join(cwd, "out.txt")
         cmd = [
             "codex", "exec", "--sandbox", "read-only", "-c", "features.hooks=false",
-            "-c", f"model_reasoning_effort={effort}", "--model", model,
+            "-c", f"model_reasoning_effort={effort}",
             "--skip-git-repo-check", "--ephemeral", "--color", "never",
             "--output-last-message", out_file,
         ]
+        if model:
+            cmd += ["--model", model]
         started = time.monotonic()
         result = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=cwd,
                                 env=dict(os.environ, ACTUAL_CLI_SUBPROCESS="1"),
@@ -534,7 +545,8 @@ def main():
     parser.add_argument("--actual", default=shutil.which("actual") or "actual",
                         help="actual binary (default: on PATH)")
     parser.add_argument("--arm", action="append", dest="arms", choices=list(ARMS),
-                        help=f"arm to include; repeatable (default: all of {', '.join(ARMS)})")
+                        help=f"arm to include; repeatable (default: {', '.join(DEFAULT_ARMS)}; "
+                             f"also available: {', '.join(a for a in ARMS if a not in DEFAULT_ARMS)})")
     parser.add_argument("--stage", choices=("run", "pool", "score", "all"), default="all")
     parser.add_argument("--first", type=int, default=25, help="cases to use (default 25)")
     parser.add_argument("--limit", type=int, default=10, help="rules each arm returns (default 10)")
