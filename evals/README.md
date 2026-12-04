@@ -37,6 +37,24 @@ rules, and the model logs. Keep it outside this checkout
 (`~/actual-eval/<repo>` in the examples) and do not commit or share it unless
 that repository's owners agree.
 
+## Quick start: `run.sh`
+
+`evals/run.sh` chains the stages below with defaults, prints how many model
+calls a stage makes before it makes them, and asks first.
+
+    evals/run.sh check  --repo ~/repos/<repo>                 # tools and binary, free
+    evals/run.sh golden --repo ~/repos/<repo> --first 10      # no model
+    evals/run.sh label  --repo ~/repos/<repo> --first 10      # models; then settle splits
+    evals/run.sh arms   --repo ~/repos/<repo> --first 10      # models
+    evals/run.sh gates  --repo ~/repos/<repo> --first 10      # models for the pooling judge
+
+`--dry-run` prints the commands and call counts and runs nothing. `--yes` skips
+the prompt (required without a terminal). `--dir` defaults to
+`~/actual-eval/<repo name>` and may not be inside this checkout. Anything after
+`--` goes to the stage's main script. Adjudicating the judges' splits, comparing
+a change before and after, and the other `gate-selection.py` stages stay manual;
+the steps below show them.
+
 ## Pipeline
 
 Run from the repository root. `D` is the working directory, `R` the clone.
@@ -72,6 +90,11 @@ Run from the repository root. `D` is the working directory, `R` the clone.
        # the read/write hook's briefs
        python3 evals/brief-replay.py --dir D --repo R
 
+   With no `--arm`, it runs the index and the stage 2 the CLI ships, on each
+   query a hook sends. The other arms are experiments, named with `--arm`. Arms
+   that name a codex model use `ACTUAL_EVAL_CODEX_MODEL`, else codex's own
+   configured model.
+
    Picks from a new arm that fall outside the labelled pool are judged and
    merged before scoring, so they are not counted wrong. See the docstring in
    `compare-arms.py`.
@@ -92,7 +115,5 @@ Every script documents its flags and stages in its docstring and `--help`.
 
 ## Not yet done
 
-- The arm table in `compare-arms.py` names specific models (for example
-  `gpt-6.2-sol`); update it to the models you have access to.
 - There is no shared example corpus yet, so every run starts by labelling a
   repository's PRs.
