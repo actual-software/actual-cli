@@ -46,7 +46,7 @@ use crate::adr::context_file::{
 use crate::adr::files::{header_yaml, split_header};
 use crate::adr::pair::rule_spelling;
 use crate::adr::save_check::check_document;
-use crate::rules::types::RuleLevel;
+use crate::rules::types::{retired_status, RuleLevel};
 
 /// The fields a conversion settles. Every one is optional: [`read`] fills
 /// what the file says, a model or an agent fills the rest, and a person's
@@ -1298,6 +1298,12 @@ pub fn plan(read: &Read, merged: &Extraction, settings: &Settings) -> Plan {
     if let Some(date) = merged.date.as_deref().and_then(iso_date) {
         doc.date = date;
     }
+    // The save check writes a decision Actual AI would hold: proposed or
+    // accepted. A retired one's Status line says what the header does, so it
+    // doesn't read as a proposal waiting to be accepted.
+    if let Some(retired) = retired_status(&status) {
+        doc.status = retired;
+    }
     Plan::Ready(Box::new(Ready {
         doc,
         status,
@@ -2341,6 +2347,10 @@ It should be modular.
         let planned = ready(plan(&superseded, &superseded.found, &settings(&any)));
         assert_eq!(planned.status, "superseded");
         assert_eq!(planned.doc.date, "2019-03-02");
+        // Its Status line says superseded too, not "proposed", which would
+        // read as a proposal waiting to be accepted.
+        assert_eq!(planned.doc.status, "superseded");
+        assert!(crate::adr::context_file::render(&planned.doc).contains("\nStatus: superseded\n"));
 
         // Two lines of status, a prose date and a MADR front matter status.
         let amended = read(
