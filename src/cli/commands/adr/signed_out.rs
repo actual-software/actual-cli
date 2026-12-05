@@ -457,10 +457,15 @@ fn run_update(
     let meta = file.meta.clone().unwrap_or_default();
     if !meta.is_active() {
         let id = sanitize_server_text(&adr_id);
+        // A retired decision isn't offered to `publish`, which refuses it.
+        let next = if meta.retired_status().is_some() {
+            String::new()
+        } else {
+            format!(" Run `actual adr publish {id}` to accept it first.")
+        };
         return Err(ActualError::AdrNotAllowed(format!(
             "Decision {id} is {}, not accepted, and `update` changes only an accepted file \
-             under {DECISION_DIR}/, so it leaves this one as it is. Run `actual adr publish \
-             {id}` to accept it first.",
+             under {DECISION_DIR}/, so it leaves this one as it is.{next}",
             sanitize_server_text(meta.status.as_deref().unwrap_or_default().trim())
         )));
     }
@@ -584,6 +589,17 @@ fn run_publish(
         return Err(ActualError::AdrNotAllowed(format!(
             "Decision {id} is already {}, so there's nothing to publish.",
             sanitize_server_text(meta.status.as_deref().unwrap_or("accepted"))
+        )));
+    }
+    // A superseded, deprecated or rejected decision isn't waiting to be
+    // accepted: publishing it would enforce a decision the team set aside,
+    // beside the one that replaced it.
+    if let Some(status) = meta.retired_status() {
+        return Err(ActualError::AdrNotAllowed(format!(
+            "Decision {id} is {status}, so publishing it would enforce a decision this \
+             repository set aside. To bring it back, change `status: {status}` to \
+             `status: draft` in {}'s header, then publish it.",
+            relative(root, &file.path)
         )));
     }
     // An accepted file gets its rule file from what it says, so it has to
@@ -1079,6 +1095,41 @@ mod tests {
         assert_eq!(json["rule_files"]["written"].as_array().unwrap().len(), 1);
     }
     #[test]
+    fn publish_refuses_a_retired_decision_and_leaves_it_as_it_was() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let id = create(
+            root,
+            "Services talk over gRPC",
+            &["MUST: Services call each other with gRPC."],
+            SaveStatus::Draft,
+        );
+        let path = find(root, &id).unwrap().path;
+        let draft = std::fs::read_to_string(&path).unwrap();
+        for status in ["superseded", "Deprecated", "rejected"] {
+            let retired =
+                draft.replacen("    status: draft\n", &format!("    status: {status}\n"), 1);
+            std::fs::write(&path, &retired).unwrap();
+            let before = snapshot(root);
+            let err = run_publish(&id_args(&id, false), root, TODAY, None, &mut None).unwrap_err();
+            let lower = status.to_ascii_lowercase();
+            assert!(
+                matches!(&err, ActualError::AdrNotAllowed(m)
+                    if m.contains(&format!("is {lower}, so publishing it would enforce"))
+                        && m.contains(&format!("change `status: {lower}` to `status: draft`"))),
+                "{err:?}"
+            );
+            assert_eq!(err.exit_code(), 3);
+            assert_eq!(snapshot(root), before);
+            assert_eq!(rule_text(root, &id), None);
+        }
+        // Set back to a draft, as the refusal says, it publishes.
+        std::fs::write(&path, &draft).unwrap();
+        run_publish(&id_args(&id, false), root, TODAY, None, &mut None).unwrap();
+        assert!(rule_text(root, &id).is_some());
+    }
+
+    #[test]
     fn publish_refuses_a_draft_that_would_get_no_rule_file() {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
@@ -1307,7 +1358,12 @@ mod tests {
         let path = find(root, &id).unwrap().path;
         let text = std::fs::read_to_string(&path).unwrap();
         let superseded = text.replacen("    status: draft\n", "    status: Superseded\n", 1);
-        for (status, written) in [("draft", text.clone()), ("Superseded", superseded)] {
+        // A draft is pointed at `publish`; a superseded decision isn't, since
+        // `publish` refuses it.
+        for (status, written, offers_publish) in [
+            ("draft", text.clone(), true),
+            ("Superseded", superseded, false),
+        ] {
             std::fs::write(&path, &written).unwrap();
             let before = snapshot(root);
             let mut retitle = update_args(&id);
@@ -1316,7 +1372,7 @@ mod tests {
             assert!(
                 matches!(&err, ActualError::AdrNotAllowed(m)
                     if m.contains(&format!("is {status}, not accepted"))
-                        && m.contains(&format!("`actual adr publish {id}`"))),
+                        && m.contains(&format!("`actual adr publish {id}`")) == offers_publish),
                 "{err:?}"
             );
             assert_eq!(err.exit_code(), 3);
