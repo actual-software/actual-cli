@@ -246,11 +246,31 @@ pub const KNOWN_ACTIVE_STATUSES: &[&str] = &[
     "updated",
 ];
 
+/// Inactive statuses that record a decision the team set aside: replaced by
+/// another, deprecated, or decided against. Unlike a draft, such a decision is
+/// not waiting to be accepted, so nothing offers to publish it, and a
+/// signed-out `publish` refuses it.
+const RETIRED_STATUSES: &[&str] = &["superseded", "deprecated", "rejected"];
+
 fn normalize_status(status: &str) -> String {
     status.trim().to_ascii_lowercase()
 }
 
+/// `status` lower-cased when it is one of [`RETIRED_STATUSES`].
+pub fn retired_status(status: &str) -> Option<String> {
+    let status = normalize_status(status);
+    RETIRED_STATUSES
+        .contains(&status.as_str())
+        .then_some(status)
+}
+
 impl AdrMeta {
+    /// The header's status, lower-cased, when it retires the decision (see
+    /// [`RETIRED_STATUSES`]).
+    pub fn retired_status(&self) -> Option<String> {
+        self.status.as_deref().and_then(retired_status)
+    }
+
     /// Whether the decision governs: no `status` (a v1 file, or a header that
     /// omits it) means active.
     pub fn is_active(&self) -> bool {
@@ -425,6 +445,30 @@ impl RuleSetLoadReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_status_names_only_superseded_deprecated_and_rejected() {
+        for (status, retired) in [
+            ("superseded", Some("superseded")),
+            (" Deprecated ", Some("deprecated")),
+            ("REJECTED", Some("rejected")),
+            ("draft", None),
+            ("accepted", None),
+            ("deleted", None),
+            ("superseded by ADR-9", None),
+        ] {
+            assert_eq!(retired_status(status).as_deref(), retired, "{status}");
+            let meta = AdrMeta {
+                status: Some(status.to_string()),
+                ..AdrMeta::default()
+            };
+            assert_eq!(meta.retired_status().as_deref(), retired, "{status}");
+            if retired.is_some() {
+                assert!(!meta.is_active(), "{status}");
+            }
+        }
+        assert_eq!(AdrMeta::default().retired_status(), None);
+    }
 
     const ALL_LEVELS: &[RuleLevel] = &[
         RuleLevel::Must,

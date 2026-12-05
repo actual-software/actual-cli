@@ -365,10 +365,17 @@ fn classify_headed(
     // (it writes neither), so a doc without one is never the sync's.
     // A decision that isn't accepted has no rule file: the checks skip one,
     // `actual adr refresh` removes it, and `publish` writes it on accepting.
-    let not_accepted = format!(
-        "It isn't accepted, so it has no rule file and no check reads it; \
-         `actual adr publish {id}` accepts it."
-    );
+    // A retired decision isn't waiting to be accepted, so it isn't offered
+    // to `publish`, which refuses it.
+    let not_accepted = match meta.retired_status() {
+        Some(status) => {
+            format!("It's {status}, so it has no rule file and no check reads it.")
+        }
+        None => format!(
+            "It isn't accepted, so it has no rule file and no check reads it; \
+             `actual adr publish {id}` accepts it."
+        ),
+    };
     let Some(rule) = rule else {
         if meta.is_active() {
             entry.set_state(
@@ -754,6 +761,26 @@ mod tests {
         assert!(draft
             .reason
             .starts_with("It isn't accepted, so it has no rule file"));
+        assert!(draft.reason.contains("`actual adr publish "));
+    }
+
+    #[test]
+    fn a_retired_doc_is_not_offered_to_publish() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let body = context_file::render(&doc("Use gRPC", "Services call each other with gRPC."));
+        write(
+            &root.join(DECISION_DIR).join("old.md"),
+            &format!("{}\n{body}", header(ID, "superseded", false)),
+        );
+        let entries = discover(root);
+        let old = find(&entries, "old.md");
+        assert_eq!(old.state, State::Managed);
+        assert_eq!(old.action, Action::None);
+        assert_eq!(
+            old.reason,
+            "It's superseded, so it has no rule file and no check reads it."
+        );
     }
 
     #[test]

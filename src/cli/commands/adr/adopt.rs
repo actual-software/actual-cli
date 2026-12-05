@@ -35,7 +35,7 @@ use crate::cli::ui::terminal::TerminalIO;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
 use crate::rules::scope::signals::PathGlob;
-use crate::rules::types::AdrMeta;
+use crate::rules::types::{retired_status, AdrMeta};
 use crate::runner::structured::StructuredRunner;
 
 // ── discover ───────────────────────────────────────────────────────────────
@@ -1235,11 +1235,16 @@ async fn convert(
                 "A model wrote its policies from the decision's prose; review them in the doc."
                     .to_string()
             }))
-            .chain((!governs).then(|| {
-                format!(
+            .chain((!governs).then(|| match retired_status(&ready.status) {
+                // Not waiting to be accepted, so not offered to `publish`,
+                // which refuses it.
+                Some(status) => {
+                    format!("It's {status}, so it gets no rule file and no check reads it.")
+                }
+                None => format!(
                     "It isn't accepted, so it gets no rule file and no check reads it; \
                      `actual adr publish {adr_id}` accepts it."
-                )
+                ),
             }))
             .collect(),
         ..FileOutcome::new(rel, entry.state, Outcome::Written)
@@ -1961,6 +1966,40 @@ mod tests {
         let again = run(&args(&[]), root, None, None).unwrap();
         assert!(again.files.is_empty());
         assert!(render_normalize(&again).contains("Nothing to normalize."));
+    }
+
+    #[test]
+    fn a_superseded_adr_is_not_offered_to_publish() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        adr(
+            root,
+            "0009-logging.md",
+            &NYGARD.replace("\nAccepted\n", "\nSuperseded by ADR-0012\n"),
+        );
+        let report = run(&args(&[]), root, None, None).unwrap();
+        let written = file(&report, "0009-logging.md");
+        assert_eq!(written.outcome, Outcome::Written, "{written:#?}");
+        assert_eq!(written.status.as_deref(), Some("superseded"));
+        assert_eq!(written.rule_file, None);
+        assert!(
+            written
+                .follow_ups
+                .iter()
+                .any(|note| note
+                    == "It's superseded, so it gets no rule file and no check reads it."),
+            "{written:#?}"
+        );
+        assert!(
+            !written
+                .follow_ups
+                .iter()
+                .any(|note| note.contains("adr publish")),
+            "{written:#?}"
+        );
+        let doc = std::fs::read_to_string(root.join(DECISION_DIR).join("0009-logging.md")).unwrap();
+        assert!(doc.contains("\nStatus: superseded\n"), "{doc}");
+        assert!(!root.join(RULES_DIR).exists());
     }
 
     #[test]
