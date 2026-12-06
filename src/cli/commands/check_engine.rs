@@ -251,7 +251,7 @@ pub(super) enum Outcome {
 /// *this* artifact — see [`GovernanceSession::excludes`] for exactly what
 /// that means (an override applies regardless of wording or kind; a
 /// clearance only for the matching [`check::ArtifactKind`] while the artifact
-/// digest still matches the one that earned it). Direct mode
+/// and the rule still match the ones that earned it). Direct mode
 /// always passes [`GovernanceSession::default`]: there is no session outside a
 /// hook envelope, so nothing is ever excluded there. When every rule a
 /// selection would otherwise judge is excluded, this returns
@@ -637,8 +637,8 @@ struct GatheredRules {
     /// complete coverage (see [`Outcome::Verdicts`]'s `partial`).
     truncated: bool,
     /// How many rules were dropped because `session` already excludes them
-    /// for this plan digest (already cleared against this exact text, or
-    /// overridden) — distinct from `truncated`, and from a genuinely empty
+    /// for this plan digest (already cleared against this exact text and
+    /// rule, or overridden) — distinct from `truncated`, and from a genuinely empty
     /// selection: it is the caller's signal that `rules` being empty means
     /// "nothing new," not "nothing applies."
     excluded: usize,
@@ -662,9 +662,10 @@ struct GatheredRules {
 /// Read the individual rules out of every selected document, in selection
 /// order (the prefilter's own relevance ranking — the highest-priority
 /// document's rules fill the cap first) and then declaration order within a
-/// document, dropping any rule [`GovernanceSession::excludes`] for
-/// `kind` and `plan_digest` before the [`MAX_RULES_JUDGED`] cap is applied — an excluded
-/// rule must never consume cap budget that a rule still worth judging needs.
+/// document, dropping any rule [`GovernanceSession::excludes`] for `kind`,
+/// `plan_digest` and the rule as read now before the [`MAX_RULES_JUDGED`] cap
+/// is applied — an excluded rule must never consume cap budget that a rule
+/// still worth judging needs.
 ///
 /// When the non-excluded candidate count exceeds the cap, a rule the
 /// session has already denied at least once *in this kind's loop* is pinned
@@ -739,29 +740,40 @@ fn gather_rules_capped(
             unusable += 1;
             continue;
         };
-        if doc.rules.iter().all(|rule| {
-            session.excludes(
-                kind,
-                &governance_session::key(&selected.slug, &rule.id),
-                plan_digest,
-            )
-        }) {
+        // A repeated id shares one clearance, written from whichever of its
+        // lines the judge's answer was kept for.
+        let excluded_rule = |rule: &crate::rules::types::Rule| {
+            doc.rules.iter().filter(|r| r.id == rule.id).any(|line| {
+                session.excludes(
+                    kind,
+                    &governance_session::key(&selected.slug, &rule.id),
+                    &governance_session::clearance_digest(
+                        plan_digest,
+                        line.level,
+                        &line.statement,
+                        &selected.cover_files,
+                    ),
+                )
+            })
+        };
+        if doc.rules.iter().all(excluded_rule) {
             settled += 1;
         } else {
             live.push((position, &selected.slug));
         }
-        for rule in doc.rules {
-            if session.excludes(
-                kind,
-                &governance_session::key(&selected.slug, &rule.id),
-                plan_digest,
-            ) {
+        for rule in &doc.rules {
+            if excluded_rule(rule) {
                 excluded += 1;
                 continue;
             }
             candidates.push(
-                RuleForJudging::new(selected.slug.clone(), rule.id, rule.level, rule.statement)
-                    .with_files(selected.cover_files.clone()),
+                RuleForJudging::new(
+                    selected.slug.clone(),
+                    rule.id.clone(),
+                    rule.level,
+                    rule.statement.clone(),
+                )
+                .with_files(selected.cover_files.clone()),
             );
             cover_depths
                 .push((selected.stage == scope::Stage::Covering).then_some(selected.cover_depth));
@@ -3241,7 +3253,13 @@ fn finish_verdicts(
         for v in &verdicts {
             let key = governance_session::key(&v.doc_slug, &v.rule_id);
             if v.verdict.passes() {
-                state.cleared.insert(key, run.artifact_digest.to_string());
+                let clearance = governance_session::clearance_digest(
+                    run.artifact_digest,
+                    v.level,
+                    &v.statement,
+                    &v.files,
+                );
+                state.cleared.insert(key, clearance);
             } else {
                 // A rule that was cleared against an earlier artifact and no
                 // longer passes against this one must not leave a stale
@@ -6065,7 +6083,12 @@ pub(crate) mod tests {
         let mut session = GovernanceSession::default();
         session.plan.cleared.insert(
             governance_session::key("cross-cutting-token-signing-1c57", "R-A-001"),
-            governance_session::content_digest(plan_text),
+            governance_session::clearance_digest(
+                &governance_session::content_digest(plan_text),
+                RuleLevel::Must,
+                "sign with RS256.",
+                &[],
+            ),
         );
 
         let outcome = run_pipeline(
@@ -6484,7 +6507,13 @@ pub(crate) mod tests {
             );
 
             let own = session.loop_state(kind);
-            assert_eq!(own.cleared.get(&key).map(String::as_str), Some("digest-1"));
+            let clearance = governance_session::clearance_digest(
+                "digest-1",
+                RuleLevel::Must,
+                "sign with RS256.",
+                &[],
+            );
+            assert_eq!(own.cleared.get(&key), Some(&clearance));
             assert_eq!(own.rounds, 1);
             let untouched = session.loop_state(other);
             assert!(
@@ -9042,6 +9071,65 @@ pub(crate) mod tests {
         assert_eq!(tally.accounted(), tally.index_size, "{tally:?}");
     }
 
+    /// A clearance holds for the rule the judge saw: the same rule is still
+    /// settled, while a changed level, statement or set of governed files
+    /// sends it back to the judge.
+    #[test]
+    fn test_gathering_rejudges_a_cleared_rule_once_the_rule_changes() {
+        let root = seed(&[("oauth.md", OAUTH_DOC)]);
+        let selected = |cover_files: Vec<String>| crate::rules::scope::SelectedRule {
+            slug: "oauth".to_string(),
+            relative_path: ".actual/rules/oauth.md".to_string(),
+            title: None,
+            adr_id: None,
+            candidate_group_id: None,
+            root: None,
+            score: 1.0,
+            stage: scope::Stage::Prefilter,
+            cover_depth: 0,
+            cover_files,
+            verdict: None,
+            reason: String::new(),
+        };
+        let judged = |level, statement: &str, files: &[String], cover: Vec<String>| {
+            let mut session = GovernanceSession::default();
+            session.plan.cleared.insert(
+                governance_session::key("oauth", "R-A-001"),
+                governance_session::clearance_digest("digest-1", level, statement, files),
+            );
+            let selection = Selection {
+                plan: String::new(),
+                paths: Vec::new(),
+                indexed_documents: 1,
+                limit: 1,
+                selected: vec![selected(cover)],
+                considered: vec![],
+                stage2: Stage2::NotRequested,
+                unjudged_covering: scope::UnjudgedCovering::default(),
+            };
+            let gathered = gather_rules(
+                &selection,
+                root.path(),
+                &session,
+                check::ArtifactKind::Plan,
+                "digest-1",
+            );
+            gathered.rules.iter().any(|rule| rule.rule_id == "R-A-001")
+        };
+        let rs256 = "sign with RS256.";
+        let file = vec!["services/auth/oauth/token.rs".to_string()];
+        assert!(
+            !judged(RuleLevel::Must, rs256, &[], Vec::new()),
+            "unchanged"
+        );
+        assert!(
+            judged(RuleLevel::Must, "sign with HS256.", &[], Vec::new()),
+            "statement"
+        );
+        assert!(judged(RuleLevel::Should, rs256, &[], Vec::new()), "level");
+        assert!(judged(RuleLevel::Must, rs256, &[], file), "governed files");
+    }
+
     /// Gathering sorts each selected file: one whose every rule the session
     /// already settled, one the judge's window has no room for, and the one
     /// it judges.
@@ -9083,7 +9171,12 @@ pub(crate) mod tests {
         let mut session = GovernanceSession::default();
         session.plan.cleared.insert(
             governance_session::key("terraform", "R-B-001"),
-            "digest-1".to_string(),
+            governance_session::clearance_digest(
+                "digest-1",
+                RuleLevel::Must,
+                "pin providers.",
+                &[],
+            ),
         );
 
         let gathered = gather_rules(
