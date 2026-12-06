@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Signed in, `actual adr refresh` writes an AI-grouped decision's rule files one per policy, under each policy's own id, as Actual AI's repository sync writes them. Before, it wrote one file for the whole group with new rule ids (`R-<group>-001`…), next to the files the sync had written, so each policy was enforced twice under two ids, and reordering the group's policies renumbered them. A file an earlier CLI wrote for the group is removed. See [Decisions and rule files](https://docs.actual.ai/concepts/decisions-and-rule-files)
+
 ## [0.21.0] - 2026-12-07
 
 ### Added

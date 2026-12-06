@@ -1109,24 +1109,49 @@ fn spawn_background_read(root: &Path, api: &AdrApiOptions) {
 /// Each decision's id, with what it asks of its rule file: what the file
 /// says while the decision is active, to be left as it is while it is
 /// updated, and gone otherwise.
+///
+/// As Actual AI's repository sync does, a rule file is one row's: an
+/// AI-grouped decision, whose id names no row, gets one per row its
+/// policies are stored in, so each keeps its row's rule ids however the
+/// group's policies are ordered. A file naming the group's id, which an
+/// earlier CLI wrote, goes.
 fn rule_sources(decisions: &[Decision]) -> Vec<(String, CloudRule)> {
-    decisions
-        .iter()
-        .map(|decision| {
+    let mut sources = Vec::new();
+    for decision in decisions {
+        let mut rows: Vec<&str> = Vec::new();
+        for policy in &decision.policies {
+            let row = crate::adr::workflow::policy_row(&policy.id);
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+        if rows.is_empty() {
+            rows.push(&decision.id);
+        }
+        for row in &rows {
             let rule = match decision.state.as_str() {
-                "active" => CloudRule::Governs(rule_source(decision)),
+                "active" => CloudRule::Governs(rule_source(decision, row)),
                 "updated" => CloudRule::Pending,
                 _ => CloudRule::Retired,
             };
-            (decision.id.clone(), rule)
-        })
-        .collect()
+            sources.push((row.to_string(), rule));
+        }
+        if !rows.contains(&decision.id.as_str()) {
+            let rule = match decision.state.as_str() {
+                "updated" => CloudRule::Pending,
+                _ => CloudRule::Retired,
+            };
+            sources.push((decision.id.clone(), rule));
+        }
+    }
+    sources
 }
 
-/// What an active decision's rule file says.
-fn rule_source(decision: &Decision) -> RuleSource {
+/// What row `row` of an active decision has its rule file say: the
+/// decision's title and scope, and the policies stored in that row.
+fn rule_source(decision: &Decision, row: &str) -> RuleSource {
     RuleSource {
-        adr_id: decision.id.clone(),
+        adr_id: row.to_string(),
         title: decision.title.clone(),
         status: decision.status.clone(),
         scope_root: decision
@@ -1142,6 +1167,7 @@ fn rule_source(decision: &Decision) -> RuleSource {
         policies: decision
             .policies
             .iter()
+            .filter(|policy| crate::adr::workflow::policy_row(&policy.id) == row)
             .map(|policy| Policy {
                 level: policy.level,
                 statement: policy.statement.clone(),
@@ -1760,6 +1786,148 @@ mod tests {
         );
         repos.assert();
         list.assert();
+    }
+
+    /// An AI-grouped decision whose two policies are stored in rows `a1…`
+    /// and `b2…`, listed in `order`.
+    fn grouped(order: [(&str, &str, &str); 2]) -> String {
+        let rules: Vec<String> = order
+            .iter()
+            .map(|(row, id, statement)| {
+                format!(
+                    r#"{{"id":"{id}","adrId":"{row}","level":"MUST","statement":"{statement}"}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"adrs":[{{"id":"9c9c9c9c-0000-4000-8000-000000000000","kind":"group","candidateGroupId":"9c9c9c9c-0000-4000-8000-000000000000","memberAdrIds":["a1a1a1a1-0000-4000-8000-000000000000","b2b2b2b2-0000-4000-8000-000000000000"],"title":"Grouped","status":"accepted","scope":{{"root":"app","paths":["lib/**"]}},"policyRules":[{}]}}],"suggestions":[]}}"#,
+            rules.join(",")
+        )
+    }
+
+    #[test]
+    fn signed_in_refresh_writes_a_grouped_decisions_rule_files_by_row_as_the_sync_does() {
+        const A: &str = "a1a1a1a1-0000-4000-8000-000000000000";
+        const B: &str = "b2b2b2b2-0000-4000-8000-000000000000";
+        const GROUP: &str = "9c9c9c9c-0000-4000-8000-000000000000";
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, Some("git@github.com:actual-software/actual-cli.git"));
+        // Row A's file as the sync wrote it, and the group's an earlier CLI wrote.
+        let synced = format!(
+            "---\nversion: 2\nname: synced-a1a1\nmetadata:\n  actual:\n    adr_id: {A}\n    candidate_group_id: {GROUP}\n---\n\n# Grouped: A\n\n### Rules\n\n- **R-A1A1A1A1-001** MUST: Policy A.\n"
+        );
+        let a_file = write(root, ".actual/rules/synced-a1a1.md", &synced);
+        let group_file = write(
+            root,
+            ".actual/rules/grouped-9c9c.md",
+            &format!(
+                "---\nversion: 2\nmetadata:\n  actual:\n    adr_id: {GROUP}\n---\n# Grouped\n"
+            ),
+        );
+        let records = config.path().join(DIR_NAME);
+        let mut server = mockito::Server::new();
+        server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        let full = AdrRefreshArgs {
+            full: true,
+            ..args(Some(&server))
+        };
+        let mut serve = |body: String| {
+            server
+                .mock("GET", "/v1/gcp/product/decisions")
+                .match_query(Matcher::Any)
+                .with_status(200)
+                .with_body(body)
+                .create()
+        };
+        let m = serve(grouped([
+            (A, "R-20-001", "Policy A."),
+            (B, "R-20-002", "Policy B."),
+        ]));
+        let first = refresh(root, &full, TODAY, Some(&records));
+        assert!(first.problems.is_empty(), "{first:?}");
+        // Row B gets its own file with its own ids; row A's file is met as it
+        // stands and the group's goes.
+        let b_name = rule_file_name(B, "Grouped");
+        assert_eq!(first.written, [format!("{RULES_DIR}/{b_name}")]);
+        assert_eq!(first.removed, [".actual/rules/grouped-9c9c.md"]);
+        assert!(!group_file.exists());
+        assert_eq!(std::fs::read_to_string(&a_file).unwrap(), synced);
+        let b_text = std::fs::read_to_string(root.join(RULES_DIR).join(&b_name)).unwrap();
+        assert!(
+            b_text.contains("- **R-B2B2B2B2-001** MUST: Policy B.\n"),
+            "{b_text}"
+        );
+        assert!(!b_text.contains("Policy A."), "{b_text}");
+
+        // Reordering the group's policies changes no file.
+        drop(m);
+        let m = serve(grouped([
+            (B, "R-20-002", "Policy B."),
+            (A, "R-20-001", "Policy A."),
+        ]));
+        let reordered = refresh(root, &full, TODAY, Some(&records));
+        assert!(
+            reordered.written.is_empty()
+                && reordered.rewritten.is_empty()
+                && reordered.removed.is_empty(),
+            "{reordered:?}"
+        );
+
+        // Editing A's statement rewrites only A's file, keeping its name and id.
+        drop(m);
+        let m = serve(grouped([
+            (B, "R-20-002", "Policy B."),
+            (A, "R-20-001", "Policy A, reworded."),
+        ]));
+        let edited = refresh(root, &full, TODAY, Some(&records));
+        assert_eq!(
+            edited.rewritten,
+            [".actual/rules/synced-a1a1.md"],
+            "{edited:?}"
+        );
+        let a_text = std::fs::read_to_string(&a_file).unwrap();
+        assert!(
+            a_text.contains("- **R-A1A1A1A1-001** MUST: Policy A, reworded.\n"),
+            "{a_text}"
+        );
+        assert!(!a_text.contains("Policy B."), "{a_text}");
+
+        // While the group is updated, its rows' files stay as they are.
+        let b_file = root.join(RULES_DIR).join(&b_name);
+        let both = || grouped([(A, "R-20-001", "Policy A."), (B, "R-20-002", "Policy B.")]);
+        drop(m);
+        let m = serve(both().replace(r#""status":"accepted""#, r#""status":"updated""#));
+        let updated = refresh(root, &full, TODAY, Some(&records));
+        assert!(
+            updated.written.is_empty()
+                && updated.rewritten.is_empty()
+                && updated.removed.is_empty(),
+            "{updated:?}"
+        );
+        assert!(a_file.exists() && b_file.exists());
+
+        // Archived, the group loses every row's file.
+        drop(m);
+        let _m = serve(both().replace(r#""status":"accepted""#, r#""status":"deleted""#));
+        let archived = refresh(root, &full, TODAY, Some(&records));
+        let mut removed = archived.removed.clone();
+        removed.sort();
+        let mut expected = vec![
+            ".actual/rules/synced-a1a1.md".to_string(),
+            format!("{RULES_DIR}/{b_name}"),
+        ];
+        expected.sort();
+        assert_eq!(removed, expected, "{archived:?}");
+        assert!(!a_file.exists() && !b_file.exists());
     }
 
     #[test]

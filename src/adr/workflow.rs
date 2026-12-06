@@ -67,6 +67,11 @@ fn policy_id(rule: &WebPolicyRule) -> String {
     format!("{}:{}", rule.adr_id, rule.id)
 }
 
+/// The row a policy id from [`view`] names: the part before its `:`.
+pub fn policy_row(policy_id: &str) -> &str {
+    policy_id.split_once(':').map_or(policy_id, |(row, _)| row)
+}
+
 /// The decision as `list` and `show` print it.
 pub fn view(listed: &Listed) -> Decision {
     let decision = &listed.decision;
