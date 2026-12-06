@@ -42,7 +42,9 @@
 //! would produce an empty diff and skip the gate. [`working_tree_diff`]
 //! copies `HEAD` into a throwaway index, `git add --intent-to-add` against
 //! that index (gitignore still applies), then `git diff HEAD` — the user's
-//! real index is never touched. `--diff-file` and piped stdin are unchanged.
+//! real index is never touched. Before the first commit the index starts
+//! empty and the diff is against the empty tree. `--diff-file` and piped
+//! stdin are unchanged.
 //!
 //! **An empty diff is not a user error.** `plan-check`'s direct mode refuses
 //! an empty plan outright (`resolve_direct_plan` returns
@@ -590,12 +592,27 @@ fn skipped_note(diff: &Diff) -> Option<String> {
 /// `.actual/rules/` is left out: `actual adr refresh` rewrites it from the
 /// repository's decisions, and its files are the rules the diff is judged
 /// against, not part of the change.
+///
+/// On a branch with no commit yet there is no `HEAD` to start from, so the
+/// throwaway index starts empty and the diff is against the empty tree: the
+/// whole working tree is the change. A branch whose commit is missing is a
+/// damaged repository, not a new one, and still fails.
 pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<Diff, ActualError> {
     let tmp = tempfile::tempdir().map_err(ActualError::IoError)?;
     let index = tmp.path().join("index");
     let not_rules = format!(":(exclude,literal){}", crate::rules::RULES_DIR_NAME);
+    let unborn = head_is_unborn(root)?;
+    let empty_tree;
+    let base = if unborn && base == "HEAD" {
+        empty_tree = empty_tree_id(root)?;
+        empty_tree.as_str()
+    } else {
+        base
+    };
+    let start = if unborn { "--empty" } else { "HEAD" };
+    let read_tree = format!("git read-tree {start}");
     for (args, what) in [
-        (&["read-tree", "HEAD"][..], "git read-tree HEAD"),
+        (&["read-tree", start][..], read_tree.as_str()),
         (
             &["add", "--intent-to-add", "--", ".", not_rules.as_str()][..],
             "git add --intent-to-add",
@@ -644,6 +661,42 @@ pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<Diff, Ac
         )));
     }
     Ok(diff)
+}
+
+/// True when `HEAD` names a branch that has no commit yet: a new repository,
+/// or a branch made with `git checkout --orphan`. Only that exact answer
+/// counts (`rev-parse -q --verify HEAD` exits 1 and `HEAD` is a branch name),
+/// so a broken ref or a git that fails to run reads as born and fails later.
+fn head_is_unborn(root: &Path) -> Result<bool, ActualError> {
+    let status = |args: &[&str]| {
+        git_command(root, None)
+            .args(args)
+            .output()
+            .map(|output| output.status)
+            .map_err(ActualError::IoError)
+    };
+    Ok(
+        status(&["rev-parse", "-q", "--verify", "HEAD"])?.code() == Some(1)
+            && status(&["symbolic-ref", "-q", "HEAD"])?.success(),
+    )
+}
+
+/// The empty tree's id in the repository's object format (SHA-1 or SHA-256).
+fn empty_tree_id(root: &Path) -> Result<String, ActualError> {
+    let output = git_command(root, None)
+        .args(["hash-object", "-t", "tree", "--stdin"])
+        .output()
+        .map_err(ActualError::IoError)?;
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if output.status.success() && is_object_id(&id) {
+        Ok(id)
+    } else {
+        Err(ActualError::ConfigError(format!(
+            "git hash-object failed in {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
 }
 
 /// `--no-pager` and `color.ui=never` keep the captured text free of a pager
@@ -1728,6 +1781,96 @@ mod tests {
         let repo = git_repo_with_baseline();
         let diff = working_tree_diff(repo.path()).unwrap().text;
         assert_eq!(diff.trim(), "");
+    }
+
+    /// A repository with no commit yet: everything in the working tree that
+    /// gitignore would not hide is the change, staged or not.
+    #[test]
+    fn test_working_tree_diff_on_an_unborn_branch_holds_the_whole_tree() {
+        let repo = tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q"]);
+        let write = |name: &str, text: &str| std::fs::write(repo.path().join(name), text).unwrap();
+        write(".gitignore", "ignored.rs\n");
+        write("ignored.rs", "fn secret() {}\n");
+        write("untracked.rs", "fn new_file() {}\n");
+        write("staged.rs", "fn staged() {}\n");
+        write("edited.rs", "fn first() {}\n");
+        write("deleted.rs", "fn gone() {}\n");
+        run_git(
+            repo.path(),
+            &["add", "staged.rs", "edited.rs", "deleted.rs"],
+        );
+        write("edited.rs", "fn second() {}\n");
+        std::fs::remove_file(repo.path().join("deleted.rs")).unwrap();
+        let rules = repo.path().join(crate::rules::RULES_DIR_NAME);
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("kafka.md"), "# Use Kafka\n").unwrap();
+        std::fs::write(rules.join("staged.md"), "# Use Pulsar\n").unwrap();
+        run_git(repo.path(), &["add", ".actual/rules/staged.md"]);
+        let index_before = std::fs::read(repo.path().join(".git/index")).unwrap();
+
+        let diff = working_tree_diff(repo.path()).unwrap().text;
+
+        for line in ["+fn new_file() {}", "+fn staged() {}", "+fn second() {}"] {
+            assert!(diff.contains(line), "{line} missing: {diff}");
+        }
+        for text in ["first", "gone", "secret", ".actual/rules"] {
+            assert!(!diff.contains(text), "{text} must stay out: {diff}");
+        }
+        assert_eq!(
+            std::fs::read(repo.path().join(".git/index")).unwrap(),
+            index_before,
+            "the real index must not change"
+        );
+    }
+
+    #[test]
+    fn test_working_tree_diff_on_an_empty_unborn_branch_is_empty() {
+        let repo = tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q"]);
+        assert_eq!(working_tree_diff(repo.path()).unwrap().text, "");
+        assert!(
+            !repo.path().join(".git/index").exists(),
+            "no real index may be created"
+        );
+    }
+
+    /// An orphan branch in a repository with history has no commit of its
+    /// own yet, so every file in the tree is new on it.
+    #[test]
+    fn test_working_tree_diff_on_an_orphan_branch_holds_the_whole_tree() {
+        let repo = git_repo_with_baseline();
+        run_git(repo.path(), &["checkout", "-q", "--orphan", "fresh"]);
+        let diff = working_tree_diff(repo.path()).unwrap().text;
+        assert!(diff.contains("+fn handler() {}"), "{diff}");
+        assert!(diff.contains("+fn sign() {}"), "{diff}");
+    }
+
+    #[test]
+    fn test_working_tree_diff_on_an_unborn_sha256_branch() {
+        let repo = tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q", "--object-format=sha256"]);
+        std::fs::write(repo.path().join("new.rs"), "fn new_file() {}\n").unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap().text;
+        assert!(diff.contains("+++ b/new.rs"), "{diff}");
+    }
+
+    /// A branch whose commit is missing is a damaged repository, not a new
+    /// one: the diff still fails instead of judging the whole tree.
+    #[cfg(unix)]
+    #[test]
+    fn test_working_tree_diff_errors_when_the_branch_commit_is_missing() {
+        let repo = git_repo_with_baseline();
+        let head = head_of(repo.path());
+        let objects = git_stdout(repo.path(), &["rev-parse", "--git-path", "objects"]);
+        let object = repo
+            .path()
+            .join(objects.trim())
+            .join(&head[..2])
+            .join(&head[2..]);
+        std::fs::remove_file(object).unwrap();
+        let err = working_tree_diff(repo.path()).unwrap_err();
+        assert!(matches!(err, ActualError::ConfigError(_)), "{err}");
     }
 
     #[test]
@@ -3519,6 +3662,58 @@ mod tests {
         .unwrap();
         stop();
         assert_eq!(rounds(), 2, "fewer governed files: judged again");
+    }
+
+    /// Before a repository's first commit the check that ends a turn judges
+    /// the working tree instead of failing to read a diff.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_judges_a_turn_on_an_unborn_branch() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q"]);
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        let session = "sess-turn-unborn-stop";
+        let event = |name: &str| {
+            serde_json::json!({"session_id": session, "hook_event_name": name}).to_string()
+        };
+        exec_hook_with(
+            &turn_start_args(repo.path()),
+            HookHost::Claude,
+            &event("UserPromptSubmit"),
+        );
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_hs256(); }\n",
+        )
+        .unwrap();
+
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "conflicting", "span": "Sign every access token with RS256.", "reason": "uses HS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "not_applicable", "span": "", "reason": "no logging"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+        exec_hook_with(&args, HookHost::Claude, &event("Stop"));
+
+        let session = governance_session::load(session, &rules);
+        assert_eq!(session.diff.rounds, 1, "the turn must be judged");
+        assert_eq!(
+            session.diff.deny_counts.len(),
+            1,
+            "{:?}",
+            session.diff.deny_counts
+        );
     }
 
     /// A turn that changed nothing since its recorded start is nothing to
