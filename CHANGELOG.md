@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - An `other` override's `actual.override.reason_text` now also loses email addresses, which become `[redacted]`, and home directories (`/home/<name>`, `/Users/<name>`, `C:\Users\<name>`), which become `~`. `actual.event.schema_version` is now `16`. See `PRIVACY.md`
 
+### Fixed
+- A rule that passed a check is judged again once its level, its statement or the changed files it governs differ, even when the plan or diff has not changed. Before, a pass was remembered against the plan or diff alone, so after a refresh, a pull or an edit reworded a rule, the next `plan-check` or `impl-check` hook round in the same session reused the old pass without asking the judge. Overrides still apply to a rule whatever its wording. See [docs.actual.ai/cli/impl-check](https://docs.actual.ai/cli/impl-check)
+
 ### Security
 - `actual`'s own HTTPS requests, to Actual AI, the Anthropic and OpenAI API runners, the npm registry and the release downloads `actual self-update` makes for a downloaded binary, now offer the hybrid post-quantum key exchange X25519MLKEM768 first and use it with any server that supports it, so that traffic can't be recorded now and decrypted later by a quantum computer. A server without it still gets X25519, with no extra round trip. Tools `actual` runs, such as Claude Code, Codex, Cursor, git, Homebrew and npm, make their own connections and are unchanged
 

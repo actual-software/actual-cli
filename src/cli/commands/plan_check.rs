@@ -2104,6 +2104,74 @@ mod tests {
         );
     }
 
+    /// A plan cleared against a rule, then the rule replaced by `rule` while
+    /// the plan stays the same: the next round must judge it again.
+    #[cfg(unix)]
+    fn assert_rejudged_once_the_rule_becomes(session: &str, rule: &str) {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let key = governance_session::key("cross-cutting-token-signing-1c57", "R-A-001");
+        let root = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let rules_dir = crate::rules::rules_dir(root.path());
+        let round = |response: serde_json::Value| {
+            let bin = tempdir().unwrap();
+            let _binary = EnvGuard::set(
+                "CLAUDE_BINARY",
+                fake_claude(bin.path(), &response).to_str().unwrap(),
+            );
+            let mut args = base_args();
+            args.rules_dir = Some(rules_dir.clone());
+            args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+            let raw = serde_json::json!({
+                "session_id": session,
+                "tool_input": {"plan": "Sign access tokens with RS256."},
+            })
+            .to_string();
+            exec_hook_with(&args, HookHost::Claude, &raw);
+        };
+        round(check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "followed", "span": "Sign access tokens with RS256.", "reason": "uses RS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "not_applicable", "span": "", "reason": "no logging"},
+        ])));
+        std::fs::write(
+            rules_dir.join("cross-cutting-token-signing-1c57.md"),
+            OAUTH_DOC.replace("- **R-A-001** MUST: sign with RS256.", rule),
+        )
+        .unwrap();
+        round(check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "conflicting", "span": "Sign access tokens with RS256.", "reason": "the rule changed"},
+        ])));
+
+        let state = governance_session::load(session, &rules_dir);
+        assert_eq!(
+            state.plan.deny_counts.get(&key),
+            Some(&1),
+            "{session}: the changed rule must be judged again"
+        );
+    }
+
+    /// A clearance answers one question: this plan against this rule's
+    /// statement and level. A reworded rule goes back to the judge.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_rejudges_a_cleared_rule_once_its_statement_changes() {
+        assert_rejudged_once_the_rule_becomes(
+            "sess-rule-reworded",
+            "- **R-A-001** MUST: sign with ES256.",
+        );
+    }
+
+    /// The same for a rule whose level changes.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_rejudges_a_cleared_rule_once_its_level_changes() {
+        assert_rejudged_once_the_rule_becomes(
+            "sess-rule-relevelled",
+            "- **R-A-001** SHOULD: sign with RS256.",
+        );
+    }
+
     /// End-to-end through `exec_hook_with`: a mixed followed/conflicting
     /// round must persist the followed rule as cleared and count as one
     /// round, for the session named in the envelope.

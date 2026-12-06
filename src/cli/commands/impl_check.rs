@@ -3357,6 +3357,170 @@ mod tests {
         );
     }
 
+    /// A rule id repeated in one document shares one clearance, whichever line
+    /// the judge's answer is kept for, so an unchanged diff is judged once.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_judges_a_repeated_rule_id_once_while_nothing_changes() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        let doc = OAUTH_DOC.replace(
+            "- **R-A-002** MUST NOT: log the raw signing key.",
+            "- **R-A-001** MUST: sign with ES256.",
+        );
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), doc).unwrap();
+        run_git(repo.path(), &["add", "."]);
+        run_git(repo.path(), &["commit", "-q", "-m", "rules"]);
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); }\n",
+        )
+        .unwrap();
+        let answer = serde_json::json!({"verdict": "followed", "span": "fn sign() { sign_with_rs256(); }", "reason": "uses RS256"});
+        for line in ["1", "2"] {
+            let bin = tempdir().unwrap();
+            let response = check_output(serde_json::Value::Object(
+                [(line.to_string(), answer.clone())].into_iter().collect(),
+            ));
+            let _binary = EnvGuard::set(
+                "CLAUDE_BINARY",
+                fake_claude(bin.path(), &response).to_str().unwrap(),
+            );
+            let session = format!("sess-repeated-{line}");
+            for _ in 0..3 {
+                let mut args = base_args();
+                args.repo = Some(repo.path().to_path_buf());
+                args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+                let raw = serde_json::json!({"session_id": session, "hook_event_name": "Stop"});
+                exec_hook_with(&args, HookHost::Claude, &raw.to_string());
+            }
+            let rounds = governance_session::load(&session, &rules).diff.rounds;
+            assert_eq!(rounds, 1, "answer kept for line {line}");
+        }
+    }
+
+    /// A rule reworded after a passing turn is judged again at the next Stop,
+    /// though the diff is the same; with the rule unchanged it is not.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_rejudges_a_cleared_rule_once_its_statement_changes() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        let doc = rules.join("cross-cutting-token-signing-1c57.md");
+        std::fs::write(&doc, OAUTH_DOC).unwrap();
+        run_git(repo.path(), &["add", "."]);
+        run_git(repo.path(), &["commit", "-q", "-m", "rules"]);
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); }\n",
+        )
+        .unwrap();
+        let stop = || {
+            let mut args = base_args();
+            args.repo = Some(repo.path().to_path_buf());
+            args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+            let raw = serde_json::json!({"session_id": "sess-reworded", "hook_event_name": "Stop"});
+            exec_hook_with(&args, HookHost::Claude, &raw.to_string());
+        };
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "followed", "span": "fn sign() { sign_with_rs256(); }", "reason": "uses RS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "not_applicable", "span": "", "reason": "no logging"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        stop();
+        stop();
+        let rounds = |s: &str| governance_session::load(s, &rules).diff.rounds;
+        assert_eq!(
+            rounds("sess-reworded"),
+            1,
+            "an unchanged rule stays cleared"
+        );
+
+        std::fs::write(
+            &doc,
+            OAUTH_DOC.replace("sign with RS256", "sign with ES256"),
+        )
+        .unwrap();
+        stop();
+        assert_eq!(
+            rounds("sess-reworded"),
+            2,
+            "the reworded rule must be judged again"
+        );
+    }
+
+    /// A rule whose document covers the changed files: an unchanged rule stays
+    /// cleared over later Stops, whatever the file names, and is judged again
+    /// once its header covers different files.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_keeps_a_cleared_covering_rule_until_its_files_change() {
+        const DOC: &str = "---\nversion: 2\nname: signing-0001\ndescription: Signing\nmetadata:\n  actual:\n    adr_id: 0001\n    status: accepted\n  scope:\n    root: .\n    paths:\n      - src/**\n---\n\n# Signing\n\nScope: applies to `src/**`.\n\n### Rules\n\n- **R-K-001** MUST: sign with RS256.\n- **R-K-002** MUST NOT: log the raw signing key.\n";
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("signing-0001.md"), DOC).unwrap();
+        run_git(repo.path(), &["add", "."]);
+        run_git(repo.path(), &["commit", "-q", "-m", "rules"]);
+        std::fs::create_dir_all(repo.path().join("src/deep/er")).unwrap();
+        for (name, body) in [
+            ("src/z last.rs", "fn z() {}\n"),
+            ("src/\u{e9}t\u{e9}.rs", "fn e() {}\n"),
+            ("src/a.rs", "fn sign() { sign_with_rs256(); }\n"),
+            ("src/deep/er/b.rs", "fn b() {}\n"),
+        ] {
+            std::fs::write(repo.path().join(name), body).unwrap();
+        }
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "signing-0001", "rule_id": "R-K-001", "verdict": "followed", "span": "fn sign() { sign_with_rs256(); }", "reason": "uses RS256"},
+            {"doc_slug": "signing-0001", "rule_id": "R-K-002", "verdict": "not_applicable", "span": "", "reason": "no logging"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let stop = || {
+            let mut args = base_args();
+            args.repo = Some(repo.path().to_path_buf());
+            args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+            let raw = serde_json::json!({"session_id": "sess-covering", "hook_event_name": "Stop"});
+            exec_hook_with(&args, HookHost::Claude, &raw.to_string());
+        };
+        let rounds = || {
+            governance_session::load("sess-covering", &rules)
+                .diff
+                .rounds
+        };
+        stop();
+        stop();
+        stop();
+        assert_eq!(rounds(), 1, "an unchanged covering rule stays cleared");
+
+        std::fs::write(
+            rules.join("signing-0001.md"),
+            DOC.replace("      - src/**\n", "      - src/a.rs\n"),
+        )
+        .unwrap();
+        stop();
+        assert_eq!(rounds(), 2, "fewer governed files: judged again");
+    }
+
     /// A turn that changed nothing since its recorded start is nothing to
     /// check, the same as a clean tree against `HEAD`.
     #[test]
