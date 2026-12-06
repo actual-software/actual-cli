@@ -35,7 +35,8 @@
 //! in the session at the start of each turn, and the check that ends the
 //! turn diffs against that commit instead, as long as it
 //! is still an ancestor of `HEAD` — see [`turn_base`] for what falls back to
-//! `HEAD` and why.
+//! `HEAD` and why. In a repository with no commit yet it records the empty
+//! tree instead.
 //!
 //! **Untracked files are part of the default diff.** Plain `git diff HEAD`
 //! only shows tracked-file changes, so an agent that only creates files
@@ -1009,9 +1010,10 @@ fn codex_turn_start_reply(args: &ImplCheckArgs, envelope: &HookEnvelope) -> Opti
 /// A `UserPromptSubmit` envelope: record `HEAD` as the commit this turn
 /// starts from, and drop the last turn's plan. Emits nothing itself: on Claude Code a `UserPromptSubmit`
 /// hook's stdout is added to the prompt, and on Codex the one reply comes from
-/// [`codex_turn_start_reply`]. When no commit can be named (an
-/// unborn branch, or not a repository), the record is cleared and the next
-/// check diffs against `HEAD`. An envelope without a session id leaves the
+/// [`codex_turn_start_reply`]. In a repository with no commit yet the record
+/// names the empty tree. When no commit can be named otherwise (an orphan
+/// branch in a repository with history, or not a repository), the record is
+/// cleared and the next check diffs against `HEAD`. An envelope without a session id leaves the
 /// previous turn's record in place, so the next check re-reads that turn's
 /// commits too rather than skipping this one's.
 fn record_turn_start(args: &ImplCheckArgs, envelope: &HookEnvelope) {
@@ -1023,7 +1025,8 @@ fn record_turn_start(args: &ImplCheckArgs, envelope: &HookEnvelope) {
         .rules_dir
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
-    let turn_start = head_commit(&root).map(|head| {
+    let head = head_commit(&root).or_else(|| empty_repository_base(&root));
+    let turn_start = head.map(|head| {
         let (diff_digest, file_digests) = turn_start_digests(&root, &head);
         TurnStart {
             root: checkout_root(&root),
@@ -1040,6 +1043,21 @@ fn record_turn_start(args: &ImplCheckArgs, envelope: &HookEnvelope) {
         session.turn_plan = None;
     });
     super::adr_report::discard_diff(session_id);
+}
+
+/// The empty tree's id when no branch, tag or worktree in the repository has
+/// a commit yet, so any commit seen later was made or brought in after this
+/// point. `None` otherwise, or when git fails.
+fn empty_repository_base(root: &Path) -> Option<String> {
+    let output = git_command(root, None)
+        .args(["rev-list", "-n", "1", "--all"])
+        .output()
+        .ok()?;
+    if output.status.success() && output.stdout.is_empty() {
+        empty_tree_id(root).ok()
+    } else {
+        None
+    }
 }
 
 /// Start ranking the session's rules against its first substantive prompt, in
@@ -1118,15 +1136,18 @@ pub(super) fn file_digests(diff: &str) -> BTreeMap<String, String> {
 /// covers an amend, a rebase or a branch switch across the turn: the recorded
 /// commit is no longer behind `HEAD`, and diffing from it would hand the
 /// judge commits this turn may not have written, such as everything a
-/// `git pull --rebase` brought in.
+/// `git pull --rebase` brought in. A turn that started in a repository with
+/// no commit recorded the empty tree, and every commit there now was made or
+/// brought in during the turn, on whatever branch, so that base is always kept.
 pub(super) fn turn_base(session: &GovernanceSession, root: &Path) -> Option<String> {
     let start = session.turn_start.as_ref()?;
     let usable = start.root == checkout_root(root)
         && is_object_id(&start.head)
-        && git_command(root, None)
+        && (git_command(root, None)
             .args(["merge-base", "--is-ancestor", &start.head, "HEAD"])
             .output()
-            .is_ok_and(|output| output.status.success());
+            .is_ok_and(|output| output.status.success())
+            || empty_tree_id(root).is_ok_and(|id| id == start.head));
     usable.then(|| start.head.clone())
 }
 
@@ -3322,15 +3343,16 @@ mod tests {
         );
     }
 
-    /// With no commit to name, the last turn's record is cleared rather than
-    /// left behind as a base for this one.
+    /// An orphan branch in a repository with history has no commit to name,
+    /// and the empty tree would be wrong once the turn moves to a branch that
+    /// already existed: the last turn's record is cleared instead.
     #[test]
-    fn test_record_turn_start_clears_the_record_on_an_unborn_branch() {
+    fn test_record_turn_start_clears_the_record_on_an_orphan_branch() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempdir().unwrap();
         let _guards = isolated_config(&home);
-        let unborn = tempdir().unwrap();
-        run_git(unborn.path(), &["init", "-q"]);
+        let unborn = git_repo_with_baseline();
+        run_git(unborn.path(), &["checkout", "-q", "--orphan", "fresh"]);
         let rules = crate::rules::rules_dir(unborn.path());
         let mut stale = GovernanceSession::default();
         stale.turn_start = Some(TurnStart {
@@ -3348,6 +3370,32 @@ mod tests {
             governance_session::load("sess-turn-unborn", &rules).turn_start,
             None
         );
+    }
+
+    /// A turn that starts in a repository with no commit records the empty
+    /// tree, and that stays its base after the first commit whatever the
+    /// branch is called: a branch made before it, or a rename after it.
+    #[test]
+    fn test_turn_base_in_a_new_repository_survives_branch_changes() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q"]);
+        let rules = crate::rules::rules_dir(repo.path());
+        let raw = serde_json::json!({"session_id": "sess-turn-new", "hook_event_name": "UserPromptSubmit"}).to_string();
+        exec_hook_with(&turn_start_args(repo.path()), HookHost::Claude, &raw);
+        let session = governance_session::load("sess-turn-new", &rules);
+        let empty = Some(empty_tree_id(repo.path()).unwrap());
+        assert_eq!(turn_base(&session, repo.path()), empty);
+
+        run_git(repo.path(), &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(repo.path().join("a.rs"), "fn a() {}\n").unwrap();
+        run_git(repo.path(), &["add", "a.rs"]);
+        run_git(repo.path(), &["commit", "-q", "-m", "first"]);
+        assert_eq!(turn_base(&session, repo.path()), empty, "checkout -b");
+        run_git(repo.path(), &["branch", "-M", "renamed"]);
+        assert_eq!(turn_base(&session, repo.path()), empty, "branch -M");
     }
 
     /// No session id means nothing to key a record on: it is ignored, and
@@ -3544,6 +3592,60 @@ mod tests {
 
         let session = governance_session::load(session, &rules);
         assert_eq!(session.diff.rounds, 1, "the turn must be judged");
+        assert_eq!(
+            session.diff.deny_counts.len(),
+            1,
+            "{:?}",
+            session.diff.deny_counts
+        );
+    }
+
+    /// The agent makes the repository's first commit during the turn: the
+    /// check still judges that work instead of finding no diff.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_judges_a_first_commit_made_during_the_turn() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q"]);
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        let session = "sess-turn-first-commit";
+        let event = |name: &str| {
+            serde_json::json!({"session_id": session, "hook_event_name": name}).to_string()
+        };
+        exec_hook_with(
+            &turn_start_args(repo.path()),
+            HookHost::Claude,
+            &event("UserPromptSubmit"),
+        );
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_hs256(); }\n",
+        )
+        .unwrap();
+        run_git(repo.path(), &["add", "."]);
+        run_git(repo.path(), &["commit", "-q", "-m", "first commit"]);
+
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "conflicting", "span": "Sign every access token with RS256.", "reason": "uses HS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "not_applicable", "span": "", "reason": "no logging"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+        exec_hook_with(&args, HookHost::Claude, &event("Stop"));
+
+        let session = governance_session::load(session, &rules);
+        assert_eq!(session.diff.rounds, 1, "the committed work must be judged");
         assert_eq!(
             session.diff.deny_counts.len(),
             1,

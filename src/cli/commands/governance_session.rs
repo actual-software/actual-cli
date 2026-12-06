@@ -547,7 +547,8 @@ pub struct TurnStart {
     /// checkout never sets the diff base for another that shares this
     /// session's rules directory.
     pub root: PathBuf,
-    /// `HEAD`'s full commit id when the turn started.
+    /// `HEAD`'s full commit id when the turn started, or the empty tree's id
+    /// when the repository had no commit yet.
     pub head: String,
     /// The digest of the working-tree diff against `head` when the turn
     /// started. A check whose diff still matches it is looking at nothing this
