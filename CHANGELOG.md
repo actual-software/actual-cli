@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An `other` override's `actual.override.reason_text` now also loses email addresses, which become `[redacted]`, and home directories (`/home/<name>`, `/Users/<name>`, `C:\Users\<name>`), which become `~`. `actual.event.schema_version` is now `16`. See `PRIVACY.md`
 
 ### Fixed
+- `actual rules report-use` exits 5 with "couldn't save this answer in <directory>, so nothing was recorded" when it can't write the answer, and says to run the same command again outside the sandbox. Before, it printed "Recorded…" and exited 0 with nothing saved, which is what happened to every answer run in Codex's default sandbox, since that sandbox can't write `~/.actualai`. In Codex the question now ends by telling the agent to run its answer that way, with `sandbox_permissions` `"require_escalated"`, which the Actual.AI Plugin 3.7.0 approves without asking you. See [actual rules report-use](https://docs.actual.ai/cli/rules#actual-rules-report-use)
 - A rule that passed a check is judged again once its level, its statement or the changed files it governs differ, even when the plan or diff has not changed. Before, a pass was remembered against the plan or diff alone, so after a refresh, a pull or an edit reworded a rule, the next `plan-check` or `impl-check` hook round in the same session reused the old pass without asking the judge. Overrides still apply to a rule whatever its wording. See [docs.actual.ai/cli/impl-check](https://docs.actual.ai/cli/impl-check)
 
 ### Security
