@@ -186,6 +186,27 @@ runs live E2E tests against the real API.
 - Update documentation if behavior changes
 - Make sure all CI checks pass before requesting review
 
+### What happens to your pull request
+
+A maintainer reviews your pull request, reproduces the problem it fixes and may
+ask you for changes. To land it, we open a pull request of our own that starts
+at your exact commits and adds ours on top, such as a changelog line or a test.
+Your commits keep you as their author, and our pull request's title and
+description name you and the pull request it lands. Pull requests don't change
+the version; a separate release pull request does that later.
+
+The merge queue rebases commits onto `main`, so your commits land with new SHAs
+and GitHub doesn't mark your pull request as merged. Once ours merges, we close
+yours with a comment that links it and lists each of your commits' old and new
+SHAs.
+
+If `main` has moved and your branch conflicts with it, we'll ask you to rebase.
+If we rebase it for you instead, we keep you as the author, change only the
+conflicting lines and list them in our pull request's description.
+
+For your commits to count toward your GitHub profile, their email has to be one
+you've added under GitHub Settings → Emails.
+
 ## Reporting Bugs
 
 Open a [GitHub issue](https://github.com/actual-software/actual-cli/issues)
