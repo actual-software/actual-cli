@@ -2107,8 +2107,8 @@ pub struct ImplCheckArgs {
     /// diff. For scripting and testing, and to check the rest of a partly
     /// judged hook round from the diff it saved. Ignored under `--claude-hook`,
     /// which always resolves the diff from the working tree (tracked changes
-    /// plus untracked, non-ignored files, against the commit the turn started
-    /// from when a `UserPromptSubmit` hook recorded one, otherwise against
+    /// plus untracked, non-ignored files, against the base a
+    /// `UserPromptSubmit` hook recorded for the turn, otherwise against
     /// `HEAD`). Ignored under `--codex-hook` for the same reason.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["claude_hook", "codex_hook"])]
     pub diff_file: Option<std::path::PathBuf>,
@@ -2128,15 +2128,20 @@ pub struct ImplCheckArgs {
     /// Parse a Claude Code `PreToolUse` hook envelope from stdin and emit the
     /// hook's JSON contract on stdout instead of a panel. The diff is always
     /// resolved from the working tree in this mode (tracked changes plus
-    /// untracked, non-ignored files, against the commit recorded for this
-    /// session at the start of the turn when it is still an ancestor of
-    /// `HEAD`, otherwise against `HEAD`); every failure degrades to fail-open
-    /// rather than an error exit, per that contract.
+    /// untracked, non-ignored files, against the base recorded for this
+    /// session at the start of the turn: the commit the turn started from
+    /// while it is still an ancestor of `HEAD`; in a repository that had no
+    /// commit, the empty tree until a fetch or pull writes `FETCH_HEAD`; on a
+    /// branch made with `git checkout --orphan` during the turn, the commit
+    /// `HEAD` was on when the branch was made, while the index still holds its
+    /// files; otherwise `HEAD`). Every failure degrades to fail-open rather
+    /// than an error exit, per that contract.
     ///
     /// An envelope whose `hook_event_name` is `UserPromptSubmit` checks
-    /// nothing and prints nothing: it records `HEAD` as the commit the turn
-    /// starts from, keyed on `session_id`, so the check that ends the turn
-    /// also sees work the agent committed, or committed and pushed, during it.
+    /// nothing and prints nothing: it records `HEAD`, or the empty tree before
+    /// the first commit, as the base the turn starts from, keyed on
+    /// `session_id`, so the check that ends the turn also sees work the agent
+    /// committed, or committed and pushed, during it.
     #[arg(long)]
     pub claude_hook: bool,
 
