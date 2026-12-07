@@ -323,6 +323,9 @@ pub enum RuleIssueKind {
     Io,
     TooLarge,
     NotUtf8,
+    /// A `.md` entry that is not a regular file — a symlink, a directory, a
+    /// named pipe — which is reported and never opened.
+    NotRegularFile,
     // ── fatal parse failures, the file is skipped ──
     Empty,
     MissingRulesSection,
@@ -757,6 +760,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&RuleIssueKind::MissingRulesSection).unwrap(),
             "\"missing_rules_section\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RuleIssueKind::NotRegularFile).unwrap(),
+            "\"not_regular_file\""
         );
         let back: RuleIssueKind = serde_json::from_str("\"unterminated_fence\"").unwrap();
         assert_eq!(back, RuleIssueKind::UnterminatedFence);

@@ -121,11 +121,11 @@ pub fn read_rule_sources_in(dir: &Path) -> Result<RuleSources, ActualError> {
     let files = collect_rule_files(&dir, entries, &mut listing_errors);
 
     let mut sources = Vec::with_capacity(files.len());
-    for path in files {
+    for (path, refused) in files {
         // INVARIANT: no `?` below this line. Every failure becomes a
         // `RuleFileError` carried on the source, so one unreadable document
         // never costs the set.
-        let text = match read_rule_file(&path) {
+        let text = match refused.map_or_else(|| read_rule_file(&path), Err) {
             Ok(bytes) => String::from_utf8(bytes).map_err(|e| {
                 RuleFileError::new(
                     &path,
@@ -330,11 +330,27 @@ fn validate_root(root_dir: &Path) -> Result<(), ActualError> {
 /// The cost is that a hand-organised `.actual/rules/auth/` is ignored without
 /// comment. If that stops being the right trade, the fix is to descend *and*
 /// report what was found, not to descend quietly.
+///
+/// **Only regular files are read.** Any other `.md` entry comes back with the
+/// error it is reported under and is never opened:
+///
+/// * A symlink is not followed. A committed link can point anywhere on the
+///   machine running the check, refresh replaces a link with a file when it
+///   rewrites one, and Git on Windows checks a link out as a text file holding
+///   its target, so following links would let the same commit govern
+///   differently from one checkout to the next.
+/// * A named pipe would block `open` until something writes to it, hanging
+///   every command and hook that loads rules.
+/// * A directory, socket or device holds no rule text.
+///
+/// An entry whose type can't be read is reported as an `Io` error and not
+/// opened either. Refresh's lookup, `adr::files::collect_markdown`,
+/// keeps only regular files too.
 fn collect_rule_files(
     dir: &Path,
     entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
     errors: &mut Vec<RuleFileError>,
-) -> Vec<PathBuf> {
+) -> Vec<(PathBuf, Option<RuleFileError>)> {
     let mut files = Vec::new();
     for entry in entries {
         let entry = match entry {
@@ -350,13 +366,35 @@ fn collect_rule_files(
             }
         };
         let path = entry.path();
-        let symlink = entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(false);
-        if symlink || !is_markdown(&path) {
+        if !is_markdown(&path) {
             continue;
         }
-        files.push(path);
+        let refused = match entry.file_type() {
+            Ok(kind) if kind.is_file() => None,
+            Ok(kind) => Some(RuleFileError::new(
+                &path,
+                RuleIssueKind::NotRegularFile,
+                None,
+                if kind.is_symlink() {
+                    "a symlink, so its rules are not loaded. Replace the link with a copy of the file it points to."
+                } else if kind.is_dir() {
+                    "a folder, so nothing in it is loaded. Move its rule files directly into the rules folder."
+                } else {
+                    "not a regular file, so it is not loaded. Remove it, or replace it with a Markdown rule file."
+                },
+            )),
+            Err(e) => Some(RuleFileError::new(
+                &path,
+                RuleIssueKind::Io,
+                None,
+                format!(
+                    "couldn't tell what kind of file this is, so its rules are not loaded. Check that you can read it: {e}"
+                ),
+            )),
+        };
+        files.push((path, refused));
     }
-    files.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
     files
 }
 
@@ -719,8 +757,7 @@ mod tests {
     }
 
     /// A directory whose name ends in `.md` survives the extension filter and
-    /// then fails to be read, which is the deterministic way to exercise the
-    /// I/O arm without depending on file permissions.
+    /// is reported as not a regular file, without being opened or descended.
     #[test]
     fn test_load_rule_set_reports_a_directory_named_like_a_rule_file() {
         let root = seed(&[("a-good.md", DOC_A)]);
@@ -729,7 +766,8 @@ mod tests {
         let report = load_rule_set(root.path()).unwrap();
         assert_eq!(report.documents.len(), 1);
         assert_eq!(report.errors.len(), 1);
-        assert_eq!(report.errors[0].issue.kind, RuleIssueKind::Io);
+        assert_eq!(report.errors[0].issue.kind, RuleIssueKind::NotRegularFile);
+        assert!(report.errors[0].issue.detail.contains("a folder"));
     }
 
     #[test]
@@ -739,16 +777,64 @@ mod tests {
         assert!(err.to_string().contains("failed to read file"));
     }
 
+    /// A symlink is not followed, so it never loads a second copy of the rule
+    /// it points to, and it is reported rather than dropped silently. The
+    /// digest covers it, so the cached index and the reported errors agree.
     #[cfg(unix)]
     #[test]
-    fn test_load_rule_set_skips_symlinks() {
+    fn test_load_rule_set_reports_a_symlink_without_following_it() {
         let root = seed(&[("a-good.md", DOC_A)]);
         let dir = rules_dir(root.path());
+        let before = digest(root.path());
         std::os::unix::fs::symlink(dir.join("a-good.md"), dir.join("b-link.md")).unwrap();
 
         let report = load_rule_set(root.path()).unwrap();
         assert_eq!(report.documents.len(), 1);
-        assert!(report.errors.is_empty());
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].path, dir.join("b-link.md"));
+        assert_eq!(report.errors[0].issue.kind, RuleIssueKind::NotRegularFile);
+        assert!(report.errors[0].issue.detail.contains("a symlink"));
+        assert_ne!(digest(root.path()), before);
+    }
+
+    /// A named pipe would block `open` until something writes to it, so it is
+    /// reported without being opened; a socket is reported the same way. The
+    /// load runs on a thread so a regression fails here instead of hanging.
+    #[cfg(unix)]
+    #[test]
+    fn test_load_rule_set_reports_a_pipe_and_a_socket_without_opening_them() {
+        let root = seed(&[("a-good.md", DOC_A)]);
+        let dir = rules_dir(root.path());
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("b-pipe.md"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let _socket = std::os::unix::net::UnixListener::bind(dir.join("c-sock.md")).unwrap();
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let target = root.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = sent.send(load_rule_set(&target).unwrap());
+        });
+        let report = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loading the rules waited on the pipe");
+
+        assert_eq!(report.documents.len(), 1);
+        let reported: Vec<_> = report
+            .errors
+            .iter()
+            .map(|e| (e.path.clone(), e.issue.kind))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                (dir.join("b-pipe.md"), RuleIssueKind::NotRegularFile),
+                (dir.join("c-sock.md"), RuleIssueKind::NotRegularFile),
+            ]
+        );
+        assert!(report.errors[0].issue.detail.contains("not a regular file"));
     }
 
     /// A rules path that is a file rather than a directory fails with
