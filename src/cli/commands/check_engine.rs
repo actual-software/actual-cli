@@ -2938,7 +2938,7 @@ fn reply(run: &HookRun<'_>, reply: Reply) {
         .filter(|(ask, session_id)| {
             super::adr_report::mark(session_id, run.rules_dir, ask, on_block)
         })
-        .map(|(ask, _)| ask.text(on_block));
+        .map(|(ask, _)| ask.text(on_block, run.host));
     let join = |message: Option<String>, note: &str| match message {
         Some(message) => format!("{message}\n\n{note}"),
         None => note.to_string(),
@@ -2979,7 +2979,7 @@ fn reply(run: &HookRun<'_>, reply: Reply) {
         (Reply::Notice(message), None) => run.host.notice(&message),
         (Reply::Deny(reason), None) => deny(&reason),
         (Reply::Status(message) | Reply::Notice(message), Some(question)) => {
-            run.host.deny_with_notice(question, &message)
+            run.host.deny_with_notice(&question, &message)
         }
         (Reply::Deny(reason), Some(question)) => deny(&format!("{reason}\n\n{question}")),
     };
