@@ -36,7 +36,7 @@
 //! turn diffs against that commit instead, as long as it
 //! is still an ancestor of `HEAD` — see [`turn_base`] for what falls back to
 //! `HEAD` and why. In a repository with no commit yet it records the empty
-//! tree instead.
+//! tree instead, kept until a fetch brings history in.
 //!
 //! **Untracked files are part of the default diff.** Plain `git diff HEAD`
 //! only shows tracked-file changes, so an agent that only creates files
@@ -1136,18 +1136,30 @@ pub(super) fn file_digests(diff: &str) -> BTreeMap<String, String> {
 /// covers an amend, a rebase or a branch switch across the turn: the recorded
 /// commit is no longer behind `HEAD`, and diffing from it would hand the
 /// judge commits this turn may not have written, such as everything a
-/// `git pull --rebase` brought in. A turn that started in a repository with
-/// no commit recorded the empty tree, and every commit there now was made or
-/// brought in during the turn, on whatever branch, so that base is always kept.
+/// `git pull --rebase` brought in.
+///
+/// A turn that started in a repository with no commit recorded the empty
+/// tree. Every commit there now was made during the turn, on whatever
+/// branch, unless a fetch or pull brought history in. That is read from
+/// `FETCH_HEAD` existing, since it names only the latest fetch: once it does,
+/// the check diffs against `HEAD` as before rather than hand the judge a
+/// whole fetched project. The cost is that the turn's own commits go
+/// unjudged after any fetch, also one that only brought back a commit the
+/// turn pushed, or one an earlier turn made.
 pub(super) fn turn_base(session: &GovernanceSession, root: &Path) -> Option<String> {
     let start = session.turn_start.as_ref()?;
-    let usable = start.root == checkout_root(root)
-        && is_object_id(&start.head)
-        && (git_command(root, None)
-            .args(["merge-base", "--is-ancestor", &start.head, "HEAD"])
+    if start.root != checkout_root(root) || !is_object_id(&start.head) {
+        return None;
+    }
+    let succeeds = |args: &[&str]| {
+        git_command(root, None)
+            .args(args)
             .output()
             .is_ok_and(|output| output.status.success())
-            || empty_tree_id(root).is_ok_and(|id| id == start.head));
+    };
+    let usable = succeeds(&["merge-base", "--is-ancestor", &start.head, "HEAD"])
+        || (empty_tree_id(root).is_ok_and(|id| id == start.head)
+            && !succeeds(&["rev-parse", "-q", "--verify", "FETCH_HEAD"]));
     usable.then(|| start.head.clone())
 }
 
@@ -3396,6 +3408,62 @@ mod tests {
         assert_eq!(turn_base(&session, repo.path()), empty, "checkout -b");
         run_git(repo.path(), &["branch", "-M", "renamed"]);
         assert_eq!(turn_base(&session, repo.path()), empty, "branch -M");
+    }
+
+    /// History a fetch brought into a new repository is not the turn's work,
+    /// even after a later fetch replaces `FETCH_HEAD`: the check falls back to
+    /// `HEAD`. A push writes remote-tracking refs but no `FETCH_HEAD`, so a
+    /// pushed first commit is still judged from the empty tree.
+    #[test]
+    fn test_turn_base_in_a_new_repository_leaves_fetched_history_out() {
+        let upstream = git_repo_with_baseline();
+        let other = git_repo_with_baseline();
+        let turn = |steps: &[&[&str]]| {
+            let repo = tempdir().unwrap();
+            run_git(repo.path(), &["init", "-q", "-b", "main"]);
+            let mut session = GovernanceSession::default();
+            session.turn_start = Some(TurnStart {
+                root: checkout_root(repo.path()),
+                head: empty_tree_id(repo.path()).unwrap(),
+                diff_digest: None,
+                file_digests: Default::default(),
+            });
+            std::fs::write(repo.path().join("mine.rs"), "fn mine() {}\n").unwrap();
+            for step in steps {
+                run_git(repo.path(), step);
+            }
+            (repo, session)
+        };
+        let up = upstream.path().to_str().unwrap();
+
+        let bare = tempdir().unwrap();
+        run_git(bare.path(), &["init", "-q", "--bare"]);
+        let (repo, session) = turn(&[
+            &["add", "mine.rs"],
+            &["commit", "-q", "-m", "first"],
+            &["remote", "add", "origin", bare.path().to_str().unwrap()],
+            &["push", "-q", "-u", "origin", "main"],
+        ]);
+        git_stdout(
+            repo.path(),
+            &["rev-parse", "--verify", "refs/remotes/origin/main"],
+        );
+        assert_eq!(
+            turn_base(&session, repo.path()),
+            Some(empty_tree_id(repo.path()).unwrap()),
+            "pushed"
+        );
+
+        let (repo, session) = turn(&[&["pull", "-q", up, "HEAD"]]);
+        assert_eq!(turn_base(&session, repo.path()), None, "pulled");
+
+        let (repo, session) = turn(&[
+            &["pull", "-q", up, "HEAD"],
+            &["add", "mine.rs"],
+            &["commit", "-q", "-m", "mine"],
+            &["fetch", "-q", other.path().to_str().unwrap(), "HEAD"],
+        ]);
+        assert_eq!(turn_base(&session, repo.path()), None, "fetched again");
     }
 
     /// No session id means nothing to key a record on: it is ignored, and
