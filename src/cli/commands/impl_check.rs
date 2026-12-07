@@ -929,10 +929,11 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
 
     // Each file's content when the turn started, to tell a line this turn
     // wrote from one an earlier turn left; only a turn-based diff has it.
-    let turn_files = base
-        .is_some()
-        .then(|| session.turn_start.as_ref().map(|t| t.file_digests.clone()))
-        .flatten();
+    let turn_files = session
+        .turn_start
+        .as_ref()
+        .filter(|start| base.as_deref() == Some(start.head.as_str()))
+        .map(|start| start.file_digests.clone());
     finish_hook(
         &HookRun {
             host,
@@ -1146,6 +1147,13 @@ pub(super) fn file_digests(diff: &str) -> BTreeMap<String, String> {
 /// whole fetched project. The cost is that the turn's own commits go
 /// unjudged after any fetch, also one that only brought back a commit the
 /// turn pushed, or one an earlier turn made.
+///
+/// On an orphan branch made during the turn, the base is the commit the
+/// branch was made from while the index still holds any of its files, which
+/// are not the turn's work. Once they are all removed, as `git rm -rf .` or
+/// `git switch --orphan` does, the base is the empty tree, so the judge sees
+/// the new files rather than every old one as a deletion. A commit the turn
+/// made before it moved to the orphan branch goes unjudged.
 pub(super) fn turn_base(session: &GovernanceSession, root: &Path) -> Option<String> {
     let start = session.turn_start.as_ref()?;
     if start.root != checkout_root(root) || !is_object_id(&start.head) {
@@ -1157,10 +1165,49 @@ pub(super) fn turn_base(session: &GovernanceSession, root: &Path) -> Option<Stri
             .output()
             .is_ok_and(|output| output.status.success())
     };
-    let usable = succeeds(&["merge-base", "--is-ancestor", &start.head, "HEAD"])
-        || (empty_tree_id(root).is_ok_and(|id| id == start.head)
-            && !succeeds(&["rev-parse", "-q", "--verify", "FETCH_HEAD"]));
-    usable.then(|| start.head.clone())
+    if succeeds(&["merge-base", "--is-ancestor", &start.head, "HEAD"]) {
+        return Some(start.head.clone());
+    }
+    if empty_tree_id(root).is_ok_and(|id| id == start.head) {
+        return (!succeeds(&["rev-parse", "-q", "--verify", "FETCH_HEAD"]))
+            .then(|| start.head.clone());
+    }
+    if !head_is_unborn(root).unwrap_or(false) {
+        return None;
+    }
+    let source = orphan_source(root)?;
+    let paths = |args: &[&str]| {
+        git_command(root, None)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout)
+            .unwrap_or_default()
+    };
+    let index = paths(&["ls-files", "-z"]);
+    let index: std::collections::HashSet<&[u8]> = index.split(|&b| b == 0).collect();
+    paths(&["ls-tree", "-r", "-z", "--name-only", &source])
+        .split(|&b| b == 0)
+        .any(|path| !path.is_empty() && index.contains(path))
+        .then_some(source)
+}
+
+/// The commit `HEAD` last pointed at, from the last line of its reflog. On an
+/// orphan branch that is the commit whose files the branch started with:
+/// `git checkout --orphan` writes no reflog entry of its own. With a start
+/// point (`git checkout --orphan <branch> <start>`) the files come from
+/// `<start>`, which the reflog does not name, and the base is the commit
+/// before it. `None` without a reflog file, as in a reftable repository.
+fn orphan_source(root: &Path) -> Option<String> {
+    let path = git_command(root, None)
+        .args(["rev-parse", "--git-path", "logs/HEAD"])
+        .output()
+        .ok()?;
+    let log =
+        std::fs::read_to_string(root.join(String::from_utf8_lossy(&path.stdout).trim())).ok()?;
+    let id = log.lines().last()?.split_whitespace().nth(1)?;
+    is_object_id(id).then(|| id.to_string())
 }
 
 /// The canonical top level of the checkout `root` sits in, falling back to
@@ -3464,6 +3511,63 @@ mod tests {
             &["fetch", "-q", other.path().to_str().unwrap(), "HEAD"],
         ]);
         assert_eq!(turn_base(&session, repo.path()), None, "fetched again");
+    }
+
+    /// An orphan branch made during the turn starts with the files of the
+    /// commit it was made from, which are not the turn's work: that commit
+    /// is the base, also when the turn switched to another branch first.
+    /// Once those files are removed from the index, the base is the empty
+    /// tree, so they do not reach the judge as deletions.
+    #[test]
+    fn test_turn_base_on_an_orphan_branch_is_the_commit_it_was_made_from() {
+        let turn = |repo: &StdPath| {
+            let mut session = GovernanceSession::default();
+            session.turn_start = Some(TurnStart {
+                root: checkout_root(repo),
+                head: head_of(repo),
+                diff_digest: None,
+                file_digests: Default::default(),
+            });
+            session
+        };
+        let repo = git_repo_with_baseline();
+        let session = turn(repo.path());
+        let start = head_of(repo.path());
+        run_git(repo.path(), &["checkout", "-q", "--orphan", "fresh"]);
+        std::fs::write(repo.path().join("notes.md"), "# notes\n").unwrap();
+        let base = turn_base(&session, repo.path());
+        assert_eq!(base, Some(start), "made from the turn's own branch");
+        let diff = working_tree_diff_from(repo.path(), &base.unwrap())
+            .unwrap()
+            .text;
+        assert!(diff.contains("+# notes"), "{diff}");
+        assert!(
+            !diff.contains("handler"),
+            "carried-over file judged: {diff}"
+        );
+
+        run_git(repo.path(), &["rm", "-rqf", "service.rs", "oauth.rs"]);
+        run_git(repo.path(), &["add", "notes.md"]);
+        let base = turn_base(&session, repo.path());
+        assert_eq!(base, None, "old files removed, new one staged");
+        let diff = working_tree_diff_from(repo.path(), "HEAD").unwrap().text;
+        assert!(diff.contains("+# notes"), "{diff}");
+        assert!(!diff.contains("handler"), "removed file judged: {diff}");
+
+        let repo = git_repo_with_baseline();
+        run_git(repo.path(), &["checkout", "-q", "-b", "other"]);
+        std::fs::write(repo.path().join("oauth.rs"), "fn sign() { hs256() }\n").unwrap();
+        run_git(repo.path(), &["commit", "-q", "-am", "other"]);
+        let other = head_of(repo.path());
+        run_git(repo.path(), &["checkout", "-q", "-"]);
+        let session = turn(repo.path());
+        run_git(repo.path(), &["checkout", "-q", "other"]);
+        run_git(repo.path(), &["checkout", "-q", "--orphan", "fresh"]);
+        assert_eq!(
+            turn_base(&session, repo.path()),
+            Some(other),
+            "made from a branch that existed before the turn"
+        );
     }
 
     /// No session id means nothing to key a record on: it is ignored, and
