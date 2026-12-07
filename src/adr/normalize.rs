@@ -1088,6 +1088,14 @@ pub fn plan(read: &Read, merged: &Extraction, settings: &Settings) -> Plan {
         });
     }
 
+    // A superseded, deprecated or rejected decision keeps its status when a
+    // field is defaulted, so its notes don't call it a draft.
+    let retired = merged
+        .status
+        .as_deref()
+        .and_then(header_status)
+        .and_then(retired_status);
+
     let mut policies: Vec<Policy> = Vec::new();
     let mut unleveled: Vec<String> = Vec::new();
     for text in merged.policies.iter().flatten() {
@@ -1123,7 +1131,12 @@ pub fn plan(read: &Read, merged: &Extraction, settings: &Settings) -> Plan {
     } else if merged.is_uncertain("policies") {
         if settings.yes {
             draft = true;
-            defaulted.push("The policies were extracted by a model, so it is a draft.".to_string());
+            // A retired one's note would only repeat `normalize`'s "review
+            // them in the doc".
+            if retired.is_none() {
+                defaulted
+                    .push("The policies were extracted by a model, so it is a draft.".to_string());
+            }
         } else {
             questions.push(ask_policies(
                 "Are these the decision's policies? Answer with the list to use.".to_string(),
@@ -1136,7 +1149,11 @@ pub fn plan(read: &Read, merged: &Extraction, settings: &Settings) -> Plan {
     if status.is_none() || merged.is_uncertain("status") {
         if settings.yes {
             status = Some(status.unwrap_or("draft"));
-            if merged.is_uncertain("status") || merged.status.is_none() {
+            if let Some(retired) = &retired {
+                defaulted.push(format!(
+                    "Its status, {retired}, was a guess; check it in the doc."
+                ));
+            } else if merged.is_uncertain("status") || merged.status.is_none() {
                 draft = true;
                 defaulted
                     .push("The file doesn't say whether it governs, so it is a draft.".to_string());
@@ -1218,16 +1235,27 @@ pub fn plan(read: &Read, merged: &Extraction, settings: &Settings) -> Plan {
         }
         if settings.yes {
             draft = true;
+            // A retired decision stays as it is, so its note gives only the
+            // reason.
+            let (guessed, dropped, instead) = if retired.is_some() {
+                ("", "", "")
+            } else {
+                (
+                    ", so it is a draft",
+                    " and the decision is a draft",
+                    ", and the decision is a draft",
+                )
+            };
             defaulted.push(if reasons.is_empty() {
-                "Its scope was a guess, so it is a draft.".to_string()
+                format!("Its scope was a guess{guessed}.")
             } else if config_only.is_empty() && uncovered.is_empty() {
                 format!(
-                    "No file matches {}, so it was dropped and the decision is a draft.",
+                    "No file matches {}, so it was dropped{dropped}.",
                     unmatched.join(", ")
                 )
             } else {
                 format!(
-                    "{} Its scope is {} instead, and the decision is a draft.",
+                    "{} Its scope is {} instead{instead}.",
                     reasons.join(" "),
                     if suggested.iter().all(|glob| glob.starts_with('!')) {
                         "the whole repository".to_string()
@@ -1301,7 +1329,7 @@ pub fn plan(read: &Read, merged: &Extraction, settings: &Settings) -> Plan {
     // The save check writes a decision Actual AI would hold: proposed or
     // accepted. A retired one's Status line says what the header does, so it
     // doesn't read as a proposal waiting to be accepted.
-    if let Some(retired) = retired_status(&status) {
+    if let Some(retired) = retired {
         doc.status = retired;
     }
     Plan::Ready(Box::new(Ready {
@@ -2217,9 +2245,22 @@ It should be modular.
         );
         let mut yes = settings(&any);
         yes.yes = true;
-        let ready = ready(plan(&read, &merged, &yes));
-        assert_eq!(ready.status, "draft");
-        assert_eq!(ready.defaulted.len(), 1);
+        let drafted = ready(plan(&read, &merged, &yes));
+        assert_eq!(drafted.status, "draft");
+        assert_eq!(drafted.defaulted.len(), 1);
+
+        // A superseded decision stays superseded, so no note calls it a draft.
+        merged.status = Some("Superseded by ADR-0009".to_string());
+        merged.uncertain = ["policies", "status", "scope"].map(String::from).to_vec();
+        let retired = ready(plan(&read, &merged, &yes));
+        assert_eq!(retired.status, "superseded");
+        assert_eq!(
+            retired.defaulted,
+            [
+                "Its status, superseded, was a guess; check it in the doc.",
+                "Its scope was a guess."
+            ]
+        );
     }
 
     #[test]

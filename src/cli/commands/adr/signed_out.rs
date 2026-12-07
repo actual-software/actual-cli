@@ -457,17 +457,23 @@ fn run_update(
     let meta = file.meta.clone().unwrap_or_default();
     if !meta.is_active() {
         let id = sanitize_server_text(&adr_id);
+        let status = sanitize_server_text(meta.status.as_deref().unwrap_or_default().trim());
         // A retired decision isn't offered to `publish`, which refuses it.
-        let next = if meta.retired_status().is_some() {
-            String::new()
-        } else {
-            format!(" Run `actual adr publish {id}` to accept it first.")
-        };
-        return Err(ActualError::AdrNotAllowed(format!(
-            "Decision {id} is {}, not accepted, and `update` changes only an accepted file \
-             under {DECISION_DIR}/, so it leaves this one as it is.{next}",
-            sanitize_server_text(meta.status.as_deref().unwrap_or_default().trim())
-        )));
+        return Err(ActualError::AdrNotAllowed(
+            if meta.retired_status().is_some() {
+                format!(
+                    "Decision {id} is {status}, so `update` leaves it as it is. Edit {} yourself \
+                 to change it.",
+                    relative(root, &file.path)
+                )
+            } else {
+                format!(
+                "Decision {id} is {status}, not accepted, and `update` changes only an accepted \
+                 file under {DECISION_DIR}/, so it leaves this one as it is. Run `actual adr \
+                 publish {id}` to accept it first."
+            )
+            },
+        ));
     }
     let shown = relative(root, &file.path);
     let doc = rewritable(&file, &shown)?;
@@ -597,8 +603,9 @@ fn run_publish(
     if let Some(status) = meta.retired_status() {
         return Err(ActualError::AdrNotAllowed(format!(
             "Decision {id} is {status}, so publishing it would enforce a decision this \
-             repository set aside. To bring it back, change `status: {status}` to \
-             `status: draft` in {}'s header, then publish it.",
+             repository set aside. To bring it back, change `status: {}` to `status: draft` \
+             in the header of {}, then publish it.",
+            sanitize_server_text(meta.status.as_deref().unwrap_or_default().trim()),
             relative(root, &file.path)
         )));
     }
@@ -1116,7 +1123,8 @@ mod tests {
             assert!(
                 matches!(&err, ActualError::AdrNotAllowed(m)
                     if m.contains(&format!("is {lower}, so publishing it would enforce"))
-                        && m.contains(&format!("change `status: {lower}` to `status: draft`"))),
+                        && m.contains(&format!("change `status: {status}` to `status: draft`"))
+                        && m.contains("in the header of docs/adr/")),
                 "{err:?}"
             );
             assert_eq!(err.exit_code(), 3);
@@ -1359,10 +1367,11 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let superseded = text.replacen("    status: draft\n", "    status: Superseded\n", 1);
         // A draft is pointed at `publish`; a superseded decision isn't, since
-        // `publish` refuses it.
-        for (status, written, offers_publish) in [
-            ("draft", text.clone(), true),
-            ("Superseded", superseded, false),
+        // `publish` refuses it, but at the file to edit.
+        let shown = relative(root, &path);
+        for (status, written, next) in [
+            ("draft", text.clone(), format!("`actual adr publish {id}`")),
+            ("Superseded", superseded, format!("Edit {shown} yourself")),
         ] {
             std::fs::write(&path, &written).unwrap();
             let before = snapshot(root);
@@ -1371,8 +1380,9 @@ mod tests {
             let err = run_update(&retitle, root, TODAY, None, &mut None).unwrap_err();
             assert!(
                 matches!(&err, ActualError::AdrNotAllowed(m)
-                    if m.contains(&format!("is {status}, not accepted"))
-                        && m.contains(&format!("`actual adr publish {id}`")) == offers_publish),
+                    if m.contains(&format!("Decision {id} is {status},"))
+                        && m.contains(&next)
+                        && m.contains("adr publish") == (status == "draft")),
                 "{err:?}"
             );
             assert_eq!(err.exit_code(), 3);
