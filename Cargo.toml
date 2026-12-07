@@ -78,7 +78,7 @@ base64 = "0.22"
 # `actual self-update` installs anything
 minisign-verify = "0.3"
 # JWS signing for the headless RFC 7523 jwt-bearer client (RS256 / ES256)
-jsonwebtoken = { version = "10.4", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 
 # Async utilities
 futures = "0.3"
@@ -148,7 +148,9 @@ tracing-test = "0.2"
 tui-test = { path = "crates/tui-test" }
 # Ephemeral keypair generation for the jwt-bearer client tests — generated at
 # runtime so no private-key material is committed to this public repo.
-rsa = { version = "0.9", features = ["pem"] }
+rsa = "0.10"
+# The system RNG rsa 0.10's key generation takes (rand 0.8's predates it)
+getrandom = { version = "0.4", features = ["sys_rng"] }
 p256 = { version = "0.13", features = ["pem", "pkcs8"] }
 rand = "0.8"
 # A throwaway minisign key and release archives for the self-update tests,

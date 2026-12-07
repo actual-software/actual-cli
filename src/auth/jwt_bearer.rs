@@ -411,8 +411,9 @@ mod tests {
     use p256::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
     use rsa::pkcs8::{
         EncodePrivateKey as RsaEncodePrivateKey, EncodePublicKey as RsaEncodePublicKey,
+        LineEnding as RsaLineEnding,
     };
-    use rsa::{RsaPrivateKey, RsaPublicKey};
+    use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 
     const TEST_UUID: &str = "3f8a1c2e-4b5d-4e6f-8a9b-0c1d2e3f4a5b";
     const TEST_KID: &str = "test-key-1";
@@ -438,14 +439,13 @@ mod tests {
     /// Generate an ephemeral RSA-2048 keypair as (private PKCS#8 PEM, public
     /// SPKI PEM). Generated at runtime so no private key material is committed.
     fn rsa_keypair() -> (Vec<u8>, Vec<u8>) {
-        let mut rng = rand::thread_rng();
-        let private = RsaPrivateKey::new(&mut rng, 2048).expect("rsa keygen");
+        let private = RsaPrivateKey::new(&mut getrandom::SysRng, 2048).expect("rsa keygen");
         let public = RsaPublicKey::from(&private);
-        let priv_pem = RsaEncodePrivateKey::to_pkcs8_pem(&private, LineEnding::LF)
+        let priv_pem = RsaEncodePrivateKey::to_pkcs8_pem(&private, RsaLineEnding::LF)
             .expect("rsa priv pem")
             .as_bytes()
             .to_vec();
-        let pub_pem = RsaEncodePublicKey::to_public_key_pem(&public, LineEnding::LF)
+        let pub_pem = RsaEncodePublicKey::to_public_key_pem(&public, RsaLineEnding::LF)
             .expect("rsa pub pem")
             .into_bytes();
         (priv_pem, pub_pem)
@@ -486,14 +486,13 @@ mod tests {
     /// [`ec_private_key_sec1`]. Returned as (private PKCS#1 PEM, public SPKI
     /// PEM).
     fn rsa_keypair_pkcs1() -> (Vec<u8>, Vec<u8>) {
-        let mut rng = rand::thread_rng();
-        let private = RsaPrivateKey::new(&mut rng, 2048).expect("rsa keygen");
+        let private = RsaPrivateKey::new(&mut getrandom::SysRng, 2048).expect("rsa keygen");
         let public = RsaPublicKey::from(&private);
-        let priv_pem = rsa::pkcs1::EncodeRsaPrivateKey::to_pkcs1_pem(&private, LineEnding::LF)
+        let priv_pem = rsa::pkcs1::EncodeRsaPrivateKey::to_pkcs1_pem(&private, RsaLineEnding::LF)
             .expect("rsa pkcs1 priv pem")
             .as_bytes()
             .to_vec();
-        let pub_pem = RsaEncodePublicKey::to_public_key_pem(&public, LineEnding::LF)
+        let pub_pem = RsaEncodePublicKey::to_public_key_pem(&public, RsaLineEnding::LF)
             .expect("rsa pub pem")
             .into_bytes();
         (priv_pem, pub_pem)
