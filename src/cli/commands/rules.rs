@@ -115,7 +115,7 @@ fn render_panel(report: &RuleSetLoadReport, width: usize) -> String {
     }
 
     if !report.errors.is_empty() {
-        panel = panel.separator().line("Failed to parse:");
+        panel = panel.separator().line("Not loaded:");
         for error in &report.errors {
             panel = panel.line(&format!("  {error}"));
         }
@@ -352,14 +352,14 @@ mod tests {
         let report = load_rule_set(root.path()).unwrap();
         let out = render_panel(&report, 120);
 
-        assert!(out.contains("Failed to parse:"));
+        assert!(out.contains("Not loaded:"));
         assert!(out.contains("no `### Rules` section"));
         assert!(out.contains("1 document · 2 rules · 1 warning · 1 error"));
         let warnings_at = out.find("Warnings:").expect("warnings section");
-        let errors_at = out.find("Failed to parse:").expect("errors section");
+        let errors_at = out.find("Not loaded:").expect("errors section");
         assert!(
             warnings_at < errors_at,
-            "warnings should be listed before parse failures"
+            "warnings should be listed before files that were not loaded"
         );
     }
 
@@ -379,7 +379,7 @@ mod tests {
         let root = seed(&[("b.md", BAD)]);
         let report = load_rule_set(root.path()).unwrap();
         let out = render_panel(&report, 120);
-        assert!(out.contains("Failed to parse:"));
+        assert!(out.contains("Not loaded:"));
         assert!(out.contains("0 documents · 0 rules · 0 warnings · 1 error"));
         assert!(!out.contains("Warnings:"));
     }
