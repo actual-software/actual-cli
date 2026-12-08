@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `actual mint-token` says "isn't available on Actual AI yet" (exit 2) and points to `actual auth create-token` when the server doesn't issue service-account tokens, which app.actual.ai doesn't yet. Before, it failed with an HTTP 400 (exit 3), and only after you supplied a key. It starts working without a new release once Actual AI offers them. `actual mint-token --help` says it isn't available yet. See [Unattended agents and CI](https://docs.actual.ai/guides/unattended-agents-and-ci#personal-access-tokens)
+
 ## [0.21.0] - 2026-12-07
 
 ### Added

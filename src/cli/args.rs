@@ -452,7 +452,8 @@ pub enum Command {
     Auth(AuthArgs),
     /// Ask the Advisor an org-scoped architecture question
     Advisor(AdvisorArgs),
-    /// Mint an access token headlessly via the RFC 7523 jwt-bearer grant
+    /// Mint an access token from a service-account key (not available on
+    /// Actual AI yet; use `auth create-token`)
     MintToken(MintTokenArgs),
     /// View or edit configuration
     Config(ConfigArgs),

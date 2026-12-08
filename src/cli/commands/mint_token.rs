@@ -34,6 +34,12 @@ pub fn exec(args: &MintTokenArgs) -> Result<(), ActualError> {
         .trim_end_matches('/')
         .to_string();
 
+    // The HTTPS transport guard lives in `build_http_client`: a non-HTTPS,
+    // non-loopback issuer is rejected before any assertion is sent.
+    let http = oauth::build_http_client(&base_url)?;
+    let runtime = build_runtime()?;
+    runtime.block_on(ensure_jwt_bearer_offered(&http, &base_url))?;
+
     let key_pem = load_key_pem(
         args.key.as_deref(),
         std::env::var(KEY_INLINE_ENV).ok().as_deref(),
@@ -63,10 +69,7 @@ pub fn exec(args: &MintTokenArgs) -> Result<(), ActualError> {
         args.service_account_id.trim()
     );
 
-    // The HTTPS transport guard lives in `build_http_client`: a non-HTTPS,
-    // non-loopback issuer is rejected before any assertion is sent.
-    let http = oauth::build_http_client(&base_url)?;
-    let token = build_runtime()?.block_on(jwt_bearer::mint_token(
+    let token = runtime.block_on(jwt_bearer::mint_token(
         &http,
         &base_url,
         &assertion,
@@ -195,6 +198,48 @@ fn unix_seconds(time: std::time::SystemTime) -> Result<u64, ActualError> {
 /// Current time in seconds since the Unix epoch.
 fn now_unix() -> Result<u64, ActualError> {
     unix_seconds(std::time::SystemTime::now())
+}
+
+/// The part of the auth server's metadata (RFC 8414) that lists its grants.
+#[derive(serde::Deserialize)]
+struct ServerMetadata {
+    grant_types_supported: Option<Vec<String>>,
+}
+
+/// Refuse with [`ActualError::NotAvailable`] when the auth server's metadata
+/// reads and doesn't list the jwt-bearer grant. A server that omits
+/// `grant_types_supported` offers only the RFC 8414 defaults, which don't
+/// include it. When the metadata can't be read, the mint goes ahead and the
+/// token endpoint's answer decides, so a server that adds the grant later
+/// works without a new CLI release.
+async fn ensure_jwt_bearer_offered(
+    http: &reqwest::Client,
+    base_url: &str,
+) -> Result<(), ActualError> {
+    let url = format!("{base_url}/.well-known/oauth-authorization-server");
+    let Ok(response) = http.get(&url).send().await else {
+        return Ok(());
+    };
+    if !response.status().is_success() {
+        return Ok(());
+    }
+    let Ok(metadata) = response.json::<ServerMetadata>().await else {
+        return Ok(());
+    };
+    let offered = metadata
+        .grant_types_supported
+        .iter()
+        .flatten()
+        .any(|grant| grant == jwt_bearer::JWT_BEARER_GRANT_TYPE);
+    if offered {
+        return Ok(());
+    }
+    Err(ActualError::NotAvailable {
+        message: "`actual mint-token` isn't available on Actual AI yet".to_string(),
+        hint: "On a computer where you're signed in, create a token with \
+               `actual auth create-token --name <agent> --scopes <scopes>`, then set it as ACTUAL_TOKEN"
+            .to_string(),
+    })
 }
 
 /// Build a single-threaded tokio runtime so the sync CLI dispatch path can drive
