@@ -259,6 +259,12 @@ pub enum ActualError {
     #[error("{message}")]
     SelfUpdateRefused { message: String, hint: String },
 
+    /// The auth server says it doesn't offer the grant a command needs, such
+    /// as `mint-token`'s jwt-bearer grant. The hint names the command to use
+    /// instead.
+    #[error("{message}")]
+    NotAvailable { message: String, hint: String },
+
     /// `actual self-update` stopped before replacing the binary.
     #[error("{message}")]
     SelfUpdateFailed {
@@ -310,6 +316,7 @@ impl ActualError {
             | Self::RepoNotFound(_)
             | Self::NotInteractive(_)
             | Self::SelfUpdateRefused { .. }
+            | Self::NotAvailable { .. }
             | Self::AdrAccessDenied { .. }
             | Self::AdrRepoRequired(_)
             | Self::RepoChoice(_)
@@ -389,7 +396,9 @@ impl ActualError {
             // Carried on the variant rather than matched to a static string,
             // for the reason documented on it.
             Self::Sec1KeyUnsupported { hint, .. } => Some(Cow::Owned(hint.clone())),
-            Self::SelfUpdateRefused { hint, .. } => Some(Cow::Owned(hint.clone())),
+            Self::SelfUpdateRefused { hint, .. } | Self::NotAvailable { hint, .. } => {
+                Some(Cow::Owned(hint.clone()))
+            }
             Self::SelfUpdateFailed { hint, .. } | Self::PluginUpdate { hint, .. } => {
                 hint.clone().map(Cow::Owned)
             }

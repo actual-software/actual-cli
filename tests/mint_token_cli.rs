@@ -335,3 +335,40 @@ fn https_requests_offer_hybrid_post_quantum_key_exchange_first() {
         "offered {groups:?}"
     );
 }
+
+/// app.actual.ai doesn't offer the jwt-bearer grant: the command says so
+/// before it asks for a key, and never reaches the token endpoint.
+#[test]
+fn mint_token_says_it_is_not_available_when_the_server_lacks_the_grant() {
+    let mut server = mockito::Server::new();
+    server
+        .mock("GET", "/.well-known/oauth-authorization-server")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"issuer":"https://app.actual.ai","grant_types_supported":["authorization_code","refresh_token"]}"#)
+        .create();
+    let token = server.mock("POST", "/api/oauth/token").expect(0).create();
+
+    let mut cmd = cargo_bin_cmd!("actual");
+    cmd.env_remove("ACTUAL_SERVICE_ACCOUNT_KEY")
+        .env_remove("ACTUAL_SERVICE_ACCOUNT_KEY_FILE")
+        .args([
+            "mint-token",
+            "--service-account-id",
+            SERVICE_ACCOUNT_UUID,
+            "--kid",
+            "test-key-1",
+            "--issuer",
+            &server.url(),
+        ]);
+
+    cmd.assert()
+        .code(2)
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "`actual mint-token` isn't available on Actual AI yet",
+        ))
+        .stderr(predicate::str::contains("create-token --name"))
+        .stderr(predicate::str::contains("minting a token").not());
+    token.assert();
+}
