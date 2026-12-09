@@ -1,0 +1,37 @@
+name: Prompt Request
+description: Describe a change you want. A maintainer and a coding agent build it, and you get the credit.
+labels: [prompt-request, "status: needs refinement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Tell us the problem and what you'd like instead. You don't need to write code or a prompt. We'll work out the scope with you here, and once a maintainer approves it, a coding agent builds it in a pull request that credits you. See [CONTRIBUTING.md](https://github.com/actual-software/actual-cli/blob/main/CONTRIBUTING.md#start-with-a-prompt-request).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What happened or what's missing, and the command or workflow where you hit it.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome
+      description: What should be true once this is done.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Optional. How we'd check it's done, one item per line. We'll fill these in with you if you leave them out.
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Optional. The output of `actual --version`, your OS and architecture, and anything about your repository that matters, such as a monorepo layout.
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Prompt, prototype or evidence
+      description: Optional. A prompt you'd give an agent, a link to a branch that tries it, command output or a failing test. Remove tokens and keys first.

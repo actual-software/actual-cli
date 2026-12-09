@@ -107,7 +107,7 @@ Once a day, and each time a Claude Code or Codex session starts, the CLI also as
 
 ## Contributing
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions, coding standards, and PR guidelines. Changes to how agents call the CLI, such as prompts, hooks, and plugin setup, belong in [actual-plugin](https://github.com/actual-software/actual-plugin).
+Contributions are welcome, and you don't need to write code. Start with a [Prompt Request](https://github.com/actual-software/actual-cli/issues/new?template=prompt_request.yml): describe the problem and what you'd like instead, and once a maintainer approves it, a coding agent builds it in a pull request that credits you. [CONTRIBUTING.md](CONTRIBUTING.md#start-with-a-prompt-request) explains how a request becomes a change, and also covers build instructions, coding standards, and pull request guidelines for anyone who'd rather send a fix. Changes to how agents call the CLI, such as prompts, hooks, and plugin setup, belong in [actual-plugin](https://github.com/actual-software/actual-plugin).
 
 To report a vulnerability, **do not open a public issue**. See [SECURITY.md](SECURITY.md) for responsible disclosure.
 

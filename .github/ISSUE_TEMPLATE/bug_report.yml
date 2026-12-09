@@ -1,6 +1,6 @@
 name: Bug report
 description: Something in the actual CLI doesn't work as expected.
-labels: [bug]
+labels: [bug, "status: needs refinement"]
 body:
   - type: textarea
     id: what-happened
