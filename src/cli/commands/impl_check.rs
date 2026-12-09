@@ -317,7 +317,7 @@ fn not_checked_report(diff: &Diff) -> serde_json::Value {
         } else if diff.not_utf8.is_empty() && diff.no_commit.is_empty() {
             "every changed file is too large to check"
         } else {
-            "every changed file was left out of the check"
+            "every changed path was left out of the check"
         },
         "documents_selected": 0,
     });
@@ -346,7 +346,8 @@ fn print_nothing_to_check(json: bool, diff: &Diff) {
 }
 
 /// Direct mode's `--json`: the check, and beside it the files left out of the
-/// diff because their changes were too large to check or not UTF-8.
+/// diff because their changes were too large to check, not UTF-8, or because
+/// they are repositories with no commit.
 #[derive(serde::Serialize)]
 struct ImplJson<'a> {
     #[serde(flatten)]
@@ -2323,7 +2324,7 @@ mod tests {
             serde_json::json!({
                 "status": "not_checked",
                 "reason": "files_skipped",
-                "detail": "every changed file was left out of the check",
+                "detail": "every changed path was left out of the check",
                 "documents_selected": 0,
                 "skipped_files": ["notes.txt"],
             })
@@ -2435,6 +2436,30 @@ mod tests {
         let diff = working_tree_diff(repo.path()).unwrap();
         assert!(diff.text.contains("Subproject commit"), "{}", diff.text);
         assert_eq!(skipped_note(&diff), None);
+    }
+
+    /// When every changed path is a repository with no commit, there is
+    /// nothing to judge: the report says so and names the repository.
+    #[test]
+    fn test_working_tree_diff_of_only_a_nested_repository_with_no_commit_is_not_checked() {
+        let repo = git_repo_with_baseline();
+        nested_repo(repo.path(), "scratch", false);
+        let diff = working_tree_diff(repo.path()).unwrap();
+        assert_eq!(diff.text, "");
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "This repository has no commit yet, so it was left out. Review it yourself: scratch"
+        );
+        assert_eq!(
+            not_checked_report(&diff),
+            serde_json::json!({
+                "status": "not_checked",
+                "reason": "files_skipped",
+                "detail": "every changed path was left out of the check",
+                "documents_selected": 0,
+                "skipped_files": ["scratch"],
+            })
+        );
     }
 
     /// A glob character in the repository's name excludes only that path, not
