@@ -2760,9 +2760,9 @@ mod tests {
             .rules_dir
             .clone()
             .unwrap_or_else(|| crate::rules::rules_dir(repo));
-        let count = governance_session::load("sess-not-checked", &rules_dir)
-            .checks
-            .not_checked;
+        let stored = governance_session::load("sess-not-checked", &rules_dir);
+        assert_eq!(stored.last_check.unwrap().gate, "impl");
+        let count = stored.checks.not_checked;
         let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
         (notice.to_string(), count)
     }
