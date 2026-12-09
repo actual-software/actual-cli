@@ -937,8 +937,9 @@ pub enum AdrAction {
     /// duplicates
     Check(AdrCheckArgs),
 
-    /// Sort every ADR under docs/adr/ by state: synced by Actual AI, managed
-    /// by this CLI, stale, or written elsewhere and not yet normalized
+    /// Sort every ADR under docs/adr/, except work in progress under
+    /// docs/adr/drafts/, by state: synced by Actual AI, managed by this CLI,
+    /// stale, or written elsewhere and not yet normalized
     Discover(AdrDiscoverArgs),
 
     /// Convert ADRs written elsewhere to Actual's format and write their
@@ -1132,7 +1133,9 @@ pub struct AdrDiscoverArgs {
 #[derive(Parser, Debug)]
 #[command(group(clap::ArgGroup::new("which").required(true).args(["files", "all"])))]
 pub struct AdrNormalizeArgs {
-    /// Decision docs under docs/adr/ to normalize or re-index.
+    /// Decision docs under docs/adr/ to normalize or re-index. A doc under
+    /// docs/adr/drafts/ is refused (exit 2) as work in progress: move it into
+    /// docs/adr/ first.
     #[arg(value_name = "FILE")]
     pub files: Vec<std::path::PathBuf>,
 
@@ -2908,6 +2911,30 @@ mod parse_tests {
         assert!(
             help.contains("plan-check-override"),
             "top-level help does not mention the plan-check-override alias: {help}"
+        );
+    }
+
+    /// `adr discover` and `adr normalize` leave docs/adr/drafts/ out, as
+    /// `adr refresh` does, so their help says so.
+    #[test]
+    fn test_adr_discover_and_normalize_help_say_drafts_are_left_out() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let adr = cmd.find_subcommand("adr").expect("adr");
+        let help = |name: &str| {
+            let mut sub = adr.find_subcommand(name).expect(name).clone();
+            let help = sub.render_long_help().to_string();
+            help.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let discover = help("discover");
+        assert!(
+            discover.contains("except work in progress under docs/adr/drafts/"),
+            "discover help does not say it leaves docs/adr/drafts/ out: {discover}"
+        );
+        let normalize = help("normalize");
+        assert!(
+            normalize.contains("A doc under docs/adr/drafts/ is refused (exit 2)"),
+            "normalize's FILE help does not say a draft is refused: {normalize}"
         );
     }
 
