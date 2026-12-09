@@ -314,7 +314,7 @@ fn not_checked_report(diff: &Diff) -> serde_json::Value {
         "reason": if skipped.is_empty() { "empty_diff" } else { "files_skipped" },
         "detail": if skipped.is_empty() {
             "the diff is empty -- nothing to check"
-        } else if diff.not_utf8.is_empty() {
+        } else if diff.not_utf8.is_empty() && diff.no_commit.is_empty() {
             "every changed file is too large to check"
         } else {
             "every changed file was left out of the check"
@@ -439,15 +439,18 @@ fn working_tree_diff(root: &Path) -> Result<Diff, ActualError> {
     working_tree_diff_from(root, "HEAD")
 }
 
-/// A diff to judge, and the files left out of it: those whose changes were
-/// too large to check, and those whose text is not UTF-8.
-#[derive(Debug)]
+/// A diff to judge, and what was left out of it: files whose changes were too
+/// large to check or are not UTF-8, and repositories with no commit.
+#[derive(Debug, Default)]
 pub(super) struct Diff {
     pub text: String,
     /// Paths from the too-large files' `diff --git` headers, in diff order.
     pub too_large_files: Vec<String>,
     /// Paths of files whose changes are not valid UTF-8, in diff order.
     pub not_utf8: Vec<String>,
+    /// Paths of repositories inside the working tree that have no commit,
+    /// which git cannot add.
+    pub no_commit: Vec<String>,
     /// Whether a file was left out for the size of the whole diff, rather
     /// than only for its own.
     pub too_large: bool,
@@ -456,7 +459,11 @@ pub(super) struct Diff {
 impl Diff {
     /// Every file left out, whatever the reason.
     fn left_out(&self) -> Vec<&str> {
-        let paths = self.too_large_files.iter().chain(&self.not_utf8);
+        let paths = self
+            .too_large_files
+            .iter()
+            .chain(&self.not_utf8)
+            .chain(&self.no_commit);
         paths.map(String::as_str).collect()
     }
 
@@ -596,6 +603,7 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
         too_large_files: skipped,
         not_utf8,
         too_large,
+        ..Diff::default()
     })
 }
 
@@ -646,7 +654,12 @@ fn skipped_note(diff: &Diff) -> Option<String> {
         "This file is not valid UTF-8 text, so it was left out.",
         "These files are not valid UTF-8 text, so they were left out.",
     );
-    let sentences: Vec<String> = size.into_iter().chain(text).collect();
+    let repositories = left_out_note(
+        &diff.no_commit,
+        "This repository has no commit yet, so it was left out.",
+        "These repositories have no commit yet, so they were left out.",
+    );
+    let sentences: Vec<String> = [size, text, repositories].into_iter().flatten().collect();
     (!sentences.is_empty()).then(|| sentences.join("\n"))
 }
 
@@ -702,15 +715,8 @@ pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<Diff, Ac
     };
     let start = if unborn { "--empty" } else { "HEAD" };
     let read_tree = format!("git read-tree {start}");
-    for (args, what) in [
-        (&["read-tree", start][..], read_tree.as_str()),
-        (
-            &["add", "--intent-to-add", "--", "."][..],
-            "git add --intent-to-add",
-        ),
-    ] {
-        git_ok(root, Some(&index), args, what)?;
-    }
+    git_ok(root, Some(&index), &["read-tree", start], &read_tree)?;
+    let no_commit = add_intent_to_add(root, &index)?;
 
     let mut child = git_command(root, Some(&index))
         .args([
@@ -751,7 +757,59 @@ pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<Diff, Ac
             stderr.trim()
         )));
     }
-    Ok(diff)
+    Ok(Diff { no_commit, ..diff })
+}
+
+/// `git add --intent-to-add` for the working tree. Git refuses the whole add
+/// over a repository inside the working tree that has no commit, so those are
+/// left out, once, and returned to be named.
+fn add_intent_to_add(root: &Path, index: &Path) -> Result<Vec<String>, ActualError> {
+    let add = |excluded: &[String]| {
+        let mut args = vec!["add", "--intent-to-add", "--", "."];
+        args.extend(excluded.iter().map(String::as_str));
+        git_ok(root, Some(index), &args, "git add --intent-to-add")
+    };
+    let Err(refused) = add(&[]) else {
+        return Ok(Vec::new());
+    };
+    let no_commit = repositories_without_commit(root, index);
+    if no_commit.is_empty() {
+        return Err(refused);
+    }
+    let excluded: Vec<String> = no_commit
+        .iter()
+        .map(|path| format!(":(exclude,literal){path}"))
+        .collect();
+    add(&excluded)?;
+    // One among the rules is out of the diff anyway, so it isn't named.
+    let rules = format!("{}/", crate::rules::RULES_DIR_NAME);
+    let outside_rules = |path: &String| !format!("{path}/").starts_with(&rules);
+    Ok(no_commit.into_iter().filter(outside_rules).collect())
+}
+
+/// The repositories inside the working tree that have no commit. Git lists
+/// each as one untracked entry ending in `/`; it names only the first when it
+/// refuses the add, so the rest are found here.
+fn repositories_without_commit(root: &Path, index: &Path) -> Vec<String> {
+    let Ok(listing) = git_command(root, Some(index))
+        .args(["ls-files", "--others", "--exclude-standard", "-z"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let has_commit = |dir: &str| {
+        git_command(&root.join(dir), None)
+            .args(["rev-parse", "--quiet", "--verify", "HEAD"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    };
+    listing
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| std::str::from_utf8(entry.strip_suffix(b"/")?).ok())
+        .filter(|dir| !has_commit(dir))
+        .map(str::to_string)
+        .collect()
 }
 
 /// True when `HEAD` names a branch that has no commit yet: a new repository,
@@ -1950,8 +2008,8 @@ mod tests {
         let diff = |skipped: Vec<String>, too_large| Diff {
             text: String::new(),
             too_large_files: skipped,
-            not_utf8: Vec::new(),
             too_large,
+            ..Diff::default()
         };
         let skipped: Vec<String> = (1..=12).map(|i| format!("gen{i:02}.txt")).collect();
         let note = skipped_note(&diff(skipped.clone(), true)).unwrap();
@@ -2089,10 +2147,10 @@ mod tests {
         assert_eq!(diff.not_utf8.len(), 6);
     }
 
-    /// A fake `git` in `dir`: `diff` runs `diff_script`, every other call
-    /// goes to the real git.
+    /// A fake `git` in `dir`: a call with the argument `arg` runs `commands`,
+    /// every other call goes to the real git.
     #[cfg(unix)]
-    fn fake_git(dir: &StdPath, diff_script: &str) {
+    fn fake_git(dir: &StdPath, arg: &str, commands: &str) {
         use std::os::unix::fs::PermissionsExt;
         let real = String::from_utf8(
             std::process::Command::new("sh")
@@ -2104,50 +2162,61 @@ mod tests {
         .unwrap();
         let script = dir.join("git");
         let body = format!(
-            "#!/bin/sh\ncase \" $* \" in\n*\" diff \"*) {diff_script} ;;\nesac\nexec {} \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in\n*\" {arg} \"*) {commands} ;;\nesac\nexec {} \"$@\"\n",
             real.trim()
         );
         std::fs::write(&script, body).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// Set in the child test process `run_with_fake_git` starts, to the
+    /// folder that holds the fake `git`.
+    #[cfg(unix)]
+    const FAKE_GIT_DIR: &str = "ACTUAL_TEST_FAKE_GIT_DIR";
+
+    /// Runs the test `name` again in a child test process whose `PATH` starts
+    /// with a fake `git` (see [`fake_git`]) in a new folder, and checks that it
+    /// passed. `commands` gets that folder. The fake has to come first on
+    /// `PATH`, which every test that runs git reads, so changing it in this
+    /// process would hand the fake to tests running beside this one. Holds
+    /// `ENV_MUTEX` meanwhile, since tests that clear `PATH` hold it.
+    #[cfg(unix)]
+    fn run_with_fake_git(name: &str, arg: &str, commands: impl FnOnce(&StdPath) -> String) {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = tempdir().unwrap();
+        fake_git(bin.path(), arg, &commands(bin.path()));
+        let bin = bin.path();
+        let path = std::env::var("PATH").unwrap_or_default();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{name}"), "--test-threads=1"])
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .env(FAKE_GIT_DIR, bin)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{out}");
+        assert!(out.contains("1 passed"), "{out}");
+    }
+
     /// When the diff can't be read, git is stopped and reaped, not left
     /// running or as a zombie behind the error.
-    ///
-    /// The fake `git` has to come first on `PATH`, which every test that runs
-    /// git reads, so changing it here would hand the fake to tests running
-    /// beside this one. The check runs in a child test process with its own
-    /// `PATH` instead.
     #[cfg(unix)]
     #[test]
     fn test_working_tree_diff_stops_and_reaps_git_when_the_diff_is_unreadable() {
-        const FAKE_GIT_DIR: &str = "ACTUAL_TEST_FAKE_GIT_DIR";
         let Some(bin) = std::env::var_os(FAKE_GIT_DIR).map(PathBuf::from) else {
-            let bin = tempdir().unwrap();
-            let pid_file = bin.path().join("pid");
             // Text before any header, over the limit, then git keeps running.
-            fake_git(
-                bin.path(),
-                &format!(
-                    "echo $$ > {}; head -c {} /dev/zero | tr '\\0' x; exec sleep 60",
-                    pid_file.display(),
-                    DIFF_PART_BYTES + 128 * 1024
-                ),
+            run_with_fake_git(
+                "test_working_tree_diff_stops_and_reaps_git_when_the_diff_is_unreadable",
+                "diff",
+                |bin| {
+                    format!(
+                        "echo $$ > {}; head -c {} /dev/zero | tr '\\0' x; exec sleep 60",
+                        bin.join("pid").display(),
+                        DIFF_PART_BYTES + 128 * 1024
+                    )
+                },
             );
-            let path = std::env::var("PATH").unwrap_or_default();
-            let (_, module) = module_path!().split_once("::").unwrap();
-            let name = format!(
-                "{module}::test_working_tree_diff_stops_and_reaps_git_when_the_diff_is_unreadable"
-            );
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name.as_str(), "--test-threads=1"])
-                .env("PATH", format!("{}:{path}", bin.path().display()))
-                .env(FAKE_GIT_DIR, bin.path())
-                .output()
-                .unwrap();
-            let out = String::from_utf8_lossy(&child.stdout);
-            assert!(child.status.success(), "{out}");
-            assert!(out.contains("1 passed"), "{out}");
             return;
         };
         let repo = git_repo_with_baseline();
@@ -2284,6 +2353,114 @@ mod tests {
         let (digest, files) = turn_start_digests(repo.path(), "HEAD");
         assert!(digest.is_some());
         assert_eq!(files.keys().collect::<Vec<_>>(), vec!["service.rs"]);
+    }
+
+    /// A repository inside the working tree, committed or not.
+    fn nested_repo(parent: &StdPath, name: &str, committed: bool) {
+        let dir = parent.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("lib.rs"), "fn nested() {}\n").unwrap();
+        if committed {
+            run_git(&dir, &["add", "."]);
+            run_git(&dir, &["commit", "-q", "-m", "inner"]);
+        }
+    }
+
+    /// Git refuses to add a repository that has no commit yet, which used to
+    /// fail the whole diff. It is left out and named; the rest is kept.
+    #[test]
+    fn test_working_tree_diff_leaves_out_a_nested_repository_with_no_commit() {
+        let repo = git_repo_with_baseline();
+        nested_repo(repo.path(), "nested", false);
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 1 }\n").unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap();
+        assert!(diff.text.contains("service.rs"), "{}", diff.text);
+        assert!(!diff.text.contains("nested"), "{}", diff.text);
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "This repository has no commit yet, so it was left out. Review it yourself: nested"
+        );
+    }
+
+    /// Git names only the first such repository when it refuses, so the rest
+    /// are found by listing, including one with a space and one in a folder.
+    #[test]
+    fn test_working_tree_diff_leaves_out_every_nested_repository_with_no_commit() {
+        let repo = git_repo_with_baseline();
+        nested_repo(repo.path(), "a nested", false);
+        nested_repo(repo.path(), "deep/b", false);
+        nested_repo(repo.path(), "c", true);
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 1 }\n").unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap();
+        assert!(diff.text.contains("service.rs"), "{}", diff.text);
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "These repositories have no commit yet, so they were left out. Review them yourself: a nested, deep/b"
+        );
+    }
+
+    #[test]
+    fn test_working_tree_diff_on_an_unborn_branch_leaves_out_a_nested_repository() {
+        let repo = tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q"]);
+        std::fs::write(repo.path().join("new.rs"), "fn new_file() {}\n").unwrap();
+        nested_repo(repo.path(), "nested", false);
+        let diff = working_tree_diff(repo.path()).unwrap();
+        assert!(diff.text.contains("new.rs"), "{}", diff.text);
+        assert!(skipped_note(&diff).unwrap().ends_with("nested"));
+    }
+
+    /// A repository with no commit among the rules is left out of the add like
+    /// any other, and isn't named: the rules are never part of the diff.
+    #[test]
+    fn test_working_tree_diff_does_not_name_a_nested_repository_among_the_rules() {
+        let repo = git_repo_with_baseline();
+        nested_repo(
+            &repo.path().join(crate::rules::RULES_DIR_NAME),
+            "drafts",
+            false,
+        );
+        let diff = working_tree_diff(repo.path()).unwrap();
+        assert_eq!(diff.text, "");
+        assert!(diff.left_out().is_empty(), "{:?}", diff.left_out());
+    }
+
+    /// A nested repository with a commit is not refused: git adds it as it
+    /// always did, and nothing is left out.
+    #[test]
+    fn test_working_tree_diff_keeps_a_nested_repository_with_a_commit() {
+        let repo = git_repo_with_baseline();
+        nested_repo(repo.path(), "nested", true);
+        let diff = working_tree_diff(repo.path()).unwrap();
+        assert!(diff.text.contains("Subproject commit"), "{}", diff.text);
+        assert_eq!(skipped_note(&diff), None);
+    }
+
+    /// When git refuses the add and the retry fails too, the retry's message
+    /// is what is reported, and git is not asked a third time.
+    #[cfg(unix)]
+    #[test]
+    fn test_working_tree_diff_reports_the_failure_of_the_retry_without_a_nested_repository() {
+        let Some(bin) = std::env::var_os(FAKE_GIT_DIR).map(PathBuf::from) else {
+            run_with_fake_git(
+                "test_working_tree_diff_reports_the_failure_of_the_retry_without_a_nested_repository",
+                "--intent-to-add",
+                |bin| {
+                    format!(
+                        "echo x >> {0}; echo \"refused $(wc -l < {0} | tr -d ' ')\" >&2; exit 1",
+                        bin.join("calls").display()
+                    )
+                },
+            );
+            return;
+        };
+        let repo = git_repo_with_baseline();
+        nested_repo(repo.path(), "nested", false);
+        let err = working_tree_diff(repo.path()).unwrap_err().to_string();
+        assert!(err.contains("refused 2"), "{err}");
+        let calls = std::fs::read_to_string(bin.join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 2);
     }
 
     /// A file that fits stays even when a larger one follows it: the
@@ -3653,7 +3830,8 @@ mod tests {
         assert_stop_counts_nothing(repo.path());
     }
 
-    /// git refuses the whole add when a repository in the tree has no commit.
+    /// A repository with no commit is left out and named, so a change made of
+    /// nothing else judges nothing and is counted.
     #[cfg(feature = "telemetry")]
     #[test]
     fn test_exec_hook_with_counts_a_nested_repository_without_a_commit_as_not_checked() {
@@ -3669,7 +3847,7 @@ mod tests {
         let (notice, count) = stop_and_count_not_checked(&mut base_args(), repo.path());
 
         assert!(
-            notice.contains("does not have a commit checked out"),
+            notice.contains("has no commit yet") && notice.ends_with("nested"),
             "{notice}"
         );
         assert_eq!(count, 1);
@@ -3748,6 +3926,48 @@ mod tests {
         let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
         assert!(
             notice.contains("not valid UTF-8") && notice.contains("notes.txt"),
+            "{out:?}"
+        );
+    }
+
+    /// A nested repository with no commit no more turns the check off than a
+    /// file too large: the rest is judged and the repository is named.
+    #[cfg(all(unix, feature = "telemetry"))]
+    #[test]
+    fn test_exec_hook_with_judges_the_rest_and_names_a_nested_repository_with_no_commit() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); log_signing_key(); }\n",
+        )
+        .unwrap();
+        nested_repo(repo.path(), "scratch", false);
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "followed", "span": "Sign every access token with RS256.", "reason": "uses RS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "conflicting", "span": "logs the key", "reason": "forbidden"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+
+        let out = stop(&args, "sess-impl-nested");
+
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(deny_reason(&out[0]).contains("R-A-002"), "{out:?}");
+        let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
+        assert!(
+            notice.contains("no commit yet") && notice.contains("scratch"),
             "{out:?}"
         );
     }
