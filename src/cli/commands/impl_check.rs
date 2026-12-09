@@ -2437,6 +2437,18 @@ mod tests {
         assert_eq!(skipped_note(&diff), None);
     }
 
+    /// A glob character in the repository's name excludes only that path, not
+    /// the untracked files the glob would match.
+    #[test]
+    fn test_working_tree_diff_excludes_only_a_nested_repository_named_like_a_glob() {
+        let repo = git_repo_with_baseline();
+        nested_repo(repo.path(), "fresh*", false);
+        std::fs::write(repo.path().join("fresh_file.rs"), "fn handler() { 1 }\n").unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap();
+        assert!(diff.text.contains("fresh_file.rs"), "{}", diff.text);
+        assert!(skipped_note(&diff).unwrap().ends_with(": fresh*"));
+    }
+
     /// When git refuses the add and the retry fails too, the retry's message
     /// is what is reported, and git is not asked a third time.
     #[cfg(unix)]
