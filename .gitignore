@@ -58,3 +58,6 @@ benches/*_results*.json
 .architect/
 .reviewer/
 
+
+# Python bytecode (the eval scripts import each other)
+__pycache__/
