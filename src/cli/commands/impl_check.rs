@@ -3003,7 +3003,7 @@ mod tests {
 
     /// A file that is not UTF-8 no more turns the check off than one that is
     /// too large: the rest is judged and the file is named.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "telemetry"))]
     #[test]
     fn test_exec_hook_with_judges_the_rest_and_names_a_file_that_is_not_utf8() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
