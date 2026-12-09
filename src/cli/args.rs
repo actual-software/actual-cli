@@ -2118,7 +2118,7 @@ pub const DEFAULT_MAX_ROUNDS: u32 = 3;
     after_help = "Exit codes: 0 when checked with no conflict (conforming or \
 requires_decision), and when no rule applies or the diff is empty. 1 when a rule \
 conflicts. 6 when the check couldn't run: no runner was available, the judge call failed, \
-every changed file was left out, or the diff wasn't a readable git diff. With --strict, also 6 when \
+every changed path was left out, or the diff wasn't a readable git diff. With --strict, also 6 when \
 no rule applies, the diff is empty, or only some of the rules that apply were judged. \
 --json's `reason` says why nothing was judged."
 )]
