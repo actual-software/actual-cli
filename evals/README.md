@@ -113,7 +113,16 @@ Run from the repository root. `D` is the working directory, `R` the clone.
 
 Every script documents its flags and stages in its docstring and `--help`.
 
+## Checks
+
+`evals/smoke.sh` compiles every script, runs each `--help`, and checks `run.sh`
+parses and refuses a `--dir` inside the checkout. It needs no model, binary or
+repository. CI runs it (`.github/workflows/evals.yml`) on pull requests that
+touch `evals/`.
+
 ## Not yet done
 
 - There is no shared example corpus yet, so every run starts by labelling a
   repository's PRs.
+- Nothing runs a stage end to end in CI, since every stage needs a labelled
+  corpus and model logins.
