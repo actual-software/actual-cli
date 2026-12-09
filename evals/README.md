@@ -37,6 +37,52 @@ rules, and the model logs. Keep it outside this checkout
 (`~/actual-eval/<repo>` in the examples) and do not commit or share it unless
 that repository's owners agree.
 
+## Try it without a repository: the synthetic corpus
+
+`evals/synthetic/` builds a complete working directory with no repository, no
+`gh` and no labelling cost. It is 21 pull requests against a small git
+repository, scored against the 42 rules in `tests/fixtures/scope_corpus`. 19
+PRs are governed by one or more rules and 2 are governed by none. The labels
+come from `tests/fixtures/scope_corpus/golden.json` (the same set the Rust tests
+hold the index to) and cover every (PR, rule) pair, so no pick is left unjudged.
+
+    evals/run.sh synthetic                        # builds ~/actual-eval/synthetic
+    evals/run.sh arms  --synthetic --dry-run      # the cost of the default arms
+    evals/run.sh gates --synthetic --yes          # stage 1 only, no model
+
+The index arms need no model, so this runs offline:
+
+    python3 evals/compare-arms.py --dir ~/actual-eval/synthetic \
+        --repo ~/actual-eval/synthetic/repo --actual ./target/debug/actual \
+        --arm index --arm diff-index --arm body-index
+
+Read the results as a regression check, not a benchmark. The corpus is small and
+easy: the index already finds every governing rule in its top 5, so a change can
+only show up as a loss. Use your own corpus (below) to measure improvement.
+
+`evals/synthetic/cases.py` holds the PRs; add a case there (and its rules to
+the fixture, with its expected rules in `golden.json`) to extend it.
+
+## Use your own corpus
+
+Every script reads one working directory (`--dir`) and, for diffs, a git
+repository (`--repo`). `golden-from-prs.py` and `label-golden.py` build the
+directory from a real repository's PRs. To bring a corpus from anywhere else,
+supply these:
+
+| File | What it holds |
+| --- | --- |
+| `corpus/.actual/rules/*.md` | the frozen rule set; `corpus/` is passed to the binary as `--repo` |
+| `cases.jsonl` | one JSON object per PR: `name`, `number`, `title`, `body`, `paths`, `plan`, `base_commit`, `merge_commit` |
+| `golden.labelled.json` | `[{name, plan, paths, expected}]`, `expected` the slugs of the rules that govern the case; `[]` for a change nothing governs |
+| `labels.jsonl` | `{case, slug, label}` for each pair judged, `label` one of `governs`, `not-governs`, `split` or `unjudged`; a pair absent here or `unjudged` is not counted wrong |
+| `pool.jsonl` | `{case, slug, sources}` for each pair in the labelled pool |
+
+`--repo` must be a git repository in which `<merge_commit>^1..<merge_commit>` is
+each PR's diff. `evals/synthetic/build.py` is a worked example of writing all of
+these without GitHub. Check a directory by running
+`compare-arms.py --arm index --arm diff-index`: it needs no model.
+
 ## Quick start: `run.sh`
 
 `evals/run.sh` chains the stages below with defaults, prints how many model
@@ -122,7 +168,7 @@ touch `evals/`.
 
 ## Not yet done
 
-- There is no shared example corpus yet, so every run starts by labelling a
-  repository's PRs.
-- Nothing runs a stage end to end in CI, since every stage needs a labelled
-  corpus and model logins.
+- The synthetic corpus is small and easy for the index. A harder one needs
+  more near-miss rules and PRs that touch several decisions at once.
+- CI checks the scripts parse and the synthetic corpus builds. It does not run
+  the arms: that needs an `actual` binary, and the model arms need logins.

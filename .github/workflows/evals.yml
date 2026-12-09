@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "evals/**"
+      - "tests/fixtures/scope_corpus/**"
       - ".github/workflows/evals.yml"
 
 permissions: {}

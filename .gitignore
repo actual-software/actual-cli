@@ -52,3 +52,6 @@ benches/*_results*.json
 # Session recordings
 *.cast
 
+
+# Python bytecode (the eval scripts import each other)
+__pycache__/
