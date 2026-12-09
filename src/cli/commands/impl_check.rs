@@ -592,7 +592,10 @@ fn skipped_note(diff: &Diff) -> Option<String> {
 ///
 /// `.actual/rules/` is left out: `actual adr refresh` rewrites it from the
 /// repository's decisions, and its files are the rules the diff is judged
-/// against, not part of the change.
+/// against, not part of the change. Only the `git diff` call leaves it out:
+/// given to `git add` as well, an exclude that names a gitignored path, as
+/// `.actual` is under a `.gitignore` line such as `.actual/` or `*.actual`,
+/// makes it fail, where `git add .` alone skips ignored files.
 ///
 /// On a branch with no commit yet there is no `HEAD` to start from, so the
 /// throwaway index starts empty and the diff is against the empty tree: the
@@ -615,7 +618,7 @@ pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<Diff, Ac
     for (args, what) in [
         (&["read-tree", start][..], read_tree.as_str()),
         (
-            &["add", "--intent-to-add", "--", ".", not_rules.as_str()][..],
+            &["add", "--intent-to-add", "--", "."][..],
             "git add --intent-to-add",
         ),
     ] {
@@ -1795,6 +1798,26 @@ mod tests {
         let diff = working_tree_diff(repo.path()).unwrap().text;
         assert!(diff.contains("+++ b/src/rules/kafka.rs"), "{diff}");
         assert!(!diff.contains(".actual/rules"), "{diff}");
+    }
+
+    /// A `.gitignore` line that hides the rules directory still leaves the
+    /// rest of the change readable (#1092, moved from actual-plugin#151).
+    #[test]
+    fn test_working_tree_diff_reads_when_rules_dir_is_gitignored() {
+        for pattern in ["*.actual", ".actual/rules/"] {
+            let repo = git_repo_with_baseline();
+            let rules = repo.path().join(crate::rules::RULES_DIR_NAME);
+            std::fs::create_dir_all(&rules).unwrap();
+            std::fs::write(rules.join("kafka.md"), "# Use Kafka\n").unwrap();
+            std::fs::write(repo.path().join(".gitignore"), format!("{pattern}\n")).unwrap();
+            std::fs::write(repo.path().join("producer.rs"), "fn produce() {}\n").unwrap();
+
+            let diff = working_tree_diff(repo.path())
+                .unwrap_or_else(|e| panic!("{pattern}: {e}"))
+                .text;
+            assert!(diff.contains("+fn produce() {}"), "{pattern}: {diff}");
+            assert!(!diff.contains("Use Kafka"), "{pattern}: {diff}");
+        }
     }
 
     /// A rule file committed during the turn stays out of the diff against
