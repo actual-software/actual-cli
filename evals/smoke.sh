@@ -24,4 +24,27 @@ elif echo "$out" | grep -q "inside this checkout"; then
 else
   echo "FAIL run.sh did not give the --dir error: $out" >&2; fail=1
 fi
+# The synthetic corpus builds, and what it builds is consistent: every case has a
+# non-empty diff, every (case, rule) pair is labelled, and the labels name only
+# rules that exist.
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+if python3 -I -B "$HERE/synthetic/build.py" --out "$tmp/syn" >/dev/null \
+   && python3 -I -B - "$tmp/syn" <<'PY'
+import json, os, subprocess, sys
+d = sys.argv[1]
+cases = [json.loads(l) for l in open(os.path.join(d, "cases.jsonl"))]
+rules = {n[:-3] for n in os.listdir(os.path.join(d, "corpus/.actual/rules")) if n.endswith(".md")}
+labels = [json.loads(l) for l in open(os.path.join(d, "labels.jsonl"))]
+golden = json.load(open(os.path.join(d, "golden.labelled.json")))
+assert len(labels) == len(cases) * len(rules), "labels are not complete"
+assert {r["slug"] for r in labels} == rules, "labels name an unknown rule"
+assert any(not g["expected"] for g in golden) and any(g["expected"] for g in golden), \
+    "need governed and ungoverned cases"
+for c in cases:
+    diff = subprocess.run(["git", "diff", f"{c['merge_commit']}^1", c["merge_commit"]],
+                          cwd=os.path.join(d, "repo"), capture_output=True, text=True, check=True).stdout
+    assert diff.strip(), f"{c['name']}: empty diff"
+PY
+then echo "ok   synthetic corpus builds and is consistent"
+else echo "FAIL synthetic corpus" >&2; fail=1; fi
 exit "$fail"
