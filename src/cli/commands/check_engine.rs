@@ -1208,6 +1208,11 @@ pub(super) struct CheckJson {
     /// declared paths cover a changed file: how many, and which documents.
     #[serde(skip_serializing_if = "scope::UnjudgedCovering::is_empty")]
     unjudged_covering: scope::UnjudgedCovering,
+    /// The rule files under the rules directory that no commit holds as
+    /// they are, which governed this check all the same; absent when there
+    /// are none. See [`crate::rules::uncommitted`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    uncommitted_rules: Vec<String>,
 }
 
 /// One verdict in `--json`, with the decision's title, where in the diff the
@@ -1227,6 +1232,12 @@ pub(super) struct JsonVerdict {
 }
 
 impl CheckJson {
+    /// Name the uncommitted rule `files` that governed this check.
+    pub(super) fn with_uncommitted(mut self, files: Vec<String>) -> Self {
+        self.uncommitted_rules = files;
+        self
+    }
+
     /// Fill in each verdict's title, place in `diff` and link, from the rule
     /// files in `rules_dir` and checkout `root`.
     pub(super) fn locate(mut self, rules_dir: &Path, root: &Path, diff: Option<&str>) -> Self {
@@ -1280,6 +1291,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             verdicts: Vec::new(),
             partial: None,
             unjudged_covering: scope::UnjudgedCovering::default(),
+            uncommitted_rules: Vec::new(),
         },
         Outcome::NoRunner {
             documents_selected,
@@ -1293,6 +1305,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             verdicts: Vec::new(),
             partial: None,
             unjudged_covering: scope::UnjudgedCovering::default(),
+            uncommitted_rules: Vec::new(),
         },
         Outcome::CheckFailed {
             documents_selected,
@@ -1306,6 +1319,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             verdicts: Vec::new(),
             partial: None,
             unjudged_covering: scope::UnjudgedCovering::default(),
+            uncommitted_rules: Vec::new(),
         },
         Outcome::Verdicts {
             selection,
@@ -1342,6 +1356,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
                     .collect(),
                 partial: partial.map(|(judged, total)| PartialCoverage { judged, total }),
                 unjudged_covering: selection.unjudged_covering.clone(),
+                uncommitted_rules: Vec::new(),
             }
         }
     }
