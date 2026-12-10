@@ -1014,6 +1014,30 @@ impl GovernedPlanCheck {
     }
 }
 
+/// `plan-check --json` names the rule files no commit holds, as
+/// `impl-check` does, and its panel adds the same note.
+#[cfg(unix)]
+#[test]
+fn test_plan_check_names_uncommitted_rule_files() {
+    let fixture = GovernedPlanCheck::new("http://127.0.0.1:1");
+    run_git(fixture.repo.path(), &["init", "-q"]);
+    let output = fixture.cmd().arg("--json").assert().success();
+    let report: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(report["status"], "conforming", "{report}");
+    assert_eq!(
+        report["uncommitted_rules"],
+        serde_json::json!([".actual/rules/cross-cutting-token-signing-1c57.md"]),
+        "{report}"
+    );
+    fixture
+        .cmd()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Uncommitted rule file governed this check",
+        ));
+}
+
 /// Wait up to ten seconds for the uploader a command started to deliver to
 /// `mock`, since it sends after the command has returned.
 #[cfg(unix)]
@@ -1688,6 +1712,10 @@ impl GovernedImplCheck {
         )
         .unwrap();
 
+        // Committed, as a reviewed rule is; `oauth.rs` stays changed.
+        run_git(repo.path(), &["add", ".actual"]);
+        run_git(repo.path(), &["commit", "-q", "-m", "rules"]);
+
         let config_dir = tempfile::tempdir().unwrap();
         std::fs::write(
             config_dir.path().join("config.yaml"),
@@ -1755,6 +1783,64 @@ fn test_impl_check_direct_mode_reads_the_diff_from_diff_file() {
             "Conforming: no selected rule was violated.",
         ))
         .stdout(predicate::str::contains("Plan check").not());
+}
+
+/// A rule file no commit holds still governs the check, and every kind of
+/// output names it: `--json`'s `uncommitted_rules`, the panel's note and the
+/// hook's notice. Once it matches the commit again, none of them mentions it.
+#[cfg(unix)]
+#[test]
+fn test_impl_check_names_uncommitted_rule_files_in_every_output() {
+    let fixture = GovernedImplCheck::new("http://127.0.0.1:1");
+    let rule = ".actual/rules/cross-cutting-token-signing-1c57.md";
+    let path = fixture.repo.path().join(rule);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}\nEdited after the last commit.\n")).unwrap();
+    let stdout = |command: &mut Command| {
+        String::from_utf8(command.assert().success().get_output().stdout.clone()).unwrap()
+    };
+    let json = |fixture: &GovernedImplCheck| -> serde_json::Value {
+        let text = stdout(
+            fixture
+                .cmd()
+                .arg("--json")
+                .write_stdin(GovernedImplCheck::DIFF),
+        );
+        serde_json::from_str(&text).unwrap()
+    };
+
+    let report = json(&fixture);
+    assert_eq!(report["status"], "conforming", "{report}");
+    assert_eq!(
+        report["uncommitted_rules"],
+        serde_json::json!([rule]),
+        "{report}"
+    );
+
+    let panel = stdout(fixture.cmd().write_stdin(GovernedImplCheck::DIFF));
+    assert!(
+        panel.contains("Uncommitted rule file governed this check"),
+        "{panel}"
+    );
+    assert!(panel.contains(rule), "{panel}");
+
+    let hook = stdout(
+        fixture
+            .cmd()
+            .arg("--claude-hook")
+            .write_stdin(r#"{"session_id":"uncommitted","hook_event_name":"Stop"}"#),
+    );
+    assert!(
+        hook.contains("Uncommitted rule file governed this check"),
+        "{hook}"
+    );
+    assert!(hook.contains(rule), "{hook}");
+
+    run_git(fixture.repo.path(), &["checkout", "--", ".actual"]);
+    let report = json(&fixture);
+    assert!(report.get("uncommitted_rules").is_none(), "{report}");
+    let panel = stdout(fixture.cmd().write_stdin(GovernedImplCheck::DIFF));
+    assert!(!panel.contains("Uncommitted"), "{panel}");
 }
 
 #[cfg(unix)]

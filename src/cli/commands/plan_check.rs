@@ -165,6 +165,7 @@ use crate::cli::ui::term_size;
 use crate::error::ActualError;
 use crate::rules::check::{ArtifactKind, CheckedRule};
 use crate::rules::scope::{self, Query};
+use crate::rules::uncommitted::{uncommitted_note, uncommitted_rule_files};
 
 #[cfg(feature = "telemetry")]
 use crate::cli::commands::check_engine::send_governance_events;
@@ -203,6 +204,9 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
             !args.no_rank,
         )?;
         println!("{report}");
+        if let Some(note) = uncommitted_note(&uncommitted_rule_files(&root, &rules_dir)) {
+            println!("{note}");
+        }
         return Ok(());
     }
 
@@ -228,7 +232,9 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
 
     let width = term_size::terminal_width();
     if args.json {
-        let check = check_json(&outcome, ArtifactKind::Plan).locate(&rules_dir, &root, None);
+        let check = check_json(&outcome, ArtifactKind::Plan)
+            .locate(&rules_dir, &root, None)
+            .with_uncommitted(uncommitted_rule_files(&root, &rules_dir));
         println!("{}", plan_json(check, folders.as_ref()));
     } else {
         println!(
@@ -241,6 +247,9 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
                 crate::rules::check::ArtifactKind::Plan,
             )
         );
+        if let Some(note) = uncommitted_note(&uncommitted_rule_files(&root, &rules_dir)) {
+            println!("{note}");
+        }
     }
 
     let result = if let Outcome::Verdicts { verdicts, .. } = &outcome {
@@ -474,6 +483,7 @@ fn exec_hook_with(args: &PlanCheckArgs, host: HookHost, raw: &str) {
         }
     };
 
+    let note = uncommitted_note(&uncommitted_rule_files(&root, &rules_dir));
     finish_hook(
         &HookRun {
             host,
@@ -489,7 +499,7 @@ fn exec_hook_with(args: &PlanCheckArgs, host: HookHost, raw: &str) {
             rules_dir: &rules_dir,
             max_rounds: args.max_rounds,
             ask: None,
-            note: None,
+            note: note.as_deref(),
             diff: None,
             turn_files: None,
             codex_ask: args.codex_ask,
