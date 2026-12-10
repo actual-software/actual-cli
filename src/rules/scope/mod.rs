@@ -109,7 +109,7 @@ pub fn resolve(root: &Path, force_rebuild: bool) -> Result<ResolvedIndex, Actual
     let sources = read_rule_sources(root)?;
 
     if !force_rebuild {
-        if let Some(index) = cache::load(&dir, &sources.digest) {
+        if let Some(index) = cache::load(&dir, root, &sources.digest) {
             return Ok(ResolvedIndex {
                 index,
                 source: IndexSource::Cached,
@@ -120,7 +120,7 @@ pub fn resolve(root: &Path, force_rebuild: bool) -> Result<ResolvedIndex, Actual
 
     let report = parse_rule_sources(sources);
     let index = ScopeIndex::build(&report, root, report.digest.clone());
-    cache::store(&dir, &index);
+    cache::store(&dir, root, &index);
     Ok(ResolvedIndex {
         index,
         source: if force_rebuild {
@@ -156,7 +156,7 @@ pub fn resolve_in(
     let sources = read_rule_sources_in(dir)?;
 
     if !force_rebuild {
-        if let Some(index) = cache::load(dir, &sources.digest) {
+        if let Some(index) = cache::load(dir, root, &sources.digest) {
             return Ok(ResolvedIndex {
                 index,
                 source: IndexSource::Cached,
@@ -167,7 +167,7 @@ pub fn resolve_in(
 
     let report = parse_rule_sources(sources);
     let index = ScopeIndex::build(&report, root, report.digest.clone());
-    cache::store(dir, &index);
+    cache::store(dir, root, &index);
     Ok(ResolvedIndex {
         index,
         source: if force_rebuild {
@@ -221,6 +221,40 @@ mod tests {
         assert_eq!(second.index, first.index);
         // A cache hit does not read the rule files, which is the point of it.
         assert!(second.report.is_none());
+    }
+
+    /// Rule paths in the index are relative to the root it was built with, so
+    /// one rules directory used from two roots must not share an entry, in
+    /// either order.
+    #[test]
+    fn test_resolve_in_keeps_a_separate_index_per_root() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guard = EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap());
+        let _clear = EnvGuard::remove("ACTUAL_CONFIG");
+
+        let top = seed(&[("a.md", DOC)]);
+        let dir = rules_dir(top.path());
+        let sub = top.path().join("pkg");
+        std::fs::create_dir(&sub).unwrap();
+        let path_under = |root: &Path| {
+            resolve_in(&dir, root, true).unwrap().index.documents[0]
+                .relative_path
+                .clone()
+        };
+        let (top_path, sub_path) = (path_under(top.path()), path_under(&sub));
+        assert_ne!(top_path, sub_path);
+
+        for (first, second, expected) in [
+            (top.path(), sub.as_path(), &sub_path),
+            (sub.as_path(), top.path(), &top_path),
+        ] {
+            cache::clear_all();
+            resolve_in(&dir, first, false).unwrap();
+            let resolved = resolve_in(&dir, second, false).unwrap();
+            assert_eq!(resolved.source, IndexSource::Built);
+            assert_eq!(&resolved.index.documents[0].relative_path, expected);
+        }
     }
 
     #[test]
