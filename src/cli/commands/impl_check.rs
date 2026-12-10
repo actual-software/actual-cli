@@ -853,6 +853,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     let diff_text = diff.text;
     if diff_text.trim().is_empty() {
         if let Some(note) = &note {
+            record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
             emit(host.notice(note));
             return;
         }
@@ -2822,6 +2823,63 @@ mod tests {
         let (notice, count) = stop_and_count_not_checked(&mut args, repo.path());
 
         assert!(notice.starts_with("impl-check could not read"), "{notice}");
+        assert_eq!(count, 1);
+    }
+
+    /// git refuses the whole add when a repository in the tree has no commit.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_a_nested_repository_without_a_commit_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let nested = repo.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        run_git(&nested, &["init", "-q"]);
+        std::fs::write(nested.join("lib.rs"), "fn nested() {}\n").unwrap();
+
+        let (notice, count) = stop_and_count_not_checked(&mut base_args(), repo.path());
+
+        assert!(
+            notice.contains("does not have a commit checked out"),
+            "{notice}"
+        );
+        assert_eq!(count, 1);
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_a_file_that_is_not_utf8_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        std::fs::write(repo.path().join("notes.txt"), b"caf\xe9\n").unwrap();
+
+        let (notice, count) = stop_and_count_not_checked(&mut base_args(), repo.path());
+
+        assert!(notice.contains("not valid UTF-8"), "{notice}");
+        assert_eq!(count, 1);
+    }
+
+    /// Every changed file was left out for size, so nothing was judged.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_a_change_with_every_file_too_large_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        std::fs::write(
+            repo.path().join("bundle.min.js"),
+            "x".repeat(DIFF_PART_BYTES + 1),
+        )
+        .unwrap();
+
+        let (notice, count) = stop_and_count_not_checked(&mut base_args(), repo.path());
+
+        assert!(notice.contains("bundle.min.js"), "{notice}");
         assert_eq!(count, 1);
     }
 
