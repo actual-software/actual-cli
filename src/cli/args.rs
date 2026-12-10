@@ -1290,7 +1290,10 @@ pub struct AdrCreateArgs {
     /// `accepted` governs at once; `draft` is read by no check until it's
     /// published. Signed out only `accepted` is taken, since a draft lives
     /// in Actual AI. Signed in it defaults to accepted at a terminal and
-    /// draft when no person is at one.
+    /// draft when no person is at one. In a coding agent's shell (Claude
+    /// Code, Codex or Cursor) it is a draft signed in or out, a signed-out
+    /// one written under docs/adr/ with no rule file, and `accepted` is
+    /// refused.
     #[arg(long, value_enum)]
     pub status: Option<crate::api::adr_types::SaveStatus>,
 

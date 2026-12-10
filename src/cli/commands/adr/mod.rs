@@ -52,6 +52,9 @@ use crate::rules::types::RuleLevel;
 /// files'. `check`, `discover`, `normalize` and `refresh` read the files on
 /// both.
 pub fn exec(args: &AdrArgs) -> Result<(), ActualError> {
+    if let Some(agent) = coding_agent() {
+        refuse_for_agent(&args.action, agent)?;
+    }
     if signed_in() {
         exec_signed_in(&args.action)
     } else {
@@ -185,6 +188,101 @@ fn unconnected_note(command: &str, reason: &str) -> String {
 /// agent's shell tool, a script and CI all run without one.
 fn interactive() -> bool {
     std::io::stdin().is_terminal()
+}
+
+/// Whether a person, not a coding agent, is at the terminal: [`interactive`],
+/// and no agent's variables in this process. An agent that gives its shell a
+/// terminal is still an agent.
+fn a_person_decides() -> bool {
+    interactive() && coding_agent().is_none()
+}
+
+/// The coding agent this run was started under (`claude-code`, `codex` or
+/// `cursor`), from the variables those agents set on the commands their
+/// shell tools run, as telemetry's `actual.agent.host` reads them; `None` at
+/// an ordinary terminal, in a script or in CI.
+///
+/// Not a proof: an agent that clears its own environment passes for a
+/// person, and a terminal an agent opened carries its variables. It keeps an
+/// agent's default shell from making a decision govern on its own, the way
+/// `check-override` keeps one from overriding its own denial.
+pub(crate) fn coding_agent() -> Option<&'static str> {
+    coding_agent_in(|name| std::env::var(name).ok())
+}
+
+fn coding_agent_in(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    match crate::cli::commands::hook_host::agent_host(var) {
+        "other" => None,
+        agent => Some(agent),
+    }
+}
+
+/// The command `action` runs as and why a coding agent may not run it, when
+/// it may not: anything that makes a decision govern, changes one that
+/// governs, or accepts a suggestion is a person's decision. Anyone may
+/// propose one, so `create` and `normalize --push` with no `--status` save
+/// drafts under an agent, and only an explicit `--status accepted` is
+/// refused.
+fn agent_refusal(action: &AdrAction) -> Option<(&'static str, &'static str)> {
+    match action {
+        AdrAction::Publish(_) => Some(("publish", "makes a decision govern")),
+        AdrAction::Accept(_) => Some(("accept", "accepts a suggestion as a decision")),
+        AdrAction::Update(_) => Some(("update", "changes a decision's policies, levels or scope")),
+        AdrAction::Create(a) if a.status == Some(SaveStatus::Accepted) => Some((
+            "create",
+            "writes a decision that governs at once; leave `--status` out and it saves a draft \
+             for a person to publish",
+        )),
+        AdrAction::Normalize(a) if a.push && a.status == Some(SaveStatus::Accepted) => Some((
+            "normalize",
+            "sends decisions to Actual AI as accepted; leave `--status` out and they are sent \
+             as drafts",
+        )),
+        _ => None,
+    }
+}
+
+/// Refuse `action` under coding agent `agent` when [`agent_refusal`] says
+/// to, reporting the run as its command family reports a refusal.
+fn refuse_for_agent(action: &AdrAction, agent: &str) -> Result<(), ActualError> {
+    let Some((command, what)) = agent_refusal(action) else {
+        return Ok(());
+    };
+    let run = telemetry::Run::start();
+    let result: Result<(), ActualError> = Err(ActualError::AdrNotAllowed(agent_refusal_text(
+        command, what, agent,
+    )));
+    match action {
+        AdrAction::Create(a) => {
+            let creation = if signed_in() {
+                telemetry::Creation::cloud(a.file.is_some())
+            } else {
+                telemetry::Creation::local()
+            };
+            telemetry::report_create(&run, &creation, &result);
+        }
+        AdrAction::Normalize(_) => {
+            telemetry::report_normalize(&run, telemetry::NormalizeCounts::default(), &result)
+        }
+        _ => {
+            let pathway = if signed_in() {
+                telemetry::CLOUD
+            } else {
+                telemetry::LOCAL
+            };
+            telemetry::report_review(&run, pathway, command, None, &result);
+        }
+    }
+    result
+}
+
+fn agent_refusal_text(command: &str, what: &str, agent: &str) -> String {
+    format!(
+        "`actual adr {command}` was refused: it {what}, and it is running in a coding agent's \
+         shell ({agent}), so no person decided it. Nothing was changed. A person runs it from an \
+         ordinary terminal. An agent can propose a decision with `actual adr create`, which \
+         saves a draft."
+    )
 }
 
 /// The status a signed-in `create` from flags or `--file` uses: the flag,
@@ -392,6 +490,74 @@ mod tests {
         run(&["init", "-q"]);
         if let Some(url) = url {
             run(&["remote", "add", "origin", url]);
+        }
+    }
+
+    /// The `adr` action `argv` (after `actual adr`) parses to.
+    fn adr_action(argv: &[&str]) -> AdrAction {
+        use clap::Parser;
+        let argv = ["actual", "adr"].iter().chain(argv).copied();
+        match crate::cli::args::Cli::try_parse_from(argv).unwrap().command {
+            crate::cli::args::Command::Adr(args) => args.action,
+            other => panic!("not an adr command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_agent_is_read_from_the_variables_agents_set() {
+        let none = |_: &str| None;
+        assert_eq!(coding_agent_in(none), None);
+        let claude = |name: &str| (name == "CLAUDECODE").then(|| "1".to_string());
+        assert_eq!(coding_agent_in(claude), Some("claude-code"));
+        let codex = |name: &str| (name == "CODEX_THREAD_ID").then(|| "t".to_string());
+        assert_eq!(coding_agent_in(codex), Some("codex"));
+        let cursor = |name: &str| (name == "CURSOR_AGENT").then(|| "1".to_string());
+        assert_eq!(coding_agent_in(cursor), Some("cursor"));
+    }
+
+    #[test]
+    fn an_agent_cannot_make_a_decision_govern() {
+        for (argv, command) in [
+            (&["publish", "x"][..], "publish"),
+            (&["accept", "x"], "accept"),
+            (&["update", "x", "--title", "New"], "update"),
+            (&["create", "Use Redis", "--status", "accepted"], "create"),
+            (
+                &["normalize", "--all", "--push", "--status", "accepted"],
+                "normalize",
+            ),
+        ] {
+            let action = adr_action(argv);
+            let (refused, _) = agent_refusal(&action).unwrap_or_else(|| panic!("{argv:?}"));
+            assert_eq!(refused, command);
+            let err = refuse_for_agent(&action, "claude-code").unwrap_err();
+            assert!(matches!(err, ActualError::AdrNotAllowed(_)), "{err}");
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!("`actual adr {command}` was refused")),
+                "{text}"
+            );
+            assert!(text.contains("claude-code"), "{text}");
+            assert!(text.contains("Nothing was changed"), "{text}");
+            assert_eq!(err.exit_code(), 3);
+        }
+    }
+
+    #[test]
+    fn an_agent_may_propose_a_decision_and_read_them() {
+        for argv in [
+            &["create", "Use Redis"][..],
+            &["create", "Use Redis", "--status", "draft"],
+            &["normalize", "--all", "--push"],
+            &["normalize", "--all"],
+            &["list"],
+            &["show", "x"],
+            &["check"],
+            &["discover"],
+        ] {
+            let action = adr_action(argv);
+            assert!(agent_refusal(&action).is_none(), "{argv:?}");
+            assert!(refuse_for_agent(&action, "codex").is_ok());
         }
     }
 

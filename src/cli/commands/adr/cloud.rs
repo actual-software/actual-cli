@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use super::telemetry::{self, Creation, Reviewed};
 use super::{
-    content_from_flags, interactive, json_text, missing_level, pick_repo, rule_spelling, runtime,
-    save_status, session, Repo, RepoPick, Session,
+    a_person_decides, content_from_flags, json_text, missing_level, pick_repo, rule_spelling,
+    runtime, save_status, session, Repo, RepoPick, Session,
 };
 use crate::adr::context_file::{self, js_trim, ContextFile};
 use crate::adr::files::{self, DecisionFile, RenameOutcome};
@@ -276,8 +276,14 @@ pub(super) fn exec_create(args: &AdrCreateArgs) -> Result<(), ActualError> {
     let run = telemetry::Run::start();
     let mut creation = Creation::cloud(args.file.is_some());
     let dir = args.root.clone().unwrap_or_else(resolve_cwd);
-    let result = runtime()
-        .and_then(|rt| rt.block_on(run_create_noting(args, &dir, interactive(), &mut creation)));
+    let result = runtime().and_then(|rt| {
+        rt.block_on(run_create_noting(
+            args,
+            &dir,
+            a_person_decides(),
+            &mut creation,
+        ))
+    });
     telemetry::report_create(&run, &creation, &result);
     print!("{}", result?);
     Ok(())
@@ -2782,7 +2788,7 @@ mod tests {
                     "actual.adr.decision_id": id,
                     "actual.adr.command.outcome": outcome,
                     "actual.adr.command.exit_code": code,
-                    "actual.adr.command.stdin_is_terminal": interactive(),
+                    "actual.adr.command.stdin_is_terminal": super::super::interactive(),
                 })
             );
             let sent = record.to_string().to_lowercase();

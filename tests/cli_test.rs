@@ -6,8 +6,24 @@ use predicates::prelude::*;
 fn cmd() -> Command {
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("actual");
     cmd.env_remove("ACTUAL_TOKEN");
+    // The tests may run inside a coding agent's shell; a test that wants one
+    // sets its variables itself.
+    for agent_var in AGENT_VARS {
+        cmd.env_remove(agent_var);
+    }
     cmd
 }
+
+/// The variables coding agents set on what they start, which `actual` reads
+/// to tell an agent's shell from a person's terminal.
+const AGENT_VARS: [&str; 6] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CURSOR_AGENT",
+    "ACTUAL_HOOK_HOST",
+];
 
 #[test]
 fn test_help() {
@@ -3855,6 +3871,73 @@ fn test_adr_commands_work_on_docs_adr_signed_out() {
     assert_eq!(count(".actual/rules"), 1);
     run(&["delete", &id]);
     assert_eq!((count("docs/adr"), count(".actual/rules")), (0, 0));
+}
+
+/// Signed out, a coding agent's shell can propose a decision but not make one
+/// govern: `create` saves a draft with no rule file, and `publish`, `update`
+/// and `create --status accepted` are refused with nothing changed. A person
+/// at an ordinary terminal publishes the draft.
+#[test]
+fn test_adr_an_agent_proposes_and_a_person_publishes_signed_out() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = |args: &[&str]| {
+        let mut cmd = home_cmd(home.path());
+        cmd.current_dir(dir.path())
+            .env("CLAUDECODE", "1")
+            .arg("adr")
+            .args(args);
+        cmd
+    };
+    let rule_files = || {
+        std::fs::read_dir(dir.path().join(".actual/rules"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    };
+    let created = agent(&[
+        "create",
+        "Use Redis for sessions",
+        "--policy",
+        "MUST: Store sessions in Redis.",
+        "--json",
+    ])
+    .assert()
+    .success()
+    .get_output()
+    .stdout
+    .clone();
+    let created: serde_json::Value = serde_json::from_slice(&created).unwrap();
+    assert_eq!(created["status"], "draft", "{created}");
+    let id = created["adr_id"].as_str().unwrap().to_string();
+    assert_eq!(rule_files(), 0, "a draft governs nothing");
+
+    for args in [
+        vec!["publish", id.as_str()],
+        vec!["update", id.as_str(), "--title", "Use Redis 8"],
+        vec![
+            "create",
+            "Use Postgres",
+            "--policy",
+            "MUST: Use Postgres.",
+            "--status",
+            "accepted",
+        ],
+    ] {
+        let before = tree(dir.path());
+        let stderr = agent(&args).assert().code(3).get_output().stderr.clone();
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(stderr.contains("was refused"), "{args:?}: {stderr}");
+        assert!(stderr.contains("claude-code"), "{args:?}: {stderr}");
+        assert_eq!(tree(dir.path()), before, "{args:?} changed a file");
+    }
+
+    // A person publishes it, and it governs.
+    home_cmd(home.path())
+        .current_dir(dir.path())
+        .args(["adr", "publish", &id])
+        .assert()
+        .success();
+    assert_eq!(rule_files(), 1);
 }
 
 /// Every file under `root` with its bytes, by path.
