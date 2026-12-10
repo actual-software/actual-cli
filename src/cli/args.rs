@@ -1152,7 +1152,10 @@ pub struct AdrNormalizeArgs {
 
     /// A JSON file of extractions, keyed by each doc's path from the
     /// repository root, used instead of a model. Each field an extraction
-    /// sets replaces what the doc's layout gave.
+    /// sets replaces what the doc's layout gave. Policies it sets are an
+    /// inference, as a model's are: they govern only once a person confirms
+    /// them through the question or `--answers`, and with `--yes` the
+    /// decision is written as a draft.
     #[arg(long, value_name = "FILE")]
     pub extracted: Option<std::path::PathBuf>,
 
