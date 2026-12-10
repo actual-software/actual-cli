@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::local::{cloud_decisions, CloudComparison};
 use super::telemetry::{self, NormalizeCounts, SurveyCounts};
-use super::{interactive, json_text, runtime, save_status, today};
+use super::{a_person_decides, json_text, runtime, save_status, today};
 use crate::adr::context_file::{js_trim, ContextFile};
 use crate::adr::discovery::{self, relative, Action, Entry, State};
 use crate::adr::files::{self, DECISION_DIR, RULES_DIR};
@@ -441,7 +441,7 @@ fn normalize_and_print(
     let root = args.root.clone().unwrap_or_else(resolve_cwd);
     let terminal = RealTerminal::default();
     let ask: Option<&dyn TerminalIO> =
-        (interactive() && !args.yes && !args.api.json).then_some(&terminal);
+        (a_person_decides() && !args.yes && !args.api.json).then_some(&terminal);
     // Probing a runner starts a runtime of its own, so it runs on a thread
     // outside the one driving this command.
     let resolve = || {
@@ -463,7 +463,7 @@ fn normalize_and_print(
     };
     let progress = Progress::new(args.api.json);
     let today = today();
-    let push_as = save_status(args.status, interactive());
+    let push_as = save_status(args.status, a_person_decides());
     let normalizing = run_normalize(args, &root, &today, ask, push_as, &progress, resolve);
     let report = runtime()?.block_on(normalizing)?;
     *counts = normalize_counts(counts, &report);
