@@ -248,7 +248,8 @@ fn role(command: &Command) -> Role {
         | Command::Runners
         | Command::Models(_)
         | Command::Cache(_)
-        | Command::Stats(_) => Role::Command,
+        | Command::Stats(_)
+        | Command::Mcp(_) => Role::Command,
         Command::Version(_)
         | Command::SelfUpdate(_)
         | Command::Plugin(_)

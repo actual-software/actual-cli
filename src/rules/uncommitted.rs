@@ -5,7 +5,7 @@
 //! it. Each check names such files in its output, the way it names a check
 //! that did not run, so a person can see which rules nobody has committed.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// How many uncommitted rule files a note names before it counts the rest.
@@ -17,6 +17,14 @@ const NAMED: usize = 5;
 /// Empty when `root` isn't in a git checkout or git can't be run, since then
 /// there is no commit to compare with.
 pub fn uncommitted_rule_files(root: &Path, rules_dir: &Path) -> Vec<String> {
+    uncommitted_in(root, rules_dir)
+        .map(|(_, files)| files)
+        .unwrap_or_default()
+}
+
+/// [`uncommitted_rule_files`] with the top of the checkout they are relative
+/// to, or `None` when there is no git checkout to compare with.
+pub fn uncommitted_in(root: &Path, rules_dir: &Path) -> Option<(PathBuf, Vec<String>)> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -30,24 +38,23 @@ pub fn uncommitted_rule_files(root: &Path, rules_dir: &Path) -> Vec<String> {
             "--",
         ])
         .arg(rules_dir)
-        .output();
-    let Some(output) = output.ok().filter(|o| o.status.success()) else {
-        return Vec::new();
-    };
-    let top = git_top(root);
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let top = git_top(root)?;
     let mut files: Vec<String> = parse_porcelain(&output.stdout)
         .into_iter()
         .filter(|path| path.ends_with(".md"))
         // A deleted rule file governs nothing.
-        .filter(|path| top.as_deref().is_none_or(|top| top.join(path).is_file()))
+        .filter(|path| top.join(path).is_file())
         .collect();
     files.sort();
     files.dedup();
-    files
+    Some((top, files))
 }
 
 /// The top of the git checkout `root` is in.
-fn git_top(root: &Path) -> Option<std::path::PathBuf> {
+fn git_top(root: &Path) -> Option<PathBuf> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -56,7 +63,7 @@ fn git_top(root: &Path) -> Option<std::path::PathBuf> {
         .ok()
         .filter(|o| o.status.success())?;
     let top = String::from_utf8(output.stdout).ok()?;
-    Some(std::path::PathBuf::from(top.trim_end_matches(['\n', '\r'])))
+    Some(PathBuf::from(top.trim_end_matches(['\n', '\r'])))
 }
 
 /// The paths of `git status --porcelain=v1 -z --no-renames` output: each
