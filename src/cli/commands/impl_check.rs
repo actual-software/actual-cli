@@ -79,7 +79,8 @@ use std::path::{Path, PathBuf};
 use crate::cli::args::ImplCheckArgs;
 use crate::cli::commands::check_engine::{
     self, capped_read, check_json, deny_summary, direct_decision, emit, emit_status, finish_hook,
-    record_direct_round, render_panel, run_pipeline, run_pipeline_filtered, HookRun, Outcome,
+    record_direct_round, record_not_checked, render_panel, run_pipeline, run_pipeline_filtered,
+    HookRun, Outcome,
 };
 use crate::cli::commands::codex_rollout;
 use crate::cli::commands::governance_session::{self, GovernanceSession, TurnStart};
@@ -840,6 +841,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     let diff = match working_tree_diff_from(&root, base.as_deref().unwrap_or("HEAD")) {
         Ok(diff) => diff.fit_parts(args.parts_allowed()),
         Err(e) => {
+            record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
             emit(host.notice(&format!(
                 "impl-check could not read the working-tree diff in {}: {e}",
                 root.display()
@@ -908,6 +910,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     ) {
         Ok(run) => run,
         Err(e) => {
+            record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
             emit(host.notice(&format!(
                 "impl-check could not read {}: {e}",
                 rules_dir.display()
@@ -2743,6 +2746,83 @@ mod tests {
                 && notice.ends_with("Review it yourself: bundle.min.js"),
             "{out:?}"
         );
+    }
+
+    /// A round that judged nothing still ends the turn unchecked, so the
+    /// session summary must count it. Runs one Stop in `repo` and returns the
+    /// notice it showed and the count it left.
+    #[cfg(feature = "telemetry")]
+    fn stop_and_count_not_checked(args: &mut ImplCheckArgs, repo: &StdPath) -> (String, u32) {
+        args.repo = Some(repo.to_path_buf());
+        let out = stop(args, "sess-not-checked");
+        assert_eq!(out.len(), 1, "{out:?}");
+        let rules_dir = args
+            .rules_dir
+            .clone()
+            .unwrap_or_else(|| crate::rules::rules_dir(repo));
+        let count = governance_session::load("sess-not-checked", &rules_dir)
+            .checks
+            .not_checked;
+        let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
+        (notice.to_string(), count)
+    }
+
+    /// The diff is unknown when git fails outright, here outside a
+    /// repository: the notice says so and the turn is counted.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_a_diff_it_cannot_read_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let not_a_repo = tempdir().unwrap();
+
+        let (notice, count) = stop_and_count_not_checked(&mut base_args(), not_a_repo.path());
+
+        assert!(
+            notice.starts_with("impl-check could not read the working-tree diff"),
+            "{notice}"
+        );
+        assert_eq!(count, 1);
+    }
+
+    /// Without a session id there is no session to count in, and none is made.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_nothing_without_a_session_id() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let not_a_repo = tempdir().unwrap();
+        let mut args = base_args();
+        args.repo = Some(not_a_repo.path().to_path_buf());
+
+        super::super::check_engine::tests::take_emitted();
+        exec_hook_with(&args, HookHost::Claude, "{}");
+
+        assert_eq!(super::super::check_engine::tests::take_emitted().len(), 1);
+        let sessions = governance_session::sessions_dir().unwrap();
+        assert!(!sessions.exists() || sessions.read_dir().unwrap().next().is_none());
+    }
+
+    /// Rules that cannot be read leave the turn unchecked too.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_unreadable_rules_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 3 }\n").unwrap();
+        let not_a_dir = repo.path().join("rules-dir-is-a-file");
+        std::fs::write(&not_a_dir, "not a directory").unwrap();
+        let mut args = base_args();
+        args.rules_dir = Some(not_a_dir);
+
+        let (notice, count) = stop_and_count_not_checked(&mut args, repo.path());
+
+        assert!(notice.starts_with("impl-check could not read"), "{notice}");
+        assert_eq!(count, 1);
     }
 
     /// The implementation gate ranks before it judges, and `--no-rank` leaves
