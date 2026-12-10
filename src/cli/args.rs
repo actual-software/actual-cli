@@ -471,6 +471,15 @@ pub enum Command {
     /// breaches and overrides per ADR, read from local logs only
     Stats(StatsArgs),
 
+    /// Serve the read-only checks to an MCP client over stdio
+    ///
+    /// Speaks the Model Context Protocol on standard input and output, with no
+    /// network listener, so a chat agent such as Claude Desktop, or a coding
+    /// agent, can call impl_check, plan_check, rules_list, adr_list and stats.
+    /// No tool creates, publishes, accepts or changes a decision, or overrides
+    /// a rule. See https://docs.actual.ai/cli/mcp.
+    Mcp(McpArgs),
+
     /// Internal: drain the scope-telemetry spool once, then exit.
     ///
     /// Spawned as a detached child process by `rules select`, `plan-check`,
@@ -1625,6 +1634,15 @@ pub struct StatsArgs {
     /// Print the report as JSON
     #[arg(long)]
     pub json: bool,
+}
+
+/// Arguments for the `mcp` command
+#[derive(Parser, Debug)]
+pub struct McpArgs {
+    /// Serve only repositories inside this folder (repeatable). With none,
+    /// any absolute repository path a client names is served.
+    #[arg(long = "root", value_name = "DIR")]
+    pub roots: Vec<std::path::PathBuf>,
 }
 
 /// The period `actual stats` reports on.

@@ -62,6 +62,12 @@ pub fn exec(args: &AdrArgs) -> Result<(), ActualError> {
     }
 }
 
+/// The decision files under `docs/adr/` in the checkout at `root`, as
+/// signed-out `adr list --json` shows them, all of them. Reads only files.
+pub(crate) fn decision_files(root: &Path) -> Vec<serde_json::Value> {
+    signed_out::file_decisions(root)
+}
+
 /// Whether a sign-in is stored. A credentials file that can't be read
 /// counts, so the command takes Actual AI's pathway and says what's wrong
 /// with it.

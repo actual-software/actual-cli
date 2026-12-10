@@ -935,6 +935,10 @@ return to Claude Code: a round that blocks puts it in the denial the agent
 reads, and a round that lets the plan or diff through shows it as a notice. From
 there it can reach the provider running the agent.
 
+### The MCP server (`actual mcp`)
+
+`actual mcp` sends no telemetry event of its own. It answers an MCP client on standard input and output and opens no network listener. Its `impl_check`, `plan_check` and `stats` tools run `actual impl-check --json`, `actual plan-check --json` and `actual stats --json`, which send exactly what those commands send when you run them in a terminal, as described above, and add to the local enforcement log below in the same way. `impl_check` and `plan_check` send the diff or plan to your configured AI provider as described under "Plan and diff checks". `rules_list` and `adr_list` only read the files under `.actual/rules/` and `docs/adr/` and run `git status` on `.actual/rules/`, and send nothing. Its own path sends no event because every call that reaches Actual or a provider already goes through a command that reports itself, and a second event per call would count each check twice.
+
 ### Local enforcement log (stays on your machine)
 
 `plan-check` and `impl-check` add one line to `enforcement.jsonl` in the user config directory (by default `~/.actualai/actual/`) for each round that reaches a verdict, whether a Claude Code or Codex hook ran the check or you ran the command. A round that reaches no verdict, because nothing applied, no runner was available or the judge call failed, adds nothing. `actual stats` reads this file, along with `plan-check-overrides.log`, to show how enforcement went on your machine. The CLI never uploads it and no telemetry event reads it.

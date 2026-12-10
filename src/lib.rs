@@ -58,6 +58,7 @@ pub fn run(cli: Cli) -> Result<(), ActualError> {
         Command::ImplCheck(args) => cli::commands::impl_check::exec(args),
         Command::Session(args) => cli::commands::session_summary::exec(args),
         Command::Stats(args) => cli::commands::stats::exec(args),
+        Command::Mcp(args) => cli::commands::mcp::exec(args),
         Command::TelemetryFlush => cli::commands::telemetry_flush::exec(),
         Command::RankPrompt => cli::commands::task_rank::exec_rank_prompt(),
         Command::SessionEnded => cli::commands::session_end::exec(),

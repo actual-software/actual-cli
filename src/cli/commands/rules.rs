@@ -214,7 +214,7 @@ fn relative_to(root: &Path, path: &Path) -> String {
         .to_string()
 }
 
-fn render_json(report: &RuleSetLoadReport, root: &Path) -> String {
+pub(crate) fn render_json(report: &RuleSetLoadReport, root: &Path) -> String {
     let payload = JsonReport {
         rules_dir: report.rules_dir.display().to_string(),
         summary: JsonSummary {
