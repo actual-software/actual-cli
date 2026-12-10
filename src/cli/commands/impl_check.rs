@@ -2654,6 +2654,39 @@ mod tests {
         }
     }
 
+    /// The two fixes together: git refuses the add over a repository with no
+    /// commit, and the retry must not hand git the rules exclude, which fails
+    /// when `.gitignore` hides `.actual`.
+    #[test]
+    fn test_working_tree_diff_reads_a_gitignored_rules_dir_beside_a_nested_repository_with_no_commit(
+    ) {
+        for pattern in ["*.actual", ".actual/", ".actual/rules/"] {
+            let repo = git_repo_with_baseline();
+            let rules = repo.path().join(crate::rules::RULES_DIR_NAME);
+            std::fs::create_dir_all(&rules).unwrap();
+            std::fs::write(rules.join("kafka.md"), "# Use Kafka\n").unwrap();
+            std::fs::write(repo.path().join(".gitignore"), format!("{pattern}\n")).unwrap();
+            let nested = repo.path().join("nested");
+            std::fs::create_dir(&nested).unwrap();
+            run_git(&nested, &["init", "-q"]);
+            std::fs::write(nested.join("lib.rs"), "fn nested() {}\n").unwrap();
+            std::fs::write(repo.path().join("producer.rs"), "fn produce() {}\n").unwrap();
+
+            let diff = working_tree_diff(repo.path()).unwrap_or_else(|e| panic!("{pattern}: {e}"));
+            assert!(
+                diff.text.contains("+fn produce() {}"),
+                "{pattern}: {}",
+                diff.text
+            );
+            assert!(!diff.text.contains("Use Kafka"), "{pattern}: {}", diff.text);
+            assert!(!diff.text.contains("nested"), "{pattern}: {}", diff.text);
+            assert!(
+                skipped_note(&diff).unwrap().ends_with(": nested"),
+                "{pattern}"
+            );
+        }
+    }
+
     /// A rule file committed during the turn stays out of the diff against
     /// the turn's start too.
     #[test]
