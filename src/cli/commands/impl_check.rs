@@ -2822,8 +2822,46 @@ mod tests {
 
         let (notice, count) = stop_and_count_not_checked(&mut args, repo.path());
 
-        assert!(notice.starts_with("impl-check could not read"), "{notice}");
+        assert!(notice.contains("rules-dir-is-a-file"), "{notice}");
+        assert!(!notice.contains("working-tree diff"), "{notice}");
         assert_eq!(count, 1);
+    }
+
+    /// A Stop that judges nothing because there is nothing to judge is not an
+    /// unchecked turn: the session summary counts none and records no check.
+    #[cfg(feature = "telemetry")]
+    fn assert_stop_counts_nothing(repo: &StdPath) {
+        let mut args = base_args();
+        args.repo = Some(repo.to_path_buf());
+        let out = stop(&args, "sess-clean");
+        assert_eq!(out.len(), 1, "{out:?}");
+        let stored = governance_session::load("sess-clean", &crate::rules::rules_dir(repo));
+        assert_eq!(stored.checks.not_checked, 0);
+        assert!(stored.last_check.is_none());
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_leaves_a_clean_repository_uncounted() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+
+        assert_stop_counts_nothing(repo.path());
+    }
+
+    /// A change that no rule covers is a normal pass, not a missed check.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_leaves_a_change_no_rule_applies_to_uncounted() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 3 }\n").unwrap();
+
+        assert_stop_counts_nothing(repo.path());
     }
 
     /// git refuses the whole add when a repository in the tree has no commit.
