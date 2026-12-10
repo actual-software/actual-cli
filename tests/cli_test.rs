@@ -6,8 +6,24 @@ use predicates::prelude::*;
 fn cmd() -> Command {
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("actual");
     cmd.env_remove("ACTUAL_TOKEN");
+    // The tests may run inside a coding agent's shell; a test that wants one
+    // sets its variables itself.
+    for agent_var in AGENT_VARS {
+        cmd.env_remove(agent_var);
+    }
     cmd
 }
+
+/// The variables coding agents set on what they start, which `actual` reads
+/// to tell an agent's shell from a person's terminal.
+const AGENT_VARS: [&str; 6] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CURSOR_AGENT",
+    "ACTUAL_HOOK_HOST",
+];
 
 #[test]
 fn test_help() {
@@ -4020,20 +4036,8 @@ fn test_adr_commands_work_on_docs_adr_signed_out() {
     assert!(run(&["update", &id, "--title", "Use Postgres 16"]).contains("Updated"));
     assert_eq!(count(".actual/rules"), 1);
 
-    // None of these leaves a file under docs/adr/ in a status other than accepted.
+    // These need Actual AI, and change nothing signed out.
     assert!(refused(&["unpublish", &id], 2).contains("actual adr delete"));
-    let draft = refused(
-        &[
-            "create",
-            "Use Redis",
-            "--policy",
-            "MUST: Use Redis.",
-            "--status",
-            "draft",
-        ],
-        2,
-    );
-    assert!(draft.contains("actual login"), "{draft}");
     assert!(refused(&["create", "--all"], 2).contains("actual login"));
     let file = std::fs::read_dir(dir.path().join("docs/adr"))
         .unwrap()
@@ -4055,6 +4059,86 @@ fn test_adr_commands_work_on_docs_adr_signed_out() {
     assert_eq!(count(".actual/rules"), 1);
     run(&["delete", &id]);
     assert_eq!((count("docs/adr"), count(".actual/rules")), (0, 0));
+}
+
+/// Signed out, a coding agent's shell gets safe defaults, not refusals:
+/// `create` saves a draft with no rule file, and an explicit governing
+/// command (`publish`, `create --status accepted`) runs as asked, since the
+/// agent's permission prompt decides whether it may run one. With no agent,
+/// `create --status draft` saves a draft too.
+#[test]
+fn test_adr_an_agent_gets_drafts_by_default_signed_out() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = |agent: bool, args: &[&str]| {
+        let mut cmd = home_cmd(home.path());
+        cmd.current_dir(dir.path()).arg("adr").args(args);
+        if agent {
+            cmd.env("CLAUDECODE", "1");
+        }
+        cmd
+    };
+    let rule_files = || {
+        std::fs::read_dir(dir.path().join(".actual/rules"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    };
+    let created = |agent: bool, args: &[&str]| -> serde_json::Value {
+        let out = run(agent, args)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+
+    let drafted = created(
+        true,
+        &[
+            "create",
+            "Use Redis for sessions",
+            "--policy",
+            "MUST: Store sessions in Redis.",
+        ],
+    );
+    assert_eq!(drafted["status"], "draft", "{drafted}");
+    assert_eq!(rule_files(), 0, "a draft governs nothing");
+
+    // The agent publishes it when told to, and it governs.
+    let id = drafted["adr_id"].as_str().unwrap();
+    run(true, &["publish", id]).assert().success();
+    assert_eq!(rule_files(), 1);
+
+    let accepted = created(
+        true,
+        &[
+            "create",
+            "Use Postgres",
+            "--policy",
+            "MUST: Use Postgres.",
+            "--status",
+            "accepted",
+        ],
+    );
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    assert_eq!(rule_files(), 2);
+
+    // A person's or a script's `--status draft` saves a draft as well.
+    let person = created(
+        false,
+        &[
+            "create",
+            "Use Kafka for events",
+            "--policy",
+            "MUST: Publish events to Kafka.",
+            "--status",
+            "draft",
+        ],
+    );
+    assert_eq!(person["status"], "draft", "{person}");
+    assert_eq!(rule_files(), 2);
 }
 
 /// Every file under `root` with its bytes, by path.

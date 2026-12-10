@@ -1300,9 +1300,11 @@ pub struct AdrCreateArgs {
     pub scope: Vec<String>,
 
     /// `accepted` governs at once; `draft` is read by no check until it's
-    /// published. Signed out only `accepted` is taken, since a draft lives
-    /// in Actual AI. Signed in it defaults to accepted at a terminal and
-    /// draft when no person is at one.
+    /// published, and signed out it is written under docs/adr/ with no rule
+    /// file. Without it, `create` saves an accepted decision at a terminal,
+    /// and a draft when no person is at one or in a coding agent's shell
+    /// (Claude Code, Codex or Cursor). Signed out, a script's `create`
+    /// still saves an accepted one.
     #[arg(long, value_enum)]
     pub status: Option<crate::api::adr_types::SaveStatus>,
 
