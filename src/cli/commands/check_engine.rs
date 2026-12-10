@@ -5993,7 +5993,7 @@ pub(crate) mod tests {
             digest: digest.clone(),
         };
         let index = crate::rules::scope::ScopeIndex::build(&report, root.path(), digest);
-        crate::rules::scope::cache::store(&rules_dir, &index);
+        crate::rules::scope::cache::store(&rules_dir, root.path(), &index);
 
         let bin = tempdir().unwrap();
         let _binary = EnvGuard::set(

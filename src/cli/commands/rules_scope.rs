@@ -1782,7 +1782,7 @@ mod tests {
         scope::resolve(other.path(), true).unwrap();
         let other_dir = crate::rules::rules_dir(other.path());
         let other_digest = digest_of(other.path());
-        assert!(scope::cache::load(&other_dir, &other_digest).is_some());
+        assert!(scope::cache::load(&other_dir, other.path(), &other_digest).is_some());
 
         let root = sample();
         let args = RulesIndexArgs {
@@ -1794,12 +1794,12 @@ mod tests {
         assert!(exec_index(&args).is_ok());
 
         assert!(
-            scope::cache::load(&other_dir, &other_digest).is_none(),
+            scope::cache::load(&other_dir, other.path(), &other_digest).is_none(),
             "indexes from other repositories must be pruned"
         );
         let dir = crate::rules::rules_dir(root.path());
         assert!(
-            scope::cache::load(&dir, &digest_of(root.path())).is_some(),
+            scope::cache::load(&dir, root.path(), &digest_of(root.path())).is_some(),
             "this repository's index is rebuilt after the prune"
         );
     }
@@ -3227,10 +3227,12 @@ mod tests {
         let mut tampered = first.index.clone();
         tampered.documents.clear();
         tampered.document_frequency.clear();
-        scope::cache::store(&dir, &tampered);
-        assert!(scope::cache::load(&dir, &tampered.content_digest)
-            .unwrap()
-            .is_empty());
+        scope::cache::store(&dir, root.path(), &tampered);
+        assert!(
+            scope::cache::load(&dir, root.path(), &tampered.content_digest)
+                .unwrap()
+                .is_empty()
+        );
 
         let golden_dir = tempdir().unwrap();
         let args = RulesEvalArgs {
@@ -3240,7 +3242,7 @@ mod tests {
         };
         assert!(exec_eval(&args).is_ok());
 
-        let rebuilt = scope::cache::load(&dir, &digest_of(root.path())).unwrap();
+        let rebuilt = scope::cache::load(&dir, root.path(), &digest_of(root.path())).unwrap();
         assert_eq!(rebuilt.len(), 2);
     }
 
