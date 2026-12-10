@@ -212,8 +212,18 @@ fn a_person_decides() -> bool {
 /// person, and a terminal an agent opened carries its variables. It keeps an
 /// agent's default shell from making a decision govern on its own, the way
 /// `check-override` keeps one from overriding its own denial.
+#[cfg(not(test))]
 pub(crate) fn coding_agent() -> Option<&'static str> {
     coding_agent_in(|name| std::env::var(name).ok())
+}
+
+/// Unit tests run in whatever shell started cargo, often a coding agent's, so
+/// here no agent is ever read from the environment. The detection itself is
+/// tested through [`coding_agent_in`], and the binary under an agent's
+/// variables in `tests/cli_test.rs`.
+#[cfg(test)]
+pub(crate) fn coding_agent() -> Option<&'static str> {
+    None
 }
 
 fn coding_agent_in(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
