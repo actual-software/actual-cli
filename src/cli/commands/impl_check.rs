@@ -204,10 +204,7 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     let result = if let Outcome::Verdicts { verdicts, .. } = &outcome {
         let conflicts: Vec<&CheckedRule> = verdicts.iter().filter(|v| v.verdict.blocks()).collect();
         if !conflicts.is_empty() {
-            Err(ActualError::ImplNotConforming(deny_summary(
-                &conflicts,
-                ArtifactKind::Diff,
-            )))
+            Err(ActualError::ImplNotConforming(deny_summary(&conflicts)))
         } else {
             Ok(())
         }
