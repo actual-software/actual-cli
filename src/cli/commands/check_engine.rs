@@ -2986,19 +2986,28 @@ fn reply(run: &HookRun<'_>, reply: Reply) {
     emit(json);
 }
 
-/// A round that couldn't check anything: say so with the step that gets the
-/// next one to run, and count it.
-fn not_checked(run: &HookRun<'_>, cause: &conflict_copy::NotChecked) {
-    if let Some(session_id) = run.session_id {
+/// Count a round that ended without judging anything in the session summary.
+pub(super) fn record_not_checked(
+    session_id: Option<&str>,
+    rules_dir: &Path,
+    kind: check::ArtifactKind,
+) {
+    if let Some(session_id) = session_id {
         governance_session::record_check(
             session_id,
-            run.rules_dir,
-            run.kind,
+            rules_dir,
+            kind,
             governance_session::CheckOutcome::NotChecked,
             Vec::new(),
             (0, 0),
         );
     }
+}
+
+/// A round that couldn't check anything: say so with the step that gets the
+/// next one to run, and count it.
+fn not_checked(run: &HookRun<'_>, cause: &conflict_copy::NotChecked) {
+    record_not_checked(run.session_id, run.rules_dir, run.kind);
     reply(
         run,
         Reply::Notice(conflict_copy::not_checked(run.kind, run.host, cause)),
