@@ -1111,14 +1111,21 @@ pub(super) fn render_panel(
     }
 }
 
+/// How many columns in from its `CONFLICT` or `DECISION` label a verdict's
+/// statement, reason and quote start.
+const VERDICT_INDENT: usize = 6;
+
+/// A verdict's label, then the rule's statement, the judge's reason and the
+/// quoted span, each wrapped to the panel's width under the label.
 fn render_verdict_line(panel: Panel, label: &str, rule: &CheckedRule) -> Panel {
-    let panel = panel.kv(
-        label,
-        &format!("{} ({})", rule.rule_id, rule.level.as_str()),
-    );
-    let panel = panel.line(&format!("      {}", truncate_line(&rule.statement, 68)));
-    let panel = panel.line(&format!("      {}", truncate_line(&rule.reason, 68)));
-    panel.line(&format!("      \"{}\"", truncate_line(&rule.span, 68)))
+    panel
+        .kv(
+            label,
+            &format!("{} ({})", rule.rule_id, rule.level.as_str()),
+        )
+        .wrapped_indented(VERDICT_INDENT, &one_line(&rule.statement))
+        .wrapped_indented(VERDICT_INDENT, &one_line(&rule.reason))
+        .wrapped_indented(VERDICT_INDENT, &format!("\"{}\"", one_line(&rule.span)))
 }
 
 #[derive(Serialize)]
@@ -1263,20 +1270,16 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
     }
 }
 
-/// The direct-mode error summary: every conflicting rule id, one per line.
-pub(super) fn deny_summary(conflicts: &[&CheckedRule], kind: check::ArtifactKind) -> String {
-    let copy = artifact_copy(kind);
-    conflicts
-        .iter()
-        .map(|c| {
-            format!(
-                "{}: {}",
-                c.rule_id,
-                non_empty_or(&c.reason, &format!("conflicts with the {}", copy.noun))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
+/// The rules a direct-mode error names: each conflicting rule's id once, in
+/// the panel's order. The panel, or `--json`, gives each rule's reason.
+pub(super) fn deny_summary(conflicts: &[&CheckedRule]) -> String {
+    let mut ids: Vec<&str> = Vec::new();
+    for conflict in conflicts {
+        if !ids.contains(&conflict.rule_id.as_str()) {
+            ids.push(&conflict.rule_id);
+        }
+    }
+    ids.join(", ")
 }
 
 // ── plan-governance telemetry (AK-678) ──────────────────────────────────
@@ -3772,14 +3775,6 @@ pub(super) fn with_override_reminder(
     message
 }
 
-fn non_empty_or<'a>(s: &'a str, fallback: &'a str) -> &'a str {
-    if s.trim().is_empty() {
-        fallback
-    } else {
-        s
-    }
-}
-
 /// Shorten to `width` characters with an ellipsis, counting characters rather
 /// than bytes so a multi-byte plan cannot panic.
 fn truncate(text: &str, width: usize) -> String {
@@ -3790,15 +3785,17 @@ fn truncate(text: &str, width: usize) -> String {
     format!("{kept}…")
 }
 
-/// [`truncate`] for a single panel row: a panel row is one terminal line, so
-/// a raw newline (a diff, a multi-line plan, a span quoted across lines) would
-/// break the box borders. Runs of whitespace, newlines and tabs included,
-/// collapse to one space before shortening.
+/// `text` with each run of whitespace, newlines and tabs included, collapsed
+/// to one space. A raw newline in a panel row (a diff, a multi-line plan, a
+/// span quoted across lines) would break the box borders, and a tab has no
+/// width to pad against.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// [`truncate`] for a single panel row: [`one_line`], then shortened.
 fn truncate_line(text: &str, width: usize) -> String {
-    truncate(
-        &text.split_whitespace().collect::<Vec<_>>().join(" "),
-        width,
-    )
+    truncate(&one_line(text), width)
 }
 
 #[cfg(test)]
@@ -5302,6 +5299,73 @@ pub(crate) mod tests {
         assert!(plain.contains("hardcodes a secret"), "{plain}");
     }
 
+    const LONG_STATEMENT: &str =
+        "Services store relational data in Postgres, and no service keeps its own copy of \
+         another service's tables.";
+    const LONG_REASON: &str = "The plan keeps the orders service's data in MongoDB, so order \
+                               records, which are relational, would sit outside Postgres and \
+                               outside the joins and constraints the other services rely on.";
+    const LONG_SPAN: &str = "Add an orders service that keeps its data in MongoDB, next to the \
+                             inventory and billing services.";
+
+    /// Renders a conflict whose statement, reason and quote each run past the
+    /// 68 characters a row used to keep, and checks that every line is
+    /// `width` columns, nothing is cut off, and the rows under the label hold
+    /// all three texts, in order, six columns in. Returns those rows.
+    fn assert_long_verdict_wraps_whole(width: usize) -> Vec<String> {
+        let mut rule = checked("R-A-001", Verdict::Conflicting, LONG_SPAN, LONG_REASON);
+        rule.statement = LONG_STATEMENT.to_string();
+        let panel = render_panel(
+            &verdicts_outcome(vec![rule]),
+            "a plan",
+            Path::new("/x/.actual/rules"),
+            width,
+            check::ArtifactKind::Plan,
+        );
+        let plain = console::strip_ansi_codes(&panel).into_owned();
+
+        for line in plain.lines() {
+            assert_eq!(line.chars().count(), width, "{line:?} in:\n{plain}");
+        }
+        assert!(!plain.contains('…'), "nothing is cut off:\n{plain}");
+        let rows: Vec<String> = plain
+            .lines()
+            .skip_while(|line| !line.contains("CONFLICT: R-A-001 (MUST)"))
+            .skip(1)
+            .filter_map(|line| line.strip_prefix("│ "))
+            .map(|row| row.trim_end_matches('│').trim_end().to_string())
+            .collect();
+        for row in &rows {
+            assert!(
+                row.starts_with("      ") && !row.starts_with("       "),
+                "{row:?} starts six columns in:\n{plain}"
+            );
+        }
+        let text: Vec<&str> = rows.iter().map(|row| row.trim_start()).collect();
+        assert_eq!(
+            text.join(" "),
+            format!("{LONG_STATEMENT} {LONG_REASON} \"{LONG_SPAN}\""),
+            "{plain}"
+        );
+        rows
+    }
+
+    /// The bug this guards: each verdict row was cut at 68 characters whatever
+    /// the terminal's width, so the reason ended mid-sentence and only the
+    /// error printed after the panel had all of it.
+    #[test]
+    fn test_render_panel_wraps_a_long_verdict_in_a_narrow_terminal() {
+        let rows = assert_long_verdict_wraps_whole(60);
+        assert!(rows.len() > 3, "60 columns wrap the rows: {rows:#?}");
+    }
+
+    #[test]
+    fn test_render_panel_shows_a_long_verdict_whole_in_a_full_screen_terminal() {
+        let rows = assert_long_verdict_wraps_whole(200);
+        assert_eq!(rows.len(), 3, "a row each at 200 columns: {rows:#?}");
+        assert_eq!(rows[1].trim_start(), LONG_REASON);
+    }
+
     #[test]
     fn test_audit_log_note_names_the_shared_log_only_for_impl_check() {
         let plan = audit_log_note(check::ArtifactKind::Plan);
@@ -6389,16 +6453,16 @@ pub(crate) mod tests {
             .is_empty());
     }
 
-    /// A conflict the judge gave no reason for still says what it conflicts
-    /// with in the direct-mode summary.
+    /// The direct-mode error names each conflicting rule once, in the panel's
+    /// order, and leaves the reasons to the panel above it.
     #[test]
-    fn test_deny_summary_fills_in_a_missing_reason() {
-        let rule = checked("R-A-001", Verdict::Conflicting, "x", " ");
-        let summary = deny_summary(&[&rule], check::ArtifactKind::Diff);
-        assert!(
-            summary.contains("R-A-001: conflicts with the "),
-            "{summary}"
-        );
+    fn test_deny_summary_names_each_conflicting_rule_once() {
+        let a = checked("R-A-001", Verdict::Conflicting, "x", "the panel shows this");
+        let b = checked("R-B-002", Verdict::Conflicting, "y", "and this");
+        let a_elsewhere = checked("R-A-001", Verdict::Conflicting, "z", "another doc");
+
+        assert_eq!(deny_summary(&[&a]), "R-A-001");
+        assert_eq!(deny_summary(&[&a, &b, &a_elsewhere]), "R-A-001, R-B-002");
     }
 
     /// Direct `--json` names a verdict's decision and where the quote is, and
