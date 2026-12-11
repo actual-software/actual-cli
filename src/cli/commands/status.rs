@@ -14,7 +14,9 @@ use crate::cli::ui::panel::Panel;
 use crate::cli::ui::term_size;
 use crate::cli::ui::theme;
 use crate::config;
-use crate::config::types::{Config, DEFAULT_BATCH_SIZE, DEFAULT_CONCURRENCY, DEFAULT_MODEL};
+use crate::config::types::{
+    CachedAnalysis, Config, DEFAULT_BATCH_SIZE, DEFAULT_CONCURRENCY, DEFAULT_MODEL,
+};
 use crate::error::{sanitize_server_text, ActualError};
 use crate::generation::markers;
 use crate::generation::OutputFormat;
@@ -95,7 +97,11 @@ fn run_status(
 
     // Verbose details panel
     if args.verbose {
-        println!("{}", format_verbose_section(cfg, width));
+        let cached_analysis = crate::config::cache_file::load_analysis(config_path);
+        println!(
+            "{}",
+            format_verbose_section(cfg, cached_analysis.as_ref(), width)
+        );
     }
 }
 
@@ -256,7 +262,11 @@ fn format_output_files_section(cwd: &Path, format: &OutputFormat, width: usize) 
     panel.render(width)
 }
 
-fn format_verbose_section(cfg: &Config, width: usize) -> String {
+fn format_verbose_section(
+    cfg: &Config,
+    cached_analysis: Option<&CachedAnalysis>,
+    width: usize,
+) -> String {
     let telemetry_enabled = cfg
         .telemetry
         .as_ref()
@@ -284,7 +294,7 @@ fn format_verbose_section(cfg: &Config, width: usize) -> String {
         .kv("Concurrency", &concurrency.to_string())
         .kv("Rejected ADRs", &rejected_adrs_value);
 
-    if let Some(ref analysis) = cfg.cached_analysis {
+    if let Some(analysis) = cached_analysis {
         let mut details = vec![format!("repo: {}", analysis.repo_path)];
         if let Some(ref commit) = analysis.head_commit {
             let short = if commit.len() > 7 {
@@ -311,7 +321,7 @@ mod tests {
     use super::*;
     use crate::analysis::types::RepoAnalysis;
     use crate::cli::commands::handle_result;
-    use crate::config::types::{CachedAnalysis, TelemetryConfig};
+    use crate::config::types::TelemetryConfig;
     use crate::testutil::{EnvGuard, ENV_MUTEX};
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -996,7 +1006,7 @@ mod tests {
     #[test]
     fn test_format_verbose_section_defaults() {
         let cfg = Config::default();
-        let output = format_verbose_section(&cfg, 80);
+        let output = format_verbose_section(&cfg, None, 80);
         let p = plain(&output);
         assert!(p.contains("Details"), "should have panel title: {p}");
         assert!(p.contains("Telemetry"), "should show Telemetry: {p}");
@@ -1024,7 +1034,7 @@ mod tests {
             }),
             ..Config::default()
         };
-        let output = format_verbose_section(&cfg, 80);
+        let output = format_verbose_section(&cfg, None, 80);
         let p = plain(&output);
         assert!(p.contains("disabled"), "should show 'disabled': {p}");
     }
@@ -1038,7 +1048,7 @@ mod tests {
             }),
             ..Config::default()
         };
-        let output = format_verbose_section(&cfg, 80);
+        let output = format_verbose_section(&cfg, None, 80);
         let p = plain(&output);
         assert!(p.contains("enabled"), "should show 'enabled': {p}");
     }
@@ -1052,7 +1062,7 @@ mod tests {
             }),
             ..Config::default()
         };
-        let output = format_verbose_section(&cfg, 80);
+        let output = format_verbose_section(&cfg, None, 80);
         let p = plain(&output);
         // defaults to enabled
         assert!(
@@ -1068,7 +1078,7 @@ mod tests {
             concurrency: Some(8),
             ..Config::default()
         };
-        let output = format_verbose_section(&cfg, 80);
+        let output = format_verbose_section(&cfg, None, 80);
         let p = plain(&output);
         assert!(p.contains("25"), "should show custom batch size: {p}");
         assert!(p.contains("8"), "should show custom concurrency: {p}");
@@ -1086,7 +1096,7 @@ mod tests {
             rejected_adrs: Some(rejected),
             ..Config::default()
         };
-        let output = format_verbose_section(&cfg, 80);
+        let output = format_verbose_section(&cfg, None, 80);
         let p = plain(&output);
         assert!(p.contains("3"), "should show total rejected count: {p}");
         assert!(
@@ -1097,21 +1107,18 @@ mod tests {
 
     #[test]
     fn test_format_verbose_section_with_cached_analysis_long_commit() {
-        let cfg = Config {
-            cached_analysis: Some(CachedAnalysis {
-                repo_path: "/home/user/project".to_string(),
-                head_commit: Some("abc123def456789".to_string()),
-                config_hash: None,
-                analysis: RepoAnalysis {
-                    is_monorepo: false,
-                    workspace_type: None,
-                    projects: vec![],
-                },
-                analyzed_at: chrono::Utc::now(),
-            }),
-            ..Config::default()
+        let cached = CachedAnalysis {
+            repo_path: "/home/user/project".to_string(),
+            head_commit: Some("abc123def456789".to_string()),
+            config_hash: None,
+            analysis: RepoAnalysis {
+                is_monorepo: false,
+                workspace_type: None,
+                projects: vec![],
+            },
+            analyzed_at: chrono::Utc::now(),
         };
-        let output = format_verbose_section(&cfg, 80);
+        let output = format_verbose_section(&Config::default(), Some(&cached), 80);
         let p = plain(&output);
         assert!(
             p.contains("present"),
@@ -1130,42 +1137,36 @@ mod tests {
 
     #[test]
     fn test_format_verbose_section_with_cached_analysis_short_commit() {
-        let cfg = Config {
-            cached_analysis: Some(CachedAnalysis {
-                repo_path: "/home/user/project".to_string(),
-                head_commit: Some("abc".to_string()),
-                config_hash: None,
-                analysis: RepoAnalysis {
-                    is_monorepo: false,
-                    workspace_type: None,
-                    projects: vec![],
-                },
-                analyzed_at: chrono::Utc::now(),
-            }),
-            ..Config::default()
+        let cached = CachedAnalysis {
+            repo_path: "/home/user/project".to_string(),
+            head_commit: Some("abc".to_string()),
+            config_hash: None,
+            analysis: RepoAnalysis {
+                is_monorepo: false,
+                workspace_type: None,
+                projects: vec![],
+            },
+            analyzed_at: chrono::Utc::now(),
         };
-        let output = format_verbose_section(&cfg, 80);
+        let output = format_verbose_section(&Config::default(), Some(&cached), 80);
         let p = plain(&output);
         assert!(p.contains("abc"), "should show short commit: {p}");
     }
 
     #[test]
     fn test_format_verbose_section_with_cached_analysis_no_commit() {
-        let cfg = Config {
-            cached_analysis: Some(CachedAnalysis {
-                repo_path: "/home/user/project".to_string(),
-                head_commit: None,
-                config_hash: None,
-                analysis: RepoAnalysis {
-                    is_monorepo: false,
-                    workspace_type: None,
-                    projects: vec![],
-                },
-                analyzed_at: chrono::Utc::now(),
-            }),
-            ..Config::default()
+        let cached = CachedAnalysis {
+            repo_path: "/home/user/project".to_string(),
+            head_commit: None,
+            config_hash: None,
+            analysis: RepoAnalysis {
+                is_monorepo: false,
+                workspace_type: None,
+                projects: vec![],
+            },
+            analyzed_at: chrono::Utc::now(),
         };
-        let output = format_verbose_section(&cfg, 80);
+        let output = format_verbose_section(&Config::default(), Some(&cached), 80);
         let p = plain(&output);
         assert!(
             p.contains("present"),
@@ -1179,21 +1180,18 @@ mod tests {
 
     #[test]
     fn test_format_verbose_section_with_cached_analysis_exactly_7_char_commit() {
-        let cfg = Config {
-            cached_analysis: Some(CachedAnalysis {
-                repo_path: "/home/user/project".to_string(),
-                head_commit: Some("abcdefg".to_string()),
-                config_hash: None,
-                analysis: RepoAnalysis {
-                    is_monorepo: false,
-                    workspace_type: None,
-                    projects: vec![],
-                },
-                analyzed_at: chrono::Utc::now(),
-            }),
-            ..Config::default()
+        let cached = CachedAnalysis {
+            repo_path: "/home/user/project".to_string(),
+            head_commit: Some("abcdefg".to_string()),
+            config_hash: None,
+            analysis: RepoAnalysis {
+                is_monorepo: false,
+                workspace_type: None,
+                projects: vec![],
+            },
+            analyzed_at: chrono::Utc::now(),
         };
-        let output = format_verbose_section(&cfg, 80);
+        let output = format_verbose_section(&Config::default(), Some(&cached), 80);
         let p = plain(&output);
         assert!(
             p.contains("abcdefg"),
@@ -1204,7 +1202,7 @@ mod tests {
     #[test]
     fn test_format_verbose_section_has_box_borders() {
         let cfg = Config::default();
-        let output = format_verbose_section(&cfg, 80);
+        let output = format_verbose_section(&cfg, None, 80);
         let p = plain(&output);
         assert!(p.contains('╭'), "should contain top-left corner");
         assert!(p.contains('╰'), "should contain bottom-left corner");

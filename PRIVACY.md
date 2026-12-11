@@ -39,8 +39,7 @@ in and on who processes it. This notice is explicit about both:
 stops every telemetry event in this notice: the counters, the plan-governance
 events that reach PostHog through Actual's proxy, and the ADR, check and session-end events.
 You don't need a second switch for any of them. It covers telemetry, not every
-network request: "How to opt out of telemetry" below says what it leaves running,
-and to change it when no `actual adr-bot` run is in progress.
+network request: "How to opt out of telemetry" below says what it leaves running.
 
 This document describes exactly what data is collected, its privacy class, where
 it goes, who can attribute it to you, how long it is kept, and how to opt out.
@@ -1081,9 +1080,8 @@ Events an earlier run left queued in the local spools stay on your machine,
 unsent, while telemetry is off, and the uploader sends them if you turn it back
 on. An upload already running when you change the setting finishes.
 
-Change the setting when no `actual adr-bot` run is in progress. A run that's
-already going still sends its counters, and the config it saves at the end can
-put the old value back, which leaves telemetry on.
+A run of `actual adr-bot` that's already going when you change the setting
+still sends its counters.
 
 The setting covers telemetry, not every network request. The update check has
 its own switch (see "Update check" above), and so does the local enforcement
