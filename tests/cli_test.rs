@@ -1721,6 +1721,30 @@ impl GovernedImplCheck {
             .timeout(std::time::Duration::from_secs(60));
         command
     }
+
+    /// `cmd` without its pipe: `assert_cmd` always rebinds stdin to one, which
+    /// is read as the diff, so this gives the child `/dev/null` and it reads
+    /// the working tree.
+    fn on_working_tree(&self, extra: &[&str]) -> std::process::Output {
+        std::process::Command::new(env!("CARGO_BIN_EXE_actual"))
+            .env_remove("ACTUAL_TOKEN")
+            .args([
+                "impl-check",
+                "--repo",
+                self.repo.path().to_str().unwrap(),
+                "--no-rank",
+                "--runner",
+                "claude-cli",
+            ])
+            .args(extra)
+            .env("ACTUAL_CONFIG_DIR", self.config_dir.path())
+            .env_remove("ACTUAL_CONFIG")
+            .env_remove("ACTUAL_NO_TELEMETRY")
+            .env("CLAUDE_BINARY", &self.fake_claude)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("impl-check should spawn")
+    }
 }
 
 #[cfg(unix)]
@@ -1764,31 +1788,11 @@ fn test_impl_check_direct_mode_reads_the_diff_from_stdin() {
 /// as an empty diff and silently reporting nothing to check on a dirty tree.
 /// `GovernedImplCheck` seeds a tracked working-tree change, so the fallback
 /// has something to judge.
-///
-/// `assert_cmd` always rebinds stdin to a pipe (`Command::spawn`), so this
-/// drives `std::process::Command` with `Stdio::null()` — the only way to
-/// give the child a character-device stdin from a test.
 #[cfg(unix)]
 #[test]
 fn test_impl_check_direct_mode_uses_git_diff_head_when_stdin_is_dev_null() {
     let fixture = GovernedImplCheck::new("http://127.0.0.1:1");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_actual"))
-        .env_remove("ACTUAL_TOKEN")
-        .args([
-            "impl-check",
-            "--repo",
-            fixture.repo.path().to_str().unwrap(),
-            "--no-rank",
-            "--runner",
-            "claude-cli",
-        ])
-        .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
-        .env_remove("ACTUAL_CONFIG")
-        .env_remove("ACTUAL_NO_TELEMETRY")
-        .env("CLAUDE_BINARY", &fixture.fake_claude)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("impl-check should spawn");
+    let output = fixture.on_working_tree(&[]);
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -1821,6 +1825,34 @@ fn test_impl_check_direct_mode_empty_piped_stdin_is_nothing_to_check() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Nothing to check"));
+}
+
+/// A repository with no commit inside the working tree is left out and
+/// named, and the rest is judged. When it is the only change, nothing was
+/// judged, and the check exits 6 as one that couldn't run.
+#[cfg(unix)]
+#[test]
+fn test_impl_check_direct_mode_leaves_out_a_nested_repository_with_no_commit() {
+    let fixture = GovernedImplCheck::new("http://127.0.0.1:1");
+    let nested = fixture.repo.path().join("scratch");
+    std::fs::create_dir(&nested).unwrap();
+    run_git(&nested, &["init", "-q"]);
+    std::fs::write(nested.join("lib.rs"), "fn nested() {}\n").unwrap();
+
+    let output = fixture.on_working_tree(&[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("Conforming"), "{stdout}");
+    assert!(stdout.contains("found no commit"), "{stdout}");
+
+    // Back to the committed text, so the repository is the only change.
+    std::fs::write(fixture.repo.path().join("oauth.rs"), "fn sign() {}\n").unwrap();
+    let output = fixture.on_working_tree(&["--json"]);
+    assert_eq!(output.status.code(), Some(6));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "not_checked");
+    assert_eq!(value["reason"], "files_skipped");
+    assert_eq!(value["skipped_files"], serde_json::json!(["scratch"]));
 }
 
 #[cfg(unix)]
