@@ -1745,7 +1745,7 @@ mod tests {
         let mut input = Vec::new();
         for i in 0..6 {
             input.extend(format!("diff --git a/l{i}.txt b/l{i}.txt\n+").into_bytes());
-            input.extend(std::iter::repeat(b'\xe9').take(150 * 1024));
+            input.extend(std::iter::repeat_n(b'\xe9', 150 * 1024));
             input.push(b'\n');
         }
         let good = format!(
@@ -1760,10 +1760,10 @@ mod tests {
         assert_eq!(diff.not_utf8.len(), 6);
     }
 
-    /// A fake `git` first on PATH: `diff` runs `diff_script`, every other
-    /// call goes to the real git. Returns the guard that restores PATH.
+    /// A fake `git` in `dir`: `diff` runs `diff_script`, every other call
+    /// goes to the real git.
     #[cfg(unix)]
-    fn fake_git(dir: &StdPath, diff_script: &str) -> EnvGuard {
+    fn fake_git(dir: &StdPath, diff_script: &str) {
         use std::os::unix::fs::PermissionsExt;
         let real = String::from_utf8(
             std::process::Command::new("sh")
@@ -1780,28 +1780,49 @@ mod tests {
         );
         std::fs::write(&script, body).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = std::env::var("PATH").unwrap_or_default();
-        EnvGuard::set("PATH", &format!("{}:{path}", dir.display()))
     }
 
     /// When the diff can't be read, git is stopped and reaped, not left
     /// running or as a zombie behind the error.
+    ///
+    /// The fake `git` has to come first on `PATH`, which every test that runs
+    /// git reads, so changing it here would hand the fake to tests running
+    /// beside this one. The check runs in a child test process with its own
+    /// `PATH` instead.
     #[cfg(unix)]
     #[test]
     fn test_working_tree_diff_stops_and_reaps_git_when_the_diff_is_unreadable() {
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        const FAKE_GIT_DIR: &str = "ACTUAL_TEST_FAKE_GIT_DIR";
+        let Some(bin) = std::env::var_os(FAKE_GIT_DIR).map(PathBuf::from) else {
+            let bin = tempdir().unwrap();
+            let pid_file = bin.path().join("pid");
+            // Text before any header, over the limit, then git keeps running.
+            fake_git(
+                bin.path(),
+                &format!(
+                    "echo $$ > {}; head -c {} /dev/zero | tr '\\0' x; exec sleep 60",
+                    pid_file.display(),
+                    DIFF_PART_BYTES + 128 * 1024
+                ),
+            );
+            let path = std::env::var("PATH").unwrap_or_default();
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let name = format!(
+                "{module}::test_working_tree_diff_stops_and_reaps_git_when_the_diff_is_unreadable"
+            );
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.as_str(), "--test-threads=1"])
+                .env("PATH", format!("{}:{path}", bin.path().display()))
+                .env(FAKE_GIT_DIR, bin.path())
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success(), "{out}");
+            assert!(out.contains("1 passed"), "{out}");
+            return;
+        };
         let repo = git_repo_with_baseline();
-        let bin = tempdir().unwrap();
-        let pid_file = bin.path().join("pid");
-        // Text before any header, over the limit, then git keeps running.
-        let _git = fake_git(
-            bin.path(),
-            &format!(
-                "echo $$ > {}; head -c {} /dev/zero | tr '\\0' x; exec sleep 60",
-                pid_file.display(),
-                DIFF_PART_BYTES + 128 * 1024
-            ),
-        );
+        let pid_file = bin.join("pid");
         let started = std::time::Instant::now();
         let err = working_tree_diff(repo.path()).unwrap_err();
         assert!(err.to_string().contains("can't be checked"), "{err}");
