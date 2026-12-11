@@ -4647,11 +4647,12 @@ mod tests {
         assert_eq!(first.len(), 1);
         let reason = deny_reason(&first[0]);
         // The question blocks to be answered, so it says first that the
-        // changes passed.
+        // changes passed, and which runner judged them.
         let (passed, reason) = reason.split_once("\n\n").unwrap();
         assert_eq!(
             passed,
-            "Nothing for you to do: this turn's changes follow your ADRs. For the agent:"
+            "Nothing for you to do: this turn's changes follow your ADRs. Checked with \
+             claude-cli (claude-sonnet-5-5). For the agent:"
         );
         assert!(reason.starts_with(QUESTION), "{reason}");
         assert!(
