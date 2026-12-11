@@ -561,6 +561,10 @@ pub struct TurnStart {
     /// turn came from an earlier turn.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub file_digests: BTreeMap<String, String>,
+    /// When the turn started, in seconds since the Unix epoch. A commit made
+    /// before then, with an older committer date, isn't the turn's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
 }
 
 /// One explicit override: a human, outside the agent's control, telling this
@@ -1750,6 +1754,7 @@ mod tests {
             head: "a".repeat(40),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         };
         update("session-race", &rd(), |s| s.turn_start = Some(turn.clone()));
         update("session-race", &rd(), |s| {
@@ -1781,6 +1786,7 @@ mod tests {
                 head: "b".repeat(40),
                 diff_digest: None,
                 file_digests: Default::default(),
+                started: None,
             });
         });
         let loaded = load("session-turn-race", &rd());
@@ -2089,6 +2095,7 @@ mod tests {
             head: "a".repeat(40),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         };
         let session = GovernanceSession {
             turn_start: Some(turn.clone()),

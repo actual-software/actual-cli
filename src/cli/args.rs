@@ -2132,14 +2132,14 @@ pub struct ImplCheckArgs {
     /// Parse a Claude Code `PreToolUse` hook envelope from stdin and emit the
     /// hook's JSON contract on stdout instead of a panel. The diff is always
     /// resolved from the working tree in this mode (tracked changes plus
-    /// untracked, non-ignored files, against the base recorded for this
-    /// session at the start of the turn: the commit the turn started from
-    /// while it is still an ancestor of `HEAD`; in a repository that had no
-    /// commit, the empty tree until a fetch or pull writes `FETCH_HEAD`; on a
-    /// branch made with `git checkout --orphan` during the turn, the commit
-    /// `HEAD` was on when the branch was made, while the index still holds its
-    /// files; otherwise `HEAD`). Every failure degrades to fail-open rather
-    /// than an error exit, per that contract.
+    /// untracked, non-ignored files, against everything the turn changed since
+    /// it started: its commits, amends and squashes included, and after a
+    /// `git pull --rebase` only its own commits; in a repository that had no
+    /// commit, every file until a fetch or pull; when history changed in a way
+    /// that could bring in other commits, against `HEAD`, saying the turn's
+    /// commits weren't checked. See docs.actual.ai/cli/impl-check).
+    /// Every failure degrades to fail-open rather than an error exit, per that
+    /// contract.
     ///
     /// An envelope whose `hook_event_name` is `UserPromptSubmit` checks
     /// nothing and prints nothing: it records `HEAD`, or the empty tree before

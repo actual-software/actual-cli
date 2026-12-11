@@ -548,6 +548,7 @@ pub(super) mod tests {
             started: Started::now(),
             diff: None,
             turn_files: None,
+            commits_unchecked: false,
         };
         let blocking: Vec<&CheckedRule> = verdicts
             .iter()
@@ -1187,6 +1188,7 @@ pub(super) mod tests {
                 },
                 diff: None,
                 turn_files: None,
+                commits_unchecked: false,
             };
 
             report_round(
@@ -1321,6 +1323,7 @@ pub(super) mod tests {
             started: Started::now(),
             diff: None,
             turn_files: None,
+            commits_unchecked: false,
         }
     }
 
