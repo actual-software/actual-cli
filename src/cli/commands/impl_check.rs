@@ -657,8 +657,8 @@ fn skipped_note(diff: &Diff) -> Option<String> {
     );
     let repositories = left_out_note(
         &diff.no_commit,
-        "This repository has no commit yet, so it was left out.",
-        "These repositories have no commit yet, so they were left out.",
+        "Git found no commit in this repository, so it was left out.",
+        "Git found no commit in these repositories, so they were left out.",
     );
     let sentences: Vec<String> = [size, text, repositories].into_iter().flatten().collect();
     (!sentences.is_empty()).then(|| sentences.join("\n"))
@@ -790,7 +790,8 @@ fn add_intent_to_add(root: &Path, index: &Path) -> Result<Vec<String>, ActualErr
 
 /// The repositories inside the working tree that have no commit. Git lists
 /// each as one untracked entry ending in `/`; it names only the first when it
-/// refuses the add, so the rest are found here.
+/// refuses the add, so the rest are found here. One whose `HEAD` git can't
+/// read for another reason is listed too, so the note says git found no commit.
 fn repositories_without_commit(root: &Path, index: &Path) -> Vec<String> {
     let Ok(listing) = git_command(root, Some(index))
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
@@ -2380,7 +2381,7 @@ mod tests {
         assert!(!diff.text.contains("nested"), "{}", diff.text);
         assert_eq!(
             skipped_note(&diff).unwrap(),
-            "This repository has no commit yet, so it was left out. Review it yourself: nested"
+            "Git found no commit in this repository, so it was left out. Review it yourself: nested"
         );
     }
 
@@ -2397,7 +2398,7 @@ mod tests {
         assert!(diff.text.contains("service.rs"), "{}", diff.text);
         assert_eq!(
             skipped_note(&diff).unwrap(),
-            "These repositories have no commit yet, so they were left out. Review them yourself: a nested, deep/b"
+            "Git found no commit in these repositories, so they were left out. Review them yourself: a nested, deep/b"
         );
     }
 
@@ -2448,7 +2449,7 @@ mod tests {
         assert_eq!(diff.text, "");
         assert_eq!(
             skipped_note(&diff).unwrap(),
-            "This repository has no commit yet, so it was left out. Review it yourself: scratch"
+            "Git found no commit in this repository, so it was left out. Review it yourself: scratch"
         );
         assert_eq!(
             not_checked_report(&diff),
@@ -3917,7 +3918,7 @@ mod tests {
         let (notice, count) = stop_and_count_not_checked(&mut base_args(), repo.path());
 
         assert!(
-            notice.contains("has no commit yet") && notice.ends_with("nested"),
+            notice.contains("found no commit") && notice.ends_with("nested"),
             "{notice}"
         );
         assert_eq!(count, 1);
@@ -4037,7 +4038,7 @@ mod tests {
         assert!(deny_reason(&out[0]).contains("R-A-002"), "{out:?}");
         let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
         assert!(
-            notice.contains("no commit yet") && notice.contains("scratch"),
+            notice.contains("found no commit") && notice.contains("scratch"),
             "{out:?}"
         );
     }
