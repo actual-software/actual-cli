@@ -1702,6 +1702,10 @@ mod tests {
         let output = std::process::Command::new("git")
             .args(git_args)
             .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
             .output()
             .expect("git is available in the test environment");
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -4893,6 +4897,10 @@ mod tests {
             .args(["commit", "-q", "--allow-empty", "-m", "old"])
             .current_dir(repo.path())
             .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
             .status()
             .unwrap();
         assert!(status.success());
