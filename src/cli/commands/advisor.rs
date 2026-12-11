@@ -6,7 +6,7 @@
 //! as the bearer.
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use uuid::Uuid;
 
@@ -537,41 +537,48 @@ async fn poll_to_completion(
     deadline: Duration,
     poll_interval: Duration,
 ) -> Result<Outcome, ActualError> {
-    let start = Instant::now();
-    while start.elapsed() < deadline {
-        match client.poll_advisor_query(query_id, None).await? {
-            AdvisorPoll::Update {
-                status,
-                retry_after,
-                ..
-            } => match status.status {
-                AdvisorJobStatus::Succeeded => {
-                    return Ok(match status.result {
-                        Some(output) => Outcome::Succeeded(Box::new(output)),
-                        None => Outcome::Failed(Some("advisor returned no result".to_string())),
-                    });
-                }
-                AdvisorJobStatus::Failed => {
-                    let error = status.error.as_deref().map(sanitize_server_text);
-                    return Ok(Outcome::Failed(error));
-                }
-                AdvisorJobStatus::Pending | AdvisorJobStatus::Running => {
-                    sleep_for(retry_after, poll_interval).await;
-                }
-            },
-            AdvisorPoll::NotModified => sleep_for(None, poll_interval).await,
-            // Transient infra 5xx — back off (honoring Retry-After) and re-poll.
-            AdvisorPoll::Retry { retry_after } => sleep_for(retry_after, poll_interval).await,
+    // One deadline over the whole loop, so neither a slow request nor a
+    // back-off sleep can carry polling past it.
+    let polling = async {
+        loop {
+            match client.poll_advisor_query(query_id, None).await? {
+                AdvisorPoll::Update {
+                    status,
+                    retry_after,
+                    ..
+                } => match status.status {
+                    AdvisorJobStatus::Succeeded => {
+                        return Ok(match status.result {
+                            Some(output) => Outcome::Succeeded(Box::new(output)),
+                            None => Outcome::Failed(Some("advisor returned no result".to_string())),
+                        });
+                    }
+                    AdvisorJobStatus::Failed => {
+                        let error = status.error.as_deref().map(sanitize_server_text);
+                        return Ok(Outcome::Failed(error));
+                    }
+                    AdvisorJobStatus::Pending | AdvisorJobStatus::Running => {
+                        sleep_for(retry_after, poll_interval).await;
+                    }
+                },
+                AdvisorPoll::NotModified => sleep_for(None, poll_interval).await,
+                // Transient infra 5xx — back off (honoring Retry-After) and re-poll.
+                AdvisorPoll::Retry { retry_after } => sleep_for(retry_after, poll_interval).await,
+            }
         }
-    }
-    Err(ActualError::ApiError(
-        "Advisor query did not reach a result in time.".to_string(),
-    ))
+    };
+    tokio::time::timeout(deadline, polling)
+        .await
+        .unwrap_or_else(|_| {
+            Err(ActualError::ApiError(
+                "Advisor query did not reach a result in time.".to_string(),
+            ))
+        })
 }
 
 /// The next-poll delay: the server's `Retry-After` seconds, or the default
 /// interval, **clamped to `MAX_RETRY_AFTER`** so a large or misbehaving
-/// `Retry-After` can't stall a single poll past the wall-clock deadline's intent.
+/// `Retry-After` can't keep us from re-polling, and noticing a finished job, for long.
 fn next_delay(retry_after: Option<u64>, default: Duration) -> Duration {
     retry_after
         .map(Duration::from_secs)
@@ -1036,6 +1043,59 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, ActualError::ApiError(ref m) if m.contains("did not reach")));
+    }
+
+    #[tokio::test]
+    async fn test_poll_deadline_cuts_off_a_hung_request() {
+        // A server that accepts the connection and never answers: without a
+        // deadline on the request itself, the poll waits out the client's 30s timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let client = ActualApiClient::new(&url).unwrap().with_bearer("t");
+        let started = std::time::Instant::now();
+        let err = poll_to_completion(&client, "q1", Duration::from_millis(200), Duration::ZERO)
+            .await
+            .err()
+            .expect("polling should time out");
+        assert!(matches!(err, ActualError::ApiError(ref m) if m.contains("did not reach")));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_poll_deadline_cuts_off_a_retry_after_wait() {
+        let mut server = mockito::Server::new_async().await;
+        let _p = server
+            .mock("GET", POLL_PATH)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_header("retry-after", "10")
+            .with_body(r#"{"query_id":"q1","status":"running","result":null,"error":null}"#)
+            .create_async()
+            .await;
+        let client = ActualApiClient::new(&server.url())
+            .unwrap()
+            .with_bearer("t");
+        let started = std::time::Instant::now();
+        let err = poll_to_completion(&client, "q1", Duration::from_millis(200), Duration::ZERO)
+            .await
+            .err()
+            .expect("polling should time out");
+        assert!(matches!(err, ActualError::ApiError(ref m) if m.contains("did not reach")));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
