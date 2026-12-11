@@ -135,10 +135,23 @@ pub fn exec(args: &ImplCheckArgs) -> Result<(), ActualError> {
 
 fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     let root = repo_root(args.repo.as_ref());
-    let mut diff = resolve_direct_diff(args, &root)?;
+    let mut diff = match resolve_direct_diff(args, &root) {
+        Ok(diff) => diff,
+        Err(e @ ActualError::ConfigError(_)) if !args.selection_only => {
+            return diff_unreadable(args.json, &e)
+        }
+        Err(e) => return Err(e),
+    };
     if diff.text.trim().is_empty() {
         print_nothing_to_check(args.json, &diff);
-        return Ok(());
+        // A change made only of left-out files is one nobody judged; an empty
+        // one has nothing to judge, which fails only under `--strict`.
+        // `--selection-only` never judges, so it keeps exit 0.
+        return if !args.selection_only && (args.strict || !diff.left_out().is_empty()) {
+            Err(ActualError::Reported(check_engine::NOT_CHECKED_EXIT))
+        } else {
+            Ok(())
+        };
     }
     let note = skipped_note(&diff);
     let diff_text = std::mem::take(&mut diff.text);
@@ -211,6 +224,7 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     } else {
         Ok(())
     };
+    let result = result.and_then(|()| check_engine::direct_exit(&outcome, args.strict));
 
     // Same reasoning as `plan_check::exec_direct`'s identical block: only
     // `Outcome::Verdicts` is a real governance decision, and
@@ -263,11 +277,41 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     result
 }
 
+/// A diff that couldn't be read is a check that couldn't run: `--json` says
+/// so as `not_checked`, a panel run shows the error, and both exit
+/// [`check_engine::NOT_CHECKED_EXIT`] rather than a conflict's 1.
+fn diff_unreadable(json: bool, error: &ActualError) -> Result<(), ActualError> {
+    if json {
+        println!("{}", diff_unreadable_report(error));
+    } else {
+        eprintln!(
+            "{}",
+            super::render_error(error, term_size::terminal_width())
+        );
+    }
+    Err(ActualError::Reported(check_engine::NOT_CHECKED_EXIT))
+}
+
+/// The `--json` result for a diff that couldn't be read.
+fn diff_unreadable_report(error: &ActualError) -> serde_json::Value {
+    let detail = match error {
+        ActualError::ConfigError(msg) => msg.clone(),
+        other => other.to_string(),
+    };
+    serde_json::json!({
+        "status": "not_checked",
+        "reason": "diff_unreadable",
+        "detail": detail,
+        "documents_selected": 0,
+    })
+}
+
 /// The `--json` result when there is nothing to judge.
 fn not_checked_report(diff: &Diff) -> serde_json::Value {
     let skipped = diff.left_out();
     let mut report = serde_json::json!({
         "status": "not_checked",
+        "reason": if skipped.is_empty() { "empty_diff" } else { "files_skipped" },
         "detail": if skipped.is_empty() {
             "the diff is empty -- nothing to check"
         } else if diff.not_utf8.is_empty() {
@@ -401,7 +445,7 @@ fn working_tree_diff(root: &Path) -> Result<Diff, ActualError> {
 pub(super) struct Diff {
     pub text: String,
     /// Paths from the too-large files' `diff --git` headers, in diff order.
-    pub skipped: Vec<String>,
+    pub too_large_files: Vec<String>,
     /// Paths of files whose changes are not valid UTF-8, in diff order.
     pub not_utf8: Vec<String>,
     /// Whether a file was left out for the size of the whole diff, rather
@@ -412,7 +456,7 @@ pub(super) struct Diff {
 impl Diff {
     /// Every file left out, whatever the reason.
     fn left_out(&self) -> Vec<&str> {
-        let paths = self.skipped.iter().chain(&self.not_utf8);
+        let paths = self.too_large_files.iter().chain(&self.not_utf8);
         paths.map(String::as_str).collect()
     }
 
@@ -425,11 +469,11 @@ impl Diff {
             part_count(lens, DIFF_PART_BYTES) <= max_parts
         });
         let too_large = self.too_large || !left_out.is_empty();
-        let mut skipped = self.skipped;
-        skipped.extend(left_out.iter().map(|line| header_path(line.as_bytes())));
+        let mut too_large_files = self.too_large_files;
+        too_large_files.extend(left_out.iter().map(|line| header_path(line.as_bytes())));
         Diff {
             text,
-            skipped,
+            too_large_files,
             too_large,
             ..self
         }
@@ -549,7 +593,7 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
     }
     Ok(Diff {
         text,
-        skipped,
+        too_large_files: skipped,
         not_utf8,
         too_large,
     })
@@ -586,13 +630,13 @@ fn header_path(line: &[u8]) -> String {
 fn skipped_note(diff: &Diff) -> Option<String> {
     let size = if diff.too_large {
         left_out_note(
-            &diff.skipped,
+            &diff.too_large_files,
             "This change is too large to check in full against your rules, so this file was left out.",
             "This change is too large to check in full against your rules, so these files were left out.",
         )
     } else {
         left_out_note(
-            &diff.skipped,
+            &diff.too_large_files,
             "The changes to this file are too large to check against your rules, so it was left out.",
             "The changes to these files are too large to check against your rules, so they were left out.",
         )
@@ -1344,6 +1388,7 @@ mod tests {
             runner: None,
             model: None,
             json: false,
+            strict: false,
             rebuild: false,
             max_rounds: DEFAULT_MAX_ROUNDS,
         }
@@ -1528,7 +1573,7 @@ mod tests {
         let repo = tempdir().unwrap();
 
         let diff = resolve_direct_diff(&args, repo.path()).unwrap();
-        assert_eq!(diff.skipped, vec!["package-lock.json"]);
+        assert_eq!(diff.too_large_files, vec!["package-lock.json"]);
         assert_eq!(diff.text, format!("{small_a}{small_b}"));
 
         std::fs::write(&file, "x".repeat(cap + 1)).unwrap();
@@ -1559,7 +1604,7 @@ mod tests {
 
         let diff = read_diff(input.as_bytes(), "test").unwrap();
 
-        assert_eq!(diff.skipped, vec!["dir with space/large.rs"]);
+        assert_eq!(diff.too_large_files, vec!["dir with space/large.rs"]);
         assert!(diff.too_large);
         assert!(
             diff.text == format!("{mediums}{small}"),
@@ -1590,14 +1635,14 @@ mod tests {
         assert_eq!(args.parts_allowed(), 3);
 
         let fitted = resolve_direct_diff(&args, dir.path()).unwrap();
-        assert_eq!(fitted.skipped, vec!["huge.lock", "f4.rs", "f5.rs"]);
+        assert_eq!(fitted.too_large_files, vec!["huge.lock", "f4.rs", "f5.rs"]);
         assert_eq!(fitted.text, files[..3].concat());
         assert!(fitted.too_large);
 
         args.max_rules = 10;
         let whole = resolve_direct_diff(&args, dir.path()).unwrap();
         assert_eq!(whole.text, files.concat());
-        assert_eq!(whole.skipped, vec!["huge.lock"]);
+        assert_eq!(whole.too_large_files, vec!["huge.lock"]);
         assert!(!whole.too_large);
     }
 
@@ -1611,7 +1656,7 @@ mod tests {
             "x".repeat(DIFF_PART_BYTES + 1)
         );
         let diff = read_diff(format!("{lock}{small}").as_bytes(), "test").unwrap();
-        assert_eq!(diff.skipped, vec!["pnpm-lock.yaml"]);
+        assert_eq!(diff.too_large_files, vec!["pnpm-lock.yaml"]);
         assert_eq!(diff.text, small);
     }
 
@@ -1621,7 +1666,7 @@ mod tests {
     fn test_skipped_note_names_ten_files_and_counts_the_rest() {
         let diff = |skipped: Vec<String>, too_large| Diff {
             text: String::new(),
-            skipped,
+            too_large_files: skipped,
             not_utf8: Vec::new(),
             too_large,
         };
@@ -1655,7 +1700,7 @@ mod tests {
     fn test_read_diff_names_an_unprefixed_header() {
         let input = format!("diff --git old new\n+{}\n", "x".repeat(DIFF_PART_BYTES));
         let diff = read_diff(input.as_bytes(), "test").unwrap();
-        assert_eq!(diff.skipped, vec!["old new"]);
+        assert_eq!(diff.too_large_files, vec!["old new"]);
     }
 
     const GOOD_A: &str = "diff --git a/a.rs b/a.rs\n+fn a() {}\n";
@@ -1752,7 +1797,11 @@ mod tests {
         input.extend(good.as_bytes());
         let diff = read_diff(&input[..], "test").unwrap();
         assert_eq!(diff.text, good);
-        assert!(diff.skipped.is_empty(), "{:?}", diff.skipped);
+        assert!(
+            diff.too_large_files.is_empty(),
+            "{:?}",
+            diff.too_large_files
+        );
         assert!(!diff.too_large);
         assert_eq!(diff.not_utf8.len(), 6);
     }
@@ -1839,7 +1888,9 @@ mod tests {
     }
 
     /// Direct mode with files left out, as text and `--json`, with and
-    /// without anything left to judge, and with `--selection-only`.
+    /// without anything left to judge, and with `--selection-only`. No
+    /// runner is available here, so a run that reaches the judge, like one
+    /// with every file left out, couldn't check and exits 6.
     #[test]
     fn test_exec_direct_reports_files_too_large_to_check() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -1862,27 +1913,34 @@ mod tests {
         args.repo = Some(root.path().to_path_buf());
         args.rules_dir = Some(crate::rules::rules_dir(root.path()));
         args.no_rank = true;
-        for (file, json, selection_only) in [
-            (&with_small, false, true),
-            (&with_small, false, false),
-            (&with_small, true, false),
-            (&only_big, false, false),
-            (&only_big, true, false),
+        for (file, json, selection_only, exit) in [
+            (&with_small, false, true, 0),
+            (&only_big, false, true, 0),
+            (&with_small, false, false, 6),
+            (&with_small, true, false, 6),
+            (&only_big, false, false, 6),
+            (&only_big, true, false, 6),
         ] {
             args.diff_file = Some(file.clone());
             args.json = json;
             args.selection_only = selection_only;
-            assert!(
-                exec(&args).is_ok(),
+            assert_eq!(
+                exit_code_of(exec(&args)),
+                exit,
                 "{file:?} json={json} selection_only={selection_only}"
             );
         }
     }
 
+    /// The exit code `handle_result` turns `result` into.
+    fn exit_code_of(result: Result<(), ActualError>) -> i32 {
+        result.err().map_or(0, |e| e.exit_code())
+    }
+
     /// Direct mode treats a file that is not UTF-8 like one too large: it is
-    /// named and the run succeeds, whether or not anything is left to judge.
+    /// named, and a change made only of such files couldn't be checked.
     #[test]
-    fn test_exec_direct_succeeds_with_a_file_that_is_not_utf8() {
+    fn test_exec_direct_names_a_file_that_is_not_utf8() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempdir().unwrap();
         let _guards = isolated_config(&home);
@@ -1899,7 +1957,7 @@ mod tests {
         args.diff_file = Some(only_latin1);
         for json in [false, true] {
             args.json = json;
-            assert!(exec(&args).is_ok(), "json={json}");
+            assert_eq!(exit_code_of(exec(&args)), 6, "json={json}");
         }
 
         let diff = resolve_direct_diff(&args, root.path()).unwrap();
@@ -1912,6 +1970,7 @@ mod tests {
             not_checked_report(&diff),
             serde_json::json!({
                 "status": "not_checked",
+                "reason": "files_skipped",
                 "detail": "every changed file was left out of the check",
                 "documents_selected": 0,
                 "skipped_files": ["notes.txt"],
@@ -1955,7 +2014,7 @@ mod tests {
         let lock = section("pnpm-lock.yaml", DIFF_PART_BYTES);
         let small = section("src/small.ts", 100);
         let diff = read_diff(format!("{handler}{lock}{small}").as_bytes(), "test").unwrap();
-        assert_eq!(diff.skipped, vec!["pnpm-lock.yaml"]);
+        assert_eq!(diff.too_large_files, vec!["pnpm-lock.yaml"]);
         assert!(
             diff.text == format!("{handler}{small}"),
             "kept the wrong sections"
@@ -1977,7 +2036,7 @@ mod tests {
             })
             .collect();
         let diff = read_diff(format!("{preamble}{}", files.concat()).as_bytes(), "test").unwrap();
-        assert_eq!(diff.skipped, vec!["f7.rs"]);
+        assert_eq!(diff.too_large_files, vec!["f7.rs"]);
         assert!(
             diff.text == format!("{preamble}{}", files[..6].concat()),
             "kept the wrong text"
@@ -1996,7 +2055,7 @@ mod tests {
         );
         let diff = read_diff(input.as_bytes(), "test").unwrap();
         assert_eq!(
-            diff.skipped,
+            diff.too_large_files,
             vec!["docs b/big.json", "données/café.json", "new name.rs"]
         );
     }
@@ -2274,7 +2333,7 @@ mod tests {
 
         let diff = working_tree_diff(repo.path()).unwrap();
 
-        assert_eq!(diff.skipped, vec!["huge.txt"]);
+        assert_eq!(diff.too_large_files, vec!["huge.txt"]);
         assert!(diff.text.contains("fn handler() { 7 }"), "{}", diff.text);
         assert!(!diff.text.contains("huge.txt"), "{}", diff.text);
         assert!(diff.text.len() < 1000, "the left-out file's lines are gone");
@@ -2619,6 +2678,179 @@ mod tests {
         args.repo = Some(repo.path().to_path_buf());
         args.json = true;
         assert!(exec(&args).is_ok());
+    }
+
+    /// Direct mode's exit code for each outcome, with and without
+    /// `--strict`: 1 for a conflict, 6 for a check that couldn't run (and,
+    /// under `--strict`, for one with nothing to judge or only some rules
+    /// judged), 0 otherwise. `--json` names why nothing was judged.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_direct_exit_code_for_each_outcome() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let governed = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let ungoverned = seed(&[]);
+        let files = tempdir().unwrap();
+        let write = |name: &str, body: &[u8]| {
+            let path = files.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        let change = write(
+            "change.diff",
+            b"diff --git a/services/auth/oauth/sign.rs b/services/auth/oauth/sign.rs\n--- a/services/auth/oauth/sign.rs\n+++ b/services/auth/oauth/sign.rs\n@@ -1 +1 @@\n+sign_rs256();\n",
+        );
+        let empty = write("empty.diff", b"  \n");
+        let only_latin1 = write("only-latin1.diff", &latin1_section("notes.txt"));
+        let unreadable = write("unreadable.diff", b"caf\xe9 before any header\n");
+        let followed = |id: &str| serde_json::json!({"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": id, "verdict": "followed", "span": "sign_rs256", "reason": "ok"});
+        let both_followed = check_output(serde_json::json!([
+            followed("R-A-001"),
+            followed("R-A-002")
+        ]));
+        let conflicting = check_output(serde_json::json!([
+            followed("R-A-001"),
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "conflicting", "span": "sign_rs256", "reason": "forbidden"},
+        ]));
+        let first_followed = check_output(serde_json::json!([followed("R-A-001")]));
+
+        // (case, rules, diff, judge answer or none for no runner, max rules,
+        //  exit by default, exit with --strict, --json reason)
+        let cases: [(
+            &str,
+            &TempDir,
+            &PathBuf,
+            Option<&serde_json::Value>,
+            u64,
+            i32,
+            i32,
+            Option<&str>,
+        ); 8] = [
+            (
+                "conforming",
+                &governed,
+                &change,
+                Some(&both_followed),
+                40,
+                0,
+                0,
+                None,
+            ),
+            (
+                "conflicting",
+                &governed,
+                &change,
+                Some(&conflicting),
+                40,
+                1,
+                1,
+                None,
+            ),
+            (
+                "partial",
+                &governed,
+                &change,
+                Some(&first_followed),
+                1,
+                0,
+                6,
+                None,
+            ),
+            (
+                "no rule applies",
+                &ungoverned,
+                &change,
+                None,
+                40,
+                0,
+                6,
+                Some("no_rules_apply"),
+            ),
+            (
+                "no runner",
+                &governed,
+                &change,
+                None,
+                40,
+                6,
+                6,
+                Some("no_runner"),
+            ),
+            (
+                "empty diff",
+                &governed,
+                &empty,
+                None,
+                40,
+                0,
+                6,
+                Some("empty_diff"),
+            ),
+            (
+                "every file left out",
+                &governed,
+                &only_latin1,
+                None,
+                40,
+                6,
+                6,
+                Some("files_skipped"),
+            ),
+            (
+                "diff unreadable",
+                &governed,
+                &unreadable,
+                None,
+                40,
+                6,
+                6,
+                Some("diff_unreadable"),
+            ),
+        ];
+        for (case, root, diff, answer, max_rules, default_exit, strict_exit, reason) in cases {
+            let bin = tempdir().unwrap();
+            let claude = match answer {
+                Some(answer) => fake_claude(bin.path(), answer),
+                None => PathBuf::from("/nonexistent/path/to/claude"),
+            };
+            let _claude = EnvGuard::set("CLAUDE_BINARY", claude.to_str().unwrap());
+            let mut args = base_args();
+            args.repo = Some(root.path().to_path_buf());
+            args.rules_dir = Some(crate::rules::rules_dir(root.path()));
+            args.no_rank = true;
+            args.max_rules = max_rules;
+            args.diff_file = Some(diff.clone());
+            if answer.is_some() {
+                args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+            }
+            for (strict, exit) in [(false, default_exit), (true, strict_exit)] {
+                args.strict = strict;
+                args.json = strict;
+                assert_eq!(exit_code_of(exec(&args)), exit, "{case}, strict={strict}");
+            }
+            if let Some(reason) = reason {
+                let report = match resolve_direct_diff(&args, root.path()) {
+                    Ok(d) if d.text.trim().is_empty() => not_checked_report(&d),
+                    Ok(d) => {
+                        let outcome = run_pipeline(
+                            &d.text,
+                            root.path(),
+                            &crate::rules::rules_dir(root.path()),
+                            &args.check_knobs(),
+                            ArtifactKind::Diff,
+                            false,
+                            &GovernanceSession::default(),
+                        )
+                        .unwrap();
+                        serde_json::to_value(check_json(&outcome, ArtifactKind::Diff)).unwrap()
+                    }
+                    Err(e) => diff_unreadable_report(&e),
+                };
+                assert_eq!(report["reason"], reason, "{case}");
+            }
+        }
     }
 
     /// A `requires_decision` verdict does not fail direct mode (only a real
