@@ -79,7 +79,8 @@ use std::path::{Path, PathBuf};
 use crate::cli::args::ImplCheckArgs;
 use crate::cli::commands::check_engine::{
     self, capped_read, check_json, deny_summary, direct_decision, emit, emit_status, finish_hook,
-    record_direct_round, render_panel, run_pipeline, run_pipeline_filtered, HookRun, Outcome,
+    record_direct_round, record_not_checked, render_panel, run_pipeline, run_pipeline_filtered,
+    HookRun, Outcome,
 };
 use crate::cli::commands::codex_rollout;
 use crate::cli::commands::governance_session::{self, GovernanceSession, TurnStart};
@@ -135,7 +136,7 @@ pub fn exec(args: &ImplCheckArgs) -> Result<(), ActualError> {
 
 fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     let root = repo_root(args.repo.as_ref());
-    let diff = resolve_direct_diff(args, &root)?;
+    let mut diff = resolve_direct_diff(args, &root)?;
     if diff.text.trim().is_empty() {
         print_nothing_to_check(args.json, &diff);
         return Ok(());
@@ -146,7 +147,7 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
     let uncommitted = uncommitted_rule_files(&root, &rules_dir);
     let note = join_notes(skipped_note(&diff), uncommitted_note(&uncommitted));
-    let diff_text = diff.text;
+    let diff_text = std::mem::take(&mut diff.text);
 
     if args.selection_only {
         let report = check_engine::selection_report(
@@ -183,7 +184,7 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
             check: check_json(&outcome, ArtifactKind::Diff)
                 .locate(&rules_dir, &root, Some(&diff_text))
                 .with_uncommitted(uncommitted),
-            skipped_files: &diff.skipped,
+            skipped_files: diff.left_out(),
         };
         println!(
             "{}",
@@ -265,26 +266,33 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     result
 }
 
+/// The `--json` result when there is nothing to judge.
+fn not_checked_report(diff: &Diff) -> serde_json::Value {
+    let skipped = diff.left_out();
+    let mut report = serde_json::json!({
+        "status": "not_checked",
+        "detail": if skipped.is_empty() {
+            "the diff is empty -- nothing to check"
+        } else if diff.not_utf8.is_empty() {
+            "every changed file is too large to check"
+        } else {
+            "every changed file was left out of the check"
+        },
+        "documents_selected": 0,
+    });
+    if !skipped.is_empty() {
+        report["skipped_files"] = serde_json::json!(skipped);
+    }
+    report
+}
+
 /// Print the "nothing to check" result for an empty diff: not an error (see
 /// the module doc), just a clean, exit-0 report distinct from
 /// `Outcome::NothingApplies` (which means "rules exist, but none apply to
 /// this material" — a different fact than "there is no material at all").
 fn print_nothing_to_check(json: bool, diff: &Diff) {
-    let skipped = &diff.skipped;
     if json {
-        let mut report = serde_json::json!({
-            "status": "not_checked",
-            "detail": if skipped.is_empty() {
-                "the diff is empty -- nothing to check"
-            } else {
-                "every changed file is too large to check"
-            },
-            "documents_selected": 0,
-        });
-        if !skipped.is_empty() {
-            report["skipped_files"] = serde_json::json!(skipped);
-        }
-        println!("{report}");
+        println!("{}", not_checked_report(diff));
         return;
     }
     let width = term_size::terminal_width();
@@ -297,13 +305,13 @@ fn print_nothing_to_check(json: bool, diff: &Diff) {
 }
 
 /// Direct mode's `--json`: the check, and beside it the files left out of the
-/// diff because their changes were too large to check.
+/// diff because their changes were too large to check or not UTF-8.
 #[derive(serde::Serialize)]
 struct ImplJson<'a> {
     #[serde(flatten)]
     check: check_engine::CheckJson,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    skipped_files: &'a [String],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped_files: Vec<&'a str>,
 }
 
 /// The diff text for direct-mode use: `--diff-file`, then an explicit stdin
@@ -390,19 +398,27 @@ fn working_tree_diff(root: &Path) -> Result<Diff, ActualError> {
     working_tree_diff_from(root, "HEAD")
 }
 
-/// A diff to judge, and the files left out of it because their changes were
-/// too large to check.
+/// A diff to judge, and the files left out of it: those whose changes were
+/// too large to check, and those whose text is not UTF-8.
 #[derive(Debug)]
 pub(super) struct Diff {
     pub text: String,
-    /// Paths from the left-out files' `diff --git` headers, in diff order.
+    /// Paths from the too-large files' `diff --git` headers, in diff order.
     pub skipped: Vec<String>,
+    /// Paths of files whose changes are not valid UTF-8, in diff order.
+    pub not_utf8: Vec<String>,
     /// Whether a file was left out for the size of the whole diff, rather
     /// than only for its own.
     pub too_large: bool,
 }
 
 impl Diff {
+    /// Every file left out, whatever the reason.
+    fn left_out(&self) -> Vec<&str> {
+        let paths = self.skipped.iter().chain(&self.not_utf8);
+        paths.map(String::as_str).collect()
+    }
+
     /// Leave out the largest files until the diff is judged in at most
     /// `max_parts` [`DIFF_PART_BYTES`] parts, which keeps the judge's calls
     /// within its deadline (see [`crate::rules::check::diff_parts_allowed`]).
@@ -418,6 +434,7 @@ impl Diff {
             text,
             skipped,
             too_large,
+            ..self
         }
     }
 }
@@ -430,12 +447,13 @@ const MAX_DIFF_BYTES: usize = 1024 * 1024;
 
 /// Read a diff, keeping it within [`MAX_DIFF_BYTES`] by leaving out whole
 /// files instead of refusing it: one lockfile or generated file must not stop
-/// the rest of the change from being checked. A file over [`DIFF_PART_BYTES`]
+/// the rest of the change from being checked. A file whose text is not UTF-8
+/// is left out the same way, and so named. A file over [`DIFF_PART_BYTES`]
 /// by itself, too large for one judge call, goes as soon as it is; otherwise,
 /// as each file ends, the largest files go until the rest fits. Streamed, so
 /// no more than about twice the limit is held at once. Text before the first
 /// `diff --git` header belongs to no file; when it alone is over
-/// [`DIFF_PART_BYTES`], this errors.
+/// [`DIFF_PART_BYTES`] or is not UTF-8, this errors.
 fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
     use std::collections::BinaryHeap;
     use std::io::BufRead;
@@ -451,25 +469,34 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
     let mut too_large = false;
     let mut reader = std::io::BufReader::new(reader);
     let mut preamble = Vec::new();
-    // Each file section's path and bytes; `None` bytes once it is left out.
-    let mut files: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+    // Each file section's path and what became of it.
+    let mut files: Vec<(String, Section)> = Vec::new();
     // The kept sections read in full, largest on top.
     let mut finished = BinaryHeap::new();
     // Bytes kept in the preamble and finished sections.
     let mut kept = 0usize;
     // Drop the largest finished sections until what is kept fits.
-    let settle = |files: &mut Vec<(String, Option<Vec<u8>>)>,
+    let settle = |files: &mut Vec<(String, Section)>,
                   finished: &mut BinaryHeap<(usize, usize)>,
                   kept: &mut usize,
                   too_large: &mut bool|
      -> Result<(), ActualError> {
-        if let Some((_, Some(bytes))) = files.last() {
-            finished.push((bytes.len(), files.len() - 1));
-            *kept += bytes.len();
+        // A section that isn't UTF-8 is left out before it counts against the
+        // budget, so it can't push a valid file out.
+        let last = files.len().wrapping_sub(1);
+        if let Some((_, section @ Section::Reading(_))) = files.last_mut() {
+            let Section::Reading(bytes) = std::mem::replace(section, Section::NotUtf8) else {
+                unreachable!()
+            };
+            if let Ok(text) = String::from_utf8(bytes) {
+                finished.push((text.len(), last));
+                *kept += text.len();
+                *section = Section::Text(text);
+            }
         }
         while *kept > cap {
             let (len, i) = finished.pop().ok_or_else(over)?;
-            files[i].1 = None;
+            files[i].1 = Section::TooLarge;
             *kept -= len;
             *too_large = true;
         }
@@ -492,17 +519,17 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
                 kept = preamble.len();
             }
             settle(&mut files, &mut finished, &mut kept, &mut too_large)?;
-            files.push((header_path(&chunk), Some(Vec::new())));
+            files.push((header_path(&chunk), Section::Reading(Vec::new())));
         }
         line_start = chunk.ends_with(b"\n");
         match files.last_mut() {
             None if preamble.len() + n > part => return Err(over()),
             None => preamble.extend_from_slice(&chunk),
             Some((_, slot)) => {
-                if let Some(bytes) = slot {
+                if let Section::Reading(bytes) = slot {
                     bytes.extend_from_slice(&chunk);
                     if bytes.len() > part {
-                        *slot = None;
+                        *slot = Section::TooLarge;
                     }
                 }
             }
@@ -512,21 +539,31 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
         kept = preamble.len();
     }
     settle(&mut files, &mut finished, &mut kept, &mut too_large)?;
-    let mut text = preamble;
+    let mut text = String::from_utf8(preamble)
+        .map_err(|_| ActualError::ConfigError(format!("{source} is not valid UTF-8")))?;
     let mut skipped = Vec::new();
-    for (path, bytes) in files {
-        match bytes {
-            Some(bytes) => text.extend(bytes),
-            None => skipped.push(path),
+    let mut not_utf8 = Vec::new();
+    for (path, section) in files {
+        match section {
+            Section::Text(section) => text.push_str(&section),
+            Section::NotUtf8 => not_utf8.push(path),
+            Section::TooLarge | Section::Reading(_) => skipped.push(path),
         }
     }
-    let text = String::from_utf8(text)
-        .map_err(|_| ActualError::ConfigError(format!("{source} is not valid UTF-8")))?;
     Ok(Diff {
         text,
         skipped,
+        not_utf8,
         too_large,
     })
+}
+
+/// One file's part of a diff while [`read_diff`] reads it.
+enum Section {
+    Reading(Vec<u8>),
+    Text(String),
+    TooLarge,
+    NotUtf8,
 }
 
 /// The file a `diff --git` line names: the one name both sides share, read
@@ -556,42 +593,51 @@ fn join_notes(first: Option<String>, second: Option<String>) -> Option<String> {
 }
 
 /// What to tell the user about files [`read_diff`] or [`Diff::fit_parts`]
-/// left out, if any: for the size of the whole change, or only for their own.
+/// left out, if any: a sentence for each reason.
 fn skipped_note(diff: &Diff) -> Option<String> {
-    let skipped = &diff.skipped;
+    let size = if diff.too_large {
+        left_out_note(
+            &diff.skipped,
+            "This change is too large to check in full against your rules, so this file was left out.",
+            "This change is too large to check in full against your rules, so these files were left out.",
+        )
+    } else {
+        left_out_note(
+            &diff.skipped,
+            "The changes to this file are too large to check against your rules, so it was left out.",
+            "The changes to these files are too large to check against your rules, so they were left out.",
+        )
+    };
+    let text = left_out_note(
+        &diff.not_utf8,
+        "This file is not valid UTF-8 text, so it was left out.",
+        "These files are not valid UTF-8 text, so they were left out.",
+    );
+    let sentences: Vec<String> = size.into_iter().chain(text).collect();
+    (!sentences.is_empty()).then(|| sentences.join("\n"))
+}
+
+/// Why `paths` were left out, then which to review: ten names, then a count.
+fn left_out_note(paths: &[String], one: &str, many: &str) -> Option<String> {
     const SHOWN: usize = 10;
-    if skipped.is_empty() {
+    if paths.is_empty() {
         return None;
     }
-    let mut names = skipped
+    let mut names = paths
         .iter()
         .take(SHOWN)
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(", ");
-    if skipped.len() > SHOWN {
-        names.push_str(&format!(", and {} more", skipped.len() - SHOWN));
+    if paths.len() > SHOWN {
+        names.push_str(&format!(", and {} more", paths.len() - SHOWN));
     }
-    let one = skipped.len() == 1;
-    let pronoun = if one { "it" } else { "them" };
-    if diff.too_large {
-        let left_out = if one {
-            "this file was"
-        } else {
-            "these files were"
-        };
-        return Some(format!(
-            "This change is too large to check in full against your rules, so {left_out} left out. Review {pronoun} yourself: {names}"
-        ));
-    }
-    let (changes, left_out) = if one {
-        ("The changes to this file are", "it was")
+    let (why, pronoun) = if paths.len() == 1 {
+        (one, "it")
     } else {
-        ("The changes to these files are", "they were")
+        (many, "them")
     };
-    Some(format!(
-        "{changes} too large to check against your rules, so {left_out} left out. Review {pronoun} yourself: {names}"
-    ))
+    Some(format!("{why} Review {pronoun} yourself: {names}"))
 }
 
 /// [`working_tree_diff`] against `base` instead of `HEAD`. The throwaway
@@ -600,7 +646,10 @@ fn skipped_note(diff: &Diff) -> Option<String> {
 ///
 /// `.actual/rules/` is left out: `actual adr refresh` rewrites it from the
 /// repository's decisions, and its files are the rules the diff is judged
-/// against, not part of the change.
+/// against, not part of the change. Only the `git diff` call leaves it out:
+/// given to `git add` as well, an exclude that names a gitignored path, as
+/// `.actual` is under a `.gitignore` line such as `.actual/` or `*.actual`,
+/// makes it fail, where `git add .` alone skips ignored files.
 ///
 /// On a branch with no commit yet there is no `HEAD` to start from, so the
 /// throwaway index starts empty and the diff is against the empty tree: the
@@ -623,7 +672,7 @@ pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<Diff, Ac
     for (args, what) in [
         (&["read-tree", start][..], read_tree.as_str()),
         (
-            &["add", "--intent-to-add", "--", ".", not_rules.as_str()][..],
+            &["add", "--intent-to-add", "--", "."][..],
             "git add --intent-to-add",
         ),
     ] {
@@ -845,6 +894,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     let diff = match working_tree_diff_from(&root, base.as_deref().unwrap_or("HEAD")) {
         Ok(diff) => diff.fit_parts(args.parts_allowed()),
         Err(e) => {
+            record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
             emit(host.notice(&format!(
                 "impl-check could not read the working-tree diff in {}: {e}",
                 root.display()
@@ -856,6 +906,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     let diff_text = diff.text;
     if diff_text.trim().is_empty() {
         if let Some(note) = &skipped {
+            record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
             emit(host.notice(note));
             return;
         }
@@ -913,6 +964,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     ) {
         Ok(run) => run,
         Err(e) => {
+            record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
             emit(host.notice(&format!(
                 "impl-check could not read {}: {e}",
                 rules_dir.display()
@@ -1586,6 +1638,7 @@ mod tests {
         let diff = |skipped: Vec<String>, too_large| Diff {
             text: String::new(),
             skipped,
+            not_utf8: Vec::new(),
             too_large,
         };
         let skipped: Vec<String> = (1..=12).map(|i| format!("gen{i:02}.txt")).collect();
@@ -1613,16 +1666,192 @@ mod tests {
         assert_eq!(skipped_note(&diff(Vec::new(), false)), None);
     }
 
-    /// A header without `a/` and `b/` prefixes is named as written, and a
-    /// diff that is not UTF-8 is refused rather than misread.
+    /// A header without `a/` and `b/` prefixes is named as written.
     #[test]
-    fn test_read_diff_names_an_unprefixed_header_and_refuses_non_utf8() {
+    fn test_read_diff_names_an_unprefixed_header() {
         let input = format!("diff --git old new\n+{}\n", "x".repeat(DIFF_PART_BYTES));
         let diff = read_diff(input.as_bytes(), "test").unwrap();
         assert_eq!(diff.skipped, vec!["old new"]);
+    }
 
-        let err = read_diff(&b"diff --git a/x b/x\n+caf\xe9\n"[..], "test").unwrap_err();
+    const GOOD_A: &str = "diff --git a/a.rs b/a.rs\n+fn a() {}\n";
+    const GOOD_Z: &str = "diff --git a/z.rs b/z.rs\n+fn z() {}\n";
+
+    fn latin1_section(path: &str) -> Vec<u8> {
+        format!("diff --git a/{path} b/{path}\n+caf")
+            .into_bytes()
+            .into_iter()
+            .chain(*b"\xe9\n")
+            .collect()
+    }
+
+    /// A file that is not UTF-8 is left out and named; the files around it
+    /// are kept.
+    #[test]
+    fn test_read_diff_leaves_out_a_file_that_is_not_utf8() {
+        let input = [
+            GOOD_A.as_bytes(),
+            &latin1_section("notes.txt"),
+            GOOD_Z.as_bytes(),
+        ]
+        .concat();
+        let diff = read_diff(&input[..], "test").unwrap();
+        assert_eq!(diff.text, format!("{GOOD_A}{GOOD_Z}"));
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "This file is not valid UTF-8 text, so it was left out. Review it yourself: notes.txt"
+        );
+    }
+
+    #[test]
+    fn test_read_diff_names_every_file_that_is_not_utf8() {
+        let input = [
+            latin1_section("a.txt").as_slice(),
+            GOOD_Z.as_bytes(),
+            &latin1_section("b.txt"),
+        ]
+        .concat();
+        let diff = read_diff(&input[..], "test").unwrap();
+        assert_eq!(diff.text, GOOD_Z);
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "These files are not valid UTF-8 text, so they were left out. Review them yourself: a.txt, b.txt"
+        );
+    }
+
+    /// A file too large and a file that is not UTF-8 each get their own
+    /// sentence in the one note.
+    #[test]
+    fn test_read_diff_names_a_file_too_large_and_a_file_that_is_not_utf8() {
+        let big = format!(
+            "diff --git a/big.json b/big.json\n+{}\n",
+            "x".repeat(DIFF_PART_BYTES)
+        );
+        let input = [
+            big.as_bytes(),
+            &latin1_section("notes.txt"),
+            GOOD_Z.as_bytes(),
+        ]
+        .concat();
+        let diff = read_diff(&input[..], "test").unwrap();
+        assert_eq!(diff.text, GOOD_Z);
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "The changes to this file are too large to check against your rules, so it was left out. Review it yourself: big.json\n\
+             This file is not valid UTF-8 text, so it was left out. Review it yourself: notes.txt"
+        );
+    }
+
+    /// Text before the first header belongs to no file, so one that is not
+    /// UTF-8 can't be left out.
+    #[test]
+    fn test_read_diff_refuses_a_preamble_that_is_not_utf8() {
+        let input = [&b"caf\xe9\n"[..], GOOD_A.as_bytes()].concat();
+        let err = read_diff(&input[..], "test").unwrap_err();
         assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+    }
+
+    /// Bytes of a section that is dropped for not being UTF-8 must not count
+    /// against the budget, or a valid file is evicted as too large.
+    #[test]
+    fn test_read_diff_does_not_count_files_that_are_not_utf8_against_the_budget() {
+        let mut input = Vec::new();
+        for i in 0..6 {
+            input.extend(format!("diff --git a/l{i}.txt b/l{i}.txt\n+").into_bytes());
+            input.extend(std::iter::repeat_n(b'\xe9', 150 * 1024));
+            input.push(b'\n');
+        }
+        let good = format!(
+            "diff --git a/good.rs b/good.rs\n+{}\n",
+            "x".repeat(155 * 1024)
+        );
+        input.extend(good.as_bytes());
+        let diff = read_diff(&input[..], "test").unwrap();
+        assert_eq!(diff.text, good);
+        assert!(diff.skipped.is_empty(), "{:?}", diff.skipped);
+        assert!(!diff.too_large);
+        assert_eq!(diff.not_utf8.len(), 6);
+    }
+
+    /// A fake `git` in `dir`: `diff` runs `diff_script`, every other call
+    /// goes to the real git.
+    #[cfg(unix)]
+    fn fake_git(dir: &StdPath, diff_script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let real = String::from_utf8(
+            std::process::Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let script = dir.join("git");
+        let body = format!(
+            "#!/bin/sh\ncase \" $* \" in\n*\" diff \"*) {diff_script} ;;\nesac\nexec {} \"$@\"\n",
+            real.trim()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// When the diff can't be read, git is stopped and reaped, not left
+    /// running or as a zombie behind the error.
+    ///
+    /// The fake `git` has to come first on `PATH`, which every test that runs
+    /// git reads, so changing it here would hand the fake to tests running
+    /// beside this one. The check runs in a child test process with its own
+    /// `PATH` instead.
+    #[cfg(unix)]
+    #[test]
+    fn test_working_tree_diff_stops_and_reaps_git_when_the_diff_is_unreadable() {
+        const FAKE_GIT_DIR: &str = "ACTUAL_TEST_FAKE_GIT_DIR";
+        let Some(bin) = std::env::var_os(FAKE_GIT_DIR).map(PathBuf::from) else {
+            let bin = tempdir().unwrap();
+            let pid_file = bin.path().join("pid");
+            // Text before any header, over the limit, then git keeps running.
+            fake_git(
+                bin.path(),
+                &format!(
+                    "echo $$ > {}; head -c {} /dev/zero | tr '\\0' x; exec sleep 60",
+                    pid_file.display(),
+                    DIFF_PART_BYTES + 128 * 1024
+                ),
+            );
+            let path = std::env::var("PATH").unwrap_or_default();
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let name = format!(
+                "{module}::test_working_tree_diff_stops_and_reaps_git_when_the_diff_is_unreadable"
+            );
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.as_str(), "--test-threads=1"])
+                .env("PATH", format!("{}:{path}", bin.path().display()))
+                .env(FAKE_GIT_DIR, bin.path())
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success(), "{out}");
+            assert!(out.contains("1 passed"), "{out}");
+            return;
+        };
+        let repo = git_repo_with_baseline();
+        let pid_file = bin.join("pid");
+        let started = std::time::Instant::now();
+        let err = working_tree_diff(repo.path()).unwrap_err();
+        assert!(err.to_string().contains("can't be checked"), "{err}");
+        assert!(
+            started.elapsed().as_secs() < 30,
+            "git was waited on, not stopped"
+        );
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        // `kill -0` succeeds on a zombie too, so this also fails if git was not reaped.
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "git {} is still running or not reaped", pid.trim());
     }
 
     /// Direct mode with files left out, as text and `--json`, with and
@@ -1666,14 +1895,69 @@ mod tests {
         }
     }
 
-    /// The working-tree diff stops git and reports it when the diff cannot be
-    /// read, here because a changed file is not UTF-8.
+    /// Direct mode treats a file that is not UTF-8 like one too large: it is
+    /// named and the run succeeds, whether or not anything is left to judge.
     #[test]
-    fn test_working_tree_diff_errors_on_a_diff_that_is_not_utf8() {
+    fn test_exec_direct_succeeds_with_a_file_that_is_not_utf8() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let _no_claude = EnvGuard::set("CLAUDE_BINARY", "/nonexistent/path/to/claude");
+        let root = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let diff_dir = tempdir().unwrap();
+        let only_latin1 = diff_dir.path().join("only-latin1.diff");
+        std::fs::write(&only_latin1, latin1_section("notes.txt")).unwrap();
+
+        let mut args = base_args();
+        args.repo = Some(root.path().to_path_buf());
+        args.rules_dir = Some(crate::rules::rules_dir(root.path()));
+        args.no_rank = true;
+        args.diff_file = Some(only_latin1);
+        for json in [false, true] {
+            args.json = json;
+            assert!(exec(&args).is_ok(), "json={json}");
+        }
+
+        let diff = resolve_direct_diff(&args, root.path()).unwrap();
+        assert_eq!(diff.text, "");
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "This file is not valid UTF-8 text, so it was left out. Review it yourself: notes.txt"
+        );
+        assert_eq!(
+            not_checked_report(&diff),
+            serde_json::json!({
+                "status": "not_checked",
+                "detail": "every changed file was left out of the check",
+                "documents_selected": 0,
+                "skipped_files": ["notes.txt"],
+            })
+        );
+    }
+
+    /// A changed file that is not UTF-8 is left out of the working-tree diff
+    /// and named; the other changes are kept.
+    #[test]
+    fn test_working_tree_diff_leaves_out_a_file_that_is_not_utf8() {
         let repo = git_repo_with_baseline();
         std::fs::write(repo.path().join("latin1.txt"), b"caf\xe9\n").unwrap();
-        let err = working_tree_diff(repo.path()).unwrap_err();
-        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 1 }\n").unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap();
+        assert!(diff.text.contains("service.rs"), "{}", diff.text);
+        assert!(!diff.text.contains("latin1.txt"), "{}", diff.text);
+        assert!(skipped_note(&diff).unwrap().ends_with("latin1.txt"));
+    }
+
+    /// The turn-start record reads the diff the same way, so a file that is
+    /// not UTF-8 does not leave the turn without a digest.
+    #[test]
+    fn test_turn_start_digests_leave_out_a_file_that_is_not_utf8() {
+        let repo = git_repo_with_baseline();
+        std::fs::write(repo.path().join("latin1.txt"), b"caf\xe9\n").unwrap();
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 1 }\n").unwrap();
+        let (digest, files) = turn_start_digests(repo.path(), "HEAD");
+        assert!(digest.is_some());
+        assert_eq!(files.keys().collect::<Vec<_>>(), vec!["service.rs"]);
     }
 
     /// A file that fits stays even when a larger one follows it: the
@@ -1808,6 +2092,26 @@ mod tests {
         let diff = working_tree_diff(repo.path()).unwrap().text;
         assert!(diff.contains("+++ b/src/rules/kafka.rs"), "{diff}");
         assert!(!diff.contains(".actual/rules"), "{diff}");
+    }
+
+    /// A `.gitignore` line that hides the rules directory still leaves the
+    /// rest of the change readable (#1092, moved from actual-plugin#151).
+    #[test]
+    fn test_working_tree_diff_reads_when_rules_dir_is_gitignored() {
+        for pattern in ["*.actual", ".actual/rules/"] {
+            let repo = git_repo_with_baseline();
+            let rules = repo.path().join(crate::rules::RULES_DIR_NAME);
+            std::fs::create_dir_all(&rules).unwrap();
+            std::fs::write(rules.join("kafka.md"), "# Use Kafka\n").unwrap();
+            std::fs::write(repo.path().join(".gitignore"), format!("{pattern}\n")).unwrap();
+            std::fs::write(repo.path().join("producer.rs"), "fn produce() {}\n").unwrap();
+
+            let diff = working_tree_diff(repo.path())
+                .unwrap_or_else(|e| panic!("{pattern}: {e}"))
+                .text;
+            assert!(diff.contains("+fn produce() {}"), "{pattern}: {diff}");
+            assert!(!diff.contains("Use Kafka"), "{pattern}: {diff}");
+        }
     }
 
     /// A rule file committed during the turn stays out of the diff against
@@ -2731,6 +3035,220 @@ mod tests {
         assert!(
             notice.starts_with("No committed rule")
                 && notice.ends_with("Review it yourself: bundle.min.js"),
+            "{out:?}"
+        );
+    }
+
+    /// A round that judged nothing still ends the turn unchecked, so the
+    /// session summary must count it. Runs one Stop in `repo` and returns the
+    /// notice it showed and the count it left.
+    #[cfg(feature = "telemetry")]
+    fn stop_and_count_not_checked(args: &mut ImplCheckArgs, repo: &StdPath) -> (String, u32) {
+        args.repo = Some(repo.to_path_buf());
+        let out = stop(args, "sess-not-checked");
+        assert_eq!(out.len(), 1, "{out:?}");
+        let rules_dir = args
+            .rules_dir
+            .clone()
+            .unwrap_or_else(|| crate::rules::rules_dir(repo));
+        let stored = governance_session::load("sess-not-checked", &rules_dir);
+        assert_eq!(stored.last_check.unwrap().gate, "impl");
+        let count = stored.checks.not_checked;
+        let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
+        (notice.to_string(), count)
+    }
+
+    /// The diff is unknown when git fails outright, here outside a
+    /// repository: the notice says so and the turn is counted.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_a_diff_it_cannot_read_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let not_a_repo = tempdir().unwrap();
+
+        let (notice, count) = stop_and_count_not_checked(&mut base_args(), not_a_repo.path());
+
+        assert!(
+            notice.starts_with("impl-check could not read the working-tree diff"),
+            "{notice}"
+        );
+        assert_eq!(count, 1);
+    }
+
+    /// Without a session id there is no session to count in, and none is made.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_nothing_without_a_session_id() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let not_a_repo = tempdir().unwrap();
+        let mut args = base_args();
+        args.repo = Some(not_a_repo.path().to_path_buf());
+
+        super::super::check_engine::tests::take_emitted();
+        exec_hook_with(&args, HookHost::Claude, "{}");
+
+        assert_eq!(super::super::check_engine::tests::take_emitted().len(), 1);
+        let sessions = governance_session::sessions_dir().unwrap();
+        assert!(!sessions.exists() || sessions.read_dir().unwrap().next().is_none());
+    }
+
+    /// Rules that cannot be read leave the turn unchecked too.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_unreadable_rules_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 3 }\n").unwrap();
+        let not_a_dir = repo.path().join("rules-dir-is-a-file");
+        std::fs::write(&not_a_dir, "not a directory").unwrap();
+        let mut args = base_args();
+        args.rules_dir = Some(not_a_dir);
+
+        let (notice, count) = stop_and_count_not_checked(&mut args, repo.path());
+
+        assert!(notice.contains("rules-dir-is-a-file"), "{notice}");
+        assert!(!notice.contains("working-tree diff"), "{notice}");
+        assert_eq!(count, 1);
+    }
+
+    /// A Stop that judges nothing because there is nothing to judge is not an
+    /// unchecked turn: the session summary counts none and records no check.
+    #[cfg(feature = "telemetry")]
+    fn assert_stop_counts_nothing(repo: &StdPath) {
+        let mut args = base_args();
+        args.repo = Some(repo.to_path_buf());
+        let out = stop(&args, "sess-clean");
+        assert_eq!(out.len(), 1, "{out:?}");
+        let stored = governance_session::load("sess-clean", &crate::rules::rules_dir(repo));
+        assert_eq!(stored.checks.not_checked, 0);
+        assert!(stored.last_check.is_none());
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_leaves_a_clean_repository_uncounted() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+
+        assert_stop_counts_nothing(repo.path());
+    }
+
+    /// A change that no rule covers is a normal pass, not a missed check.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_leaves_a_change_no_rule_applies_to_uncounted() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 3 }\n").unwrap();
+
+        assert_stop_counts_nothing(repo.path());
+    }
+
+    /// git refuses the whole add when a repository in the tree has no commit.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_a_nested_repository_without_a_commit_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let nested = repo.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        run_git(&nested, &["init", "-q"]);
+        std::fs::write(nested.join("lib.rs"), "fn nested() {}\n").unwrap();
+
+        let (notice, count) = stop_and_count_not_checked(&mut base_args(), repo.path());
+
+        assert!(
+            notice.contains("does not have a commit checked out"),
+            "{notice}"
+        );
+        assert_eq!(count, 1);
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_a_file_that_is_not_utf8_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        std::fs::write(repo.path().join("notes.txt"), b"caf\xe9\n").unwrap();
+
+        let (notice, count) = stop_and_count_not_checked(&mut base_args(), repo.path());
+
+        assert!(notice.contains("not valid UTF-8"), "{notice}");
+        assert_eq!(count, 1);
+    }
+
+    /// Every changed file was left out for size, so nothing was judged.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_a_change_with_every_file_too_large_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        std::fs::write(
+            repo.path().join("bundle.min.js"),
+            "x".repeat(DIFF_PART_BYTES + 1),
+        )
+        .unwrap();
+
+        let (notice, count) = stop_and_count_not_checked(&mut base_args(), repo.path());
+
+        assert!(notice.contains("bundle.min.js"), "{notice}");
+        assert_eq!(count, 1);
+    }
+
+    /// A file that is not UTF-8 no more turns the check off than one that is
+    /// too large: the rest is judged and the file is named.
+    #[cfg(all(unix, feature = "telemetry"))]
+    #[test]
+    fn test_exec_hook_with_judges_the_rest_and_names_a_file_that_is_not_utf8() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); log_signing_key(); }\n",
+        )
+        .unwrap();
+        std::fs::write(repo.path().join("notes.txt"), b"caf\xe9\n").unwrap();
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "followed", "span": "Sign every access token with RS256.", "reason": "uses RS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "conflicting", "span": "logs the key", "reason": "forbidden"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+
+        let out = stop(&args, "sess-impl-latin1");
+
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(deny_reason(&out[0]).contains("R-A-002"), "{out:?}");
+        let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
+        assert!(
+            notice.contains("not valid UTF-8") && notice.contains("notes.txt"),
             "{out:?}"
         );
     }
