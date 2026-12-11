@@ -11,9 +11,7 @@ use std::io;
 /// piped, CI, etc.). Does NOT apply any maximum cap — callers are responsible
 /// for capping to their own layout constraints.
 pub fn terminal_width() -> usize {
-    crossterm::terminal::size()
-        .map(|(cols, _)| cols as usize)
-        .unwrap_or(80)
+    terminal_size().1 as usize
 }
 
 /// Normalize a crossterm `(cols, rows)` result into `(rows, cols)`, falling
@@ -37,24 +35,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terminal_width_returns_positive() {
-        // In a test environment the TTY may not be available, so we just
-        // verify the function returns a sane default (>= 40).
-        let w = terminal_width();
-        assert!(w >= 40, "expected at least 40 cols, got {w}");
-    }
-
-    #[test]
-    fn terminal_size_returns_positive_dimensions() {
-        let (rows, cols) = terminal_size();
-        // In a non-TTY environment (CI, pipes) the fallback (24, 80) applies,
-        // so rows < cols.  When a real TTY is present rows and cols are both
-        // positive — we accept either situation.
-        assert!(rows >= 1, "expected at least 1 row, got {rows}");
-        assert!(cols >= 1, "expected at least 1 col, got {cols}");
-    }
-
-    #[test]
     fn normalize_size_swaps_cols_rows_on_success() {
         // crossterm returns (cols, rows); normalize_size must return (rows, cols).
         let ok: Result<(u16, u16), io::Error> = Ok((80, 24));
@@ -62,6 +42,14 @@ mod tests {
 
         let ok2: Result<(u16, u16), io::Error> = Ok((120, 40));
         assert_eq!(normalize_size(ok2), (40, 120));
+    }
+
+    #[test]
+    fn normalize_size_keeps_narrow_and_wide_widths() {
+        // No minimum or maximum: a 1- or 39-column terminal reports exactly that.
+        for cols in [1, 39, 200] {
+            assert_eq!(normalize_size(Ok((cols, 30))), (30, cols));
+        }
     }
 
     #[test]
