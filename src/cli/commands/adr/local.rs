@@ -65,7 +65,14 @@ fn create_and_report(args: &AdrCreateArgs) -> Result<(), ActualError> {
 
 fn create_and_print(args: &AdrCreateArgs, creation: &mut Creation) -> Result<(), ActualError> {
     let root = args.root.clone().unwrap_or_else(resolve_cwd);
-    let written = write_new_noting(args, &root, &today(), record_dir().as_deref(), creation)?;
+    let written = write_new_noting(
+        args,
+        &root,
+        &today(),
+        record_dir().as_deref(),
+        super::coding_agent(),
+        creation,
+    )?;
     if args.api.json {
         println!("{}", json_text(&written));
     } else {
@@ -140,22 +147,28 @@ pub(super) fn write_new(
     today: &str,
     record: Option<&Path>,
 ) -> Result<Written, ActualError> {
-    write_new_noting(args, root, today, record, &mut Creation::local())
+    write_new_noting(args, root, today, record, None, &mut Creation::local())
 }
 
 /// Check the decision the flags describe, then write its file under
 /// `docs/adr/` with a new local id, as the repository sync lays it out, and
 /// bring its rule file in step. The decision is accepted, as every file
-/// `create` writes there is. Nothing is left behind when the rule file can't
-/// be written. `creation` notes the status and policy count as they're known.
+/// `create` writes there is, unless coding agent `agent` runs it: then it is a
+/// draft with no rule file, for a person to publish. Nothing is left behind
+/// when the rule file can't be written. `creation` notes the status and
+/// policy count as they're known.
 fn write_new_noting(
     args: &AdrCreateArgs,
     root: &Path,
     today: &str,
     record: Option<&Path>,
+    agent: Option<&str>,
     creation: &mut Creation,
 ) -> Result<Written, ActualError> {
-    let status = SaveStatus::Accepted;
+    let status = match agent {
+        Some(_) => SaveStatus::Draft,
+        None => SaveStatus::Accepted,
+    };
     creation.status = status.as_str().to_string();
     let doc = ContextFile {
         deciders: args.deciders.clone().unwrap_or_default(),
@@ -227,7 +240,15 @@ fn render_written(written: &Written) -> String {
     if let Some(rule_file) = &written.rule_file {
         out.push_str(&format!("  {}\n", rule_file.display()));
     }
-    out.push_str("It is accepted, so plan-check and impl-check enforce it now.\n");
+    if written.status == SaveStatus::Draft {
+        out.push_str(&format!(
+            "It is a draft, since a coding agent wrote it, so no check enforces it. A person \
+             publishes it from an ordinary terminal: `actual adr publish {}`.\n",
+            written.adr_id
+        ));
+    } else {
+        out.push_str("It is accepted, so plan-check and impl-check enforce it now.\n");
+    }
     out.push_str("Next: `actual adr check` checks it with Actual AI's save rules.\n");
     out.push_str(&record_warning(written.record_problem.as_deref()));
     out

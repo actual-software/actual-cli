@@ -297,6 +297,8 @@ pub fn applies_to(command: &Command) -> bool {
             SessionAction::Summary(args) => !(args.claude_hook || args.codex_hook || args.json),
         },
         Command::Stats(args) => !args.json,
+        // Standard output carries the protocol.
+        Command::Mcp(_) => false,
         Command::Repo(repo) => match &repo.action {
             Some(RepoAction::Show(args)) => !args.api.json,
             Some(RepoAction::Add(args)) => !args.api.json,

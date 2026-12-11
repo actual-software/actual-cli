@@ -220,6 +220,24 @@ struct FileDecisionList {
     next_offset: Option<u64>,
 }
 
+/// Every decision file under `docs/adr/` in the checkout at `root`, as
+/// `list --json` shows each one, leaving out `docs/adr/drafts/` as `list`
+/// does. Not paged: `actual mcp`'s `adr_list` returns them all.
+pub(super) fn file_decisions(root: &Path) -> Vec<serde_json::Value> {
+    files::discover(root)
+        .decisions
+        .iter()
+        .filter(|file| !in_drafts(Path::new(&relative(root, &file.path))))
+        .map(|file| {
+            serde_json::to_value(FileDecision {
+                decision: view(file),
+                file: relative(root, &file.path),
+            })
+            .unwrap_or_default()
+        })
+        .collect()
+}
+
 fn run_list(args: &AdrListArgs, root: &Path) -> Result<String, ActualError> {
     if args.repo.is_some() {
         return Err(ActualError::AdrPathway(format!(

@@ -471,6 +471,15 @@ pub enum Command {
     /// breaches and overrides per ADR, read from local logs only
     Stats(StatsArgs),
 
+    /// Serve the read-only checks to an MCP client over stdio
+    ///
+    /// Speaks the Model Context Protocol on standard input and output, with no
+    /// network listener, so a chat agent such as Claude Desktop, or a coding
+    /// agent, can call impl_check, plan_check, rules_list, adr_list and stats.
+    /// No tool creates, publishes, accepts or changes a decision, or overrides
+    /// a rule. See https://docs.actual.ai/cli/mcp.
+    Mcp(McpArgs),
+
     /// Internal: drain the scope-telemetry spool once, then exit.
     ///
     /// Spawned as a detached child process by `rules select`, `plan-check`,
@@ -1152,7 +1161,10 @@ pub struct AdrNormalizeArgs {
 
     /// A JSON file of extractions, keyed by each doc's path from the
     /// repository root, used instead of a model. Each field an extraction
-    /// sets replaces what the doc's layout gave.
+    /// sets replaces what the doc's layout gave. Policies it sets are an
+    /// inference, as a model's are: they govern only once a person confirms
+    /// them through the question or `--answers`, and with `--yes` the
+    /// decision is written as a draft.
     #[arg(long, value_name = "FILE")]
     pub extracted: Option<std::path::PathBuf>,
 
@@ -1287,7 +1299,10 @@ pub struct AdrCreateArgs {
     /// `accepted` governs at once; `draft` is read by no check until it's
     /// published. Signed out only `accepted` is taken, since a draft lives
     /// in Actual AI. Signed in it defaults to accepted at a terminal and
-    /// draft when no person is at one.
+    /// draft when no person is at one. In a coding agent's shell (Claude
+    /// Code, Codex or Cursor) it is a draft signed in or out, a signed-out
+    /// one written under docs/adr/ with no rule file, and `accepted` is
+    /// refused.
     #[arg(long, value_enum)]
     pub status: Option<crate::api::adr_types::SaveStatus>,
 
@@ -1619,6 +1634,15 @@ pub struct StatsArgs {
     /// Print the report as JSON
     #[arg(long)]
     pub json: bool,
+}
+
+/// Arguments for the `mcp` command
+#[derive(Parser, Debug)]
+pub struct McpArgs {
+    /// Serve only repositories inside this folder (repeatable). With none,
+    /// any absolute repository path a client names is served.
+    #[arg(long = "root", value_name = "DIR")]
+    pub roots: Vec<std::path::PathBuf>,
 }
 
 /// The period `actual stats` reports on.

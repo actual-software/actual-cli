@@ -6,8 +6,24 @@ use predicates::prelude::*;
 fn cmd() -> Command {
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("actual");
     cmd.env_remove("ACTUAL_TOKEN");
+    // The tests may run inside a coding agent's shell; a test that wants one
+    // sets its variables itself.
+    for agent_var in AGENT_VARS {
+        cmd.env_remove(agent_var);
+    }
     cmd
 }
+
+/// The variables coding agents set on what they start, which `actual` reads
+/// to tell an agent's shell from a person's terminal.
+const AGENT_VARS: [&str; 6] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CURSOR_AGENT",
+    "ACTUAL_HOOK_HOST",
+];
 
 #[test]
 fn test_help() {
@@ -998,6 +1014,30 @@ impl GovernedPlanCheck {
     }
 }
 
+/// `plan-check --json` names the rule files no commit holds, as
+/// `impl-check` does, and its panel adds the same note.
+#[cfg(unix)]
+#[test]
+fn test_plan_check_names_uncommitted_rule_files() {
+    let fixture = GovernedPlanCheck::new("http://127.0.0.1:1");
+    run_git(fixture.repo.path(), &["init", "-q"]);
+    let output = fixture.cmd().arg("--json").assert().success();
+    let report: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(report["status"], "conforming", "{report}");
+    assert_eq!(
+        report["uncommitted_rules"],
+        serde_json::json!([".actual/rules/cross-cutting-token-signing-1c57.md"]),
+        "{report}"
+    );
+    fixture
+        .cmd()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Uncommitted rule file governed this check",
+        ));
+}
+
 /// Wait up to ten seconds for the uploader a command started to deliver to
 /// `mock`, since it sends after the command has returned.
 #[cfg(unix)]
@@ -1672,6 +1712,10 @@ impl GovernedImplCheck {
         )
         .unwrap();
 
+        // Committed, as a reviewed rule is; `oauth.rs` stays changed.
+        run_git(repo.path(), &["add", ".actual"]);
+        run_git(repo.path(), &["commit", "-q", "-m", "rules"]);
+
         let config_dir = tempfile::tempdir().unwrap();
         std::fs::write(
             config_dir.path().join("config.yaml"),
@@ -1739,6 +1783,64 @@ fn test_impl_check_direct_mode_reads_the_diff_from_diff_file() {
             "Conforming: no selected rule was violated.",
         ))
         .stdout(predicate::str::contains("Plan check").not());
+}
+
+/// A rule file no commit holds still governs the check, and every kind of
+/// output names it: `--json`'s `uncommitted_rules`, the panel's note and the
+/// hook's notice. Once it matches the commit again, none of them mentions it.
+#[cfg(unix)]
+#[test]
+fn test_impl_check_names_uncommitted_rule_files_in_every_output() {
+    let fixture = GovernedImplCheck::new("http://127.0.0.1:1");
+    let rule = ".actual/rules/cross-cutting-token-signing-1c57.md";
+    let path = fixture.repo.path().join(rule);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}\nEdited after the last commit.\n")).unwrap();
+    let stdout = |command: &mut Command| {
+        String::from_utf8(command.assert().success().get_output().stdout.clone()).unwrap()
+    };
+    let json = |fixture: &GovernedImplCheck| -> serde_json::Value {
+        let text = stdout(
+            fixture
+                .cmd()
+                .arg("--json")
+                .write_stdin(GovernedImplCheck::DIFF),
+        );
+        serde_json::from_str(&text).unwrap()
+    };
+
+    let report = json(&fixture);
+    assert_eq!(report["status"], "conforming", "{report}");
+    assert_eq!(
+        report["uncommitted_rules"],
+        serde_json::json!([rule]),
+        "{report}"
+    );
+
+    let panel = stdout(fixture.cmd().write_stdin(GovernedImplCheck::DIFF));
+    assert!(
+        panel.contains("Uncommitted rule file governed this check"),
+        "{panel}"
+    );
+    assert!(panel.contains(rule), "{panel}");
+
+    let hook = stdout(
+        fixture
+            .cmd()
+            .arg("--claude-hook")
+            .write_stdin(r#"{"session_id":"uncommitted","hook_event_name":"Stop"}"#),
+    );
+    assert!(
+        hook.contains("Uncommitted rule file governed this check"),
+        "{hook}"
+    );
+    assert!(hook.contains(rule), "{hook}");
+
+    run_git(fixture.repo.path(), &["checkout", "--", ".actual"]);
+    let report = json(&fixture);
+    assert!(report.get("uncommitted_rules").is_none(), "{report}");
+    let panel = stdout(fixture.cmd().write_stdin(GovernedImplCheck::DIFF));
+    assert!(!panel.contains("Uncommitted"), "{panel}");
 }
 
 #[cfg(unix)]
@@ -3855,6 +3957,73 @@ fn test_adr_commands_work_on_docs_adr_signed_out() {
     assert_eq!(count(".actual/rules"), 1);
     run(&["delete", &id]);
     assert_eq!((count("docs/adr"), count(".actual/rules")), (0, 0));
+}
+
+/// Signed out, a coding agent's shell can propose a decision but not make one
+/// govern: `create` saves a draft with no rule file, and `publish`, `update`
+/// and `create --status accepted` are refused with nothing changed. A person
+/// at an ordinary terminal publishes the draft.
+#[test]
+fn test_adr_an_agent_proposes_and_a_person_publishes_signed_out() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = |args: &[&str]| {
+        let mut cmd = home_cmd(home.path());
+        cmd.current_dir(dir.path())
+            .env("CLAUDECODE", "1")
+            .arg("adr")
+            .args(args);
+        cmd
+    };
+    let rule_files = || {
+        std::fs::read_dir(dir.path().join(".actual/rules"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    };
+    let created = agent(&[
+        "create",
+        "Use Redis for sessions",
+        "--policy",
+        "MUST: Store sessions in Redis.",
+        "--json",
+    ])
+    .assert()
+    .success()
+    .get_output()
+    .stdout
+    .clone();
+    let created: serde_json::Value = serde_json::from_slice(&created).unwrap();
+    assert_eq!(created["status"], "draft", "{created}");
+    let id = created["adr_id"].as_str().unwrap().to_string();
+    assert_eq!(rule_files(), 0, "a draft governs nothing");
+
+    for args in [
+        vec!["publish", id.as_str()],
+        vec!["update", id.as_str(), "--title", "Use Redis 8"],
+        vec![
+            "create",
+            "Use Postgres",
+            "--policy",
+            "MUST: Use Postgres.",
+            "--status",
+            "accepted",
+        ],
+    ] {
+        let before = tree(dir.path());
+        let stderr = agent(&args).assert().code(3).get_output().stderr.clone();
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(stderr.contains("was refused"), "{args:?}: {stderr}");
+        assert!(stderr.contains("claude-code"), "{args:?}: {stderr}");
+        assert_eq!(tree(dir.path()), before, "{args:?} changed a file");
+    }
+
+    // A person publishes it, and it governs.
+    home_cmd(home.path())
+        .current_dir(dir.path())
+        .args(["adr", "publish", &id])
+        .assert()
+        .success();
+    assert_eq!(rule_files(), 1);
 }
 
 /// Every file under `root` with its bytes, by path.

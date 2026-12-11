@@ -26,6 +26,7 @@ pub mod parse;
 mod prompt_fence;
 pub mod scope;
 pub mod types;
+pub mod uncommitted;
 
 pub use discover::{
     load_rule_set, parse_rule_sources, read_rule_sources, read_rule_sources_in, rules_dir,
