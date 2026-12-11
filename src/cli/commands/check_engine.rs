@@ -1969,7 +1969,7 @@ fn exec_override_hook_with(args: &PlanCheckOverrideArgs, raw: &str) -> Option<St
                     "line": location.map(|l| l.line),
                     "earlier_turn": location.map(|l| l.earlier_turn),
                     "url": c.url,
-                    "reason": conflict_copy::display(&c.reason, 240),
+                    "reason": conflict_copy::display_whole(&c.reason),
                 })
             })
             .collect();
@@ -3334,7 +3334,7 @@ fn finish_verdicts(
             if session_id.is_some() && !conflict.reason.is_empty() {
                 state.reasons.insert(
                     conflict.key.clone(),
-                    conflict_copy::display(&conflict.reason, 240),
+                    conflict_copy::display_whole(&conflict.reason),
                 );
             }
             if let Some(location) = &conflict.location {
@@ -6451,6 +6451,60 @@ pub(crate) mod tests {
             .diff
             .reasons
             .is_empty());
+    }
+
+    /// A reason past 240 characters reaches the agent's reply whole, and is
+    /// kept whole for the dialog the plugin raises from `--list-blocking`.
+    #[test]
+    fn test_finish_hook_keeps_the_whole_reason_for_the_reply_and_the_dialog() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let rules_dir = crate::rules::rules_dir(repo.path());
+        let reason = "Signing with a shared secret lets every service that verifies tokens \
+                      also mint them, so a leak from any verifier, including the logging and \
+                      analytics services that only read tokens today, would let an attacker \
+                      sign tokens the auth service accepts as its own.";
+        assert!(reason.chars().count() > 240);
+        let run = hook_run(check::ArtifactKind::Plan, Some("s-whole"), &rules_dir, 3);
+        let mut session = governance_session::load("s-whole", &rules_dir);
+        take_emitted();
+        finish_hook(
+            &run,
+            &mut session,
+            verdicts_outcome(vec![checked(
+                "R-A-001",
+                Verdict::Conflicting,
+                "sign with HS256",
+                reason,
+            )]),
+        );
+        let out = take_emitted().join("\n");
+        assert!(out.contains(&format!("Why: {reason}")), "{out}");
+        assert!(!out.contains('…'), "{out}");
+
+        let key = governance_session::key("cross-cutting-token-signing-1c57", "R-A-001");
+        let stored = governance_session::load("s-whole", &rules_dir);
+        assert_eq!(stored.plan.reasons[&key], reason);
+
+        let args = PlanCheckOverrideArgs {
+            gate: Some(OverrideGateArg::Plan),
+            list_blocking: true,
+            ..hook_args(repo.path())
+        };
+        let env =
+            serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": "s-whole"});
+        let listed: serde_json::Value = serde_json::from_str(
+            &exec_override_hook_with(&args, &env.to_string()).expect("hook output"),
+        )
+        .unwrap();
+        assert_eq!(listed["rules"][0]["reason"], reason);
+        let question = listed["question"].as_str().unwrap();
+        assert!(
+            question.contains(&format!("    Why: {reason}\n")),
+            "{question}"
+        );
     }
 
     /// The direct-mode error names each conflicting rule once, in the panel's
