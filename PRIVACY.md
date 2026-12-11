@@ -119,9 +119,9 @@ the governance outcome, proxied through `api-service.api.prod.actual.ai` to
 PostHog. The CLI never talks to PostHog directly and holds no PostHog
 credentials — the proxy is its only outbound path for this data.
 
-A run that fails open before reaching a verdict -- no rules apply, no runner
-is available, or the check itself fails -- sends no plan-governance events at
-all. This stream cannot be used to measure how often `plan-check`/`impl-check`
+A run that ends before reaching a verdict -- no rule applies, no runner is
+available, the check itself fails, or the diff is empty, couldn't be read or
+had every file left out -- sends no plan-governance events at all. This stream cannot be used to measure how often `plan-check`/`impl-check`
 run in total, or how often either fails open versus produces a verdict; it
 only describes verdicts that were actually reached.
 

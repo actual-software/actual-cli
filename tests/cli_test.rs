@@ -2706,12 +2706,13 @@ fn test_plan_check_json_reports_the_folder_pass() {
     )
     .env("CLAUDE_BINARY", "/nonexistent/path/to/claude")
     .assert()
-    .success()
+    .code(6)
     .get_output()
     .stdout
     .clone();
     let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(value["status"], "not_checked");
+    assert_eq!(value["reason"], "no_runner");
     assert_eq!(
         value["folders"]["covered"],
         serde_json::json!(["services/auth"])
@@ -2721,6 +2722,38 @@ fn test_plan_check_json_reports_the_folder_pass() {
     assert_eq!(value["folders"]["files_searched"], 2);
     assert!(value["folders"]["elapsed_ms"].as_f64().unwrap() > 0.0);
     assert!(!config_dir.path().join("brief-ledger").exists());
+}
+
+/// A diff that isn't readable text is a check that couldn't run: `--json`
+/// still prints a report a CI job can read, and the run exits 6, not a
+/// conflict's 1. `--selection-only` never judges, so it keeps the old error.
+#[test]
+fn test_impl_check_json_reports_an_unreadable_diff() {
+    let repo = governed_repo();
+    let config_dir = tempfile::tempdir().unwrap();
+    let diff = repo.path().join("unreadable.diff");
+    std::fs::write(&diff, b"caf\xe9 before any header\n").unwrap();
+    let run = |extra: &[&str]| {
+        let mut args = vec!["impl-check", "--diff-file", diff.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        actual_in(repo.path(), config_dir.path(), &args)
+            .env("CLAUDE_BINARY", "/nonexistent/path/to/claude")
+            .assert()
+    };
+
+    let output = run(&["--json"]).code(6).get_output().stdout.clone();
+    let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(value["status"], "not_checked");
+    assert_eq!(value["reason"], "diff_unreadable");
+    assert!(
+        value["detail"]
+            .as_str()
+            .unwrap()
+            .ends_with("is not valid UTF-8"),
+        "{value}"
+    );
+    run(&[]).code(6);
+    run(&["--json", "--selection-only"]).code(1);
 }
 
 /// Run from a subfolder the agent changed into, a hook given the conventional

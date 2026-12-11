@@ -1913,13 +1913,10 @@ pub struct RulesEvalArgs {
 ///
 /// Two callers, two shapes. A human runs this directly: the plan is a
 /// positional argument, a `--plan-file`, or stdin, and the result is a panel
-/// or `--json`, with a nonzero exit reserved specifically for a `conflicting`
-/// verdict (a real rule violation) — every other outcome, including
-/// `not_checked` (no runner, no applicable rules, or the judge call itself
-/// failed) and `requires_decision`, exits 0. A CI job that gates on this
-/// command's exit code alone will not see the difference between "checked
-/// and clean" and "could not check"; a job that needs that distinction should
-/// read `--json`'s `status` field instead. `hooks/plan-gate.sh` runs it with
+/// or `--json`: exit 1 for a `conflicting` verdict (a real rule violation),
+/// 6 for a check that couldn't run (no runner, or the judge call failed), and
+/// 0 otherwise, `requires_decision` and a plan no rule applies to included.
+/// `--strict` also exits 6 when no rule applies or only some were judged. `hooks/plan-gate.sh` runs it with
 /// `--claude-hook`: the plan comes from a Claude Code `PreToolUse` hook
 /// envelope on stdin instead, and the result is the hook's own JSON contract
 /// — see `crate::cli::commands::plan_check` for what that contract requires.
@@ -1931,10 +1928,11 @@ pub struct RulesEvalArgs {
 /// `after_help` below repeating the load-bearing part of it.
 #[derive(Parser, Debug)]
 #[command(
-    after_help = "Exit codes: 0 for conforming, requires_decision, or not_checked (no \
-runner available, no applicable rules, or the judge call itself failed) -- only a real \
-conflict exits nonzero. A CI job that gates on exit code alone cannot distinguish \"checked \
-and clean\" from \"could not check\"; read --json's `status` field for that distinction."
+    after_help = "Exit codes: 0 when checked with no conflict (conforming or \
+requires_decision), and when no rule applies. 1 when a rule conflicts. 6 when the check \
+couldn't run: no runner was available or the judge call failed. With --strict, also 6 \
+when no rule applies or only some of the rules that apply were judged. --json's `reason` \
+says why nothing was judged."
 )]
 pub struct PlanCheckArgs {
     /// The plan to check. Omit to read from `--plan-file` or stdin. Ignored
@@ -2046,6 +2044,12 @@ pub struct PlanCheckArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Also exit 6 when no rule applies, there's nothing to check, or only
+    /// some of the rules that apply were judged. Files left out of a check
+    /// that judged the rest don't change the exit code. Direct mode only.
+    #[arg(long, conflicts_with_all = ["claude_hook", "codex_hook", "selection_only"])]
+    pub strict: bool,
+
     /// Rebuild the scope index before selecting.
     #[arg(long)]
     pub rebuild: bool,
@@ -2080,12 +2084,9 @@ pub const DEFAULT_MAX_ROUNDS: u32 = 3;
 /// this directly, with the diff read from `--diff-file`, piped stdin, or (by
 /// default) the working-tree diff in the resolved repo (tracked changes vs
 /// `HEAD` plus untracked, non-ignored files), and the result is a panel
-/// or `--json`, with a nonzero exit reserved specifically for a `conflicting`
-/// verdict — every other outcome, including `not_checked` and
-/// `requires_decision`, exits 0. A CI job that gates on this command's exit
-/// code alone will not see the difference between "checked and clean" and
-/// "could not check"; a job that needs that distinction should read
-/// `--json`'s `status` field instead. Run with `--claude-hook`, the diff is
+/// or `--json`, with the same exit codes as `plan-check`, where a diff that
+/// wasn't a readable git diff and one whose every file was left out are also checks
+/// that couldn't run (6), and an empty diff is one with nothing to judge. Run with `--claude-hook`, the diff is
 /// always resolved from the working tree — there is no envelope field carrying
 /// diff text the way `tool_input.plan` carries plan text — and the result is
 /// the hook's own JSON contract, shared verbatim with `plan-check
@@ -2098,10 +2099,12 @@ pub const DEFAULT_MAX_ROUNDS: u32 = 3;
 /// `after_help` below repeating the load-bearing part of it.
 #[derive(Parser, Debug)]
 #[command(
-    after_help = "Exit codes: 0 for conforming, requires_decision, or not_checked (no \
-runner available, no applicable rules, or the judge call itself failed) -- only a real \
-conflict exits nonzero. A CI job that gates on exit code alone cannot distinguish \"checked \
-and clean\" from \"could not check\"; read --json's `status` field for that distinction."
+    after_help = "Exit codes: 0 when checked with no conflict (conforming or \
+requires_decision), and when no rule applies or the diff is empty. 1 when a rule \
+conflicts. 6 when the check couldn't run: no runner was available, the judge call failed, \
+every changed file was left out, or the diff wasn't a readable git diff. With --strict, also 6 when \
+no rule applies, the diff is empty, or only some of the rules that apply were judged. \
+--json's `reason` says why nothing was judged."
 )]
 pub struct ImplCheckArgs {
     /// Read the diff from this file instead of stdin or the working-tree
@@ -2230,6 +2233,12 @@ pub struct ImplCheckArgs {
     /// `--claude-hook`, which always emits the hook's own JSON contract.
     #[arg(long)]
     pub json: bool,
+
+    /// Also exit 6 when no rule applies, there's nothing to check, or only
+    /// some of the rules that apply were judged. Files left out of a check
+    /// that judged the rest don't change the exit code. Direct mode only.
+    #[arg(long, conflicts_with_all = ["claude_hook", "codex_hook", "selection_only"])]
+    pub strict: bool,
 
     /// Rebuild the scope index before selecting.
     #[arg(long)]
@@ -4197,9 +4206,23 @@ mod parse_tests {
         let mut sub = cmd.find_subcommand("impl-check").unwrap().clone();
         let help = sub.render_long_help().to_string();
         assert!(
-            help.contains("Exit codes"),
+            help.contains("Exit codes") && help.contains("6 when the check couldn't run"),
             "impl-check --help does not document exit codes: {help}"
         );
+    }
+
+    /// `--strict` is direct mode's alone: a hook must keep failing open.
+    #[test]
+    fn test_strict_is_refused_beside_a_hook_flag() {
+        for command in ["plan-check", "impl-check"] {
+            assert!(Cli::try_parse_from(["actual", command, "--strict"]).is_ok());
+            for hook in ["--claude-hook", "--codex-hook"] {
+                assert!(
+                    Cli::try_parse_from(["actual", command, "--strict", hook]).is_err(),
+                    "{command} --strict {hook}"
+                );
+            }
+        }
     }
 
     // ---- SessionSummaryArgs / `session summary` parsing tests ----

@@ -256,6 +256,7 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
     } else {
         Ok(())
     };
+    let result = result.and_then(|()| check_engine::direct_exit(&outcome, args.strict));
 
     // Only recorded and emitted when the pipeline actually reached a verdict -- the
     // other `Outcome` variants are "could not check" infra states, not
@@ -807,6 +808,7 @@ mod tests {
             runner: None,
             model: None,
             json: false,
+            strict: false,
             rebuild: false,
             max_rounds: DEFAULT_MAX_ROUNDS,
         }
@@ -991,6 +993,33 @@ mod tests {
         args.plan = vec!["a plan".to_string()];
         args.repo = Some(repo.path().to_path_buf());
         assert!(exec(&args).is_ok());
+    }
+
+    /// A plan no rule applies to exits 0, or 6 under `--strict`; a plan the
+    /// check couldn't judge (no runner) exits 6 either way.
+    #[test]
+    fn test_exec_direct_exits_6_when_the_plan_was_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let _no_claude = EnvGuard::set("CLAUDE_BINARY", "/nonexistent/path/to/claude");
+        let ungoverned = tempdir().unwrap();
+        let governed = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let exit = |root: &TempDir, strict: bool| {
+            let mut args = base_args();
+            args.plan =
+                vec!["Sign OAuth access tokens in services/auth/oauth with RS256".to_string()];
+            args.repo = Some(root.path().to_path_buf());
+            args.rules_dir = Some(crate::rules::rules_dir(root.path()));
+            args.no_rank = true;
+            args.json = strict;
+            args.strict = strict;
+            exec(&args).err().map_or(0, |e| e.exit_code())
+        };
+        assert_eq!(exit(&ungoverned, false), 0);
+        assert_eq!(exit(&ungoverned, true), 6);
+        assert_eq!(exit(&governed, false), 6);
+        assert_eq!(exit(&governed, true), 6);
     }
 
     #[test]

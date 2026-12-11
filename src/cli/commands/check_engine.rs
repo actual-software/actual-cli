@@ -191,8 +191,8 @@ impl PlanCheckArgs {
 
 /// What the pipeline produced, before either caller decides what to do with
 /// it. Every variant except [`Outcome::Verdicts`] is a "could not check"
-/// state rather than a finding — direct mode surfaces these as informational
-/// output with a clean exit; `--claude-hook` treats every one of them as
+/// state rather than a finding — direct mode prints them and exits as
+/// [`direct_exit`] decides; `--claude-hook` treats every one of them as
 /// fail-open. The non-`Verdicts` variants carry how many documents were under
 /// consideration when the pipeline stopped, so neither caller has to report a
 /// misleading zero for a failure that happened after selection ran.
@@ -1132,6 +1132,10 @@ struct PartialCoverage {
 #[derive(Serialize)]
 pub(super) struct CheckJson {
     status: &'static str,
+    /// Why nothing was judged, when nothing was: a fixed word a script can
+    /// match, beside `detail`'s sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1183,6 +1187,27 @@ impl CheckJson {
     }
 }
 
+/// The exit code of a direct `plan-check` or `impl-check` run that judged
+/// nothing, or, under `--strict`, judged less than every rule that applies.
+/// A conflict keeps its own exit 1, so this is consulted only without one.
+pub(super) const NOT_CHECKED_EXIT: i32 = 6;
+
+/// How a direct run without a conflict ends. A check that couldn't run (no
+/// runner, a failed judge call) exits [`NOT_CHECKED_EXIT`]; with `strict`, so
+/// does one with nothing to judge, and one that judged only some of the rules.
+pub(super) fn direct_exit(outcome: &Outcome, strict: bool) -> Result<(), ActualError> {
+    let unchecked = match outcome {
+        Outcome::NoRunner { .. } | Outcome::CheckFailed { .. } => true,
+        Outcome::NothingApplies => strict,
+        Outcome::Verdicts { partial, .. } => strict && partial.is_some(),
+    };
+    if unchecked {
+        Err(ActualError::Reported(NOT_CHECKED_EXIT))
+    } else {
+        Ok(())
+    }
+}
+
 /// A direct run's `--json` report, which each command prints with fields of
 /// its own beside it.
 pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJson {
@@ -1190,6 +1215,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
     match outcome {
         Outcome::NothingApplies => CheckJson {
             status: "not_checked",
+            reason: Some("no_rules_apply"),
             detail: Some(format!(
                 "no committed rule document applies to this {}",
                 copy.noun
@@ -1205,6 +1231,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             reason,
         } => CheckJson {
             status: "not_checked",
+            reason: Some("no_runner"),
             detail: Some(format!("no runner available: {reason}")),
             runner: None,
             documents_selected: *documents_selected,
@@ -1217,6 +1244,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             reason,
         } => CheckJson {
             status: "not_checked",
+            reason: Some("check_failed"),
             detail: Some(reason.clone()),
             runner: None,
             documents_selected: *documents_selected,
@@ -1243,6 +1271,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             };
             CheckJson {
                 status,
+                reason: None,
                 detail: None,
                 runner: runner_label.clone(),
                 documents_selected: selection.selected.len(),
@@ -3935,6 +3964,7 @@ pub(crate) mod tests {
             runner: None,
             model: None,
             json: false,
+            strict: false,
             rebuild: false,
             max_rounds: DEFAULT_MAX_ROUNDS,
         }
@@ -4814,6 +4844,7 @@ pub(crate) mod tests {
             runner: None,
             model: Some("m".to_string()),
             json: false,
+            strict: false,
             rebuild: true,
             max_rounds: 3,
         };
