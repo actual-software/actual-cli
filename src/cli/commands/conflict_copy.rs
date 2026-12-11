@@ -20,6 +20,7 @@ use std::path::Path;
 use super::adr_report;
 use super::governance_session::{self, Location, OverrideReasonCode};
 use super::hook_host::HookHost;
+use crate::cli::args::RunnerChoice;
 use crate::rules::check::{ArtifactKind, CheckedRule, Verdict};
 use crate::rules::types::RuleLevel;
 
@@ -691,16 +692,43 @@ pub(super) fn exceptions(conflicts: &[Conflict]) -> String {
         .join(", ")
 }
 
+/// Which runner judged a round, for every reply that shows a verdict:
+/// `Checked with claude-cli (claude-sonnet-5-5).`, or, for a backend that
+/// judged with the model in its own config, says so.
+pub(super) fn checked_with(label: &str) -> String {
+    let label = match label {
+        "codex-cli" => "codex-cli (your Codex default model)",
+        "cursor-cli" => "cursor-cli (your Cursor default model)",
+        label => label,
+    };
+    format!("Checked with {label}.")
+}
+
+/// For the user alone, inside Codex: a check from a terminal may judge with
+/// `terminal` rather than `used`, and how to make both use one runner.
+pub(super) fn terminal_advice(used: &RunnerChoice, terminal: &RunnerChoice) -> String {
+    format!(
+        "A check you run from a terminal on this machine may use {t} and give a different \
+         result. To use one runner for both, run `actual config set runner {u}` or `actual \
+         config set runner {t}`.",
+        t = terminal.display_name(),
+        u = used.display_name(),
+    )
+}
+
 /// The first line of a passing round's reply when it carries the ADR question:
 /// that there is nothing for the user to do, and, when the round judged only
 /// some of the rules, how many. The full count is the plugin's PASSED row.
-pub(super) fn passed(checked: usize, total: usize) -> String {
+pub(super) fn passed(checked: usize, total: usize, judge: Option<&str>) -> String {
     let partly = if checked < total {
         format!(" ({checked} of {total} rules checked)")
     } else {
         String::new()
     };
-    format!("Nothing for you to do: this turn's changes follow your ADRs{partly}. For the agent:")
+    let judge = judge.map(|line| format!(" {line}")).unwrap_or_default();
+    format!(
+        "Nothing for you to do: this turn's changes follow your ADRs{partly}.{judge} For the agent:"
+    )
 }
 
 #[cfg(test)]
@@ -792,10 +820,39 @@ mod tests {
     #[test]
     fn test_passed_names_a_partial_count_only() {
         assert_eq!(
-            passed(12, 12),
+            passed(12, 12, None),
             "Nothing for you to do: this turn's changes follow your ADRs. For the agent:"
         );
-        assert!(passed(40, 90).contains("ADRs (40 of 90 rules checked). For"));
+        assert!(passed(40, 90, None).contains("ADRs (40 of 90 rules checked). For"));
+        assert_eq!(
+            passed(40, 90, Some("Checked with claude-cli (claude-sonnet-5-5).")),
+            "Nothing for you to do: this turn's changes follow your ADRs (40 of 90 rules \
+             checked). Checked with claude-cli (claude-sonnet-5-5). For the agent:"
+        );
+    }
+
+    /// A backend that judged with its own config's model says so, a named
+    /// model is shown as is, and the terminal advice offers both runners.
+    #[test]
+    fn test_checked_with_names_the_runner_and_the_advice_offers_both() {
+        assert_eq!(
+            checked_with("claude-cli (claude-sonnet-5-5)"),
+            "Checked with claude-cli (claude-sonnet-5-5)."
+        );
+        assert_eq!(
+            checked_with("codex-cli"),
+            "Checked with codex-cli (your Codex default model)."
+        );
+        assert_eq!(
+            checked_with("codex-cli (gpt-x)"),
+            "Checked with codex-cli (gpt-x)."
+        );
+        assert_eq!(
+            terminal_advice(&RunnerChoice::CodexCli, &RunnerChoice::ClaudeCli),
+            "A check you run from a terminal on this machine may use claude-cli and give a \
+             different result. To use one runner for both, run `actual config set runner \
+             codex-cli` or `actual config set runner claude-cli`."
+        );
     }
 
     /// Only a UUID repository and a decision id ending in 7 hex digits make a
