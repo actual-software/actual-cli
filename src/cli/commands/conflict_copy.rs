@@ -9,7 +9,10 @@
 //! from rule files and paths from the diff, and the agent writes the diff: a
 //! file named with a newline must not add a line of its own to the dialog,
 //! the one surface the user trusts to come from Actual. So control
-//! characters become spaces and each field is capped.
+//! characters become spaces and each field is capped, except the judge's
+//! reason ([`display_whole`]): it is one sentence, and neither Claude Code
+//! nor Codex folds these surfaces, so a cut reason has no other place to be
+//! read in full.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -49,6 +52,11 @@ pub(super) fn display(text: &str, max: usize) -> String {
     }
     let kept: String = clean.chars().take(max.saturating_sub(1)).collect();
     format!("{kept}…")
+}
+
+/// [`display`] with no cap, for the judge's reason.
+pub(super) fn display_whole(text: &str) -> String {
+    display(text, usize::MAX)
 }
 
 /// Unicode format characters that change how text around them renders:
@@ -462,7 +470,7 @@ pub(super) fn body(kind: ArtifactKind, conflicts: &[Conflict]) -> String {
             if !quote.is_empty() {
                 lines.push(format!("{indent}    {at}: \"{quote}\""));
             }
-            let reason = display(&conflict.reason, AGENT_STATEMENT_MAX);
+            let reason = display_whole(&conflict.reason);
             if !reason.is_empty() {
                 lines.push(format!("{indent}    Why: {reason}"));
             }
@@ -499,7 +507,7 @@ pub(super) fn dialog_question(kind: ArtifactKind, conflicts: &[Conflict]) -> Str
                 "{indent}  {}{at}",
                 rule_line(conflict, DIALOG_STATEMENT_MAX)
             ));
-            let reason = display(&conflict.reason, AGENT_STATEMENT_MAX);
+            let reason = display_whole(&conflict.reason);
             if !reason.is_empty() {
                 lines.push(format!("{indent}    Why: {reason}"));
             }
@@ -979,6 +987,36 @@ mod tests {
     fn test_display_cuts_long_text() {
         assert_eq!(display("abcdef", 4), "abc…");
         assert_eq!(display("abcd", 4), "abcd");
+    }
+
+    /// The judge's reason reaches the agent's reply (and so the Codex stop
+    /// entry) and the dialog whole, however long, still on one line with its
+    /// control characters made spaces. The statement keeps its cap.
+    #[test]
+    fn test_body_and_dialog_keep_the_whole_reason() {
+        let reason = "The plan keeps the new orders service's data in MongoDB, so order \
+                      records, which are relational and joined against customers and \
+                      payments, would sit outside Postgres, where the other services' \
+                      constraints, joins and backups can't reach them, and every report \
+                      that joins orders to payments would read two stores.";
+        assert!(reason.chars().count() > 300);
+        let mut c = conflict("doc", "R-A-001", "Use Postgres for storage");
+        c.reason = format!("{reason}\n\u{1b}[2J");
+        c.statement = format!(
+            "Services store relational data in Postgres{}",
+            ".".repeat(120)
+        );
+        let whole = format!("    Why: {reason} [2J");
+
+        let body = body(ArtifactKind::Plan, std::slice::from_ref(&c));
+        assert!(body.lines().any(|line| line == whole), "{body}");
+        assert!(!body.contains('\u{1b}'), "{body}");
+
+        let question = dialog_question(ArtifactKind::Plan, std::slice::from_ref(&c));
+        assert!(question.lines().any(|line| line == whole), "{question}");
+        let statement = display(&c.statement, DIALOG_STATEMENT_MAX);
+        assert!(statement.ends_with('…'), "{statement}");
+        assert!(question.contains(&statement), "{question}");
     }
 
     /// Each reason code reads as words, with typed text after it.
