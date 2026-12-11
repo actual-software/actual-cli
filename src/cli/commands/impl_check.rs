@@ -33,9 +33,9 @@
 //! diff and is never checked. `--claude-hook` run from a `UserPromptSubmit`
 //! hook (the envelope's `hook_event_name`) checks nothing and records `HEAD`
 //! in the session at the start of each turn, and the check that ends the
-//! turn diffs against that commit instead, as long as it
-//! is still an ancestor of `HEAD` — see [`turn_base`] for what falls back to
-//! `HEAD` and why. In a repository with no commit yet it records the empty
+//! turn diffs against that commit instead — see [`resolve_turn_base`] for
+//! the history it follows, what falls back to `HEAD`, and when that fallback
+//! tells the user the turn's commits weren't checked. In a repository with no commit yet it records the empty
 //! tree instead, kept until a fetch brings history in.
 //!
 //! **Untracked files are part of the default diff.** Plain `git diff HEAD`
@@ -923,7 +923,13 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     // Unlike plan text, the diff is never carried on the envelope -- always
     // the working-tree diff in the resolved repo, against the commit this
     // turn started from when the session recorded one. See the module doc.
-    let base = turn_base(&session, &root);
+    let resolved = resolve_turn_base(&session, &root);
+    let commits_unchecked = matches!(resolved, TurnBase::Unchecked { .. });
+    let unchecked = match &resolved {
+        TurnBase::Unchecked { start, switched } => Some(unchecked_commits_note(start, *switched)),
+        TurnBase::Start(_) | TurnBase::Head => None,
+    };
+    let base = resolved.into_base();
     let diff = match working_tree_diff_from(&root, base.as_deref().unwrap_or("HEAD")) {
         Ok(diff) => diff.fit_parts(args.parts_allowed()),
         Err(e) => {
@@ -935,7 +941,13 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
             return;
         }
     };
-    let note = skipped_note(&diff);
+    // A turn whose commits can't be told from other history is checked on
+    // what is left uncommitted, and told its commits weren't; with nothing
+    // left, the round counts as not checked (#1104).
+    let note = match (skipped_note(&diff), unchecked) {
+        (Some(skipped), Some(unchecked)) => Some(format!("{unchecked}\n\n{skipped}")),
+        (skipped, unchecked) => skipped.or(unchecked),
+    };
     let diff_text = diff.text;
     if diff_text.trim().is_empty() {
         if let Some(note) = &note {
@@ -1045,6 +1057,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
             note: note.as_deref(),
             diff: Some(&diff_text),
             turn_files: turn_files.as_ref(),
+            commits_unchecked,
             codex_ask: args.codex_ask,
             picker: args.codex_picker && facts.picker == Some(true),
             #[cfg(feature = "telemetry")]
@@ -1120,12 +1133,16 @@ fn record_turn_start(args: &ImplCheckArgs, envelope: &HookEnvelope) {
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
     let head = head_commit(&root).or_else(|| empty_repository_base(&root));
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
     let turn_start = head.map(|head| {
         let (diff_digest, file_digests) = turn_start_digests(&root, &head);
         TurnStart {
             root: checkout_root(&root),
             diff_digest,
             file_digests,
+            started: Some(started),
             head,
         }
     });
@@ -1224,13 +1241,63 @@ pub(super) fn file_digests(diff: &str) -> BTreeMap<String, String> {
     digests
 }
 
+/// What the check that ends a turn diffs against. See [`resolve_turn_base`].
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TurnBase {
+    /// The commit (or, before the first commit, the tree) to diff from: the
+    /// turn's start, an orphan branch's source, or the commit a rebase put
+    /// the turn's own commits on.
+    Start(String),
+    /// `HEAD`: no turn was recorded in this checkout, or the turn made no
+    /// commit the diff against it leaves out.
+    Head,
+    /// `HEAD`, and the turn's commits went unchecked: the history since its
+    /// start can't be told apart from commits brought in from elsewhere.
+    /// `switched` when the turn moved to another branch or commit.
+    Unchecked { start: String, switched: bool },
+}
+
+impl TurnBase {
+    /// The commit to diff from, or `None` for `HEAD`.
+    pub(super) fn into_base(self) -> Option<String> {
+        match self {
+            TurnBase::Start(base) => Some(base),
+            TurnBase::Head | TurnBase::Unchecked { .. } => None,
+        }
+    }
+}
+
+/// What the hook tells the user when [`TurnBase::Unchecked`].
+fn unchecked_commits_note(start: &str, switched: bool) -> String {
+    let start = &start[..start.len().min(12)];
+    if switched {
+        format!(
+            "This turn's commits weren't checked, because the turn switched to another branch or commit. To check them, run `git diff {start} | actual impl-check` on the branch that holds them."
+        )
+    } else {
+        format!(
+            "This turn's commits weren't checked, because the branch's history changed during the turn. To check everything that changed since it started, including any commits pulled in from elsewhere, run `git diff {start} | actual impl-check`."
+        )
+    }
+}
+
+/// [`resolve_turn_base`]'s commit to diff from, or `None` for `HEAD`.
+pub(super) fn turn_base(session: &GovernanceSession, root: &Path) -> Option<String> {
+    resolve_turn_base(session, root).into_base()
+}
+
 /// The commit this turn started from, when the session recorded one in this
-/// repository and it is still an ancestor of `HEAD`. Otherwise `None`, and
-/// the check diffs against `HEAD` as it did before turns were recorded. That
-/// covers an amend, a rebase or a branch switch across the turn: the recorded
-/// commit is no longer behind `HEAD`, and diffing from it would hand the
-/// judge commits this turn may not have written, such as everything a
-/// `git pull --rebase` brought in.
+/// repository and the moves of `HEAD` since then bring in nothing from
+/// elsewhere: see [`reflog_since`]. The diff against it is then exactly the
+/// turn's work, also after an amend or a squash replaced the start commit.
+/// After a rebase of only the turn's own commits onto upstream work, the
+/// base is the commit they were put on.
+///
+/// Otherwise `HEAD`, as before turns were recorded: diffing from the start
+/// would hand the judge commits this turn may not have written, such as
+/// everything a pull brought in. When the turn may have made commits that
+/// leaves out, the result is [`TurnBase::Unchecked`], so the hook can say so.
+/// A start still behind `HEAD` with no reflog to read is kept.
 ///
 /// A turn that started in a repository with no commit recorded the empty
 /// tree. Every commit there now was made during the turn, on whatever
@@ -1247,27 +1314,239 @@ pub(super) fn file_digests(diff: &str) -> BTreeMap<String, String> {
 /// `git switch --orphan` does, the base is the empty tree, so the judge sees
 /// the new files rather than every old one as a deletion. A commit the turn
 /// made before it moved to the orphan branch goes unjudged.
-pub(super) fn turn_base(session: &GovernanceSession, root: &Path) -> Option<String> {
-    let start = session.turn_start.as_ref()?;
+pub(super) fn resolve_turn_base(session: &GovernanceSession, root: &Path) -> TurnBase {
+    let Some(start) = session.turn_start.as_ref() else {
+        return TurnBase::Head;
+    };
     if start.root != checkout_root(root) || !is_object_id(&start.head) {
+        return TurnBase::Head;
+    }
+    let head = head_commit(root);
+    if head.as_deref() == Some(start.head.as_str()) {
+        return TurnBase::Start(start.head.clone());
+    }
+    if head.is_some_and(|head| is_ancestor(root, &start.head, &head)) {
+        return reflog_since(root, start).unwrap_or(TurnBase::Start(start.head.clone()));
+    }
+    if empty_tree_id(root).is_ok_and(|id| id == start.head) {
+        let fetched = git_command(root, None)
+            .args(["rev-parse", "-q", "--verify", "FETCH_HEAD"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        return if fetched {
+            TurnBase::Head
+        } else {
+            TurnBase::Start(start.head.clone())
+        };
+    }
+    if head_is_unborn(root).unwrap_or(false) {
+        return orphan_base(root).map_or(TurnBase::Head, TurnBase::Start);
+    }
+    reflog_since(root, start).unwrap_or(TurnBase::Unchecked {
+        start: start.head.clone(),
+        switched: false,
+    })
+}
+
+/// How many of `HEAD`'s newest reflog entries [`reflog_since`] reads before
+/// it gives up on finding the start.
+const REFLOG_LIMIT: &str = "500";
+
+/// The turn's base from `HEAD`'s reflog, read from the newest entry back to
+/// the newest one at `start`:
+///
+/// - `start`, when every move was the turn's own (see [`own_moves`]);
+/// - the commit a rebase put the turn's commits on (see [`rebased_onto`]);
+/// - otherwise [`TurnBase::Unchecked`] when the turn may have committed: a
+///   move made a commit, or `HEAD` holds commits made since the turn started
+///   that are neither behind `start` nor on any remote-tracking branch,
+///   which also catches commits moved to without a commit entry; else
+///   [`TurnBase::Head`]. A branch made before the turn, switched to or
+///   merged in, isn't the turn's. A commit the turn dates before its start
+///   (`GIT_COMMITTER_DATE`, `--committer-date-is-author-date`) and reaches
+///   without a commit entry, or a commit it pushed, reads as not the turn's.
+///
+/// `None` when the reflog can't be read or holds no entry at `start` in its
+/// newest [`REFLOG_LIMIT`] entries, as when it is turned off or expired.
+/// Reads through `git log -g` rather than the `logs/HEAD` file
+/// [`orphan_source`] reads, so a reftable repository works too.
+fn reflog_since(root: &Path, turn: &TurnStart) -> Option<TurnBase> {
+    let start = turn.head.as_str();
+    let output = git_command(root, None)
+        .args([
+            "log",
+            "-g",
+            "--no-show-signature",
+            "-n",
+            REFLOG_LIMIT,
+            "--format=%H %gs",
+            "HEAD",
+            "--",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let log = String::from_utf8_lossy(&output.stdout);
+    let entries: Vec<(&str, &str)> = log
+        .lines()
+        .map(|line| line.split_once(' ').unwrap_or((line, "")))
+        .collect();
+    let end = entries.iter().position(|&(id, _)| id == start)?;
+    let entries = &entries[..=end];
+    if own_moves(root, entries, start) {
+        return Some(TurnBase::Start(start.to_string()));
+    }
+    if let Some(onto) = rebased_onto(root, entries, start) {
+        return Some(TurnBase::Start(onto));
+    }
+    let moves = &entries[..end];
+    let switched = moves
+        .iter()
+        .enumerate()
+        .any(|(i, &(id, subject))| entries[i + 1].0 != id && subject.starts_with("checkout: "));
+    // Committer dates have one-second precision: a little slack keeps a
+    // commit made in the turn's first second. Every commit's date is read,
+    // since `--since` would stop at an old-dated commit and miss newer ones
+    // beneath it.
+    let since = turn.started.map_or(0, |started| started.saturating_sub(2));
+    let committed = moves.iter().any(|&(_, subject)| {
+        ["commit", "cherry-pick", "revert", "am: "]
+            .iter()
+            .any(|word| subject.starts_with(word))
+    }) || git_command(root, None)
+        .args([
+            "log",
+            "--no-show-signature",
+            "-n",
+            REFLOG_LIMIT,
+            "--format=%ct",
+            "HEAD",
+            "--not",
+            start,
+            "--remotes",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .is_some_and(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|date| date.trim().parse::<u64>().is_ok_and(|date| date >= since))
+        });
+    Some(if committed {
+        TurnBase::Unchecked {
+            start: start.to_string(),
+            switched,
+        }
+    } else {
+        TurnBase::Head
+    })
+}
+
+/// Whether every entry of `entries` but the last, newest first, was the
+/// turn's own move: a `commit`, `commit (amend)` or `revert`, a `reset` to a
+/// commit `HEAD` was on since the last entry or to one behind `base`, or any
+/// entry that left `HEAD` on the commit it was already on (`git stash`,
+/// `git reset` with no commit, `git switch -c`). None of those can bring in
+/// a commit from elsewhere, whatever the entry's text says.
+fn own_moves(root: &Path, entries: &[(&str, &str)], base: &str) -> bool {
+    (0..entries.len().saturating_sub(1)).all(|i| {
+        let (id, subject) = entries[i];
+        let older = &entries[i + 1..];
+        older[0].0 == id
+            || subject.starts_with("commit: ")
+            || subject.starts_with("commit (amend): ")
+            || subject.starts_with("revert: ")
+            || (subject.starts_with("reset: ")
+                && (older.iter().any(|&(seen, _)| seen == id) || is_ancestor(root, id, base)))
+    })
+}
+
+/// The commit the newest rebase in `entries` (newest first, ending at
+/// `start`), a `git pull --rebase` or `git rebase`, put the turn's commits
+/// on, when it replayed only those. Its `(start)` entry names that commit,
+/// `onto`. It holds when:
+///
+/// - the rebase only replayed commits (`pick`, `continue`), no more of them
+///   than the turn made: an edited todo list writes the same entries;
+/// - `start` is where `onto` and `HEAD` before the rebase meet, so `onto`
+///   holds the start and none of the turn's commits, also one it pushed;
+/// - a remote-tracking branch holds `onto`: a fast-forwarded first pick
+///   makes it a commit the turn may have built itself;
+/// - every other move was the turn's own (see [`own_moves`]).
+fn rebased_onto(root: &Path, entries: &[(&str, &str)], start: &str) -> Option<String> {
+    let begun = entries[..entries.len().saturating_sub(1)]
+        .iter()
+        .position(|&(_, subject)| rebase_step(subject) == Some("start"))?;
+    let finished = entries[..begun]
+        .iter()
+        .rposition(|&(_, subject)| rebase_step(subject) == Some("finish"))?;
+    let (onto, before) = (entries[begun].0, entries[begun + 1].0);
+    if !is_object_id(onto) || !is_object_id(before) {
         return None;
     }
-    let succeeds = |args: &[&str]| {
+    let steps = &entries[finished + 1..begun];
+    let git = |args: &[&str]| {
         git_command(root, None)
             .args(args)
             .output()
-            .is_ok_and(|output| output.status.success())
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
     };
-    if succeeds(&["merge-base", "--is-ancestor", &start.head, "HEAD"]) {
-        return Some(start.head.clone());
-    }
-    if empty_tree_id(root).is_ok_and(|id| id == start.head) {
-        return (!succeeds(&["rev-parse", "-q", "--verify", "FETCH_HEAD"]))
-            .then(|| start.head.clone());
-    }
-    if !head_is_unborn(root).unwrap_or(false) {
-        return None;
-    }
+    let replayed_only = steps
+        .iter()
+        .all(|&(_, subject)| matches!(rebase_step(subject), Some("pick" | "continue")));
+    (replayed_only
+        && git(&["merge-base", onto, before]).as_deref() == Some(start)
+        && git(&["rev-list", "--count", &format!("{onto}..{before}")])
+            .and_then(|count| count.parse::<usize>().ok())
+            .is_some_and(|count| steps.len() <= count)
+        && git(&[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "--contains",
+            onto,
+            "refs/remotes",
+        ])
+        .is_some_and(|refs| !refs.is_empty())
+        && own_moves(root, &entries[begun + 1..], start)
+        && own_moves(root, &entries[..=finished], onto))
+    .then(|| onto.to_string())
+}
+
+/// The step a rebase's reflog entry records (`start`, `pick`, `continue`,
+/// `finish`), as `git pull --rebase` and `git rebase` write it. `None` for
+/// any other entry, such as an interactive rebase's `squash` or `exec`.
+fn rebase_step(subject: &str) -> Option<&'static str> {
+    ["start", "pick", "continue", "finish"]
+        .into_iter()
+        .find(|step| {
+            subject
+                .find(&format!("({step}): "))
+                .map(|at| &subject[..at])
+                .is_some_and(|action| {
+                    !action.contains(':') && (action == "rebase " || action.starts_with("pull "))
+                })
+        })
+}
+
+/// Whether `commit` is `of` or behind it. Both must be object ids, since
+/// they come from a file or the reflog and go to git as arguments.
+fn is_ancestor(root: &Path, commit: &str, of: &str) -> bool {
+    is_object_id(commit)
+        && is_object_id(of)
+        && git_command(root, None)
+            .args(["merge-base", "--is-ancestor", commit, of])
+            .output()
+            .is_ok_and(|output| output.status.success())
+}
+
+/// The base on an orphan branch: its source commit while the index still
+/// holds any of the source's files, else `None`, and the diff is against
+/// `HEAD`, which on the unborn branch is the empty tree.
+fn orphan_base(root: &Path) -> Option<String> {
     let source = orphan_source(root)?;
     let paths = |args: &[&str]| {
         git_command(root, None)
@@ -4090,21 +4369,31 @@ mod tests {
             "prompt": "do the thing",
         })
         .to_string();
+        // The start time is the clock's: checked for being set, then left out.
+        let loaded = || {
+            governance_session::load("sess-turn-1", &rules)
+                .turn_start
+                .map(|start| {
+                    assert!(start.started.is_some_and(|started| started > 1_700_000_000));
+                    TurnStart {
+                        started: None,
+                        ..start
+                    }
+                })
+        };
         let recorded = |head: String| {
             Some(TurnStart {
                 root: checkout_root(repo.path()),
                 head,
                 diff_digest: Some(governance_session::content_digest("")),
                 file_digests: Default::default(),
+                started: None,
             })
         };
 
         exec_hook_with(&turn_start_args(repo.path()), HookHost::Claude, &raw);
         let first = head_of(repo.path());
-        assert_eq!(
-            governance_session::load("sess-turn-1", &rules).turn_start,
-            recorded(first.clone())
-        );
+        assert_eq!(loaded(), recorded(first.clone()));
 
         // The next prompt also drops the plan the last turn kept.
         governance_session::update("sess-turn-1", &rules, |session| {
@@ -4119,9 +4408,11 @@ mod tests {
         std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
         std::fs::write(&saved, "diff --git a/x b/x\n+one\n").unwrap();
         exec_hook_with(&turn_start_args(repo.path()), HookHost::Claude, &raw);
-        let state = governance_session::load("sess-turn-1", &rules);
-        assert_eq!(state.turn_start, recorded(first.clone()));
-        assert_eq!(state.turn_plan, None);
+        assert_eq!(loaded(), recorded(first.clone()));
+        assert_eq!(
+            governance_session::load("sess-turn-1", &rules).turn_plan,
+            None
+        );
         assert!(!saved.exists(), "the next prompt discards the saved diff");
 
         std::fs::write(repo.path().join("service.rs"), "fn handler() { 7 }\n").unwrap();
@@ -4132,10 +4423,7 @@ mod tests {
         exec_hook_with(&turn_start_args(repo.path()), HookHost::Claude, &raw);
         let second = head_of(repo.path());
         assert_ne!(first, second);
-        assert_eq!(
-            governance_session::load("sess-turn-1", &rules).turn_start,
-            recorded(second.clone())
-        );
+        assert_eq!(loaded(), recorded(second.clone()));
 
         // Work an earlier turn left uncommitted is in the recorded digest.
         std::fs::write(repo.path().join("service.rs"), "fn handler() { 8 }\n").unwrap();
@@ -4166,6 +4454,7 @@ mod tests {
             head: "a".repeat(40),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         });
         governance_session::store("sess-turn-unborn", &rules, &stale);
 
@@ -4221,6 +4510,7 @@ mod tests {
                 head: empty_tree_id(repo.path()).unwrap(),
                 diff_digest: None,
                 file_digests: Default::default(),
+                started: None,
             });
             std::fs::write(repo.path().join("mine.rs"), "fn mine() {}\n").unwrap();
             for step in steps {
@@ -4249,7 +4539,11 @@ mod tests {
         );
 
         let (repo, session) = turn(&[&["pull", "-q", up, "HEAD"]]);
-        assert_eq!(turn_base(&session, repo.path()), None, "pulled");
+        assert_eq!(
+            resolve_turn_base(&session, repo.path()),
+            TurnBase::Head,
+            "pulled"
+        );
 
         let (repo, session) = turn(&[
             &["pull", "-q", up, "HEAD"],
@@ -4257,7 +4551,11 @@ mod tests {
             &["commit", "-q", "-m", "mine"],
             &["fetch", "-q", other.path().to_str().unwrap(), "HEAD"],
         ]);
-        assert_eq!(turn_base(&session, repo.path()), None, "fetched again");
+        assert_eq!(
+            resolve_turn_base(&session, repo.path()),
+            TurnBase::Head,
+            "fetched again"
+        );
     }
 
     /// An orphan branch made during the turn starts with the files of the
@@ -4274,6 +4572,7 @@ mod tests {
                 head: head_of(repo),
                 diff_digest: None,
                 file_digests: Default::default(),
+                started: None,
             });
             session
         };
@@ -4346,6 +4645,7 @@ mod tests {
             head: start.clone(),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         });
         assert_eq!(
             turn_base(&session, &root),
@@ -4384,12 +4684,13 @@ mod tests {
             head: head_of(repo.path()),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         });
         run_git(repo.path(), &["commit", "-q", "--amend", "-m", "rewritten"]);
         assert_eq!(
             turn_base(&session, &root),
-            None,
-            "history rewritten across the turn"
+            session.turn_start.as_ref().map(|start| start.head.clone()),
+            "the turn amended its start commit"
         );
 
         session.turn_start = Some(TurnStart {
@@ -4397,8 +4698,393 @@ mod tests {
             head: "--output=/tmp/injected".to_string(),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         });
         assert_eq!(turn_base(&session, repo.path()), None, "not an object id");
+    }
+
+    /// How each way of rewriting history across a turn sets its base: the
+    /// turn's own commits, amends and resets keep the start; anything that
+    /// could bring in other commits falls back to `HEAD`, as unchecked when
+    /// the turn committed.
+    #[test]
+    fn test_turn_base_follows_the_turns_own_history_rewrites() {
+        let start_with = |setup: &[&[&str]], turn: &[&[&str]]| {
+            let repo = git_repo_with_baseline();
+            run_git(
+                repo.path(),
+                &["commit", "-q", "--allow-empty", "-m", "previous"],
+            );
+            for command in setup {
+                run_git(repo.path(), command);
+            }
+            let start = head_of(repo.path());
+            let mut session = GovernanceSession::default();
+            session.turn_start = Some(TurnStart {
+                root: checkout_root(repo.path()),
+                head: start.clone(),
+                diff_digest: None,
+                file_digests: Default::default(),
+                started: None,
+            });
+            std::fs::write(repo.path().join("service.rs"), "fn handler() { 9 }\n").unwrap();
+            for command in turn {
+                run_git(repo.path(), command);
+            }
+            (resolve_turn_base(&session, repo.path()), start)
+        };
+        let amend: &[&str] = &["commit", "-q", "-a", "--amend", "--no-edit"];
+        let side: &[&[&str]] = &[
+            &["checkout", "-q", "-b", "side", "HEAD~1"],
+            &["commit", "-q", "--allow-empty", "-m", "side"],
+            &["checkout", "-q", "-"],
+        ];
+        type Commands<'a> = &'a [&'a [&'a str]];
+        let own: &[(&str, Commands, Commands)] = &[
+            ("amend", &[], &[amend]),
+            (
+                "commit, then amend",
+                &[],
+                &[&["commit", "-q", "-am", "a"], amend],
+            ),
+            (
+                "squash into the start",
+                &[],
+                &[
+                    &["commit", "-q", "-am", "a"],
+                    &["reset", "-q", "--soft", "HEAD~2"],
+                    &["commit", "-q", "-m", "squashed"],
+                ],
+            ),
+            (
+                "stash, then amend",
+                &[],
+                &[&["stash", "-q"], &["stash", "pop", "-q"], amend],
+            ),
+            ("amend, then unstage", &[], &[amend, &["reset", "-q"]]),
+            (
+                "amend, then a new branch",
+                &[],
+                &[amend, &["switch", "-q", "-c", "feat"]],
+            ),
+            (
+                "reset past the start",
+                &[],
+                &[&["reset", "-q", "--hard", "HEAD~1"]],
+            ),
+            (
+                "amend, then reset back to it",
+                &[],
+                &[
+                    amend,
+                    &["commit", "-q", "--allow-empty", "-m", "b"],
+                    &["reset", "-q", "--hard", "HEAD~1"],
+                ],
+            ),
+            (
+                "commit, then revert it",
+                &[],
+                &[
+                    &["commit", "-q", "-am", "a"],
+                    &["revert", "--no-edit", "HEAD"],
+                ],
+            ),
+            (
+                "amend with signatures shown",
+                &[&["config", "log.showSignature", "true"]],
+                &[amend],
+            ),
+        ];
+        for (name, setup, turn) in own {
+            let (base, start) = start_with(setup, turn);
+            assert_eq!(base, TurnBase::Start(start), "{name}");
+        }
+
+        let (base, start) = start_with(
+            side,
+            &[
+                amend,
+                &[
+                    "merge",
+                    "-q",
+                    "--no-edit",
+                    "--allow-unrelated-histories",
+                    "side",
+                ],
+            ],
+        );
+        let unchecked = |start: String, switched| TurnBase::Unchecked { start, switched };
+        assert_eq!(base, unchecked(start, false), "amend, then a merge");
+        let (base, start) = start_with(side, &[amend, &["checkout", "-q", "side"]]);
+        assert_eq!(
+            base,
+            unchecked(start, true),
+            "amend, then a switch to another commit"
+        );
+        // Without the turn's start time, from a session recorded by an older
+        // CLI, unpushed commits on the branch switched to can't be told from
+        // the turn's own.
+        let (base, start) = start_with(side, &[&["checkout", "-q", "side"]]);
+        assert_eq!(base, unchecked(start, true), "a switch to unpushed commits");
+        // A detour back to the start doesn't hide the commit made before it.
+        let (base, start) = start_with(
+            &[],
+            &[
+                &["commit", "-q", "-am", "a"],
+                &["checkout", "-q", "HEAD~1"],
+                &["checkout", "-q", "-"],
+            ],
+        );
+        assert_eq!(
+            base,
+            unchecked(start, true),
+            "commit, then a look back at the start"
+        );
+        let (base, start) = start_with(
+            &[&["config", "core.logAllRefUpdates", "false"]],
+            &[&["reflog", "expire", "--expire=now", "--all"], amend],
+        );
+        assert_eq!(base, unchecked(start, false), "amend with no reflog");
+
+        // A commit built with plumbing and moved to without a commit entry is
+        // the turn's; a branch made before the turn, switched to or merged
+        // in, isn't.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let session_at = |repo: &StdPath, started| {
+            let mut session = GovernanceSession::default();
+            session.turn_start = Some(TurnStart {
+                root: checkout_root(repo),
+                head: head_of(repo),
+                diff_digest: None,
+                file_digests: Default::default(),
+                started,
+            });
+            session
+        };
+        for started in [None, Some(now)] {
+            let repo = git_repo_with_baseline();
+            let start = head_of(repo.path());
+            let session = session_at(repo.path(), started);
+            std::fs::write(repo.path().join("service.rs"), "fn handler() { 9 }\n").unwrap();
+            run_git(repo.path(), &["add", "."]);
+            let tree = git_stdout(repo.path(), &["write-tree"]);
+            let built = git_stdout(
+                repo.path(),
+                &["commit-tree", tree.trim(), "-p", "HEAD", "-m", "built"],
+            );
+            run_git(repo.path(), &["reset", "-q", "--hard", built.trim()]);
+            assert_eq!(
+                resolve_turn_base(&session, repo.path()),
+                unchecked(start, false),
+                "a commit moved to with reset, started {started:?}"
+            );
+        }
+        // An old-dated commit on top doesn't hide a fresh one beneath it.
+        let repo = git_repo_with_baseline();
+        let start = head_of(repo.path());
+        let session = session_at(repo.path(), Some(now));
+        run_git(repo.path(), &["checkout", "-q", "-b", "work"]);
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 9 }\n").unwrap();
+        run_git(repo.path(), &["commit", "-q", "-am", "fresh"]);
+        let status = std::process::Command::new("git")
+            .args(["commit", "-q", "--allow-empty", "-m", "old"])
+            .current_dir(repo.path())
+            .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        run_git(repo.path(), &["checkout", "-q", "-"]);
+        run_git(repo.path(), &["reset", "-q", "--hard", "work"]);
+        assert_eq!(
+            resolve_turn_base(&session, repo.path()),
+            unchecked(start, false),
+            "a fresh commit under an old-dated one"
+        );
+
+        for (name, turn) in [
+            (
+                "a switch to a branch made before the turn",
+                &["checkout", "-q", "side"][..],
+            ),
+            (
+                "a merge of a branch made before the turn",
+                &["merge", "-q", "--ff-only", "side"][..],
+            ),
+        ] {
+            let repo = git_repo_with_baseline();
+            run_git(repo.path(), &["branch", "side"]);
+            run_git(repo.path(), &["checkout", "-q", "side"]);
+            run_git(
+                repo.path(),
+                &["commit", "-q", "--allow-empty", "-m", "side"],
+            );
+            run_git(repo.path(), &["checkout", "-q", "-"]);
+            // As if the turn started later than the side branch's commit.
+            let session = session_at(repo.path(), Some(now + 10));
+            run_git(repo.path(), turn);
+            assert_eq!(
+                resolve_turn_base(&session, repo.path()),
+                TurnBase::Head,
+                "{name}"
+            );
+        }
+    }
+
+    /// A rebase that replays only the turn's own commits onto commits from
+    /// elsewhere is judged from where it replayed them, so the judge sees the
+    /// turn's work and nothing it pulled in. A pull it can't account for that
+    /// way falls back to `HEAD`, as unchecked when the turn committed.
+    #[test]
+    fn test_turn_base_leaves_out_what_a_pull_brought_in() {
+        let pulled = |setup: &[&[&str]], turn: &[&[&str]], pull: &[&str]| {
+            let repo = git_repo_with_baseline();
+            let upstream = tempdir().unwrap();
+            run_git(
+                upstream.path(),
+                &["clone", "-q", repo.path().to_str().unwrap(), "."],
+            );
+            std::fs::write(upstream.path().join("upstream.rs"), "fn theirs() {}\n").unwrap();
+            run_git(upstream.path(), &["add", "."]);
+            run_git(upstream.path(), &["commit", "-q", "-m", "upstream"]);
+            let branch = git_stdout(upstream.path(), &["rev-parse", "--abbrev-ref", "HEAD"]);
+            run_git(
+                repo.path(),
+                &["remote", "add", "origin", upstream.path().to_str().unwrap()],
+            );
+            for command in setup {
+                run_git(repo.path(), command);
+            }
+            let start = head_of(repo.path());
+            let mut session = GovernanceSession::default();
+            session.turn_start = Some(TurnStart {
+                root: checkout_root(repo.path()),
+                head: start.clone(),
+                diff_digest: None,
+                file_digests: Default::default(),
+                started: None,
+            });
+            std::fs::write(repo.path().join("service.rs"), "fn handler() { 9 }\n").unwrap();
+            for command in turn {
+                run_git(repo.path(), command);
+            }
+            if !pull.is_empty() {
+                let mut pull = pull.to_vec();
+                pull.extend(["origin", branch.trim()]);
+                run_git(repo.path(), &pull);
+            }
+            let base = resolve_turn_base(&session, repo.path());
+            let diff = match &base {
+                TurnBase::Start(base) => working_tree_diff_from(repo.path(), base).unwrap().text,
+                _ => String::new(),
+            };
+            (base, start, diff)
+        };
+        let commit: &[&str] = &["commit", "-q", "-am", "mine"];
+        let rebase: &[&str] = &["pull", "-q", "--rebase"];
+
+        for (name, turn) in [
+            ("commit, then pull --rebase", vec![commit]),
+            (
+                "two commits, then pull --rebase",
+                vec![commit, &["commit", "-q", "--allow-empty", "-m", "more"]],
+            ),
+        ] {
+            let (base, start, diff) = pulled(&[], &turn, rebase);
+            assert!(
+                matches!(&base, TurnBase::Start(onto) if *onto != start),
+                "{name}: {base:?}"
+            );
+            assert!(diff.contains("+fn handler() { 9 }"), "{name}: {diff}");
+            assert!(!diff.contains("upstream.rs"), "{name}: {diff}");
+        }
+
+        let unpushed: &[&[&str]] = &[&["commit", "-q", "--allow-empty", "-m", "unpushed"]];
+        let (base, start, _) = pulled(unpushed, &[commit], rebase);
+        assert_eq!(
+            base,
+            TurnBase::Unchecked {
+                start,
+                switched: false
+            },
+            "pull --rebase that also replays a commit from before the turn"
+        );
+        // A commit the turn pushed is in the base the rebase put its next
+        // commit on, so the base would hide it.
+        let (base, start, _) = pulled(
+            &[],
+            &[
+                commit,
+                &["push", "-q", "origin", "HEAD:refs/heads/pushed"],
+                &["mv", "oauth.rs", "moved.rs"],
+                &["commit", "-q", "-m", "more"],
+                &["fetch", "-q", "origin"],
+                &["rebase", "-q", "--force-rebase", "origin/pushed"],
+            ],
+            &[],
+        );
+        assert_eq!(
+            base,
+            TurnBase::Unchecked {
+                start,
+                switched: false
+            },
+            "a rebase onto a commit the turn pushed"
+        );
+        let (base, start, _) = pulled(&[], &[commit], &["pull", "-q", "--no-rebase", "--no-edit"]);
+        assert_eq!(
+            base,
+            TurnBase::Unchecked {
+                start,
+                switched: false
+            },
+            "commit, then a merging pull"
+        );
+        let (base, _, _) = pulled(
+            &[],
+            &[&["checkout", "-q", "service.rs"]],
+            &["pull", "-q", "--ff-only"],
+        );
+        assert_eq!(
+            base,
+            TurnBase::Head,
+            "a fast-forward pull with no commit in the turn"
+        );
+
+        // A todo list edited to pick a commit from another branch: git moves
+        // straight onto it, so the rebase names it as its base, but no
+        // remote holds it.
+        let side: &[&[&str]] = &[
+            &["checkout", "-q", "-b", "side"],
+            &["mv", "oauth.rs", "side.rs"],
+            &["commit", "-q", "-m", "side"],
+            &["checkout", "-q", "-"],
+        ];
+        let (base, start, _) = pulled(
+            side,
+            &[
+                commit,
+                &[
+                    "-c",
+                    "sequence.editor=sed -i '1i pick side'",
+                    "rebase",
+                    "-q",
+                    "-i",
+                    "HEAD~1",
+                ],
+            ],
+            &[],
+        );
+        assert_eq!(
+            base,
+            TurnBase::Unchecked {
+                start,
+                switched: false
+            },
+            "a rebase that picks another branch's commit"
+        );
     }
 
     /// The reported gap: everything the turn wrote is committed, so the tree
@@ -4465,6 +5151,78 @@ mod tests {
             0,
             "against HEAD, the committed work is invisible"
         );
+
+        // Amended into the commit the turn started from, the work is judged
+        // the same; a message-only amend has nothing to judge.
+        let turn = |id: &str, git: &[&[&str]]| {
+            exec_hook_with(&turn_start_args(repo.path()), HookHost::Claude, &prompt(id));
+            for command in git {
+                run_git(repo.path(), command);
+            }
+            exec_hook_with(&args, HookHost::Claude, &stop(id));
+            governance_session::load(id, &rules)
+        };
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); sign_again(); }\n",
+        )
+        .unwrap();
+        let amended = turn(
+            "sess-turn-amended",
+            &[&["commit", "-q", "-a", "--amend", "--no-edit"]],
+        );
+        assert_eq!(amended.diff.rounds, 1, "an amend is judged");
+        let reworded = turn(
+            "sess-turn-reworded",
+            &[&["commit", "-q", "--amend", "-m", "reworded"]],
+        );
+        assert_eq!(
+            reworded.diff.rounds, 0,
+            "a reworded commit has nothing to judge"
+        );
+        assert_eq!(reworded.checks.not_checked, 0);
+
+        // A turn that commits and then moves to another commit's history:
+        // nothing left to judge, and the round counts as not checked.
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); sign_twice(); }\n",
+        )
+        .unwrap();
+        let moved = turn(
+            "sess-turn-moved",
+            &[
+                &["commit", "-q", "-am", "the turn's work"],
+                &["checkout", "-q", "-b", "elsewhere", "HEAD~2"],
+                &["commit", "-q", "--allow-empty", "-m", "someone else's"],
+            ],
+        );
+        assert_eq!(moved.diff.rounds, 0, "commits from elsewhere aren't judged");
+        assert_eq!(
+            moved.checks.not_checked, 1,
+            "the turn's commits weren't checked"
+        );
+
+        // With an uncommitted change left, that change is judged, but a pass
+        // still counts as not checked: the commits weren't.
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); sign_thrice(); }\n",
+        )
+        .unwrap();
+        let partly = turn(
+            "sess-turn-partly",
+            &[
+                &["commit", "-q", "--allow-empty", "-m", "the turn's commit"],
+                &["checkout", "-q", "-b", "another", "HEAD~2"],
+            ],
+        );
+        assert_eq!(partly.diff.rounds, 1, "the uncommitted change is judged");
+        assert_eq!(
+            partly.checks.passed, 0,
+            "a partly checked round isn't a pass"
+        );
+        assert_eq!(partly.checks.not_checked, 1);
     }
 
     /// A rule id repeated in one document shares one clearance, whichever line
@@ -4918,16 +5676,15 @@ mod tests {
         );
         assert_eq!(judge_calls(&calls), 2);
 
-        // Reworded, the turn's commit is no longer behind HEAD, so the diff
-        // is taken from HEAD. Its digest matches the turn start's, but from
-        // another base, so the turn is asked.
+        // Reworded, the turn's commit is still diffed from the turn's start,
+        // so a turn that only changed a message changed nothing to ask about.
         start(&args);
         run_git(repo.path(), &["commit", "-q", "--amend", "-m", "reworded"]);
-        let reworded = stop(&args, "sess-ask");
         assert!(
-            deny_reason(&reworded[0]).contains("--turn 4-"),
-            "{reworded:?}"
+            stop(&args, "sess-ask").is_empty(),
+            "a reworded commit is not asked"
         );
+        assert_eq!(judge_calls(&calls), 2);
 
         // A pass that left a file out asks, and still tells the user which.
         start(&args);

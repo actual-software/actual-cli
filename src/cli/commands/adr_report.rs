@@ -1688,6 +1688,7 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
                 head: head.clone(),
                 diff_digest: Some("d".to_string()),
                 file_digests: Default::default(),
+                started: None,
             });
         });
         let state = governance_session::load("s1", &rules);

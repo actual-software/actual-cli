@@ -3107,6 +3107,10 @@ pub(super) struct HookRun<'a> {
     /// round diffs from that same start: a conflict in a file whose part is
     /// unchanged came from an earlier turn.
     pub turn_files: Option<&'a BTreeMap<String, String>>,
+    /// The turn's commits went unjudged (only what was left uncommitted
+    /// was), so a round that passes, or that no rule applied to, counts as
+    /// not checked.
+    pub commits_unchecked: bool,
     /// `--codex-ask`: on Codex, a conflict ends the turn for the user to
     /// answer (see [`HookHost::stop`]) instead of sending the agent back.
     pub codex_ask: bool,
@@ -3237,6 +3241,9 @@ pub(super) fn finish_hook(run: &HookRun<'_>, session: &mut GovernanceSession, ou
                 });
                 #[cfg(feature = "telemetry")]
                 super::check_telemetry::report_resolved(run.session_id, run.agent_id, &ended);
+            }
+            if run.commits_unchecked {
+                record_not_checked(run.session_id, run.rules_dir, run.kind);
             }
             reply(
                 run,
@@ -3618,7 +3625,9 @@ fn finish_verdicts(
             session_id,
             run.rules_dir,
             kind,
-            if fixed {
+            if run.commits_unchecked {
+                governance_session::CheckOutcome::NotChecked
+            } else if fixed {
                 governance_session::CheckOutcome::Fixed
             } else {
                 governance_session::CheckOutcome::Passed
@@ -6369,6 +6378,7 @@ pub(crate) mod tests {
             filter: None,
             diff: None,
             turn_files: None,
+            commits_unchecked: false,
         }
     }
 
