@@ -51,7 +51,7 @@ macro_rules! define_config_keys {
             fn from_str(path: &str) -> Result<Self, Self::Err> {
                 match path {
                     $( $path => Ok(ConfigKey::$variant), )+
-                    "rejected_adrs" | "cached_analysis" => Err(ActualError::ConfigError(format!(
+                    "rejected_adrs" => Err(ActualError::ConfigError(format!(
                         "complex config key, use config file directly: {path}"
                     ))),
                     "cursor_model" => Err(ActualError::ConfigError(
@@ -682,14 +682,6 @@ mod tests {
     }
 
     #[test]
-    fn test_set_complex_key_cached_analysis() {
-        let mut config = Config::default();
-        let err = set(&mut config, "cached_analysis", "value").unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("complex config key"), "got: {msg}");
-    }
-
-    #[test]
     fn test_set_invalid_bool() {
         let mut config = Config::default();
         let err = set(&mut config, "include_general", "notabool").unwrap_err();
@@ -738,14 +730,6 @@ mod tests {
     fn test_get_complex_key_rejected_adrs() {
         let config = Config::default();
         let err = get(&config, "rejected_adrs").unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("complex config key"), "got: {msg}");
-    }
-
-    #[test]
-    fn test_get_complex_key_cached_analysis() {
-        let config = Config::default();
-        let err = get(&config, "cached_analysis").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("complex config key"), "got: {msg}");
     }
