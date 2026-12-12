@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - `actual`'s own HTTPS requests, to Actual AI, the Anthropic and OpenAI API runners, the npm registry and the release downloads `actual self-update` makes for a downloaded binary, now offer the hybrid post-quantum key exchange X25519MLKEM768 first and use it with any server that supports it, so that traffic can't be recorded now and decrypted later by a quantum computer. A server without it still gets X25519, with no extra round trip. Tools `actual` runs, such as Claude Code, Codex, Cursor, git, Homebrew and npm, make their own connections and are unchanged
+- jsonwebtoken moves from 10.4 to 12.0, which takes rsa from 0.9.10 to 0.10.0 and fixes GHSA-c38w-74pg-36hr, a timing side channel that could let an attacker recover an RSA private key. jsonwebtoken signs `actual mint-token`'s assertions, and the RS256 and ES256 signatures it makes are unchanged, as are the keys it accepts. cookie moves from 0.18.2 to 0.18.3 for GHSA-8wcq-xq25-7fhm, in the lockfile only, since the CLI never compiles it
 
 ## [0.20.1] - 2026-12-02
 
