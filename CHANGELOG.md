@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `actual models` fetches the OpenAI and Anthropic model lists again when their cached copy is dated in the future, as after the system clock moves back. Before, a copy dated up to 24 hours ahead counted as fresh, so the list could stay stale for up to two days. Reported and fixed by @Habieeb in [#1119](https://github.com/actual-software/actual-cli/issues/1119). See [actual models](https://docs.actual.ai/cli/models)
+
 ## [0.22.0] - 2026-12-11
 
 ### Added
