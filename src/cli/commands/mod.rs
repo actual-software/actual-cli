@@ -190,7 +190,7 @@ pub fn handle_result(result: Result<(), ActualError>) -> i32 {
 
 /// Render the error panel for `e` at `width` columns. The message and the hint
 /// wrap instead of truncating, since the end of a message is often its reason.
-fn render_error(e: &ActualError, width: usize) -> String {
+pub(super) fn render_error(e: &ActualError, width: usize) -> String {
     // `RunnerFailed` also carries its stderr in `Display`; the stderr gets its
     // own section below, so the message line leaves it out.
     let (message, stderr) = match e {

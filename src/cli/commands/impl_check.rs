@@ -33,16 +33,19 @@
 //! diff and is never checked. `--claude-hook` run from a `UserPromptSubmit`
 //! hook (the envelope's `hook_event_name`) checks nothing and records `HEAD`
 //! in the session at the start of each turn, and the check that ends the
-//! turn diffs against that commit instead, as long as it
-//! is still an ancestor of `HEAD` — see [`turn_base`] for what falls back to
-//! `HEAD` and why.
+//! turn diffs against that commit instead — see [`resolve_turn_base`] for
+//! the history it follows, what falls back to `HEAD`, and when that fallback
+//! tells the user the turn's commits weren't checked. In a repository with no commit yet it records the empty
+//! tree instead, kept until a fetch brings history in.
 //!
 //! **Untracked files are part of the default diff.** Plain `git diff HEAD`
 //! only shows tracked-file changes, so an agent that only creates files
 //! would produce an empty diff and skip the gate. [`working_tree_diff`]
 //! copies `HEAD` into a throwaway index, `git add --intent-to-add` against
 //! that index (gitignore still applies), then `git diff HEAD` — the user's
-//! real index is never touched. `--diff-file` and piped stdin are unchanged.
+//! real index is never touched. Before the first commit the index starts
+//! empty and the diff is against the empty tree. `--diff-file` and piped
+//! stdin are unchanged.
 //!
 //! **An empty diff is not a user error.** `plan-check`'s direct mode refuses
 //! an empty plan outright (`resolve_direct_plan` returns
@@ -76,7 +79,8 @@ use std::path::{Path, PathBuf};
 use crate::cli::args::ImplCheckArgs;
 use crate::cli::commands::check_engine::{
     self, capped_read, check_json, deny_summary, direct_decision, emit, emit_status, finish_hook,
-    record_direct_round, render_panel, run_pipeline, run_pipeline_filtered, HookRun, Outcome,
+    record_direct_round, record_not_checked, render_panel, run_pipeline, run_pipeline_filtered,
+    HookRun, Outcome,
 };
 use crate::cli::commands::codex_rollout;
 use crate::cli::commands::governance_session::{self, GovernanceSession, TurnStart};
@@ -131,13 +135,26 @@ pub fn exec(args: &ImplCheckArgs) -> Result<(), ActualError> {
 
 fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     let root = repo_root(args.repo.as_ref());
-    let diff = resolve_direct_diff(args, &root)?;
+    let mut diff = match resolve_direct_diff(args, &root) {
+        Ok(diff) => diff,
+        Err(e @ ActualError::ConfigError(_)) if !args.selection_only => {
+            return diff_unreadable(args.json, &e)
+        }
+        Err(e) => return Err(e),
+    };
     if diff.text.trim().is_empty() {
         print_nothing_to_check(args.json, &diff);
-        return Ok(());
+        // A change made only of left-out files is one nobody judged; an empty
+        // one has nothing to judge, which fails only under `--strict`.
+        // `--selection-only` never judges, so it keeps exit 0.
+        return if !args.selection_only && (args.strict || !diff.left_out().is_empty()) {
+            Err(ActualError::Reported(check_engine::NOT_CHECKED_EXIT))
+        } else {
+            Ok(())
+        };
     }
     let note = skipped_note(&diff);
-    let diff_text = diff.text;
+    let diff_text = std::mem::take(&mut diff.text);
     let rules_dir = args
         .rules_dir
         .clone()
@@ -180,7 +197,7 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
                 &root,
                 Some(&diff_text),
             ),
-            skipped_files: &diff.skipped,
+            skipped_files: diff.left_out(),
         };
         println!(
             "{}",
@@ -200,16 +217,14 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     let result = if let Outcome::Verdicts { verdicts, .. } = &outcome {
         let conflicts: Vec<&CheckedRule> = verdicts.iter().filter(|v| v.verdict.blocks()).collect();
         if !conflicts.is_empty() {
-            Err(ActualError::ImplNotConforming(deny_summary(
-                &conflicts,
-                ArtifactKind::Diff,
-            )))
+            Err(ActualError::ImplNotConforming(deny_summary(&conflicts)))
         } else {
             Ok(())
         }
     } else {
         Ok(())
     };
+    let result = result.and_then(|()| check_engine::direct_exit(&outcome, args.strict));
 
     // Same reasoning as `plan_check::exec_direct`'s identical block: only
     // `Outcome::Verdicts` is a real governance decision, and
@@ -262,26 +277,63 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     result
 }
 
+/// A diff that couldn't be read is a check that couldn't run: `--json` says
+/// so as `not_checked`, a panel run shows the error, and both exit
+/// [`check_engine::NOT_CHECKED_EXIT`] rather than a conflict's 1.
+fn diff_unreadable(json: bool, error: &ActualError) -> Result<(), ActualError> {
+    if json {
+        println!("{}", diff_unreadable_report(error));
+    } else {
+        eprintln!(
+            "{}",
+            super::render_error(error, term_size::terminal_width())
+        );
+    }
+    Err(ActualError::Reported(check_engine::NOT_CHECKED_EXIT))
+}
+
+/// The `--json` result for a diff that couldn't be read.
+fn diff_unreadable_report(error: &ActualError) -> serde_json::Value {
+    let detail = match error {
+        ActualError::ConfigError(msg) => msg.clone(),
+        other => other.to_string(),
+    };
+    serde_json::json!({
+        "status": "not_checked",
+        "reason": "diff_unreadable",
+        "detail": detail,
+        "documents_selected": 0,
+    })
+}
+
+/// The `--json` result when there is nothing to judge.
+fn not_checked_report(diff: &Diff) -> serde_json::Value {
+    let skipped = diff.left_out();
+    let mut report = serde_json::json!({
+        "status": "not_checked",
+        "reason": if skipped.is_empty() { "empty_diff" } else { "files_skipped" },
+        "detail": if skipped.is_empty() {
+            "the diff is empty -- nothing to check"
+        } else if diff.not_utf8.is_empty() {
+            "every changed file is too large to check"
+        } else {
+            "every changed file was left out of the check"
+        },
+        "documents_selected": 0,
+    });
+    if !skipped.is_empty() {
+        report["skipped_files"] = serde_json::json!(skipped);
+    }
+    report
+}
+
 /// Print the "nothing to check" result for an empty diff: not an error (see
 /// the module doc), just a clean, exit-0 report distinct from
 /// `Outcome::NothingApplies` (which means "rules exist, but none apply to
 /// this material" — a different fact than "there is no material at all").
 fn print_nothing_to_check(json: bool, diff: &Diff) {
-    let skipped = &diff.skipped;
     if json {
-        let mut report = serde_json::json!({
-            "status": "not_checked",
-            "detail": if skipped.is_empty() {
-                "the diff is empty -- nothing to check"
-            } else {
-                "every changed file is too large to check"
-            },
-            "documents_selected": 0,
-        });
-        if !skipped.is_empty() {
-            report["skipped_files"] = serde_json::json!(skipped);
-        }
-        println!("{report}");
+        println!("{}", not_checked_report(diff));
         return;
     }
     let width = term_size::terminal_width();
@@ -294,13 +346,13 @@ fn print_nothing_to_check(json: bool, diff: &Diff) {
 }
 
 /// Direct mode's `--json`: the check, and beside it the files left out of the
-/// diff because their changes were too large to check.
+/// diff because their changes were too large to check or not UTF-8.
 #[derive(serde::Serialize)]
 struct ImplJson<'a> {
     #[serde(flatten)]
     check: check_engine::CheckJson,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    skipped_files: &'a [String],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped_files: Vec<&'a str>,
 }
 
 /// The diff text for direct-mode use: `--diff-file`, then an explicit stdin
@@ -387,19 +439,27 @@ fn working_tree_diff(root: &Path) -> Result<Diff, ActualError> {
     working_tree_diff_from(root, "HEAD")
 }
 
-/// A diff to judge, and the files left out of it because their changes were
-/// too large to check.
+/// A diff to judge, and the files left out of it: those whose changes were
+/// too large to check, and those whose text is not UTF-8.
 #[derive(Debug)]
 pub(super) struct Diff {
     pub text: String,
-    /// Paths from the left-out files' `diff --git` headers, in diff order.
-    pub skipped: Vec<String>,
+    /// Paths from the too-large files' `diff --git` headers, in diff order.
+    pub too_large_files: Vec<String>,
+    /// Paths of files whose changes are not valid UTF-8, in diff order.
+    pub not_utf8: Vec<String>,
     /// Whether a file was left out for the size of the whole diff, rather
     /// than only for its own.
     pub too_large: bool,
 }
 
 impl Diff {
+    /// Every file left out, whatever the reason.
+    fn left_out(&self) -> Vec<&str> {
+        let paths = self.too_large_files.iter().chain(&self.not_utf8);
+        paths.map(String::as_str).collect()
+    }
+
     /// Leave out the largest files until the diff is judged in at most
     /// `max_parts` [`DIFF_PART_BYTES`] parts, which keeps the judge's calls
     /// within its deadline (see [`crate::rules::check::diff_parts_allowed`]).
@@ -409,12 +469,13 @@ impl Diff {
             part_count(lens, DIFF_PART_BYTES) <= max_parts
         });
         let too_large = self.too_large || !left_out.is_empty();
-        let mut skipped = self.skipped;
-        skipped.extend(left_out.iter().map(|line| header_path(line.as_bytes())));
+        let mut too_large_files = self.too_large_files;
+        too_large_files.extend(left_out.iter().map(|line| header_path(line.as_bytes())));
         Diff {
             text,
-            skipped,
+            too_large_files,
             too_large,
+            ..self
         }
     }
 }
@@ -427,12 +488,13 @@ const MAX_DIFF_BYTES: usize = 1024 * 1024;
 
 /// Read a diff, keeping it within [`MAX_DIFF_BYTES`] by leaving out whole
 /// files instead of refusing it: one lockfile or generated file must not stop
-/// the rest of the change from being checked. A file over [`DIFF_PART_BYTES`]
+/// the rest of the change from being checked. A file whose text is not UTF-8
+/// is left out the same way, and so named. A file over [`DIFF_PART_BYTES`]
 /// by itself, too large for one judge call, goes as soon as it is; otherwise,
 /// as each file ends, the largest files go until the rest fits. Streamed, so
 /// no more than about twice the limit is held at once. Text before the first
 /// `diff --git` header belongs to no file; when it alone is over
-/// [`DIFF_PART_BYTES`], this errors.
+/// [`DIFF_PART_BYTES`] or is not UTF-8, this errors.
 fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
     use std::collections::BinaryHeap;
     use std::io::BufRead;
@@ -448,25 +510,34 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
     let mut too_large = false;
     let mut reader = std::io::BufReader::new(reader);
     let mut preamble = Vec::new();
-    // Each file section's path and bytes; `None` bytes once it is left out.
-    let mut files: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+    // Each file section's path and what became of it.
+    let mut files: Vec<(String, Section)> = Vec::new();
     // The kept sections read in full, largest on top.
     let mut finished = BinaryHeap::new();
     // Bytes kept in the preamble and finished sections.
     let mut kept = 0usize;
     // Drop the largest finished sections until what is kept fits.
-    let settle = |files: &mut Vec<(String, Option<Vec<u8>>)>,
+    let settle = |files: &mut Vec<(String, Section)>,
                   finished: &mut BinaryHeap<(usize, usize)>,
                   kept: &mut usize,
                   too_large: &mut bool|
      -> Result<(), ActualError> {
-        if let Some((_, Some(bytes))) = files.last() {
-            finished.push((bytes.len(), files.len() - 1));
-            *kept += bytes.len();
+        // A section that isn't UTF-8 is left out before it counts against the
+        // budget, so it can't push a valid file out.
+        let last = files.len().wrapping_sub(1);
+        if let Some((_, section @ Section::Reading(_))) = files.last_mut() {
+            let Section::Reading(bytes) = std::mem::replace(section, Section::NotUtf8) else {
+                unreachable!()
+            };
+            if let Ok(text) = String::from_utf8(bytes) {
+                finished.push((text.len(), last));
+                *kept += text.len();
+                *section = Section::Text(text);
+            }
         }
         while *kept > cap {
             let (len, i) = finished.pop().ok_or_else(over)?;
-            files[i].1 = None;
+            files[i].1 = Section::TooLarge;
             *kept -= len;
             *too_large = true;
         }
@@ -489,17 +560,17 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
                 kept = preamble.len();
             }
             settle(&mut files, &mut finished, &mut kept, &mut too_large)?;
-            files.push((header_path(&chunk), Some(Vec::new())));
+            files.push((header_path(&chunk), Section::Reading(Vec::new())));
         }
         line_start = chunk.ends_with(b"\n");
         match files.last_mut() {
             None if preamble.len() + n > part => return Err(over()),
             None => preamble.extend_from_slice(&chunk),
             Some((_, slot)) => {
-                if let Some(bytes) = slot {
+                if let Section::Reading(bytes) = slot {
                     bytes.extend_from_slice(&chunk);
                     if bytes.len() > part {
-                        *slot = None;
+                        *slot = Section::TooLarge;
                     }
                 }
             }
@@ -509,21 +580,31 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
         kept = preamble.len();
     }
     settle(&mut files, &mut finished, &mut kept, &mut too_large)?;
-    let mut text = preamble;
+    let mut text = String::from_utf8(preamble)
+        .map_err(|_| ActualError::ConfigError(format!("{source} is not valid UTF-8")))?;
     let mut skipped = Vec::new();
-    for (path, bytes) in files {
-        match bytes {
-            Some(bytes) => text.extend(bytes),
-            None => skipped.push(path),
+    let mut not_utf8 = Vec::new();
+    for (path, section) in files {
+        match section {
+            Section::Text(section) => text.push_str(&section),
+            Section::NotUtf8 => not_utf8.push(path),
+            Section::TooLarge | Section::Reading(_) => skipped.push(path),
         }
     }
-    let text = String::from_utf8(text)
-        .map_err(|_| ActualError::ConfigError(format!("{source} is not valid UTF-8")))?;
     Ok(Diff {
         text,
-        skipped,
+        too_large_files: skipped,
+        not_utf8,
         too_large,
     })
+}
+
+/// One file's part of a diff while [`read_diff`] reads it.
+enum Section {
+    Reading(Vec<u8>),
+    Text(String),
+    TooLarge,
+    NotUtf8,
 }
 
 /// The file a `diff --git` line names: the one name both sides share, read
@@ -545,42 +626,51 @@ fn header_path(line: &[u8]) -> String {
 }
 
 /// What to tell the user about files [`read_diff`] or [`Diff::fit_parts`]
-/// left out, if any: for the size of the whole change, or only for their own.
+/// left out, if any: a sentence for each reason.
 fn skipped_note(diff: &Diff) -> Option<String> {
-    let skipped = &diff.skipped;
+    let size = if diff.too_large {
+        left_out_note(
+            &diff.too_large_files,
+            "This change is too large to check in full against your rules, so this file was left out.",
+            "This change is too large to check in full against your rules, so these files were left out.",
+        )
+    } else {
+        left_out_note(
+            &diff.too_large_files,
+            "The changes to this file are too large to check against your rules, so it was left out.",
+            "The changes to these files are too large to check against your rules, so they were left out.",
+        )
+    };
+    let text = left_out_note(
+        &diff.not_utf8,
+        "This file is not valid UTF-8 text, so it was left out.",
+        "These files are not valid UTF-8 text, so they were left out.",
+    );
+    let sentences: Vec<String> = size.into_iter().chain(text).collect();
+    (!sentences.is_empty()).then(|| sentences.join("\n"))
+}
+
+/// Why `paths` were left out, then which to review: ten names, then a count.
+fn left_out_note(paths: &[String], one: &str, many: &str) -> Option<String> {
     const SHOWN: usize = 10;
-    if skipped.is_empty() {
+    if paths.is_empty() {
         return None;
     }
-    let mut names = skipped
+    let mut names = paths
         .iter()
         .take(SHOWN)
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(", ");
-    if skipped.len() > SHOWN {
-        names.push_str(&format!(", and {} more", skipped.len() - SHOWN));
+    if paths.len() > SHOWN {
+        names.push_str(&format!(", and {} more", paths.len() - SHOWN));
     }
-    let one = skipped.len() == 1;
-    let pronoun = if one { "it" } else { "them" };
-    if diff.too_large {
-        let left_out = if one {
-            "this file was"
-        } else {
-            "these files were"
-        };
-        return Some(format!(
-            "This change is too large to check in full against your rules, so {left_out} left out. Review {pronoun} yourself: {names}"
-        ));
-    }
-    let (changes, left_out) = if one {
-        ("The changes to this file are", "it was")
+    let (why, pronoun) = if paths.len() == 1 {
+        (one, "it")
     } else {
-        ("The changes to these files are", "they were")
+        (many, "them")
     };
-    Some(format!(
-        "{changes} too large to check against your rules, so {left_out} left out. Review {pronoun} yourself: {names}"
-    ))
+    Some(format!("{why} Review {pronoun} yourself: {names}"))
 }
 
 /// [`working_tree_diff`] against `base` instead of `HEAD`. The throwaway
@@ -589,15 +679,33 @@ fn skipped_note(diff: &Diff) -> Option<String> {
 ///
 /// `.actual/rules/` is left out: `actual adr refresh` rewrites it from the
 /// repository's decisions, and its files are the rules the diff is judged
-/// against, not part of the change.
+/// against, not part of the change. Only the `git diff` call leaves it out:
+/// given to `git add` as well, an exclude that names a gitignored path, as
+/// `.actual` is under a `.gitignore` line such as `.actual/` or `*.actual`,
+/// makes it fail, where `git add .` alone skips ignored files.
+///
+/// On a branch with no commit yet there is no `HEAD` to start from, so the
+/// throwaway index starts empty and the diff is against the empty tree: the
+/// whole working tree is the change. A branch whose commit is missing is a
+/// damaged repository, not a new one, and still fails.
 pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<Diff, ActualError> {
     let tmp = tempfile::tempdir().map_err(ActualError::IoError)?;
     let index = tmp.path().join("index");
     let not_rules = format!(":(exclude,literal){}", crate::rules::RULES_DIR_NAME);
+    let unborn = head_is_unborn(root)?;
+    let empty_tree;
+    let base = if unborn && base == "HEAD" {
+        empty_tree = empty_tree_id(root)?;
+        empty_tree.as_str()
+    } else {
+        base
+    };
+    let start = if unborn { "--empty" } else { "HEAD" };
+    let read_tree = format!("git read-tree {start}");
     for (args, what) in [
-        (&["read-tree", "HEAD"][..], "git read-tree HEAD"),
+        (&["read-tree", start][..], read_tree.as_str()),
         (
-            &["add", "--intent-to-add", "--", ".", not_rules.as_str()][..],
+            &["add", "--intent-to-add", "--", "."][..],
             "git add --intent-to-add",
         ),
     ] {
@@ -644,6 +752,42 @@ pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<Diff, Ac
         )));
     }
     Ok(diff)
+}
+
+/// True when `HEAD` names a branch that has no commit yet: a new repository,
+/// or a branch made with `git checkout --orphan`. Only that exact answer
+/// counts (`rev-parse -q --verify HEAD` exits 1 and `HEAD` is a branch name),
+/// so a broken ref or a git that fails to run reads as born and fails later.
+fn head_is_unborn(root: &Path) -> Result<bool, ActualError> {
+    let status = |args: &[&str]| {
+        git_command(root, None)
+            .args(args)
+            .output()
+            .map(|output| output.status)
+            .map_err(ActualError::IoError)
+    };
+    Ok(
+        status(&["rev-parse", "-q", "--verify", "HEAD"])?.code() == Some(1)
+            && status(&["symbolic-ref", "-q", "HEAD"])?.success(),
+    )
+}
+
+/// The empty tree's id in the repository's object format (SHA-1 or SHA-256).
+fn empty_tree_id(root: &Path) -> Result<String, ActualError> {
+    let output = git_command(root, None)
+        .args(["hash-object", "-t", "tree", "--stdin"])
+        .output()
+        .map_err(ActualError::IoError)?;
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if output.status.success() && is_object_id(&id) {
+        Ok(id)
+    } else {
+        Err(ActualError::ConfigError(format!(
+            "git hash-object failed in {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
 }
 
 /// `--no-pager` and `color.ui=never` keep the captured text free of a pager
@@ -779,10 +923,17 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     // Unlike plan text, the diff is never carried on the envelope -- always
     // the working-tree diff in the resolved repo, against the commit this
     // turn started from when the session recorded one. See the module doc.
-    let base = turn_base(&session, &root);
+    let resolved = resolve_turn_base(&session, &root);
+    let commits_unchecked = matches!(resolved, TurnBase::Unchecked { .. });
+    let unchecked = match &resolved {
+        TurnBase::Unchecked { start, switched } => Some(unchecked_commits_note(start, *switched)),
+        TurnBase::Start(_) | TurnBase::Head => None,
+    };
+    let base = resolved.into_base();
     let diff = match working_tree_diff_from(&root, base.as_deref().unwrap_or("HEAD")) {
         Ok(diff) => diff.fit_parts(args.parts_allowed()),
         Err(e) => {
+            record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
             emit(host.notice(&format!(
                 "impl-check could not read the working-tree diff in {}: {e}",
                 root.display()
@@ -790,10 +941,17 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
             return;
         }
     };
-    let note = skipped_note(&diff);
+    // A turn whose commits can't be told from other history is checked on
+    // what is left uncommitted, and told its commits weren't; with nothing
+    // left, the round counts as not checked (#1104).
+    let note = match (skipped_note(&diff), unchecked) {
+        (Some(skipped), Some(unchecked)) => Some(format!("{unchecked}\n\n{skipped}")),
+        (skipped, unchecked) => skipped.or(unchecked),
+    };
     let diff_text = diff.text;
     if diff_text.trim().is_empty() {
         if let Some(note) = &note {
+            record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
             emit(host.notice(note));
             return;
         }
@@ -851,6 +1009,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     ) {
         Ok(run) => run,
         Err(e) => {
+            record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
             emit(host.notice(&format!(
                 "impl-check could not read {}: {e}",
                 rules_dir.display()
@@ -875,10 +1034,11 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
 
     // Each file's content when the turn started, to tell a line this turn
     // wrote from one an earlier turn left; only a turn-based diff has it.
-    let turn_files = base
-        .is_some()
-        .then(|| session.turn_start.as_ref().map(|t| t.file_digests.clone()))
-        .flatten();
+    let turn_files = session
+        .turn_start
+        .as_ref()
+        .filter(|start| base.as_deref() == Some(start.head.as_str()))
+        .map(|start| start.file_digests.clone());
     finish_hook(
         &HookRun {
             host,
@@ -897,6 +1057,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
             note: note.as_deref(),
             diff: Some(&diff_text),
             turn_files: turn_files.as_ref(),
+            commits_unchecked,
             codex_ask: args.codex_ask,
             picker: args.codex_picker && facts.picker == Some(true),
             #[cfg(feature = "telemetry")]
@@ -956,9 +1117,10 @@ fn codex_turn_start_reply(args: &ImplCheckArgs, envelope: &HookEnvelope) -> Opti
 /// A `UserPromptSubmit` envelope: record `HEAD` as the commit this turn
 /// starts from, and drop the last turn's plan. Emits nothing itself: on Claude Code a `UserPromptSubmit`
 /// hook's stdout is added to the prompt, and on Codex the one reply comes from
-/// [`codex_turn_start_reply`]. When no commit can be named (an
-/// unborn branch, or not a repository), the record is cleared and the next
-/// check diffs against `HEAD`. An envelope without a session id leaves the
+/// [`codex_turn_start_reply`]. In a repository with no commit yet the record
+/// names the empty tree. When no commit can be named otherwise (an orphan
+/// branch in a repository with history, or not a repository), the record is
+/// cleared and the next check diffs against `HEAD`. An envelope without a session id leaves the
 /// previous turn's record in place, so the next check re-reads that turn's
 /// commits too rather than skipping this one's.
 fn record_turn_start(args: &ImplCheckArgs, envelope: &HookEnvelope) {
@@ -970,12 +1132,17 @@ fn record_turn_start(args: &ImplCheckArgs, envelope: &HookEnvelope) {
         .rules_dir
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
-    let turn_start = head_commit(&root).map(|head| {
+    let head = head_commit(&root).or_else(|| empty_repository_base(&root));
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let turn_start = head.map(|head| {
         let (diff_digest, file_digests) = turn_start_digests(&root, &head);
         TurnStart {
             root: checkout_root(&root),
             diff_digest,
             file_digests,
+            started: Some(started),
             head,
         }
     });
@@ -987,6 +1154,21 @@ fn record_turn_start(args: &ImplCheckArgs, envelope: &HookEnvelope) {
         session.turn_plan = None;
     });
     super::adr_report::discard_diff(session_id);
+}
+
+/// The empty tree's id when no branch, tag or worktree in the repository has
+/// a commit yet, so any commit seen later was made or brought in after this
+/// point. `None` otherwise, or when git fails.
+fn empty_repository_base(root: &Path) -> Option<String> {
+    let output = git_command(root, None)
+        .args(["rev-list", "-n", "1", "--all"])
+        .output()
+        .ok()?;
+    if output.status.success() && output.stdout.is_empty() {
+        empty_tree_id(root).ok()
+    } else {
+        None
+    }
 }
 
 /// Start ranking the session's rules against its first substantive prompt, in
@@ -1059,22 +1241,345 @@ pub(super) fn file_digests(diff: &str) -> BTreeMap<String, String> {
     digests
 }
 
-/// The commit this turn started from, when the session recorded one in this
-/// repository and it is still an ancestor of `HEAD`. Otherwise `None`, and
-/// the check diffs against `HEAD` as it did before turns were recorded. That
-/// covers an amend, a rebase or a branch switch across the turn: the recorded
-/// commit is no longer behind `HEAD`, and diffing from it would hand the
-/// judge commits this turn may not have written, such as everything a
-/// `git pull --rebase` brought in.
+/// What the check that ends a turn diffs against. See [`resolve_turn_base`].
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TurnBase {
+    /// The commit (or, before the first commit, the tree) to diff from: the
+    /// turn's start, an orphan branch's source, or the commit a rebase put
+    /// the turn's own commits on.
+    Start(String),
+    /// `HEAD`: no turn was recorded in this checkout, or the turn made no
+    /// commit the diff against it leaves out.
+    Head,
+    /// `HEAD`, and the turn's commits went unchecked: the history since its
+    /// start can't be told apart from commits brought in from elsewhere.
+    /// `switched` when the turn moved to another branch or commit.
+    Unchecked { start: String, switched: bool },
+}
+
+impl TurnBase {
+    /// The commit to diff from, or `None` for `HEAD`.
+    pub(super) fn into_base(self) -> Option<String> {
+        match self {
+            TurnBase::Start(base) => Some(base),
+            TurnBase::Head | TurnBase::Unchecked { .. } => None,
+        }
+    }
+}
+
+/// What the hook tells the user when [`TurnBase::Unchecked`].
+fn unchecked_commits_note(start: &str, switched: bool) -> String {
+    let start = &start[..start.len().min(12)];
+    if switched {
+        format!(
+            "This turn's commits weren't checked, because the turn switched to another branch or commit. To check them, run `git diff {start} | actual impl-check` on the branch that holds them."
+        )
+    } else {
+        format!(
+            "This turn's commits weren't checked, because the branch's history changed during the turn. To check everything that changed since it started, including any commits pulled in from elsewhere, run `git diff {start} | actual impl-check`."
+        )
+    }
+}
+
+/// [`resolve_turn_base`]'s commit to diff from, or `None` for `HEAD`.
 pub(super) fn turn_base(session: &GovernanceSession, root: &Path) -> Option<String> {
-    let start = session.turn_start.as_ref()?;
-    let usable = start.root == checkout_root(root)
-        && is_object_id(&start.head)
-        && git_command(root, None)
-            .args(["merge-base", "--is-ancestor", &start.head, "HEAD"])
+    resolve_turn_base(session, root).into_base()
+}
+
+/// The commit this turn started from, when the session recorded one in this
+/// repository and the moves of `HEAD` since then bring in nothing from
+/// elsewhere: see [`reflog_since`]. The diff against it is then exactly the
+/// turn's work, also after an amend or a squash replaced the start commit.
+/// After a rebase of only the turn's own commits onto upstream work, the
+/// base is the commit they were put on.
+///
+/// Otherwise `HEAD`, as before turns were recorded: diffing from the start
+/// would hand the judge commits this turn may not have written, such as
+/// everything a pull brought in. When the turn may have made commits that
+/// leaves out, the result is [`TurnBase::Unchecked`], so the hook can say so.
+/// A start still behind `HEAD` with no reflog to read is kept.
+///
+/// A turn that started in a repository with no commit recorded the empty
+/// tree. Every commit there now was made during the turn, on whatever
+/// branch, unless a fetch or pull brought history in. That is read from
+/// `FETCH_HEAD` existing, since it names only the latest fetch: once it does,
+/// the check diffs against `HEAD` as before rather than hand the judge a
+/// whole fetched project. The cost is that the turn's own commits go
+/// unjudged after any fetch, also one that only brought back a commit the
+/// turn pushed, or one an earlier turn made.
+///
+/// On an orphan branch made during the turn, the base is the commit the
+/// branch was made from while the index still holds any of its files, which
+/// are not the turn's work. Once they are all removed, as `git rm -rf .` or
+/// `git switch --orphan` does, the base is the empty tree, so the judge sees
+/// the new files rather than every old one as a deletion. A commit the turn
+/// made before it moved to the orphan branch goes unjudged.
+pub(super) fn resolve_turn_base(session: &GovernanceSession, root: &Path) -> TurnBase {
+    let Some(start) = session.turn_start.as_ref() else {
+        return TurnBase::Head;
+    };
+    if start.root != checkout_root(root) || !is_object_id(&start.head) {
+        return TurnBase::Head;
+    }
+    let head = head_commit(root);
+    if head.as_deref() == Some(start.head.as_str()) {
+        return TurnBase::Start(start.head.clone());
+    }
+    if head.is_some_and(|head| is_ancestor(root, &start.head, &head)) {
+        return reflog_since(root, start).unwrap_or(TurnBase::Start(start.head.clone()));
+    }
+    if empty_tree_id(root).is_ok_and(|id| id == start.head) {
+        let fetched = git_command(root, None)
+            .args(["rev-parse", "-q", "--verify", "FETCH_HEAD"])
             .output()
             .is_ok_and(|output| output.status.success());
-    usable.then(|| start.head.clone())
+        return if fetched {
+            TurnBase::Head
+        } else {
+            TurnBase::Start(start.head.clone())
+        };
+    }
+    if head_is_unborn(root).unwrap_or(false) {
+        return orphan_base(root).map_or(TurnBase::Head, TurnBase::Start);
+    }
+    reflog_since(root, start).unwrap_or(TurnBase::Unchecked {
+        start: start.head.clone(),
+        switched: false,
+    })
+}
+
+/// How many of `HEAD`'s newest reflog entries [`reflog_since`] reads before
+/// it gives up on finding the start.
+const REFLOG_LIMIT: &str = "500";
+
+/// The turn's base from `HEAD`'s reflog, read from the newest entry back to
+/// the newest one at `start`:
+///
+/// - `start`, when every move was the turn's own (see [`own_moves`]);
+/// - the commit a rebase put the turn's commits on (see [`rebased_onto`]);
+/// - otherwise [`TurnBase::Unchecked`] when the turn may have committed: a
+///   move made a commit, or `HEAD` holds commits made since the turn started
+///   that are neither behind `start` nor on any remote-tracking branch,
+///   which also catches commits moved to without a commit entry; else
+///   [`TurnBase::Head`]. A branch made before the turn, switched to or
+///   merged in, isn't the turn's. A commit the turn dates before its start
+///   (`GIT_COMMITTER_DATE`, `--committer-date-is-author-date`) and reaches
+///   without a commit entry, or a commit it pushed, reads as not the turn's.
+///
+/// `None` when the reflog can't be read or holds no entry at `start` in its
+/// newest [`REFLOG_LIMIT`] entries, as when it is turned off or expired.
+/// Reads through `git log -g` rather than the `logs/HEAD` file
+/// [`orphan_source`] reads, so a reftable repository works too.
+fn reflog_since(root: &Path, turn: &TurnStart) -> Option<TurnBase> {
+    let start = turn.head.as_str();
+    let output = git_command(root, None)
+        .args([
+            "log",
+            "-g",
+            "--no-show-signature",
+            "-n",
+            REFLOG_LIMIT,
+            "--format=%H %gs",
+            "HEAD",
+            "--",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let log = String::from_utf8_lossy(&output.stdout);
+    let entries: Vec<(&str, &str)> = log
+        .lines()
+        .map(|line| line.split_once(' ').unwrap_or((line, "")))
+        .collect();
+    let end = entries.iter().position(|&(id, _)| id == start)?;
+    let entries = &entries[..=end];
+    if own_moves(root, entries, start) {
+        return Some(TurnBase::Start(start.to_string()));
+    }
+    if let Some(onto) = rebased_onto(root, entries, start) {
+        return Some(TurnBase::Start(onto));
+    }
+    let moves = &entries[..end];
+    let switched = moves
+        .iter()
+        .enumerate()
+        .any(|(i, &(id, subject))| entries[i + 1].0 != id && subject.starts_with("checkout: "));
+    // Committer dates have one-second precision: a little slack keeps a
+    // commit made in the turn's first second. Every commit's date is read,
+    // since `--since` would stop at an old-dated commit and miss newer ones
+    // beneath it.
+    let since = turn.started.map_or(0, |started| started.saturating_sub(2));
+    let committed = moves.iter().any(|&(_, subject)| {
+        ["commit", "cherry-pick", "revert", "am: "]
+            .iter()
+            .any(|word| subject.starts_with(word))
+    }) || git_command(root, None)
+        .args([
+            "log",
+            "--no-show-signature",
+            "-n",
+            REFLOG_LIMIT,
+            "--format=%ct",
+            "HEAD",
+            "--not",
+            start,
+            "--remotes",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .is_some_and(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|date| date.trim().parse::<u64>().is_ok_and(|date| date >= since))
+        });
+    Some(if committed {
+        TurnBase::Unchecked {
+            start: start.to_string(),
+            switched,
+        }
+    } else {
+        TurnBase::Head
+    })
+}
+
+/// Whether every entry of `entries` but the last, newest first, was the
+/// turn's own move: a `commit`, `commit (amend)` or `revert`, a `reset` to a
+/// commit `HEAD` was on since the last entry or to one behind `base`, or any
+/// entry that left `HEAD` on the commit it was already on (`git stash`,
+/// `git reset` with no commit, `git switch -c`). None of those can bring in
+/// a commit from elsewhere, whatever the entry's text says.
+fn own_moves(root: &Path, entries: &[(&str, &str)], base: &str) -> bool {
+    (0..entries.len().saturating_sub(1)).all(|i| {
+        let (id, subject) = entries[i];
+        let older = &entries[i + 1..];
+        older[0].0 == id
+            || subject.starts_with("commit: ")
+            || subject.starts_with("commit (amend): ")
+            || subject.starts_with("revert: ")
+            || (subject.starts_with("reset: ")
+                && (older.iter().any(|&(seen, _)| seen == id) || is_ancestor(root, id, base)))
+    })
+}
+
+/// The commit the newest rebase in `entries` (newest first, ending at
+/// `start`), a `git pull --rebase` or `git rebase`, put the turn's commits
+/// on, when it replayed only those. Its `(start)` entry names that commit,
+/// `onto`. It holds when:
+///
+/// - the rebase only replayed commits (`pick`, `continue`), no more of them
+///   than the turn made: an edited todo list writes the same entries;
+/// - `start` is where `onto` and `HEAD` before the rebase meet, so `onto`
+///   holds the start and none of the turn's commits, also one it pushed;
+/// - a remote-tracking branch holds `onto`: a fast-forwarded first pick
+///   makes it a commit the turn may have built itself;
+/// - every other move was the turn's own (see [`own_moves`]).
+fn rebased_onto(root: &Path, entries: &[(&str, &str)], start: &str) -> Option<String> {
+    let begun = entries[..entries.len().saturating_sub(1)]
+        .iter()
+        .position(|&(_, subject)| rebase_step(subject) == Some("start"))?;
+    let finished = entries[..begun]
+        .iter()
+        .rposition(|&(_, subject)| rebase_step(subject) == Some("finish"))?;
+    let (onto, before) = (entries[begun].0, entries[begun + 1].0);
+    if !is_object_id(onto) || !is_object_id(before) {
+        return None;
+    }
+    let steps = &entries[finished + 1..begun];
+    let git = |args: &[&str]| {
+        git_command(root, None)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let replayed_only = steps
+        .iter()
+        .all(|&(_, subject)| matches!(rebase_step(subject), Some("pick" | "continue")));
+    (replayed_only
+        && git(&["merge-base", onto, before]).as_deref() == Some(start)
+        && git(&["rev-list", "--count", &format!("{onto}..{before}")])
+            .and_then(|count| count.parse::<usize>().ok())
+            .is_some_and(|count| steps.len() <= count)
+        && git(&[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "--contains",
+            onto,
+            "refs/remotes",
+        ])
+        .is_some_and(|refs| !refs.is_empty())
+        && own_moves(root, &entries[begun + 1..], start)
+        && own_moves(root, &entries[..=finished], onto))
+    .then(|| onto.to_string())
+}
+
+/// The step a rebase's reflog entry records (`start`, `pick`, `continue`,
+/// `finish`), as `git pull --rebase` and `git rebase` write it. `None` for
+/// any other entry, such as an interactive rebase's `squash` or `exec`.
+fn rebase_step(subject: &str) -> Option<&'static str> {
+    ["start", "pick", "continue", "finish"]
+        .into_iter()
+        .find(|step| {
+            subject
+                .find(&format!("({step}): "))
+                .map(|at| &subject[..at])
+                .is_some_and(|action| {
+                    !action.contains(':') && (action == "rebase " || action.starts_with("pull "))
+                })
+        })
+}
+
+/// Whether `commit` is `of` or behind it. Both must be object ids, since
+/// they come from a file or the reflog and go to git as arguments.
+fn is_ancestor(root: &Path, commit: &str, of: &str) -> bool {
+    is_object_id(commit)
+        && is_object_id(of)
+        && git_command(root, None)
+            .args(["merge-base", "--is-ancestor", commit, of])
+            .output()
+            .is_ok_and(|output| output.status.success())
+}
+
+/// The base on an orphan branch: its source commit while the index still
+/// holds any of the source's files, else `None`, and the diff is against
+/// `HEAD`, which on the unborn branch is the empty tree.
+fn orphan_base(root: &Path) -> Option<String> {
+    let source = orphan_source(root)?;
+    let paths = |args: &[&str]| {
+        git_command(root, None)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout)
+            .unwrap_or_default()
+    };
+    let index = paths(&["ls-files", "-z"]);
+    let index: std::collections::HashSet<&[u8]> = index.split(|&b| b == 0).collect();
+    paths(&["ls-tree", "-r", "-z", "--name-only", &source])
+        .split(|&b| b == 0)
+        .any(|path| !path.is_empty() && index.contains(path))
+        .then_some(source)
+}
+
+/// The commit `HEAD` last pointed at, from the last line of its reflog. On an
+/// orphan branch that is the commit whose files the branch started with:
+/// `git checkout --orphan` writes no reflog entry of its own. With a start
+/// point (`git checkout --orphan <branch> <start>`) the files come from
+/// `<start>`, which the reflog does not name, and the base is the commit
+/// before it. `None` without a reflog file, as in a reftable repository.
+fn orphan_source(root: &Path) -> Option<String> {
+    let path = git_command(root, None)
+        .args(["rev-parse", "--git-path", "logs/HEAD"])
+        .output()
+        .ok()?;
+    let log =
+        std::fs::read_to_string(root.join(String::from_utf8_lossy(&path.stdout).trim())).ok()?;
+    let id = log.lines().last()?.split_whitespace().nth(1)?;
+    is_object_id(id).then(|| id.to_string())
 }
 
 /// The canonical top level of the checkout `root` sits in, falling back to
@@ -1162,6 +1667,7 @@ mod tests {
             runner: None,
             model: None,
             json: false,
+            strict: false,
             rebuild: false,
             max_rounds: DEFAULT_MAX_ROUNDS,
         }
@@ -1196,6 +1702,10 @@ mod tests {
         let output = std::process::Command::new("git")
             .args(git_args)
             .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
             .output()
             .expect("git is available in the test environment");
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1346,7 +1856,7 @@ mod tests {
         let repo = tempdir().unwrap();
 
         let diff = resolve_direct_diff(&args, repo.path()).unwrap();
-        assert_eq!(diff.skipped, vec!["package-lock.json"]);
+        assert_eq!(diff.too_large_files, vec!["package-lock.json"]);
         assert_eq!(diff.text, format!("{small_a}{small_b}"));
 
         std::fs::write(&file, "x".repeat(cap + 1)).unwrap();
@@ -1377,7 +1887,7 @@ mod tests {
 
         let diff = read_diff(input.as_bytes(), "test").unwrap();
 
-        assert_eq!(diff.skipped, vec!["dir with space/large.rs"]);
+        assert_eq!(diff.too_large_files, vec!["dir with space/large.rs"]);
         assert!(diff.too_large);
         assert!(
             diff.text == format!("{mediums}{small}"),
@@ -1408,14 +1918,14 @@ mod tests {
         assert_eq!(args.parts_allowed(), 3);
 
         let fitted = resolve_direct_diff(&args, dir.path()).unwrap();
-        assert_eq!(fitted.skipped, vec!["huge.lock", "f4.rs", "f5.rs"]);
+        assert_eq!(fitted.too_large_files, vec!["huge.lock", "f4.rs", "f5.rs"]);
         assert_eq!(fitted.text, files[..3].concat());
         assert!(fitted.too_large);
 
         args.max_rules = 10;
         let whole = resolve_direct_diff(&args, dir.path()).unwrap();
         assert_eq!(whole.text, files.concat());
-        assert_eq!(whole.skipped, vec!["huge.lock"]);
+        assert_eq!(whole.too_large_files, vec!["huge.lock"]);
         assert!(!whole.too_large);
     }
 
@@ -1429,7 +1939,7 @@ mod tests {
             "x".repeat(DIFF_PART_BYTES + 1)
         );
         let diff = read_diff(format!("{lock}{small}").as_bytes(), "test").unwrap();
-        assert_eq!(diff.skipped, vec!["pnpm-lock.yaml"]);
+        assert_eq!(diff.too_large_files, vec!["pnpm-lock.yaml"]);
         assert_eq!(diff.text, small);
     }
 
@@ -1439,7 +1949,8 @@ mod tests {
     fn test_skipped_note_names_ten_files_and_counts_the_rest() {
         let diff = |skipped: Vec<String>, too_large| Diff {
             text: String::new(),
-            skipped,
+            too_large_files: skipped,
+            not_utf8: Vec::new(),
             too_large,
         };
         let skipped: Vec<String> = (1..=12).map(|i| format!("gen{i:02}.txt")).collect();
@@ -1467,20 +1978,202 @@ mod tests {
         assert_eq!(skipped_note(&diff(Vec::new(), false)), None);
     }
 
-    /// A header without `a/` and `b/` prefixes is named as written, and a
-    /// diff that is not UTF-8 is refused rather than misread.
+    /// A header without `a/` and `b/` prefixes is named as written.
     #[test]
-    fn test_read_diff_names_an_unprefixed_header_and_refuses_non_utf8() {
+    fn test_read_diff_names_an_unprefixed_header() {
         let input = format!("diff --git old new\n+{}\n", "x".repeat(DIFF_PART_BYTES));
         let diff = read_diff(input.as_bytes(), "test").unwrap();
-        assert_eq!(diff.skipped, vec!["old new"]);
+        assert_eq!(diff.too_large_files, vec!["old new"]);
+    }
 
-        let err = read_diff(&b"diff --git a/x b/x\n+caf\xe9\n"[..], "test").unwrap_err();
+    const GOOD_A: &str = "diff --git a/a.rs b/a.rs\n+fn a() {}\n";
+    const GOOD_Z: &str = "diff --git a/z.rs b/z.rs\n+fn z() {}\n";
+
+    fn latin1_section(path: &str) -> Vec<u8> {
+        format!("diff --git a/{path} b/{path}\n+caf")
+            .into_bytes()
+            .into_iter()
+            .chain(*b"\xe9\n")
+            .collect()
+    }
+
+    /// A file that is not UTF-8 is left out and named; the files around it
+    /// are kept.
+    #[test]
+    fn test_read_diff_leaves_out_a_file_that_is_not_utf8() {
+        let input = [
+            GOOD_A.as_bytes(),
+            &latin1_section("notes.txt"),
+            GOOD_Z.as_bytes(),
+        ]
+        .concat();
+        let diff = read_diff(&input[..], "test").unwrap();
+        assert_eq!(diff.text, format!("{GOOD_A}{GOOD_Z}"));
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "This file is not valid UTF-8 text, so it was left out. Review it yourself: notes.txt"
+        );
+    }
+
+    #[test]
+    fn test_read_diff_names_every_file_that_is_not_utf8() {
+        let input = [
+            latin1_section("a.txt").as_slice(),
+            GOOD_Z.as_bytes(),
+            &latin1_section("b.txt"),
+        ]
+        .concat();
+        let diff = read_diff(&input[..], "test").unwrap();
+        assert_eq!(diff.text, GOOD_Z);
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "These files are not valid UTF-8 text, so they were left out. Review them yourself: a.txt, b.txt"
+        );
+    }
+
+    /// A file too large and a file that is not UTF-8 each get their own
+    /// sentence in the one note.
+    #[test]
+    fn test_read_diff_names_a_file_too_large_and_a_file_that_is_not_utf8() {
+        let big = format!(
+            "diff --git a/big.json b/big.json\n+{}\n",
+            "x".repeat(DIFF_PART_BYTES)
+        );
+        let input = [
+            big.as_bytes(),
+            &latin1_section("notes.txt"),
+            GOOD_Z.as_bytes(),
+        ]
+        .concat();
+        let diff = read_diff(&input[..], "test").unwrap();
+        assert_eq!(diff.text, GOOD_Z);
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "The changes to this file are too large to check against your rules, so it was left out. Review it yourself: big.json\n\
+             This file is not valid UTF-8 text, so it was left out. Review it yourself: notes.txt"
+        );
+    }
+
+    /// Text before the first header belongs to no file, so one that is not
+    /// UTF-8 can't be left out.
+    #[test]
+    fn test_read_diff_refuses_a_preamble_that_is_not_utf8() {
+        let input = [&b"caf\xe9\n"[..], GOOD_A.as_bytes()].concat();
+        let err = read_diff(&input[..], "test").unwrap_err();
         assert!(err.to_string().contains("not valid UTF-8"), "{err}");
     }
 
+    /// Bytes of a section that is dropped for not being UTF-8 must not count
+    /// against the budget, or a valid file is evicted as too large.
+    #[test]
+    fn test_read_diff_does_not_count_files_that_are_not_utf8_against_the_budget() {
+        let mut input = Vec::new();
+        for i in 0..6 {
+            input.extend(format!("diff --git a/l{i}.txt b/l{i}.txt\n+").into_bytes());
+            input.extend(std::iter::repeat_n(b'\xe9', 150 * 1024));
+            input.push(b'\n');
+        }
+        let good = format!(
+            "diff --git a/good.rs b/good.rs\n+{}\n",
+            "x".repeat(155 * 1024)
+        );
+        input.extend(good.as_bytes());
+        let diff = read_diff(&input[..], "test").unwrap();
+        assert_eq!(diff.text, good);
+        assert!(
+            diff.too_large_files.is_empty(),
+            "{:?}",
+            diff.too_large_files
+        );
+        assert!(!diff.too_large);
+        assert_eq!(diff.not_utf8.len(), 6);
+    }
+
+    /// A fake `git` in `dir`: `diff` runs `diff_script`, every other call
+    /// goes to the real git.
+    #[cfg(unix)]
+    fn fake_git(dir: &StdPath, diff_script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let real = String::from_utf8(
+            std::process::Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let script = dir.join("git");
+        let body = format!(
+            "#!/bin/sh\ncase \" $* \" in\n*\" diff \"*) {diff_script} ;;\nesac\nexec {} \"$@\"\n",
+            real.trim()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// When the diff can't be read, git is stopped and reaped, not left
+    /// running or as a zombie behind the error.
+    ///
+    /// The fake `git` has to come first on `PATH`, which every test that runs
+    /// git reads, so changing it here would hand the fake to tests running
+    /// beside this one. The check runs in a child test process with its own
+    /// `PATH` instead.
+    #[cfg(unix)]
+    #[test]
+    fn test_working_tree_diff_stops_and_reaps_git_when_the_diff_is_unreadable() {
+        const FAKE_GIT_DIR: &str = "ACTUAL_TEST_FAKE_GIT_DIR";
+        let Some(bin) = std::env::var_os(FAKE_GIT_DIR).map(PathBuf::from) else {
+            let bin = tempdir().unwrap();
+            let pid_file = bin.path().join("pid");
+            // Text before any header, over the limit, then git keeps running.
+            fake_git(
+                bin.path(),
+                &format!(
+                    "echo $$ > {}; head -c {} /dev/zero | tr '\\0' x; exec sleep 60",
+                    pid_file.display(),
+                    DIFF_PART_BYTES + 128 * 1024
+                ),
+            );
+            let path = std::env::var("PATH").unwrap_or_default();
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let name = format!(
+                "{module}::test_working_tree_diff_stops_and_reaps_git_when_the_diff_is_unreadable"
+            );
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.as_str(), "--test-threads=1"])
+                .env("PATH", format!("{}:{path}", bin.path().display()))
+                .env(FAKE_GIT_DIR, bin.path())
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success(), "{out}");
+            assert!(out.contains("1 passed"), "{out}");
+            return;
+        };
+        let repo = git_repo_with_baseline();
+        let pid_file = bin.join("pid");
+        let started = std::time::Instant::now();
+        let err = working_tree_diff(repo.path()).unwrap_err();
+        assert!(err.to_string().contains("can't be checked"), "{err}");
+        assert!(
+            started.elapsed().as_secs() < 30,
+            "git was waited on, not stopped"
+        );
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        // `kill -0` succeeds on a zombie too, so this also fails if git was not reaped.
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "git {} is still running or not reaped", pid.trim());
+    }
+
     /// Direct mode with files left out, as text and `--json`, with and
-    /// without anything left to judge, and with `--selection-only`.
+    /// without anything left to judge, and with `--selection-only`. No
+    /// runner is available here, so a run that reaches the judge, like one
+    /// with every file left out, couldn't check and exits 6.
     #[test]
     fn test_exec_direct_reports_files_too_large_to_check() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -1503,31 +2196,94 @@ mod tests {
         args.repo = Some(root.path().to_path_buf());
         args.rules_dir = Some(crate::rules::rules_dir(root.path()));
         args.no_rank = true;
-        for (file, json, selection_only) in [
-            (&with_small, false, true),
-            (&with_small, false, false),
-            (&with_small, true, false),
-            (&only_big, false, false),
-            (&only_big, true, false),
+        for (file, json, selection_only, exit) in [
+            (&with_small, false, true, 0),
+            (&only_big, false, true, 0),
+            (&with_small, false, false, 6),
+            (&with_small, true, false, 6),
+            (&only_big, false, false, 6),
+            (&only_big, true, false, 6),
         ] {
             args.diff_file = Some(file.clone());
             args.json = json;
             args.selection_only = selection_only;
-            assert!(
-                exec(&args).is_ok(),
+            assert_eq!(
+                exit_code_of(exec(&args)),
+                exit,
                 "{file:?} json={json} selection_only={selection_only}"
             );
         }
     }
 
-    /// The working-tree diff stops git and reports it when the diff cannot be
-    /// read, here because a changed file is not UTF-8.
+    /// The exit code `handle_result` turns `result` into.
+    fn exit_code_of(result: Result<(), ActualError>) -> i32 {
+        result.err().map_or(0, |e| e.exit_code())
+    }
+
+    /// Direct mode treats a file that is not UTF-8 like one too large: it is
+    /// named, and a change made only of such files couldn't be checked.
     #[test]
-    fn test_working_tree_diff_errors_on_a_diff_that_is_not_utf8() {
+    fn test_exec_direct_names_a_file_that_is_not_utf8() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let _no_claude = EnvGuard::set("CLAUDE_BINARY", "/nonexistent/path/to/claude");
+        let root = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let diff_dir = tempdir().unwrap();
+        let only_latin1 = diff_dir.path().join("only-latin1.diff");
+        std::fs::write(&only_latin1, latin1_section("notes.txt")).unwrap();
+
+        let mut args = base_args();
+        args.repo = Some(root.path().to_path_buf());
+        args.rules_dir = Some(crate::rules::rules_dir(root.path()));
+        args.no_rank = true;
+        args.diff_file = Some(only_latin1);
+        for json in [false, true] {
+            args.json = json;
+            assert_eq!(exit_code_of(exec(&args)), 6, "json={json}");
+        }
+
+        let diff = resolve_direct_diff(&args, root.path()).unwrap();
+        assert_eq!(diff.text, "");
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "This file is not valid UTF-8 text, so it was left out. Review it yourself: notes.txt"
+        );
+        assert_eq!(
+            not_checked_report(&diff),
+            serde_json::json!({
+                "status": "not_checked",
+                "reason": "files_skipped",
+                "detail": "every changed file was left out of the check",
+                "documents_selected": 0,
+                "skipped_files": ["notes.txt"],
+            })
+        );
+    }
+
+    /// A changed file that is not UTF-8 is left out of the working-tree diff
+    /// and named; the other changes are kept.
+    #[test]
+    fn test_working_tree_diff_leaves_out_a_file_that_is_not_utf8() {
         let repo = git_repo_with_baseline();
         std::fs::write(repo.path().join("latin1.txt"), b"caf\xe9\n").unwrap();
-        let err = working_tree_diff(repo.path()).unwrap_err();
-        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 1 }\n").unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap();
+        assert!(diff.text.contains("service.rs"), "{}", diff.text);
+        assert!(!diff.text.contains("latin1.txt"), "{}", diff.text);
+        assert!(skipped_note(&diff).unwrap().ends_with("latin1.txt"));
+    }
+
+    /// The turn-start record reads the diff the same way, so a file that is
+    /// not UTF-8 does not leave the turn without a digest.
+    #[test]
+    fn test_turn_start_digests_leave_out_a_file_that_is_not_utf8() {
+        let repo = git_repo_with_baseline();
+        std::fs::write(repo.path().join("latin1.txt"), b"caf\xe9\n").unwrap();
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 1 }\n").unwrap();
+        let (digest, files) = turn_start_digests(repo.path(), "HEAD");
+        assert!(digest.is_some());
+        assert_eq!(files.keys().collect::<Vec<_>>(), vec!["service.rs"]);
     }
 
     /// A file that fits stays even when a larger one follows it: the
@@ -1541,7 +2297,7 @@ mod tests {
         let lock = section("pnpm-lock.yaml", DIFF_PART_BYTES);
         let small = section("src/small.ts", 100);
         let diff = read_diff(format!("{handler}{lock}{small}").as_bytes(), "test").unwrap();
-        assert_eq!(diff.skipped, vec!["pnpm-lock.yaml"]);
+        assert_eq!(diff.too_large_files, vec!["pnpm-lock.yaml"]);
         assert!(
             diff.text == format!("{handler}{small}"),
             "kept the wrong sections"
@@ -1563,7 +2319,7 @@ mod tests {
             })
             .collect();
         let diff = read_diff(format!("{preamble}{}", files.concat()).as_bytes(), "test").unwrap();
-        assert_eq!(diff.skipped, vec!["f7.rs"]);
+        assert_eq!(diff.too_large_files, vec!["f7.rs"]);
         assert!(
             diff.text == format!("{preamble}{}", files[..6].concat()),
             "kept the wrong text"
@@ -1582,7 +2338,7 @@ mod tests {
         );
         let diff = read_diff(input.as_bytes(), "test").unwrap();
         assert_eq!(
-            diff.skipped,
+            diff.too_large_files,
             vec!["docs b/big.json", "données/café.json", "new name.rs"]
         );
     }
@@ -1664,6 +2420,26 @@ mod tests {
         assert!(!diff.contains(".actual/rules"), "{diff}");
     }
 
+    /// A `.gitignore` line that hides the rules directory still leaves the
+    /// rest of the change readable (#1092, moved from actual-plugin#151).
+    #[test]
+    fn test_working_tree_diff_reads_when_rules_dir_is_gitignored() {
+        for pattern in ["*.actual", ".actual/rules/"] {
+            let repo = git_repo_with_baseline();
+            let rules = repo.path().join(crate::rules::RULES_DIR_NAME);
+            std::fs::create_dir_all(&rules).unwrap();
+            std::fs::write(rules.join("kafka.md"), "# Use Kafka\n").unwrap();
+            std::fs::write(repo.path().join(".gitignore"), format!("{pattern}\n")).unwrap();
+            std::fs::write(repo.path().join("producer.rs"), "fn produce() {}\n").unwrap();
+
+            let diff = working_tree_diff(repo.path())
+                .unwrap_or_else(|e| panic!("{pattern}: {e}"))
+                .text;
+            assert!(diff.contains("+fn produce() {}"), "{pattern}: {diff}");
+            assert!(!diff.contains("Use Kafka"), "{pattern}: {diff}");
+        }
+    }
+
     /// A rule file committed during the turn stays out of the diff against
     /// the turn's start too.
     #[test]
@@ -1730,6 +2506,96 @@ mod tests {
         assert_eq!(diff.trim(), "");
     }
 
+    /// A repository with no commit yet: everything in the working tree that
+    /// gitignore would not hide is the change, staged or not.
+    #[test]
+    fn test_working_tree_diff_on_an_unborn_branch_holds_the_whole_tree() {
+        let repo = tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q"]);
+        let write = |name: &str, text: &str| std::fs::write(repo.path().join(name), text).unwrap();
+        write(".gitignore", "ignored.rs\n");
+        write("ignored.rs", "fn secret() {}\n");
+        write("untracked.rs", "fn new_file() {}\n");
+        write("staged.rs", "fn staged() {}\n");
+        write("edited.rs", "fn first() {}\n");
+        write("deleted.rs", "fn gone() {}\n");
+        run_git(
+            repo.path(),
+            &["add", "staged.rs", "edited.rs", "deleted.rs"],
+        );
+        write("edited.rs", "fn second() {}\n");
+        std::fs::remove_file(repo.path().join("deleted.rs")).unwrap();
+        let rules = repo.path().join(crate::rules::RULES_DIR_NAME);
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("kafka.md"), "# Use Kafka\n").unwrap();
+        std::fs::write(rules.join("staged.md"), "# Use Pulsar\n").unwrap();
+        run_git(repo.path(), &["add", ".actual/rules/staged.md"]);
+        let index_before = std::fs::read(repo.path().join(".git/index")).unwrap();
+
+        let diff = working_tree_diff(repo.path()).unwrap().text;
+
+        for line in ["+fn new_file() {}", "+fn staged() {}", "+fn second() {}"] {
+            assert!(diff.contains(line), "{line} missing: {diff}");
+        }
+        for text in ["first", "gone", "secret", ".actual/rules"] {
+            assert!(!diff.contains(text), "{text} must stay out: {diff}");
+        }
+        assert_eq!(
+            std::fs::read(repo.path().join(".git/index")).unwrap(),
+            index_before,
+            "the real index must not change"
+        );
+    }
+
+    #[test]
+    fn test_working_tree_diff_on_an_empty_unborn_branch_is_empty() {
+        let repo = tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q"]);
+        assert_eq!(working_tree_diff(repo.path()).unwrap().text, "");
+        assert!(
+            !repo.path().join(".git/index").exists(),
+            "no real index may be created"
+        );
+    }
+
+    /// An orphan branch in a repository with history has no commit of its
+    /// own yet, so every file in the tree is new on it.
+    #[test]
+    fn test_working_tree_diff_on_an_orphan_branch_holds_the_whole_tree() {
+        let repo = git_repo_with_baseline();
+        run_git(repo.path(), &["checkout", "-q", "--orphan", "fresh"]);
+        let diff = working_tree_diff(repo.path()).unwrap().text;
+        assert!(diff.contains("+fn handler() {}"), "{diff}");
+        assert!(diff.contains("+fn sign() {}"), "{diff}");
+    }
+
+    #[test]
+    fn test_working_tree_diff_on_an_unborn_sha256_branch() {
+        let repo = tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q", "--object-format=sha256"]);
+        std::fs::write(repo.path().join("new.rs"), "fn new_file() {}\n").unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap().text;
+        assert!(diff.contains("+++ b/new.rs"), "{diff}");
+    }
+
+    /// A branch whose commit is missing is a damaged repository, not a new
+    /// one: the diff still fails instead of judging the whole tree.
+    #[cfg(unix)]
+    #[test]
+    fn test_working_tree_diff_errors_when_the_branch_commit_is_missing() {
+        let repo = git_repo_with_baseline();
+        let head = head_of(repo.path());
+        let objects = git_stdout(repo.path(), &["rev-parse", "--git-path", "objects"]);
+        let object = repo
+            .path()
+            .join(objects.trim())
+            .join(&head[..2])
+            .join(&head[2..]);
+        std::fs::remove_file(object).unwrap();
+        let err = working_tree_diff(repo.path()).unwrap_err();
+        assert!(matches!(err, ActualError::ConfigError(_)), "{err}");
+    }
+
     #[test]
     fn test_working_tree_diff_errors_outside_a_git_repository() {
         let not_a_repo = tempdir().unwrap();
@@ -1750,7 +2616,7 @@ mod tests {
 
         let diff = working_tree_diff(repo.path()).unwrap();
 
-        assert_eq!(diff.skipped, vec!["huge.txt"]);
+        assert_eq!(diff.too_large_files, vec!["huge.txt"]);
         assert!(diff.text.contains("fn handler() { 7 }"), "{}", diff.text);
         assert!(!diff.text.contains("huge.txt"), "{}", diff.text);
         assert!(diff.text.len() < 1000, "the left-out file's lines are gone");
@@ -2095,6 +2961,179 @@ mod tests {
         args.repo = Some(repo.path().to_path_buf());
         args.json = true;
         assert!(exec(&args).is_ok());
+    }
+
+    /// Direct mode's exit code for each outcome, with and without
+    /// `--strict`: 1 for a conflict, 6 for a check that couldn't run (and,
+    /// under `--strict`, for one with nothing to judge or only some rules
+    /// judged), 0 otherwise. `--json` names why nothing was judged.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_direct_exit_code_for_each_outcome() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let governed = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let ungoverned = seed(&[]);
+        let files = tempdir().unwrap();
+        let write = |name: &str, body: &[u8]| {
+            let path = files.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        let change = write(
+            "change.diff",
+            b"diff --git a/services/auth/oauth/sign.rs b/services/auth/oauth/sign.rs\n--- a/services/auth/oauth/sign.rs\n+++ b/services/auth/oauth/sign.rs\n@@ -1 +1 @@\n+sign_rs256();\n",
+        );
+        let empty = write("empty.diff", b"  \n");
+        let only_latin1 = write("only-latin1.diff", &latin1_section("notes.txt"));
+        let unreadable = write("unreadable.diff", b"caf\xe9 before any header\n");
+        let followed = |id: &str| serde_json::json!({"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": id, "verdict": "followed", "span": "sign_rs256", "reason": "ok"});
+        let both_followed = check_output(serde_json::json!([
+            followed("R-A-001"),
+            followed("R-A-002")
+        ]));
+        let conflicting = check_output(serde_json::json!([
+            followed("R-A-001"),
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "conflicting", "span": "sign_rs256", "reason": "forbidden"},
+        ]));
+        let first_followed = check_output(serde_json::json!([followed("R-A-001")]));
+
+        // (case, rules, diff, judge answer or none for no runner, max rules,
+        //  exit by default, exit with --strict, --json reason)
+        let cases: [(
+            &str,
+            &TempDir,
+            &PathBuf,
+            Option<&serde_json::Value>,
+            u64,
+            i32,
+            i32,
+            Option<&str>,
+        ); 8] = [
+            (
+                "conforming",
+                &governed,
+                &change,
+                Some(&both_followed),
+                40,
+                0,
+                0,
+                None,
+            ),
+            (
+                "conflicting",
+                &governed,
+                &change,
+                Some(&conflicting),
+                40,
+                1,
+                1,
+                None,
+            ),
+            (
+                "partial",
+                &governed,
+                &change,
+                Some(&first_followed),
+                1,
+                0,
+                6,
+                None,
+            ),
+            (
+                "no rule applies",
+                &ungoverned,
+                &change,
+                None,
+                40,
+                0,
+                6,
+                Some("no_rules_apply"),
+            ),
+            (
+                "no runner",
+                &governed,
+                &change,
+                None,
+                40,
+                6,
+                6,
+                Some("no_runner"),
+            ),
+            (
+                "empty diff",
+                &governed,
+                &empty,
+                None,
+                40,
+                0,
+                6,
+                Some("empty_diff"),
+            ),
+            (
+                "every file left out",
+                &governed,
+                &only_latin1,
+                None,
+                40,
+                6,
+                6,
+                Some("files_skipped"),
+            ),
+            (
+                "diff unreadable",
+                &governed,
+                &unreadable,
+                None,
+                40,
+                6,
+                6,
+                Some("diff_unreadable"),
+            ),
+        ];
+        for (case, root, diff, answer, max_rules, default_exit, strict_exit, reason) in cases {
+            let bin = tempdir().unwrap();
+            let claude = match answer {
+                Some(answer) => fake_claude(bin.path(), answer),
+                None => PathBuf::from("/nonexistent/path/to/claude"),
+            };
+            let _claude = EnvGuard::set("CLAUDE_BINARY", claude.to_str().unwrap());
+            let mut args = base_args();
+            args.repo = Some(root.path().to_path_buf());
+            args.rules_dir = Some(crate::rules::rules_dir(root.path()));
+            args.no_rank = true;
+            args.max_rules = max_rules;
+            args.diff_file = Some(diff.clone());
+            if answer.is_some() {
+                args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+            }
+            for (strict, exit) in [(false, default_exit), (true, strict_exit)] {
+                args.strict = strict;
+                args.json = strict;
+                assert_eq!(exit_code_of(exec(&args)), exit, "{case}, strict={strict}");
+            }
+            if let Some(reason) = reason {
+                let report = match resolve_direct_diff(&args, root.path()) {
+                    Ok(d) if d.text.trim().is_empty() => not_checked_report(&d),
+                    Ok(d) => {
+                        let outcome = run_pipeline(
+                            &d.text,
+                            root.path(),
+                            &crate::rules::rules_dir(root.path()),
+                            &args.check_knobs(),
+                            ArtifactKind::Diff,
+                            false,
+                            &GovernanceSession::default(),
+                        )
+                        .unwrap();
+                        serde_json::to_value(check_json(&outcome, ArtifactKind::Diff)).unwrap()
+                    }
+                    Err(e) => diff_unreadable_report(&e),
+                };
+                assert_eq!(report["reason"], reason, "{case}");
+            }
+        }
     }
 
     /// A `requires_decision` verdict does not fail direct mode (only a real
@@ -2495,6 +3534,220 @@ mod tests {
         assert!(
             notice.starts_with("No committed rule")
                 && notice.ends_with("Review it yourself: bundle.min.js"),
+            "{out:?}"
+        );
+    }
+
+    /// A round that judged nothing still ends the turn unchecked, so the
+    /// session summary must count it. Runs one Stop in `repo` and returns the
+    /// notice it showed and the count it left.
+    #[cfg(feature = "telemetry")]
+    fn stop_and_count_not_checked(args: &mut ImplCheckArgs, repo: &StdPath) -> (String, u32) {
+        args.repo = Some(repo.to_path_buf());
+        let out = stop(args, "sess-not-checked");
+        assert_eq!(out.len(), 1, "{out:?}");
+        let rules_dir = args
+            .rules_dir
+            .clone()
+            .unwrap_or_else(|| crate::rules::rules_dir(repo));
+        let stored = governance_session::load("sess-not-checked", &rules_dir);
+        assert_eq!(stored.last_check.unwrap().gate, "impl");
+        let count = stored.checks.not_checked;
+        let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
+        (notice.to_string(), count)
+    }
+
+    /// The diff is unknown when git fails outright, here outside a
+    /// repository: the notice says so and the turn is counted.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_a_diff_it_cannot_read_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let not_a_repo = tempdir().unwrap();
+
+        let (notice, count) = stop_and_count_not_checked(&mut base_args(), not_a_repo.path());
+
+        assert!(
+            notice.starts_with("impl-check could not read the working-tree diff"),
+            "{notice}"
+        );
+        assert_eq!(count, 1);
+    }
+
+    /// Without a session id there is no session to count in, and none is made.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_nothing_without_a_session_id() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let not_a_repo = tempdir().unwrap();
+        let mut args = base_args();
+        args.repo = Some(not_a_repo.path().to_path_buf());
+
+        super::super::check_engine::tests::take_emitted();
+        exec_hook_with(&args, HookHost::Claude, "{}");
+
+        assert_eq!(super::super::check_engine::tests::take_emitted().len(), 1);
+        let sessions = governance_session::sessions_dir().unwrap();
+        assert!(!sessions.exists() || sessions.read_dir().unwrap().next().is_none());
+    }
+
+    /// Rules that cannot be read leave the turn unchecked too.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_unreadable_rules_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 3 }\n").unwrap();
+        let not_a_dir = repo.path().join("rules-dir-is-a-file");
+        std::fs::write(&not_a_dir, "not a directory").unwrap();
+        let mut args = base_args();
+        args.rules_dir = Some(not_a_dir);
+
+        let (notice, count) = stop_and_count_not_checked(&mut args, repo.path());
+
+        assert!(notice.contains("rules-dir-is-a-file"), "{notice}");
+        assert!(!notice.contains("working-tree diff"), "{notice}");
+        assert_eq!(count, 1);
+    }
+
+    /// A Stop that judges nothing because there is nothing to judge is not an
+    /// unchecked turn: the session summary counts none and records no check.
+    #[cfg(feature = "telemetry")]
+    fn assert_stop_counts_nothing(repo: &StdPath) {
+        let mut args = base_args();
+        args.repo = Some(repo.to_path_buf());
+        let out = stop(&args, "sess-clean");
+        assert_eq!(out.len(), 1, "{out:?}");
+        let stored = governance_session::load("sess-clean", &crate::rules::rules_dir(repo));
+        assert_eq!(stored.checks.not_checked, 0);
+        assert!(stored.last_check.is_none());
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_leaves_a_clean_repository_uncounted() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+
+        assert_stop_counts_nothing(repo.path());
+    }
+
+    /// A change that no rule covers is a normal pass, not a missed check.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_leaves_a_change_no_rule_applies_to_uncounted() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 3 }\n").unwrap();
+
+        assert_stop_counts_nothing(repo.path());
+    }
+
+    /// git refuses the whole add when a repository in the tree has no commit.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_a_nested_repository_without_a_commit_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let nested = repo.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        run_git(&nested, &["init", "-q"]);
+        std::fs::write(nested.join("lib.rs"), "fn nested() {}\n").unwrap();
+
+        let (notice, count) = stop_and_count_not_checked(&mut base_args(), repo.path());
+
+        assert!(
+            notice.contains("does not have a commit checked out"),
+            "{notice}"
+        );
+        assert_eq!(count, 1);
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_a_file_that_is_not_utf8_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        std::fs::write(repo.path().join("notes.txt"), b"caf\xe9\n").unwrap();
+
+        let (notice, count) = stop_and_count_not_checked(&mut base_args(), repo.path());
+
+        assert!(notice.contains("not valid UTF-8"), "{notice}");
+        assert_eq!(count, 1);
+    }
+
+    /// Every changed file was left out for size, so nothing was judged.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_a_change_with_every_file_too_large_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        std::fs::write(
+            repo.path().join("bundle.min.js"),
+            "x".repeat(DIFF_PART_BYTES + 1),
+        )
+        .unwrap();
+
+        let (notice, count) = stop_and_count_not_checked(&mut base_args(), repo.path());
+
+        assert!(notice.contains("bundle.min.js"), "{notice}");
+        assert_eq!(count, 1);
+    }
+
+    /// A file that is not UTF-8 no more turns the check off than one that is
+    /// too large: the rest is judged and the file is named.
+    #[cfg(all(unix, feature = "telemetry"))]
+    #[test]
+    fn test_exec_hook_with_judges_the_rest_and_names_a_file_that_is_not_utf8() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); log_signing_key(); }\n",
+        )
+        .unwrap();
+        std::fs::write(repo.path().join("notes.txt"), b"caf\xe9\n").unwrap();
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "followed", "span": "Sign every access token with RS256.", "reason": "uses RS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "conflicting", "span": "logs the key", "reason": "forbidden"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+
+        let out = stop(&args, "sess-impl-latin1");
+
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(deny_reason(&out[0]).contains("R-A-002"), "{out:?}");
+        let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
+        assert!(
+            notice.contains("not valid UTF-8") && notice.contains("notes.txt"),
             "{out:?}"
         );
     }
@@ -3120,21 +4373,31 @@ mod tests {
             "prompt": "do the thing",
         })
         .to_string();
+        // The start time is the clock's: checked for being set, then left out.
+        let loaded = || {
+            governance_session::load("sess-turn-1", &rules)
+                .turn_start
+                .map(|start| {
+                    assert!(start.started.is_some_and(|started| started > 1_700_000_000));
+                    TurnStart {
+                        started: None,
+                        ..start
+                    }
+                })
+        };
         let recorded = |head: String| {
             Some(TurnStart {
                 root: checkout_root(repo.path()),
                 head,
                 diff_digest: Some(governance_session::content_digest("")),
                 file_digests: Default::default(),
+                started: None,
             })
         };
 
         exec_hook_with(&turn_start_args(repo.path()), HookHost::Claude, &raw);
         let first = head_of(repo.path());
-        assert_eq!(
-            governance_session::load("sess-turn-1", &rules).turn_start,
-            recorded(first.clone())
-        );
+        assert_eq!(loaded(), recorded(first.clone()));
 
         // The next prompt also drops the plan the last turn kept.
         governance_session::update("sess-turn-1", &rules, |session| {
@@ -3149,9 +4412,11 @@ mod tests {
         std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
         std::fs::write(&saved, "diff --git a/x b/x\n+one\n").unwrap();
         exec_hook_with(&turn_start_args(repo.path()), HookHost::Claude, &raw);
-        let state = governance_session::load("sess-turn-1", &rules);
-        assert_eq!(state.turn_start, recorded(first.clone()));
-        assert_eq!(state.turn_plan, None);
+        assert_eq!(loaded(), recorded(first.clone()));
+        assert_eq!(
+            governance_session::load("sess-turn-1", &rules).turn_plan,
+            None
+        );
         assert!(!saved.exists(), "the next prompt discards the saved diff");
 
         std::fs::write(repo.path().join("service.rs"), "fn handler() { 7 }\n").unwrap();
@@ -3162,10 +4427,7 @@ mod tests {
         exec_hook_with(&turn_start_args(repo.path()), HookHost::Claude, &raw);
         let second = head_of(repo.path());
         assert_ne!(first, second);
-        assert_eq!(
-            governance_session::load("sess-turn-1", &rules).turn_start,
-            recorded(second.clone())
-        );
+        assert_eq!(loaded(), recorded(second.clone()));
 
         // Work an earlier turn left uncommitted is in the recorded digest.
         std::fs::write(repo.path().join("service.rs"), "fn handler() { 8 }\n").unwrap();
@@ -3179,15 +4441,16 @@ mod tests {
         );
     }
 
-    /// With no commit to name, the last turn's record is cleared rather than
-    /// left behind as a base for this one.
+    /// An orphan branch in a repository with history has no commit to name,
+    /// and the empty tree would be wrong once the turn moves to a branch that
+    /// already existed: the last turn's record is cleared instead.
     #[test]
-    fn test_record_turn_start_clears_the_record_on_an_unborn_branch() {
+    fn test_record_turn_start_clears_the_record_on_an_orphan_branch() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempdir().unwrap();
         let _guards = isolated_config(&home);
-        let unborn = tempdir().unwrap();
-        run_git(unborn.path(), &["init", "-q"]);
+        let unborn = git_repo_with_baseline();
+        run_git(unborn.path(), &["checkout", "-q", "--orphan", "fresh"]);
         let rules = crate::rules::rules_dir(unborn.path());
         let mut stale = GovernanceSession::default();
         stale.turn_start = Some(TurnStart {
@@ -3195,6 +4458,7 @@ mod tests {
             head: "a".repeat(40),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         });
         governance_session::store("sess-turn-unborn", &rules, &stale);
 
@@ -3204,6 +4468,155 @@ mod tests {
         assert_eq!(
             governance_session::load("sess-turn-unborn", &rules).turn_start,
             None
+        );
+    }
+
+    /// A turn that starts in a repository with no commit records the empty
+    /// tree, and that stays its base after the first commit whatever the
+    /// branch is called: a branch made before it, or a rename after it.
+    #[test]
+    fn test_turn_base_in_a_new_repository_survives_branch_changes() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q"]);
+        let rules = crate::rules::rules_dir(repo.path());
+        let raw = serde_json::json!({"session_id": "sess-turn-new", "hook_event_name": "UserPromptSubmit"}).to_string();
+        exec_hook_with(&turn_start_args(repo.path()), HookHost::Claude, &raw);
+        let session = governance_session::load("sess-turn-new", &rules);
+        let empty = Some(empty_tree_id(repo.path()).unwrap());
+        assert_eq!(turn_base(&session, repo.path()), empty);
+
+        run_git(repo.path(), &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(repo.path().join("a.rs"), "fn a() {}\n").unwrap();
+        run_git(repo.path(), &["add", "a.rs"]);
+        run_git(repo.path(), &["commit", "-q", "-m", "first"]);
+        assert_eq!(turn_base(&session, repo.path()), empty, "checkout -b");
+        run_git(repo.path(), &["branch", "-M", "renamed"]);
+        assert_eq!(turn_base(&session, repo.path()), empty, "branch -M");
+    }
+
+    /// History a fetch brought into a new repository is not the turn's work,
+    /// even after a later fetch replaces `FETCH_HEAD`: the check falls back to
+    /// `HEAD`. A push writes remote-tracking refs but no `FETCH_HEAD`, so a
+    /// pushed first commit is still judged from the empty tree.
+    #[test]
+    fn test_turn_base_in_a_new_repository_leaves_fetched_history_out() {
+        let upstream = git_repo_with_baseline();
+        let other = git_repo_with_baseline();
+        let turn = |steps: &[&[&str]]| {
+            let repo = tempdir().unwrap();
+            run_git(repo.path(), &["init", "-q", "-b", "main"]);
+            let mut session = GovernanceSession::default();
+            session.turn_start = Some(TurnStart {
+                root: checkout_root(repo.path()),
+                head: empty_tree_id(repo.path()).unwrap(),
+                diff_digest: None,
+                file_digests: Default::default(),
+                started: None,
+            });
+            std::fs::write(repo.path().join("mine.rs"), "fn mine() {}\n").unwrap();
+            for step in steps {
+                run_git(repo.path(), step);
+            }
+            (repo, session)
+        };
+        let up = upstream.path().to_str().unwrap();
+
+        let bare = tempdir().unwrap();
+        run_git(bare.path(), &["init", "-q", "--bare"]);
+        let (repo, session) = turn(&[
+            &["add", "mine.rs"],
+            &["commit", "-q", "-m", "first"],
+            &["remote", "add", "origin", bare.path().to_str().unwrap()],
+            &["push", "-q", "-u", "origin", "main"],
+        ]);
+        git_stdout(
+            repo.path(),
+            &["rev-parse", "--verify", "refs/remotes/origin/main"],
+        );
+        assert_eq!(
+            turn_base(&session, repo.path()),
+            Some(empty_tree_id(repo.path()).unwrap()),
+            "pushed"
+        );
+
+        let (repo, session) = turn(&[&["pull", "-q", up, "HEAD"]]);
+        assert_eq!(
+            resolve_turn_base(&session, repo.path()),
+            TurnBase::Head,
+            "pulled"
+        );
+
+        let (repo, session) = turn(&[
+            &["pull", "-q", up, "HEAD"],
+            &["add", "mine.rs"],
+            &["commit", "-q", "-m", "mine"],
+            &["fetch", "-q", other.path().to_str().unwrap(), "HEAD"],
+        ]);
+        assert_eq!(
+            resolve_turn_base(&session, repo.path()),
+            TurnBase::Head,
+            "fetched again"
+        );
+    }
+
+    /// An orphan branch made during the turn starts with the files of the
+    /// commit it was made from, which are not the turn's work: that commit
+    /// is the base, also when the turn switched to another branch first.
+    /// Once those files are removed from the index, the base is the empty
+    /// tree, so they do not reach the judge as deletions.
+    #[test]
+    fn test_turn_base_on_an_orphan_branch_is_the_commit_it_was_made_from() {
+        let turn = |repo: &StdPath| {
+            let mut session = GovernanceSession::default();
+            session.turn_start = Some(TurnStart {
+                root: checkout_root(repo),
+                head: head_of(repo),
+                diff_digest: None,
+                file_digests: Default::default(),
+                started: None,
+            });
+            session
+        };
+        let repo = git_repo_with_baseline();
+        let session = turn(repo.path());
+        let start = head_of(repo.path());
+        run_git(repo.path(), &["checkout", "-q", "--orphan", "fresh"]);
+        std::fs::write(repo.path().join("notes.md"), "# notes\n").unwrap();
+        let base = turn_base(&session, repo.path());
+        assert_eq!(base, Some(start), "made from the turn's own branch");
+        let diff = working_tree_diff_from(repo.path(), &base.unwrap())
+            .unwrap()
+            .text;
+        assert!(diff.contains("+# notes"), "{diff}");
+        assert!(
+            !diff.contains("handler"),
+            "carried-over file judged: {diff}"
+        );
+
+        run_git(repo.path(), &["rm", "-rqf", "service.rs", "oauth.rs"]);
+        run_git(repo.path(), &["add", "notes.md"]);
+        let base = turn_base(&session, repo.path());
+        assert_eq!(base, None, "old files removed, new one staged");
+        let diff = working_tree_diff_from(repo.path(), "HEAD").unwrap().text;
+        assert!(diff.contains("+# notes"), "{diff}");
+        assert!(!diff.contains("handler"), "removed file judged: {diff}");
+
+        let repo = git_repo_with_baseline();
+        run_git(repo.path(), &["checkout", "-q", "-b", "other"]);
+        std::fs::write(repo.path().join("oauth.rs"), "fn sign() { hs256() }\n").unwrap();
+        run_git(repo.path(), &["commit", "-q", "-am", "other"]);
+        let other = head_of(repo.path());
+        run_git(repo.path(), &["checkout", "-q", "-"]);
+        let session = turn(repo.path());
+        run_git(repo.path(), &["checkout", "-q", "other"]);
+        run_git(repo.path(), &["checkout", "-q", "--orphan", "fresh"]);
+        assert_eq!(
+            turn_base(&session, repo.path()),
+            Some(other),
+            "made from a branch that existed before the turn"
         );
     }
 
@@ -3236,6 +4649,7 @@ mod tests {
             head: start.clone(),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         });
         assert_eq!(
             turn_base(&session, &root),
@@ -3274,12 +4688,13 @@ mod tests {
             head: head_of(repo.path()),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         });
         run_git(repo.path(), &["commit", "-q", "--amend", "-m", "rewritten"]);
         assert_eq!(
             turn_base(&session, &root),
-            None,
-            "history rewritten across the turn"
+            session.turn_start.as_ref().map(|start| start.head.clone()),
+            "the turn amended its start commit"
         );
 
         session.turn_start = Some(TurnStart {
@@ -3287,8 +4702,397 @@ mod tests {
             head: "--output=/tmp/injected".to_string(),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         });
         assert_eq!(turn_base(&session, repo.path()), None, "not an object id");
+    }
+
+    /// How each way of rewriting history across a turn sets its base: the
+    /// turn's own commits, amends and resets keep the start; anything that
+    /// could bring in other commits falls back to `HEAD`, as unchecked when
+    /// the turn committed.
+    #[test]
+    fn test_turn_base_follows_the_turns_own_history_rewrites() {
+        let start_with = |setup: &[&[&str]], turn: &[&[&str]]| {
+            let repo = git_repo_with_baseline();
+            run_git(
+                repo.path(),
+                &["commit", "-q", "--allow-empty", "-m", "previous"],
+            );
+            for command in setup {
+                run_git(repo.path(), command);
+            }
+            let start = head_of(repo.path());
+            let mut session = GovernanceSession::default();
+            session.turn_start = Some(TurnStart {
+                root: checkout_root(repo.path()),
+                head: start.clone(),
+                diff_digest: None,
+                file_digests: Default::default(),
+                started: None,
+            });
+            std::fs::write(repo.path().join("service.rs"), "fn handler() { 9 }\n").unwrap();
+            for command in turn {
+                run_git(repo.path(), command);
+            }
+            (resolve_turn_base(&session, repo.path()), start)
+        };
+        let amend: &[&str] = &["commit", "-q", "-a", "--amend", "--no-edit"];
+        let side: &[&[&str]] = &[
+            &["checkout", "-q", "-b", "side", "HEAD~1"],
+            &["commit", "-q", "--allow-empty", "-m", "side"],
+            &["checkout", "-q", "-"],
+        ];
+        type Commands<'a> = &'a [&'a [&'a str]];
+        let own: &[(&str, Commands, Commands)] = &[
+            ("amend", &[], &[amend]),
+            (
+                "commit, then amend",
+                &[],
+                &[&["commit", "-q", "-am", "a"], amend],
+            ),
+            (
+                "squash into the start",
+                &[],
+                &[
+                    &["commit", "-q", "-am", "a"],
+                    &["reset", "-q", "--soft", "HEAD~2"],
+                    &["commit", "-q", "-m", "squashed"],
+                ],
+            ),
+            (
+                "stash, then amend",
+                &[],
+                &[&["stash", "-q"], &["stash", "pop", "-q"], amend],
+            ),
+            ("amend, then unstage", &[], &[amend, &["reset", "-q"]]),
+            (
+                "amend, then a new branch",
+                &[],
+                &[amend, &["switch", "-q", "-c", "feat"]],
+            ),
+            (
+                "reset past the start",
+                &[],
+                &[&["reset", "-q", "--hard", "HEAD~1"]],
+            ),
+            (
+                "amend, then reset back to it",
+                &[],
+                &[
+                    amend,
+                    &["commit", "-q", "--allow-empty", "-m", "b"],
+                    &["reset", "-q", "--hard", "HEAD~1"],
+                ],
+            ),
+            (
+                "commit, then revert it",
+                &[],
+                &[
+                    &["commit", "-q", "-am", "a"],
+                    &["revert", "--no-edit", "HEAD"],
+                ],
+            ),
+            (
+                "amend with signatures shown",
+                &[&["config", "log.showSignature", "true"]],
+                &[amend],
+            ),
+        ];
+        for (name, setup, turn) in own {
+            let (base, start) = start_with(setup, turn);
+            assert_eq!(base, TurnBase::Start(start), "{name}");
+        }
+
+        let (base, start) = start_with(
+            side,
+            &[
+                amend,
+                &[
+                    "merge",
+                    "-q",
+                    "--no-edit",
+                    "--allow-unrelated-histories",
+                    "side",
+                ],
+            ],
+        );
+        let unchecked = |start: String, switched| TurnBase::Unchecked { start, switched };
+        assert_eq!(base, unchecked(start, false), "amend, then a merge");
+        let (base, start) = start_with(side, &[amend, &["checkout", "-q", "side"]]);
+        assert_eq!(
+            base,
+            unchecked(start, true),
+            "amend, then a switch to another commit"
+        );
+        // Without the turn's start time, from a session recorded by an older
+        // CLI, unpushed commits on the branch switched to can't be told from
+        // the turn's own.
+        let (base, start) = start_with(side, &[&["checkout", "-q", "side"]]);
+        assert_eq!(base, unchecked(start, true), "a switch to unpushed commits");
+        // A detour back to the start doesn't hide the commit made before it.
+        let (base, start) = start_with(
+            &[],
+            &[
+                &["commit", "-q", "-am", "a"],
+                &["checkout", "-q", "HEAD~1"],
+                &["checkout", "-q", "-"],
+            ],
+        );
+        assert_eq!(
+            base,
+            unchecked(start, true),
+            "commit, then a look back at the start"
+        );
+        let (base, start) = start_with(
+            &[&["config", "core.logAllRefUpdates", "false"]],
+            &[&["reflog", "expire", "--expire=now", "--all"], amend],
+        );
+        assert_eq!(base, unchecked(start, false), "amend with no reflog");
+
+        // A commit built with plumbing and moved to without a commit entry is
+        // the turn's; a branch made before the turn, switched to or merged
+        // in, isn't.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let session_at = |repo: &StdPath, started| {
+            let mut session = GovernanceSession::default();
+            session.turn_start = Some(TurnStart {
+                root: checkout_root(repo),
+                head: head_of(repo),
+                diff_digest: None,
+                file_digests: Default::default(),
+                started,
+            });
+            session
+        };
+        for started in [None, Some(now)] {
+            let repo = git_repo_with_baseline();
+            let start = head_of(repo.path());
+            let session = session_at(repo.path(), started);
+            std::fs::write(repo.path().join("service.rs"), "fn handler() { 9 }\n").unwrap();
+            run_git(repo.path(), &["add", "."]);
+            let tree = git_stdout(repo.path(), &["write-tree"]);
+            let built = git_stdout(
+                repo.path(),
+                &["commit-tree", tree.trim(), "-p", "HEAD", "-m", "built"],
+            );
+            run_git(repo.path(), &["reset", "-q", "--hard", built.trim()]);
+            assert_eq!(
+                resolve_turn_base(&session, repo.path()),
+                unchecked(start, false),
+                "a commit moved to with reset, started {started:?}"
+            );
+        }
+        // An old-dated commit on top doesn't hide a fresh one beneath it.
+        let repo = git_repo_with_baseline();
+        let start = head_of(repo.path());
+        let session = session_at(repo.path(), Some(now));
+        run_git(repo.path(), &["checkout", "-q", "-b", "work"]);
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 9 }\n").unwrap();
+        run_git(repo.path(), &["commit", "-q", "-am", "fresh"]);
+        let status = std::process::Command::new("git")
+            .args(["commit", "-q", "--allow-empty", "-m", "old"])
+            .current_dir(repo.path())
+            .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        run_git(repo.path(), &["checkout", "-q", "-"]);
+        run_git(repo.path(), &["reset", "-q", "--hard", "work"]);
+        assert_eq!(
+            resolve_turn_base(&session, repo.path()),
+            unchecked(start, false),
+            "a fresh commit under an old-dated one"
+        );
+
+        for (name, turn) in [
+            (
+                "a switch to a branch made before the turn",
+                &["checkout", "-q", "side"][..],
+            ),
+            (
+                "a merge of a branch made before the turn",
+                &["merge", "-q", "--ff-only", "side"][..],
+            ),
+        ] {
+            let repo = git_repo_with_baseline();
+            run_git(repo.path(), &["branch", "side"]);
+            run_git(repo.path(), &["checkout", "-q", "side"]);
+            run_git(
+                repo.path(),
+                &["commit", "-q", "--allow-empty", "-m", "side"],
+            );
+            run_git(repo.path(), &["checkout", "-q", "-"]);
+            // As if the turn started later than the side branch's commit.
+            let session = session_at(repo.path(), Some(now + 10));
+            run_git(repo.path(), turn);
+            assert_eq!(
+                resolve_turn_base(&session, repo.path()),
+                TurnBase::Head,
+                "{name}"
+            );
+        }
+    }
+
+    /// A rebase that replays only the turn's own commits onto commits from
+    /// elsewhere is judged from where it replayed them, so the judge sees the
+    /// turn's work and nothing it pulled in. A pull it can't account for that
+    /// way falls back to `HEAD`, as unchecked when the turn committed.
+    #[test]
+    fn test_turn_base_leaves_out_what_a_pull_brought_in() {
+        let pulled = |setup: &[&[&str]], turn: &[&[&str]], pull: &[&str]| {
+            let repo = git_repo_with_baseline();
+            let upstream = tempdir().unwrap();
+            run_git(
+                upstream.path(),
+                &["clone", "-q", repo.path().to_str().unwrap(), "."],
+            );
+            std::fs::write(upstream.path().join("upstream.rs"), "fn theirs() {}\n").unwrap();
+            run_git(upstream.path(), &["add", "."]);
+            run_git(upstream.path(), &["commit", "-q", "-m", "upstream"]);
+            let branch = git_stdout(upstream.path(), &["rev-parse", "--abbrev-ref", "HEAD"]);
+            run_git(
+                repo.path(),
+                &["remote", "add", "origin", upstream.path().to_str().unwrap()],
+            );
+            for command in setup {
+                run_git(repo.path(), command);
+            }
+            let start = head_of(repo.path());
+            let mut session = GovernanceSession::default();
+            session.turn_start = Some(TurnStart {
+                root: checkout_root(repo.path()),
+                head: start.clone(),
+                diff_digest: None,
+                file_digests: Default::default(),
+                started: None,
+            });
+            std::fs::write(repo.path().join("service.rs"), "fn handler() { 9 }\n").unwrap();
+            for command in turn {
+                run_git(repo.path(), command);
+            }
+            if !pull.is_empty() {
+                let mut pull = pull.to_vec();
+                pull.extend(["origin", branch.trim()]);
+                run_git(repo.path(), &pull);
+            }
+            let base = resolve_turn_base(&session, repo.path());
+            let diff = match &base {
+                TurnBase::Start(base) => working_tree_diff_from(repo.path(), base).unwrap().text,
+                _ => String::new(),
+            };
+            (base, start, diff)
+        };
+        let commit: &[&str] = &["commit", "-q", "-am", "mine"];
+        let rebase: &[&str] = &["pull", "-q", "--rebase"];
+
+        for (name, turn) in [
+            ("commit, then pull --rebase", vec![commit]),
+            (
+                "two commits, then pull --rebase",
+                vec![commit, &["commit", "-q", "--allow-empty", "-m", "more"]],
+            ),
+        ] {
+            let (base, start, diff) = pulled(&[], &turn, rebase);
+            assert!(
+                matches!(&base, TurnBase::Start(onto) if *onto != start),
+                "{name}: {base:?}"
+            );
+            assert!(diff.contains("+fn handler() { 9 }"), "{name}: {diff}");
+            assert!(!diff.contains("upstream.rs"), "{name}: {diff}");
+        }
+
+        let unpushed: &[&[&str]] = &[&["commit", "-q", "--allow-empty", "-m", "unpushed"]];
+        let (base, start, _) = pulled(unpushed, &[commit], rebase);
+        assert_eq!(
+            base,
+            TurnBase::Unchecked {
+                start,
+                switched: false
+            },
+            "pull --rebase that also replays a commit from before the turn"
+        );
+        // A commit the turn pushed is in the base the rebase put its next
+        // commit on, so the base would hide it.
+        let (base, start, _) = pulled(
+            &[],
+            &[
+                commit,
+                &["push", "-q", "origin", "HEAD:refs/heads/pushed"],
+                &["mv", "oauth.rs", "moved.rs"],
+                &["commit", "-q", "-m", "more"],
+                &["fetch", "-q", "origin"],
+                &["rebase", "-q", "--force-rebase", "origin/pushed"],
+            ],
+            &[],
+        );
+        assert_eq!(
+            base,
+            TurnBase::Unchecked {
+                start,
+                switched: false
+            },
+            "a rebase onto a commit the turn pushed"
+        );
+        let (base, start, _) = pulled(&[], &[commit], &["pull", "-q", "--no-rebase", "--no-edit"]);
+        assert_eq!(
+            base,
+            TurnBase::Unchecked {
+                start,
+                switched: false
+            },
+            "commit, then a merging pull"
+        );
+        let (base, _, _) = pulled(
+            &[],
+            &[&["checkout", "-q", "service.rs"]],
+            &["pull", "-q", "--ff-only"],
+        );
+        assert_eq!(
+            base,
+            TurnBase::Head,
+            "a fast-forward pull with no commit in the turn"
+        );
+
+        // A todo list edited to pick a commit from another branch: git moves
+        // straight onto it, so the rebase names it as its base, but no
+        // remote holds it.
+        let side: &[&[&str]] = &[
+            &["checkout", "-q", "-b", "side"],
+            &["mv", "oauth.rs", "side.rs"],
+            &["commit", "-q", "-m", "side"],
+            &["checkout", "-q", "-"],
+        ];
+        let (base, start, _) = pulled(
+            side,
+            &[
+                commit,
+                &[
+                    "-c",
+                    "sequence.editor=sed -i '1i pick side'",
+                    "rebase",
+                    "-q",
+                    "-i",
+                    "HEAD~1",
+                ],
+            ],
+            &[],
+        );
+        assert_eq!(
+            base,
+            TurnBase::Unchecked {
+                start,
+                switched: false
+            },
+            "a rebase that picks another branch's commit"
+        );
     }
 
     /// The reported gap: everything the turn wrote is committed, so the tree
@@ -3354,6 +5158,348 @@ mod tests {
                 .rounds,
             0,
             "against HEAD, the committed work is invisible"
+        );
+
+        // Amended into the commit the turn started from, the work is judged
+        // the same; a message-only amend has nothing to judge.
+        let turn = |id: &str, git: &[&[&str]]| {
+            exec_hook_with(&turn_start_args(repo.path()), HookHost::Claude, &prompt(id));
+            for command in git {
+                run_git(repo.path(), command);
+            }
+            exec_hook_with(&args, HookHost::Claude, &stop(id));
+            governance_session::load(id, &rules)
+        };
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); sign_again(); }\n",
+        )
+        .unwrap();
+        let amended = turn(
+            "sess-turn-amended",
+            &[&["commit", "-q", "-a", "--amend", "--no-edit"]],
+        );
+        assert_eq!(amended.diff.rounds, 1, "an amend is judged");
+        let reworded = turn(
+            "sess-turn-reworded",
+            &[&["commit", "-q", "--amend", "-m", "reworded"]],
+        );
+        assert_eq!(
+            reworded.diff.rounds, 0,
+            "a reworded commit has nothing to judge"
+        );
+        assert_eq!(reworded.checks.not_checked, 0);
+
+        // A turn that commits and then moves to another commit's history:
+        // nothing left to judge, and the round counts as not checked.
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); sign_twice(); }\n",
+        )
+        .unwrap();
+        let moved = turn(
+            "sess-turn-moved",
+            &[
+                &["commit", "-q", "-am", "the turn's work"],
+                &["checkout", "-q", "-b", "elsewhere", "HEAD~2"],
+                &["commit", "-q", "--allow-empty", "-m", "someone else's"],
+            ],
+        );
+        assert_eq!(moved.diff.rounds, 0, "commits from elsewhere aren't judged");
+        assert_eq!(
+            moved.checks.not_checked, 1,
+            "the turn's commits weren't checked"
+        );
+
+        // With an uncommitted change left, that change is judged, but a pass
+        // still counts as not checked: the commits weren't.
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); sign_thrice(); }\n",
+        )
+        .unwrap();
+        let partly = turn(
+            "sess-turn-partly",
+            &[
+                &["commit", "-q", "--allow-empty", "-m", "the turn's commit"],
+                &["checkout", "-q", "-b", "another", "HEAD~2"],
+            ],
+        );
+        assert_eq!(partly.diff.rounds, 1, "the uncommitted change is judged");
+        assert_eq!(
+            partly.checks.passed, 0,
+            "a partly checked round isn't a pass"
+        );
+        assert_eq!(partly.checks.not_checked, 1);
+    }
+
+    /// A rule id repeated in one document shares one clearance, whichever line
+    /// the judge's answer is kept for, so an unchanged diff is judged once.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_judges_a_repeated_rule_id_once_while_nothing_changes() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        let doc = OAUTH_DOC.replace(
+            "- **R-A-002** MUST NOT: log the raw signing key.",
+            "- **R-A-001** MUST: sign with ES256.",
+        );
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), doc).unwrap();
+        run_git(repo.path(), &["add", "."]);
+        run_git(repo.path(), &["commit", "-q", "-m", "rules"]);
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); }\n",
+        )
+        .unwrap();
+        let answer = serde_json::json!({"verdict": "followed", "span": "fn sign() { sign_with_rs256(); }", "reason": "uses RS256"});
+        for line in ["1", "2"] {
+            let bin = tempdir().unwrap();
+            let response = check_output(serde_json::Value::Object(
+                [(line.to_string(), answer.clone())].into_iter().collect(),
+            ));
+            let _binary = EnvGuard::set(
+                "CLAUDE_BINARY",
+                fake_claude(bin.path(), &response).to_str().unwrap(),
+            );
+            let session = format!("sess-repeated-{line}");
+            for _ in 0..3 {
+                let mut args = base_args();
+                args.repo = Some(repo.path().to_path_buf());
+                args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+                let raw = serde_json::json!({"session_id": session, "hook_event_name": "Stop"});
+                exec_hook_with(&args, HookHost::Claude, &raw.to_string());
+            }
+            let rounds = governance_session::load(&session, &rules).diff.rounds;
+            assert_eq!(rounds, 1, "answer kept for line {line}");
+        }
+    }
+
+    /// A rule reworded after a passing turn is judged again at the next Stop,
+    /// though the diff is the same; with the rule unchanged it is not.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_rejudges_a_cleared_rule_once_its_statement_changes() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        let doc = rules.join("cross-cutting-token-signing-1c57.md");
+        std::fs::write(&doc, OAUTH_DOC).unwrap();
+        run_git(repo.path(), &["add", "."]);
+        run_git(repo.path(), &["commit", "-q", "-m", "rules"]);
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); }\n",
+        )
+        .unwrap();
+        let stop = || {
+            let mut args = base_args();
+            args.repo = Some(repo.path().to_path_buf());
+            args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+            let raw = serde_json::json!({"session_id": "sess-reworded", "hook_event_name": "Stop"});
+            exec_hook_with(&args, HookHost::Claude, &raw.to_string());
+        };
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "followed", "span": "fn sign() { sign_with_rs256(); }", "reason": "uses RS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "not_applicable", "span": "", "reason": "no logging"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        stop();
+        stop();
+        let rounds = |s: &str| governance_session::load(s, &rules).diff.rounds;
+        assert_eq!(
+            rounds("sess-reworded"),
+            1,
+            "an unchanged rule stays cleared"
+        );
+
+        std::fs::write(
+            &doc,
+            OAUTH_DOC.replace("sign with RS256", "sign with ES256"),
+        )
+        .unwrap();
+        stop();
+        assert_eq!(
+            rounds("sess-reworded"),
+            2,
+            "the reworded rule must be judged again"
+        );
+    }
+
+    /// A rule whose document covers the changed files: an unchanged rule stays
+    /// cleared over later Stops, whatever the file names, and is judged again
+    /// once its header covers different files.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_keeps_a_cleared_covering_rule_until_its_files_change() {
+        const DOC: &str = "---\nversion: 2\nname: signing-0001\ndescription: Signing\nmetadata:\n  actual:\n    adr_id: 0001\n    status: accepted\n  scope:\n    root: .\n    paths:\n      - src/**\n---\n\n# Signing\n\nScope: applies to `src/**`.\n\n### Rules\n\n- **R-K-001** MUST: sign with RS256.\n- **R-K-002** MUST NOT: log the raw signing key.\n";
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("signing-0001.md"), DOC).unwrap();
+        run_git(repo.path(), &["add", "."]);
+        run_git(repo.path(), &["commit", "-q", "-m", "rules"]);
+        std::fs::create_dir_all(repo.path().join("src/deep/er")).unwrap();
+        for (name, body) in [
+            ("src/z last.rs", "fn z() {}\n"),
+            ("src/\u{e9}t\u{e9}.rs", "fn e() {}\n"),
+            ("src/a.rs", "fn sign() { sign_with_rs256(); }\n"),
+            ("src/deep/er/b.rs", "fn b() {}\n"),
+        ] {
+            std::fs::write(repo.path().join(name), body).unwrap();
+        }
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "signing-0001", "rule_id": "R-K-001", "verdict": "followed", "span": "fn sign() { sign_with_rs256(); }", "reason": "uses RS256"},
+            {"doc_slug": "signing-0001", "rule_id": "R-K-002", "verdict": "not_applicable", "span": "", "reason": "no logging"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let stop = || {
+            let mut args = base_args();
+            args.repo = Some(repo.path().to_path_buf());
+            args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+            let raw = serde_json::json!({"session_id": "sess-covering", "hook_event_name": "Stop"});
+            exec_hook_with(&args, HookHost::Claude, &raw.to_string());
+        };
+        let rounds = || {
+            governance_session::load("sess-covering", &rules)
+                .diff
+                .rounds
+        };
+        stop();
+        stop();
+        stop();
+        assert_eq!(rounds(), 1, "an unchanged covering rule stays cleared");
+
+        std::fs::write(
+            rules.join("signing-0001.md"),
+            DOC.replace("      - src/**\n", "      - src/a.rs\n"),
+        )
+        .unwrap();
+        stop();
+        assert_eq!(rounds(), 2, "fewer governed files: judged again");
+    }
+
+    /// Before a repository's first commit the check that ends a turn judges
+    /// the working tree instead of failing to read a diff.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_judges_a_turn_on_an_unborn_branch() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q"]);
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        let session = "sess-turn-unborn-stop";
+        let event = |name: &str| {
+            serde_json::json!({"session_id": session, "hook_event_name": name}).to_string()
+        };
+        exec_hook_with(
+            &turn_start_args(repo.path()),
+            HookHost::Claude,
+            &event("UserPromptSubmit"),
+        );
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_hs256(); }\n",
+        )
+        .unwrap();
+
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "conflicting", "span": "Sign every access token with RS256.", "reason": "uses HS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "not_applicable", "span": "", "reason": "no logging"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+        exec_hook_with(&args, HookHost::Claude, &event("Stop"));
+
+        let session = governance_session::load(session, &rules);
+        assert_eq!(session.diff.rounds, 1, "the turn must be judged");
+        assert_eq!(
+            session.diff.deny_counts.len(),
+            1,
+            "{:?}",
+            session.diff.deny_counts
+        );
+    }
+
+    /// The agent makes the repository's first commit during the turn: the
+    /// check still judges that work instead of finding no diff.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_judges_a_first_commit_made_during_the_turn() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q"]);
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        let session = "sess-turn-first-commit";
+        let event = |name: &str| {
+            serde_json::json!({"session_id": session, "hook_event_name": name}).to_string()
+        };
+        exec_hook_with(
+            &turn_start_args(repo.path()),
+            HookHost::Claude,
+            &event("UserPromptSubmit"),
+        );
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_hs256(); }\n",
+        )
+        .unwrap();
+        run_git(repo.path(), &["add", "."]);
+        run_git(repo.path(), &["commit", "-q", "-m", "first commit"]);
+
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "conflicting", "span": "Sign every access token with RS256.", "reason": "uses HS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "not_applicable", "span": "", "reason": "no logging"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+        exec_hook_with(&args, HookHost::Claude, &event("Stop"));
+
+        let session = governance_session::load(session, &rules);
+        assert_eq!(session.diff.rounds, 1, "the committed work must be judged");
+        assert_eq!(
+            session.diff.deny_counts.len(),
+            1,
+            "{:?}",
+            session.diff.deny_counts
         );
     }
 
@@ -3496,11 +5642,12 @@ mod tests {
         assert_eq!(first.len(), 1);
         let reason = deny_reason(&first[0]);
         // The question blocks to be answered, so it says first that the
-        // changes passed.
+        // changes passed, and which runner judged them.
         let (passed, reason) = reason.split_once("\n\n").unwrap();
         assert_eq!(
             passed,
-            "Nothing for you to do: this turn's changes follow your ADRs. For the agent:"
+            "Nothing for you to do: this turn's changes follow your ADRs. Checked with \
+             claude-cli (claude-sonnet-5-5). For the agent:"
         );
         assert!(reason.starts_with(QUESTION), "{reason}");
         assert!(
@@ -3538,16 +5685,15 @@ mod tests {
         );
         assert_eq!(judge_calls(&calls), 2);
 
-        // Reworded, the turn's commit is no longer behind HEAD, so the diff
-        // is taken from HEAD. Its digest matches the turn start's, but from
-        // another base, so the turn is asked.
+        // Reworded, the turn's commit is still diffed from the turn's start,
+        // so a turn that only changed a message changed nothing to ask about.
         start(&args);
         run_git(repo.path(), &["commit", "-q", "--amend", "-m", "reworded"]);
-        let reworded = stop(&args, "sess-ask");
         assert!(
-            deny_reason(&reworded[0]).contains("--turn 4-"),
-            "{reworded:?}"
+            stop(&args, "sess-ask").is_empty(),
+            "a reworded commit is not asked"
         );
+        assert_eq!(judge_calls(&calls), 2);
 
         // A pass that left a file out asks, and still tells the user which.
         start(&args);

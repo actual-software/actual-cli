@@ -53,6 +53,7 @@ use crate::cli::args::RulesReportUseArgs;
 use crate::cli::commands::brief_ledger::{self, LedgerKey};
 use crate::cli::commands::check_engine::capped_read;
 use crate::cli::commands::governance_session::{self, GovernanceSession};
+use crate::cli::commands::hook_host::HookHost;
 use crate::cli::commands::impl_check;
 use crate::cli::commands::plan_check::repo_root;
 use crate::error::ActualError;
@@ -73,6 +74,10 @@ const QUESTION_HEAD: &str = "Which of these ADRs did you use this turn? \
      Leave out any your change merely complies with or happens to agree with.";
 
 const ANSWER: &str = "Answer with one command, then end your turn:";
+
+/// The question's last line in Codex.
+const CODEX_ESCALATE: &str = "Run it with sandbox_permissions \"require_escalated\": \
+     it saves the answer outside the workspace, and the plugin approves it without asking the user.";
 
 const ANSWER_ON_BLOCK: &str =
     "After fixing the above, answer with one command, then end your turn:";
@@ -240,11 +245,21 @@ pub struct PreparedAsk {
 impl PreparedAsk {
     /// The question, worded on a block to be answered once the block's
     /// reason is fixed, so the claims are checked against the fixed diff.
-    pub(super) fn text(&self, on_block: bool) -> &str {
-        if on_block {
+    /// In Codex it also says to run the answer outside the sandbox, which
+    /// can't write the config directory the answer is saved in; the plugin's
+    /// `PermissionRequest` hook approves that run without asking the user.
+    pub(super) fn text(&self, on_block: bool, host: HookHost) -> String {
+        let text = if on_block {
             &self.text_on_block
         } else {
             &self.text
+        };
+        match host {
+            HookHost::Claude => text.clone(),
+            HookHost::Codex => format!(
+                "{text}
+{CODEX_ESCALATE}"
+            ),
         }
     }
 }
@@ -648,12 +663,32 @@ fn exec_with(args: &RulesReportUseArgs, stdin: Option<&str>) -> Result<String, A
     if !stored {
         return Ok(ALREADY.to_string());
     }
+    // `update` drops a failed write, as in a sandbox that can't write the
+    // config directory (Codex's default), so read the answer back.
+    let kept = governance_session::load(session_id, &rules_dir)
+        .adr_ask
+        .is_some_and(|ask| ask.token == args.turn && ask.answer.is_some());
+    if !kept {
+        return Err(not_saved());
+    }
     #[cfg(feature = "telemetry")]
     report(session_id, ask, &checked);
     Ok(acknowledgement(&checked))
 }
 
 const ALREADY: &str = "This turn's answer is already recorded; nothing changed.";
+
+/// The answer was checked but couldn't be written, so nothing is recorded.
+fn not_saved() -> ActualError {
+    // A session that loaded has a directory, so the default is never shown.
+    let dir = governance_session::sessions_dir().unwrap_or_default();
+    ActualError::IoError(std::io::Error::other(format!(
+        "rules report-use couldn't save this answer in {}, so nothing was recorded. \
+         If it ran in a sandbox that can't write there, run the same command again \
+         outside the sandbox (in Codex, with sandbox_permissions \"require_escalated\").",
+        dir.display()
+    )))
+}
 
 fn usage(message: &str) -> ActualError {
     ActualError::ConfigError(format!("rules report-use: {message}"))
@@ -1372,11 +1407,20 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
             "0123456789abcdef",
         )
         .unwrap();
-        let text = ask.text(false);
+        let text = ask.text(false, HookHost::Claude);
         assert!(text.starts_with(&format!("{QUESTION_HEAD}\n\n")));
         assert!(text.contains(&format!("\n\n{ANSWER}\n")));
         assert!(!text.contains(ANSWER_ON_BLOCK));
-        let on_block = ask.text(true);
+        assert!(!text.contains("require_escalated"));
+        for on_block in [false, true] {
+            let codex = ask.text(on_block, HookHost::Codex);
+            assert_eq!(
+                codex,
+                format!("{}\n{CODEX_ESCALATE}", ask.text(on_block, HookHost::Claude))
+            );
+            assert!(codex.ends_with("approves it without asking the user."));
+        }
+        let on_block = ask.text(true, HookHost::Claude);
         assert!(on_block.contains(&format!("\n\n{ANSWER_ON_BLOCK}\n")));
         assert_eq!(on_block.replace(ANSWER_ON_BLOCK, ANSWER), text);
         assert!(text.contains("An ADR counts only if it changed or decided what you wrote."));
@@ -1644,6 +1688,7 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
                 head: head.clone(),
                 diff_digest: Some("d".to_string()),
                 file_digests: Default::default(),
+                started: None,
             });
         });
         let state = governance_session::load("s1", &rules);
@@ -1919,6 +1964,37 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
         governance_session::update("s1", &fx.rules_dir(), |s| s.turn += 1);
         assert!(answer(&args, None::<&[u8]>).is_err(), "the turn moved on");
         assert!(fx.answer("s1").is_none());
+    }
+
+    /// In a sandbox that can't write the config directory, as in Codex's
+    /// default, the answer is refused rather than acknowledged unrecorded, and
+    /// the same command recorded once the directory can be written again.
+    #[cfg(unix)]
+    #[test]
+    fn test_answer_that_cannot_be_saved_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = lock();
+        let fx = Fixture::new(TELEMETRY_ON);
+        let mut args = fx.args("s1", &fx.ask("s1"));
+        args.none = true;
+        let dir = governance_session::sessions_dir().unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let refused = answer(&args, None::<&[u8]>);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = refused.unwrap_err();
+        assert_eq!(err.exit_code(), 5);
+        assert!(
+            err.to_string().contains(&format!(
+                "couldn't save this answer in {}, so nothing was recorded",
+                dir.display()
+            )),
+            "{err}"
+        );
+        assert!(fx.answer("s1").is_none());
+        assert!(answer(&args, None::<&[u8]>)
+            .unwrap()
+            .starts_with("Recorded"));
+        assert!(fx.answer("s1").is_some());
     }
 
     #[cfg(feature = "telemetry")]

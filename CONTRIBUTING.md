@@ -3,6 +3,44 @@
 Thank you for your interest in contributing to Actual CLI. This document
 covers the development workflow, coding standards, and how to submit changes.
 
+## Start with a Prompt Request
+
+The most useful contribution is a clear problem, so we ask you to open a
+[Prompt Request](https://github.com/actual-software/actual-cli/issues/new?template=prompt_request.yml)
+before you write code. A Prompt Request is an issue that says what's wrong or
+missing and what should be true instead. You don't need to be a developer or
+know how to write prompts. A prompt, a prototype branch, command output or a
+failing test help, but none of them is required.
+
+Here's what happens to it:
+
+1. **Refine.** A maintainer reads it, reproduces or investigates it, and
+   replies with what we found, a proposed scope and acceptance criteria. We
+   settle the scope together in the issue. While that's open, the issue carries
+   `status: needs refinement`.
+2. **Approve.** A maintainer decides whether the change fits the CLI's
+   direction. `status: approved` means yes. If it doesn't fit, we say why and
+   close it.
+3. **Implement.** Once the scope and criteria are settled, a maintainer adds
+   `status: ready for agent`. Only then does a coding agent build it, working
+   in our development environment under this repository's rules, tests and
+   architecture decisions.
+4. **Review.** The agent opens a pull request that links your issue and shows
+   how each acceptance criterion was checked. A maintainer reviews it and
+   decides whether to merge, as with any pull request.
+5. **Credit.** The pull request names you, and its commits carry a
+   `Co-authored-by` trailer with your GitHub account, so the change counts
+   toward your profile even though you didn't write the code.
+
+Bug reports follow the same steps; see [Reporting Bugs](#reporting-bugs).
+
+We still accept pull requests. If you've already written a fix, open it, and
+link the issue it solves if there is one;
+[What happens to your pull request](#what-happens-to-your-pull-request) says
+how we land it. For anything bigger than a small fix, a Prompt Request first
+saves you building something we'd ask you to change. We're trying this way of
+contributing for a couple of months and will revisit it based on how it goes.
+
 ## Getting Started
 
 ### Prerequisites
@@ -101,6 +139,10 @@ cargo llvm-cov report \
   --html --open
 ```
 
+### Judge eval
+
+`scripts/judge-eval.sh <runner> [runs] [--model <model>]` runs the conformance judge behind `plan-check` and `impl-check` on each case in `tests/fixtures/judge_corpus/`, 10 times by default, and prints how often it reached the expected verdict, with the spread of statuses and the median time. It exits 1 when a case is under 9 of 10. It needs that runner's credentials and spends tokens (about 3 minutes per runner), so CI doesn't run it: run it before changing a judge's model, effort or prompt. Add a case as a folder with `rules/`, `change.diff` and `expect` (`conflict <rule-id>` or `pass`), and give every conflict case a control that should pass.
+
 ### End-to-end tests
 
 `scripts/e2e.sh` runs end-to-end tests against the real API, with a `CLAUDE_CODE_OAUTH_TOKEN` and a live API endpoint. The merge queue runs them, so run them locally only to debug a case that reproduces against the real API:
@@ -186,9 +228,31 @@ runs live E2E tests against the real API.
 - Update documentation if behavior changes
 - Make sure all CI checks pass before requesting review
 
+### What happens to your pull request
+
+A maintainer reviews your pull request, reproduces the problem it fixes and may
+ask you for changes. To land it, we open a pull request of our own that starts
+at your exact commits and adds ours on top, such as a changelog line or a test.
+Your commits keep you as their author, and our pull request's title and
+description name you and the pull request it lands. Pull requests don't change
+the version; a separate release pull request does that later.
+
+The merge queue rebases commits onto `main`, so your commits land with new SHAs
+and GitHub doesn't mark your pull request as merged. Once ours merges, we close
+yours with a comment that links it and lists each of your commits' old and new
+SHAs.
+
+If `main` has moved and your branch conflicts with it, we'll ask you to rebase.
+If we rebase it for you instead, we keep you as the author, change only the
+conflicting lines and list them in our pull request's description.
+
+For your commits to count toward your GitHub profile, their email has to be one
+you've added under GitHub Settings → Emails.
+
 ## Reporting Bugs
 
-Open a [GitHub issue](https://github.com/actual-software/actual-cli/issues)
+Open a
+[Bug report](https://github.com/actual-software/actual-cli/issues/new?template=bug_report.yml)
 with:
 
 - Steps to reproduce

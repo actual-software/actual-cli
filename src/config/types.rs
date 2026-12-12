@@ -123,22 +123,6 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticky_repo_scope: Option<HashMap<String, StickyScope>>,
 
-    /// Cached repo analysis (keyed to HEAD commit hash).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_cached_analysis"
-    )]
-    pub cached_analysis: Option<CachedAnalysis>,
-
-    /// Cached tailoring result (keyed to composite input hash).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_cached_tailoring"
-    )]
-    pub cached_tailoring: Option<CachedTailoring>,
-
     /// AI backend runner for tailoring (default: "claude-cli").
     ///
     /// Supported values: "claude-cli", "anthropic-api", "openai-api", "codex-cli", "cursor-cli"
@@ -227,8 +211,6 @@ impl Default for Config {
             telemetry: None,
             rejected_adrs: None,
             sticky_repo_scope: None,
-            cached_analysis: None,
-            cached_tailoring: None,
             runner: None,
             anthropic_api_key: None,
             openai_api_key: None,
@@ -377,38 +359,6 @@ impl CachedAnalysis {
     }
 }
 
-/// Deserializes `Option<CachedAnalysis>`, returning `None` if the YAML
-/// structure is present but cannot be deserialized as a valid `CachedAnalysis`.
-///
-/// This provides graceful degradation for corrupt or schema-mismatched cache
-/// entries: instead of failing to parse the entire `Config`, a bad
-/// `cached_analysis` block is silently dropped (treated as a cache miss).
-fn deserialize_optional_cached_analysis<'de, D>(
-    deserializer: D,
-) -> Result<Option<CachedAnalysis>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt: Option<serde_json::Value> = Option::deserialize(deserializer)?;
-    Ok(opt.and_then(|v| serde_json::from_value(v).ok()))
-}
-
-/// Deserializes `Option<CachedTailoring>`, returning `None` if the YAML
-/// structure is present but cannot be deserialized as a valid `CachedTailoring`.
-///
-/// This provides graceful degradation for corrupt or schema-mismatched cache
-/// entries: instead of failing to parse the entire `Config`, a bad
-/// `cached_tailoring` block is silently dropped (treated as a cache miss).
-fn deserialize_optional_cached_tailoring<'de, D>(
-    deserializer: D,
-) -> Result<Option<CachedTailoring>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt: Option<serde_json::Value> = Option::deserialize(deserializer)?;
-    Ok(opt.and_then(|v| serde_json::from_value(v).ok()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,8 +389,6 @@ mod tests {
             }),
             rejected_adrs: Some(rejected),
             sticky_repo_scope: None,
-            cached_analysis: None,
-            cached_tailoring: None,
             output_format: None,
             runner: None,
             anthropic_api_key: None,
@@ -473,29 +421,6 @@ mod tests {
     fn test_empty_yaml_deserializes_to_default() {
         let config: Config = crate::yaml::from_str("{}").expect("deserialize empty YAML");
         assert_eq!(config, Config::default());
-    }
-
-    /// Round-trip test with CachedAnalysis included.
-    #[test]
-    fn test_round_trip_with_cached_analysis() {
-        let config = Config {
-            cached_analysis: Some(CachedAnalysis {
-                repo_path: "/home/user/project".to_string(),
-                head_commit: Some("abc123".to_string()),
-                config_hash: Some("deadbeef".to_string()),
-                analysis: RepoAnalysis {
-                    is_monorepo: false,
-                    workspace_type: None,
-                    projects: vec![],
-                },
-                analyzed_at: chrono::Utc::now(),
-            }),
-            ..Config::default()
-        };
-
-        let yaml = crate::yaml::to_string(&config).expect("serialize to YAML");
-        let deserialized: Config = crate::yaml::from_str(&yaml).expect("deserialize from YAML");
-        assert_eq!(config, deserialized);
     }
 
     /// Partial YAML (only some fields set) deserializes correctly with remaining fields as None.
@@ -619,29 +544,6 @@ mod tests {
         );
     }
 
-    /// Round-trip test with CachedTailoring included.
-    #[test]
-    fn test_round_trip_with_cached_tailoring() {
-        use crate::tailoring::types::{TailoringOutput, TailoringSummary};
-        let config = Config {
-            cached_tailoring: Some(CachedTailoring {
-                cache_key: "abc123def456".to_string(),
-                repo_path: "/home/user/project".to_string(),
-                tailoring: TailoringOutput {
-                    files: vec![],
-                    skipped_adrs: vec![],
-                    summary: TailoringSummary::default(),
-                },
-                tailored_at: chrono::Utc::now(),
-            }),
-            ..Config::default()
-        };
-
-        let yaml = crate::yaml::to_string(&config).expect("serialize to YAML");
-        let deserialized: Config = crate::yaml::from_str(&yaml).expect("deserialize from YAML");
-        assert_eq!(config, deserialized);
-    }
-
     #[test]
     fn test_cached_tailoring_is_expired_false_for_recent() {
         use crate::tailoring::types::{TailoringOutput, TailoringSummary};
@@ -709,27 +611,6 @@ mod tests {
         assert!(cached.is_expired());
     }
 
-    #[test]
-    fn test_corrupted_cached_analysis_yaml_deserializes_as_none() {
-        let yaml = "cached_analysis:\n  not_a_valid_field: oops\n";
-        let cfg: Config = crate::yaml::from_str(yaml).expect("config should still parse");
-        assert!(
-            cfg.cached_analysis.is_none(),
-            "corrupt cached_analysis must degrade to None, not fail config parsing"
-        );
-    }
-
-    #[test]
-    fn test_corrupted_cached_tailoring_yaml_deserializes_as_none() {
-        // Corrupt cached_tailoring → graceful degradation: treat as absent (None)
-        let yaml = "cached_tailoring:\n  not_a_valid_field: oops\n";
-        let cfg: Config = crate::yaml::from_str(yaml).expect("config should still parse");
-        assert!(
-            cfg.cached_tailoring.is_none(),
-            "corrupt cached_tailoring must degrade to None, not fail config parsing"
-        );
-    }
-
     /// Round-trip test: config with max_tokens set serializes and deserializes correctly.
     #[test]
     fn test_round_trip_max_tokens() {
@@ -774,15 +655,15 @@ mod tests {
         assert_eq!(reread, config);
     }
 
-    /// A cache block that is valid YAML but fails its schema is dropped,
-    /// keeping the rest of the config.
+    /// A config an earlier version wrote, with cache blocks (one valid, one
+    /// not), still parses and keeps its settings: the caches moved to their
+    /// own files, and a stricter `Config` would lock every such user out.
     #[test]
-    fn test_schema_mismatched_cache_blocks_are_dropped() {
-        let yaml =
-            "model: kept\ncached_analysis:\n  repo_path: [not, a, string]\ncached_tailoring: 42\n";
+    fn test_legacy_cache_blocks_are_ignored() {
+        let yaml = "model: kept\ncached_analysis:\n  repo_path: /r\n  analysis:\n    is_monorepo: false\n    projects: []\n  analyzed_at: 2026-01-01T00:00:00Z\ncached_tailoring: 42\n";
         let config: Config = crate::yaml::from_str(yaml).expect("config should still parse");
         assert_eq!(config.model.as_deref(), Some("kept"));
-        assert!(config.cached_analysis.is_none());
-        assert!(config.cached_tailoring.is_none());
+        let rewritten = crate::yaml::to_string(&config).expect("serialize");
+        assert!(!rewritten.contains("cached_"), "{rewritten}");
     }
 }

@@ -49,13 +49,13 @@
 //! not — deliberately different.** A cleared rule guards against exactly one
 //! thing: a non-deterministic judge asked the *same* question twice giving a
 //! different answer. It is not a standing pass. So each loop's `cleared` map
-//! keys a rule to the digest of the plan or diff that was judged passing
-//! for it ([`content_digest`]), and [`GovernanceSession::excludes`] only
-//! honors that entry for *that* [`crate::rules::check::ArtifactKind`] while
-//! the *current* artifact's digest still matches — edit the plan or the
-//! working tree and every rule whose relevant text might have changed is
-//! judged fresh, never silently waved through on a stale verdict. A plan
-//! clearance therefore cannot skip an impl-check of the same rule (the
+//! keys a rule to a digest of the plan or diff that was judged passing for
+//! it and of the rule as the judge saw it ([`clearance_digest`]), and
+//! [`GovernanceSession::excludes`] only honors that entry for *that*
+//! [`crate::rules::check::ArtifactKind`] while the digest still matches —
+//! edit the plan, the working tree or the rule and every rule whose question
+//! might have changed is judged fresh, never silently waved through on a
+//! stale verdict. A plan clearance therefore cannot skip an impl-check of the same rule (the
 //! digests differ, and the maps are separate). An override is the opposite
 //! kind of fact: a human decided a specific rule does not block this
 //! *effort*, not that one exact wording was fine, so it stays keyed to the
@@ -80,6 +80,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::rules::check::ArtifactKind;
+use crate::rules::types::RuleLevel;
 
 /// Bumped whenever [`GovernanceSession`]'s on-disk shape changes incompatibly.
 /// A mismatched version is treated as a miss (start fresh), the same
@@ -547,7 +548,8 @@ pub struct TurnStart {
     /// checkout never sets the diff base for another that shares this
     /// session's rules directory.
     pub root: PathBuf,
-    /// `HEAD`'s full commit id when the turn started.
+    /// `HEAD`'s full commit id when the turn started, or the empty tree's id
+    /// when the repository had no commit yet.
     pub head: String,
     /// The digest of the working-tree diff against `head` when the turn
     /// started. A check whose diff still matches it is looking at nothing this
@@ -559,6 +561,10 @@ pub struct TurnStart {
     /// turn came from an earlier turn.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub file_digests: BTreeMap<String, String>,
+    /// When the turn started, in seconds since the Unix epoch. A commit made
+    /// before then, with an older committer date, isn't the turn's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
 }
 
 /// One explicit override: a human, outside the agent's control, telling this
@@ -771,20 +777,20 @@ impl GovernanceSession {
     }
 
     /// True when `key` must never be sent to the judge again for an artifact
-    /// of `kind` whose digest is `artifact_digest`: either explicitly
-    /// overridden (session-scoped, regardless of kind or wording), or judged
-    /// passing against this *exact* artifact text already in *this* loop
-    /// (content-scoped — see the module doc). A rule cleared against a plan
-    /// that has since been edited, or cleared in the other loop, is not
-    /// excluded: `artifact_digest` / `kind` will not match, so it is judged
-    /// fresh.
-    pub fn excludes(&self, kind: ArtifactKind, key: &str, artifact_digest: &str) -> bool {
+    /// of `kind` and a rule whose [`clearance_digest`] is `clearance`: either
+    /// explicitly overridden (session-scoped, regardless of kind or wording),
+    /// or judged passing against this *exact* artifact text and rule already
+    /// in *this* loop (content-scoped — see the module doc). A rule cleared
+    /// against a plan that has since been edited, a rule since reworded, or
+    /// one cleared in the other loop, is not excluded: `clearance` / `kind`
+    /// will not match, so it is judged fresh.
+    pub fn excludes(&self, kind: ArtifactKind, key: &str, clearance: &str) -> bool {
         self.is_overridden(key)
             || self
                 .loop_state(kind)
                 .cleared
                 .get(key)
-                .is_some_and(|d| d == artifact_digest)
+                .is_some_and(|d| d == clearance)
     }
 
     /// True when `key` was explicitly overridden (as opposed to merely
@@ -854,6 +860,23 @@ pub fn content_digest(text: &str) -> String {
     hasher.update(text.as_bytes());
     let digest = hasher.finalize();
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a clearance is scoped to: the digest of the artifact the rule passed
+/// against, the rule's level and statement, and the changed files it governs,
+/// everything the judge was asked besides the rule's key. A reworded or
+/// rescoped rule is a different question.
+pub fn clearance_digest(
+    artifact_digest: &str,
+    level: RuleLevel,
+    statement: &str,
+    files: &[String],
+) -> String {
+    content_digest(&format!(
+        "{artifact_digest}\n{}\n{statement}\n{}",
+        level.as_str(),
+        files.join("\n")
+    ))
 }
 
 pub(super) fn sessions_dir() -> Option<PathBuf> {
@@ -1731,6 +1754,7 @@ mod tests {
             head: "a".repeat(40),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         };
         update("session-race", &rd(), |s| s.turn_start = Some(turn.clone()));
         update("session-race", &rd(), |s| {
@@ -1762,6 +1786,7 @@ mod tests {
                 head: "b".repeat(40),
                 diff_digest: None,
                 file_digests: Default::default(),
+                started: None,
             });
         });
         let loaded = load("session-turn-race", &rd());
@@ -2070,6 +2095,7 @@ mod tests {
             head: "a".repeat(40),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         };
         let session = GovernanceSession {
             turn_start: Some(turn.clone()),

@@ -18,6 +18,7 @@ use crate::adr::header::REPOSITORY_ROOT;
 use crate::adr::names::decision_doc_file_name;
 use crate::adr::overlap::{find_overlaps, ExistingDecision, Overlap};
 use crate::adr::pair::Decision;
+use crate::adr::policy_lint::policy_warnings;
 use crate::adr::refresh::Applied;
 use crate::adr::save_check::check_document;
 use crate::adr::save_check::check_markdown;
@@ -423,7 +424,11 @@ fn check_file(root: &Path, file: &DecisionFile, today: &str) -> Checked {
             title: doc.as_ref().map(|doc| doc.title.clone()),
             ok,
             problems,
-            warnings: checked.warnings,
+            warnings: checked
+                .warnings
+                .into_iter()
+                .chain(doc.as_ref().map(policy_warnings).unwrap_or_default())
+                .collect(),
         },
         doc,
     }
@@ -1049,6 +1054,43 @@ mod tests {
         let text = render_report(&report);
         assert!(text.contains("Likely duplicates"), "{text}");
         assert!(text.contains(" and docs/adr/"), "{text}");
+    }
+
+    #[test]
+    fn check_warns_of_repeated_policies_and_policies_that_state_no_requirement() {
+        let _config = scratch_config();
+        let tmp = tempdir().unwrap();
+        let new = write_new(
+            &new_args(
+                "Keep I/O in activities",
+                &[
+                    "MUST: Do network and file I/O inside activities.",
+                    "MUST: All Python modules under backend/src/python/activities/",
+                    "MUST: Do network and file I/O inside activities.",
+                ],
+                &[],
+            ),
+            tmp.path(),
+            TODAY,
+            None,
+        )
+        .unwrap();
+
+        let report = block(run_check(
+            &check_args(std::slice::from_ref(&new.decision_file)),
+            tmp.path(),
+            TODAY,
+        ));
+        // The server saves both, so the file still passes.
+        assert!(report.files[0].ok, "{:#?}", report.files);
+        assert_eq!(report.files[0].warnings.len(), 2, "{:#?}", report.files);
+        assert!(report.files[0].warnings[0].starts_with("Policy 2 states no requirement"));
+        assert_eq!(
+            report.files[0].warnings[1],
+            "Policy 3 repeats policy 1; remove one of them."
+        );
+        let text = render_report(&report);
+        assert!(text.contains("Policy 3 repeats policy 1"), "{text}");
     }
 
     #[test]

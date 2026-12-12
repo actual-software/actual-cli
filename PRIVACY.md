@@ -39,8 +39,7 @@ in and on who processes it. This notice is explicit about both:
 stops every telemetry event in this notice: the counters, the plan-governance
 events that reach PostHog through Actual's proxy, and the ADR, check and session-end events.
 You don't need a second switch for any of them. It covers telemetry, not every
-network request: "How to opt out of telemetry" below says what it leaves running,
-and to change it when no `actual adr-bot` run is in progress.
+network request: "How to opt out of telemetry" below says what it leaves running.
 
 This document describes exactly what data is collected, its privacy class, where
 it goes, who can attribute it to you, how long it is kept, and how to opt out.
@@ -119,9 +118,9 @@ the governance outcome, proxied through `api-service.api.prod.actual.ai` to
 PostHog. The CLI never talks to PostHog directly and holds no PostHog
 credentials — the proxy is its only outbound path for this data.
 
-A run that fails open before reaching a verdict -- no rules apply, no runner
-is available, or the check itself fails -- sends no plan-governance events at
-all. This stream cannot be used to measure how often `plan-check`/`impl-check`
+A run that ends before reaching a verdict -- no rule applies, no runner is
+available, the check itself fails, or the diff is empty, couldn't be read or
+had every file left out -- sends no plan-governance events at all. This stream cannot be used to measure how often `plan-check`/`impl-check`
 run in total, or how often either fails open versus produces a verdict; it
 only describes verdicts that were actually reached.
 
@@ -305,7 +304,8 @@ The CLI sends OpenTelemetry log events about ADRs on six occasions:
   block that returns after a fix sends a second event. When the ADR's rules
   end differently, the event reports the least resolved of them. A session
   killed before its end hook runs sends nothing for its open blocks, and
-  neither does a Codex session, which has no end hook.
+  neither does a Codex session, since the plugin's Codex hooks include no end
+  hook.
 - `actual.adr.reported`, when the agent answers the end-of-turn question about
   which ADRs it used (described below): one event per listed ADR it names,
   and one more for any names the question never listed.
@@ -341,7 +341,7 @@ The plugin's `SessionEnd` hook also sends `actual.session.ended` at session end,
 
 Signed in to Actual's API, the end also carries the session's token totals per model: input, output, cache-read and cache-write tokens for each model Claude Code recorded, in the six `actual.usage.*` attributes below. The hook reads them on your machine from the transcript the `SessionEnd` hook names. It uses the last `cost-state` line Claude Code wrote, which also counts subagents and background calls, and otherwise adds up each assistant message's usage in the transcript and its `subagents/` folder. Signed out, the hook never opens the transcript. Only the counts and the model names are sent. A model name is sent exactly as Claude Code recorded it, so a deployment through a cloud provider sends that provider's model id, which can be a name your organization chose. The scan gives up after 500 ms, and an end that can't read the transcript, finds no usage or runs out of time carries no totals and says nothing about why. The totals are cumulative and come from the last end the CLI reported, which isn't always the session's last end: a later end is suppressed as a repeat until a hook check completes, so a session resumed for work that completes no check keeps the totals of its earlier end.
 
-A Codex session's end, sent by the plugin's Codex `SessionEnd` hook, carries the same six attributes, read from the session rollout the hook names. Its end reason is always `other`, the only one Codex gives. The hook adds up the usage Codex recorded for each model response, under the model the response's turn ran on, so the requests that compact the history count too. Codex counts cached tokens inside its input, so input is sent less the cached tokens and means what Claude Code's does. The sign-in rule, the 500 ms limit and the repeat suppression above apply unchanged, and a model name is sent exactly as Codex recorded it.
+The CLI also handles a Codex session's end, but the plugin's Codex hooks include no `SessionEnd` hook, so a Codex session sends no `actual.session.ended` and nothing for its open blocks. When a `SessionEnd` hook in Codex does run the CLI, the end is sent as Claude Code's is, with `still_open` for each block still open, and signed in it carries the same six attributes, read from the session rollout the hook names. Its end reason is always `other`, the only one Codex gives. The CLI adds up the usage Codex recorded for each model response, under the model the response's turn ran on, so the requests that compact the history count too. Codex counts cached tokens inside its input, so input is sent less the cached tokens and means what Claude Code's does. The sign-in rule, the 500 ms limit and the repeat suppression above apply unchanged, and a model name is sent exactly as Codex recorded it.
 
 While telemetry is on, or in debug mode, the gates keep each open block in the session's state under `plan-check-sessions/` in the user config directory: the ADR reference and file ids, the rules blocking, the `actual.action.id` of the check that opened it and its counts. A block's entry is removed when its event is sent, or by the next check of that gate once telemetry is off outside debug mode, which sends nothing for it, and the rest of that state is pruned after 7 days.
 
@@ -1080,9 +1080,8 @@ Events an earlier run left queued in the local spools stay on your machine,
 unsent, while telemetry is off, and the uploader sends them if you turn it back
 on. An upload already running when you change the setting finishes.
 
-Change the setting when no `actual adr-bot` run is in progress. A run that's
-already going still sends its counters, and the config it saves at the end can
-put the old value back, which leaves telemetry on.
+A run of `actual adr-bot` that's already going when you change the setting
+still sends its counters.
 
 The setting covers telemetry, not every network request. The update check has
 its own switch (see "Update check" above), and so does the local enforcement

@@ -35,6 +35,7 @@ use crate::adr::files::{self, DecisionFile, DECISION_DIR, RULES_DIR};
 use crate::adr::normalize::title_without_number;
 use crate::adr::overlap::{find_overlaps, ExistingDecision};
 use crate::adr::provenance::digest;
+use crate::adr::refresh::in_drafts;
 use crate::adr::save_check::check_document;
 
 /// Where adr-bot writes the rule file beside each of its ADRs.
@@ -231,12 +232,20 @@ pub fn relative(root: &Path, path: &Path) -> String {
 
 /// Sort every decision doc under `<root>/docs/adr/` and every rule file
 /// under `<root>/.actual/rules/` into a state. Docs come first, by path,
-/// then orphan rule files.
+/// then orphan rule files. A doc under `docs/adr/drafts/` is work in
+/// progress `actual adr refresh` leaves out, so it is left out here too.
 pub fn discover(root: &Path) -> Vec<Entry> {
     let rules = files::rule_files(root);
     let mut paired: HashSet<String> = HashSet::new();
     let mut entries: Vec<Entry> = files::decision_docs(root)
         .into_iter()
+        .filter(|read| {
+            let path = match read {
+                Ok(file) => &file.path,
+                Err((path, _)) => path,
+            };
+            !in_drafts(Path::new(&relative(root, path)))
+        })
         .map(|read| match read {
             Ok(file) => classify(root, &file, &rules, &mut paired),
             Err((path, reason)) => Entry::new(path, State::Unreadable, reason),
@@ -365,10 +374,17 @@ fn classify_headed(
     // (it writes neither), so a doc without one is never the sync's.
     // A decision that isn't accepted has no rule file: the checks skip one,
     // `actual adr refresh` removes it, and `publish` writes it on accepting.
-    let not_accepted = format!(
-        "It isn't accepted, so it has no rule file and no check reads it; \
-         `actual adr publish {id}` accepts it."
-    );
+    // A retired decision isn't waiting to be accepted, so it isn't offered
+    // to `publish`, which refuses it.
+    let not_accepted = match meta.retired_status() {
+        Some(status) => {
+            format!("It's {status}, so it has no rule file and no check reads it.")
+        }
+        None => format!(
+            "It isn't accepted, so it has no rule file and no check reads it; \
+             `actual adr publish {id}` accepts it."
+        ),
+    };
     let Some(rule) = rule else {
         if meta.is_active() {
             entry.set_state(
@@ -738,7 +754,7 @@ mod tests {
             &format!("{}\n{body}", header(ID, "accepted", false)),
         );
         write(
-            &root.join(DECISION_DIR).join("drafts/draft.md"),
+            &root.join(DECISION_DIR).join("draft.md"),
             &format!("{}\n{body}", header(OTHER, "draft", false)),
         );
         let entries = discover(root);
@@ -754,6 +770,47 @@ mod tests {
         assert!(draft
             .reason
             .starts_with("It isn't accepted, so it has no rule file"));
+        assert!(draft.reason.contains("`actual adr publish "));
+    }
+
+    #[test]
+    fn a_retired_doc_is_not_offered_to_publish() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let body = context_file::render(&doc("Use gRPC", "Services call each other with gRPC."));
+        write(
+            &root.join(DECISION_DIR).join("old.md"),
+            &format!("{}\n{body}", header(ID, "superseded", false)),
+        );
+        let entries = discover(root);
+        let old = find(&entries, "old.md");
+        assert_eq!(old.state, State::Managed);
+        assert_eq!(old.action, Action::None);
+        assert_eq!(
+            old.reason,
+            "It's superseded, so it has no rule file and no check reads it."
+        );
+    }
+
+    #[test]
+    fn a_doc_under_drafts_is_left_out_as_refresh_leaves_it() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let drafts = root.join(DECISION_DIR).join("drafts");
+        write(
+            &drafts.join("0009-use-kafka.md"),
+            "# Use Kafka\n\n## Decision\n\n1. MUST: Publish events to Kafka.\n",
+        );
+        std::fs::write(drafts.join("bad.md"), [0xff, 0xfe]).unwrap();
+        // A pair this CLI wrote, its doc since moved into drafts/: only the
+        // rule file is left, with no doc to pair with.
+        let (doc_path, rule_path) = local_pair(root, "a.md", ID, &doc("Logging", "Log JSON."));
+        std::fs::rename(&doc_path, drafts.join("a.md")).unwrap();
+        let entries = discover(root);
+        assert_eq!(entries.len(), 1, "{entries:#?}");
+        assert_eq!(entries[0].path, rule_path);
+        assert_eq!(entries[0].state, State::OrphanRule);
+        assert_eq!(entries[0].adr_id.as_deref(), Some(ID));
     }
 
     #[test]

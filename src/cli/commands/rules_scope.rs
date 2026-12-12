@@ -115,7 +115,7 @@ fn render_index_panel(resolved: &ResolvedIndex, root: &Path, width: usize) -> St
     if let Some(report) = &resolved.report {
         if !report.errors.is_empty() {
             panel = panel.separator().line(&format!(
-                "{} file(s) failed to parse and are not indexed.",
+                "{} file(s) could not be loaded and are not indexed. Run `actual rules ls` to see why.",
                 report.errors.len()
             ));
         }
@@ -1552,7 +1552,7 @@ mod tests {
 
         let out = render_index_panel(&cached, root.path(), 100);
         assert!(out.contains("(cached)"), "{out}");
-        assert!(!out.contains("failed to parse"), "{out}");
+        assert!(!out.contains("could not be loaded"), "{out}");
     }
 
     /// The eval panel states a verdict either way. Only the losing wording was
@@ -1714,7 +1714,8 @@ mod tests {
 
         let root = seed(&[("a.md", OAUTH), ("b.md", BAD)]);
         let out = render_index_panel(&resolved(root.path()), root.path(), 100);
-        assert!(out.contains("1 file(s) failed to parse"));
+        assert!(out.contains("1 file(s) could not be loaded"));
+        assert!(out.contains("Run `actual rules ls` to see why."));
     }
 
     #[test]

@@ -226,8 +226,9 @@ pub enum ActualError {
     /// but a real finding, so direct-mode use as a linter/gate gets a nonzero
     /// exit the way any other lint failure would. `--claude-hook` never
     /// constructs this variant: its own contract encodes a deny as JSON on
-    /// stdout with a clean exit 0, never as a process error.
-    #[error("plan does not conform: {0}")]
+    /// stdout with a clean exit 0, never as a process error. Carries the
+    /// conflicting rule ids; the panel printed before it gives the reasons.
+    #[error("plan does not conform to {0}")]
     PlanNotConforming(String),
 
     /// `impl-check` (direct mode, not `--claude-hook`) found at least one
@@ -236,8 +237,9 @@ pub enum ActualError {
     /// as a linter/gate gets a nonzero exit the way any other lint failure
     /// would. `--claude-hook` never constructs this variant: its own contract
     /// encodes a deny as JSON on stdout with a clean exit 0, never as a
-    /// process error.
-    #[error("implementation does not conform: {0}")]
+    /// process error. Carries the conflicting rule ids, as
+    /// [`ActualError::PlanNotConforming`] does.
+    #[error("implementation does not conform to {0}")]
     ImplNotConforming(String),
 
     /// A command that must be run by a human at a real terminal (currently
@@ -258,6 +260,12 @@ pub enum ActualError {
     /// lives. The hint is how to upgrade it instead.
     #[error("{message}")]
     SelfUpdateRefused { message: String, hint: String },
+
+    /// The auth server says it doesn't offer the grant a command needs, such
+    /// as `mint-token`'s jwt-bearer grant. The hint names the command to use
+    /// instead.
+    #[error("{message}")]
+    NotAvailable { message: String, hint: String },
 
     /// `actual self-update` stopped before replacing the binary.
     #[error("{message}")]
@@ -310,6 +318,7 @@ impl ActualError {
             | Self::RepoNotFound(_)
             | Self::NotInteractive(_)
             | Self::SelfUpdateRefused { .. }
+            | Self::NotAvailable { .. }
             | Self::AdrAccessDenied { .. }
             | Self::AdrRepoRequired(_)
             | Self::RepoChoice(_)
@@ -389,7 +398,9 @@ impl ActualError {
             // Carried on the variant rather than matched to a static string,
             // for the reason documented on it.
             Self::Sec1KeyUnsupported { hint, .. } => Some(Cow::Owned(hint.clone())),
-            Self::SelfUpdateRefused { hint, .. } => Some(Cow::Owned(hint.clone())),
+            Self::SelfUpdateRefused { hint, .. } | Self::NotAvailable { hint, .. } => {
+                Some(Cow::Owned(hint.clone()))
+            }
             Self::SelfUpdateFailed { hint, .. } | Self::PluginUpdate { hint, .. } => {
                 hint.clone().map(Cow::Owned)
             }
@@ -602,6 +613,23 @@ mod tests {
             2
         );
         assert_eq!(ActualError::ServiceUnavailable.exit_code(), 3);
+    }
+
+    #[test]
+    fn test_not_conforming_names_the_rules() {
+        let plan = ActualError::PlanNotConforming("R-A-001, R-B-002".to_string());
+        assert_eq!(
+            plan.to_string(),
+            "plan does not conform to R-A-001, R-B-002"
+        );
+        assert_eq!(plan.exit_code(), 1);
+
+        let diff = ActualError::ImplNotConforming("R-A-001".to_string());
+        assert_eq!(
+            diff.to_string(),
+            "implementation does not conform to R-A-001"
+        );
+        assert_eq!(diff.exit_code(), 1);
     }
 
     #[test]

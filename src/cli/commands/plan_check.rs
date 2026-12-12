@@ -246,16 +246,14 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
     let result = if let Outcome::Verdicts { verdicts, .. } = &outcome {
         let conflicts: Vec<&CheckedRule> = verdicts.iter().filter(|v| v.verdict.blocks()).collect();
         if !conflicts.is_empty() {
-            Err(ActualError::PlanNotConforming(deny_summary(
-                &conflicts,
-                crate::rules::check::ArtifactKind::Plan,
-            )))
+            Err(ActualError::PlanNotConforming(deny_summary(&conflicts)))
         } else {
             Ok(())
         }
     } else {
         Ok(())
     };
+    let result = result.and_then(|()| check_engine::direct_exit(&outcome, args.strict));
 
     // Only recorded and emitted when the pipeline actually reached a verdict -- the
     // other `Outcome` variants are "could not check" infra states, not
@@ -492,6 +490,7 @@ fn exec_hook_with(args: &PlanCheckArgs, host: HookHost, raw: &str) {
             note: None,
             diff: None,
             turn_files: None,
+            commits_unchecked: false,
             codex_ask: args.codex_ask,
             picker: args.codex_picker && picker_available,
             #[cfg(feature = "telemetry")]
@@ -807,6 +806,7 @@ mod tests {
             runner: None,
             model: None,
             json: false,
+            strict: false,
             rebuild: false,
             max_rounds: DEFAULT_MAX_ROUNDS,
         }
@@ -991,6 +991,33 @@ mod tests {
         args.plan = vec!["a plan".to_string()];
         args.repo = Some(repo.path().to_path_buf());
         assert!(exec(&args).is_ok());
+    }
+
+    /// A plan no rule applies to exits 0, or 6 under `--strict`; a plan the
+    /// check couldn't judge (no runner) exits 6 either way.
+    #[test]
+    fn test_exec_direct_exits_6_when_the_plan_was_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let _no_claude = EnvGuard::set("CLAUDE_BINARY", "/nonexistent/path/to/claude");
+        let ungoverned = tempdir().unwrap();
+        let governed = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let exit = |root: &TempDir, strict: bool| {
+            let mut args = base_args();
+            args.plan =
+                vec!["Sign OAuth access tokens in services/auth/oauth with RS256".to_string()];
+            args.repo = Some(root.path().to_path_buf());
+            args.rules_dir = Some(crate::rules::rules_dir(root.path()));
+            args.no_rank = true;
+            args.json = strict;
+            args.strict = strict;
+            exec(&args).err().map_or(0, |e| e.exit_code())
+        };
+        assert_eq!(exit(&ungoverned, false), 0);
+        assert_eq!(exit(&ungoverned, true), 6);
+        assert_eq!(exit(&governed, false), 6);
+        assert_eq!(exit(&governed, true), 6);
     }
 
     #[test]
@@ -2101,6 +2128,74 @@ mod tests {
             after_round2.plan.cleared.get(&key_a002),
             after_round1.plan.cleared.get(&key_a002),
             "a re-cleared rule's stored digest must move to the new plan text"
+        );
+    }
+
+    /// A plan cleared against a rule, then the rule replaced by `rule` while
+    /// the plan stays the same: the next round must judge it again.
+    #[cfg(unix)]
+    fn assert_rejudged_once_the_rule_becomes(session: &str, rule: &str) {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let key = governance_session::key("cross-cutting-token-signing-1c57", "R-A-001");
+        let root = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let rules_dir = crate::rules::rules_dir(root.path());
+        let round = |response: serde_json::Value| {
+            let bin = tempdir().unwrap();
+            let _binary = EnvGuard::set(
+                "CLAUDE_BINARY",
+                fake_claude(bin.path(), &response).to_str().unwrap(),
+            );
+            let mut args = base_args();
+            args.rules_dir = Some(rules_dir.clone());
+            args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+            let raw = serde_json::json!({
+                "session_id": session,
+                "tool_input": {"plan": "Sign access tokens with RS256."},
+            })
+            .to_string();
+            exec_hook_with(&args, HookHost::Claude, &raw);
+        };
+        round(check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "followed", "span": "Sign access tokens with RS256.", "reason": "uses RS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "not_applicable", "span": "", "reason": "no logging"},
+        ])));
+        std::fs::write(
+            rules_dir.join("cross-cutting-token-signing-1c57.md"),
+            OAUTH_DOC.replace("- **R-A-001** MUST: sign with RS256.", rule),
+        )
+        .unwrap();
+        round(check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "conflicting", "span": "Sign access tokens with RS256.", "reason": "the rule changed"},
+        ])));
+
+        let state = governance_session::load(session, &rules_dir);
+        assert_eq!(
+            state.plan.deny_counts.get(&key),
+            Some(&1),
+            "{session}: the changed rule must be judged again"
+        );
+    }
+
+    /// A clearance answers one question: this plan against this rule's
+    /// statement and level. A reworded rule goes back to the judge.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_rejudges_a_cleared_rule_once_its_statement_changes() {
+        assert_rejudged_once_the_rule_becomes(
+            "sess-rule-reworded",
+            "- **R-A-001** MUST: sign with ES256.",
+        );
+    }
+
+    /// The same for a rule whose level changes.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_rejudges_a_cleared_rule_once_its_level_changes() {
+        assert_rejudged_once_the_rule_becomes(
+            "sess-rule-relevelled",
+            "- **R-A-001** SHOULD: sign with RS256.",
         );
     }
 
