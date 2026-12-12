@@ -946,8 +946,9 @@ pub enum AdrAction {
     /// rule files, or re-index those whose doc changed
     Normalize(AdrNormalizeArgs),
 
-    /// List decisions: the files in docs/adr/ signed out, your
-    /// organization's decisions signed in
+    /// List decisions: the files in docs/adr/ signed out, except work in
+    /// progress under docs/adr/drafts/; your organization's decisions signed
+    /// in
     List(AdrListArgs),
 
     /// Show one decision with its policies
@@ -1312,10 +1313,11 @@ pub struct AdrCreateArgs {
     #[arg(long)]
     pub allow_duplicate: bool,
 
-    /// Signed in: send every decision file under docs/adr/ that Actual AI
-    /// doesn't have yet, one at a time, keyed on its path. Each keeps the
-    /// status its header names: an accepted one is published at once, with or
-    /// without a terminal, and a draft or proposed one becomes a draft.
+    /// Signed in: send every decision file under docs/adr/, except work in
+    /// progress under docs/adr/drafts/, that Actual AI doesn't have yet, one
+    /// at a time, keyed on its path. Each keeps the status its header names:
+    /// an accepted one is published at once, with or without a terminal, and
+    /// a draft or proposed one becomes a draft.
     #[arg(
         long,
         conflicts_with_all = ["context", "policies", "deciders", "scope", "status"]
@@ -2914,10 +2916,11 @@ mod parse_tests {
         );
     }
 
-    /// `adr discover` and `adr normalize` leave docs/adr/drafts/ out, as
-    /// `adr refresh` does, so their help says so.
+    /// `adr list` signed out, `adr create --all`, `adr discover` and `adr
+    /// normalize` leave docs/adr/drafts/ out, as `adr refresh` does, so their
+    /// help says so.
     #[test]
-    fn test_adr_discover_and_normalize_help_say_drafts_are_left_out() {
+    fn test_adr_help_says_drafts_are_left_out() {
         use clap::CommandFactory;
         let cmd = Cli::command();
         let adr = cmd.find_subcommand("adr").expect("adr");
@@ -2926,6 +2929,20 @@ mod parse_tests {
             let help = sub.render_long_help().to_string();
             help.split_whitespace().collect::<Vec<_>>().join(" ")
         };
+        let list = help("list");
+        assert!(
+            list.contains(
+                "the files in docs/adr/ signed out, except work in progress under docs/adr/drafts/"
+            ),
+            "list help does not say it leaves docs/adr/drafts/ out: {list}"
+        );
+        let create = help("create");
+        assert!(
+            create.contains(
+                "every decision file under docs/adr/, except work in progress under docs/adr/drafts/,"
+            ),
+            "create's --all help does not say it leaves docs/adr/drafts/ out: {create}"
+        );
         let discover = help("discover");
         assert!(
             discover.contains("except work in progress under docs/adr/drafts/"),
