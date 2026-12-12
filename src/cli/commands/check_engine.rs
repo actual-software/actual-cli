@@ -1195,7 +1195,7 @@ impl CheckJson {
     /// files in `rules_dir` and checkout `root`.
     pub(super) fn locate(mut self, rules_dir: &Path, root: &Path, diff: Option<&str>) -> Self {
         let rules: Vec<&CheckedRule> = self.verdicts.iter().map(|v| &v.rule).collect();
-        let conflicts = conflict_copy::from_verdicts(&rules, rules_dir, root, diff, None);
+        let conflicts = conflict_copy::from_verdicts(&rules, rules_dir, root, diff, None, None);
         for (verdict, conflict) in self.verdicts.iter_mut().zip(conflicts) {
             verdict.title = Some(conflict.title).filter(|t| !t.is_empty());
             verdict.file = conflict.location.as_ref().map(|l| l.file.clone());
@@ -3386,8 +3386,9 @@ fn finish_verdicts(
     let advice = judge.as_ref().and_then(|judge| judge.advice.as_deref());
     let kind = run.kind;
     let session_id = run.session_id;
-    // What blocked before this round, to tell a fix from a plain pass.
-    let blocked_before = session.loop_state(kind).blocking.clone();
+    // The loop as the previous round left it: what blocked, to tell a fix
+    // from a plain pass, and where, so an unchanged file keeps its place.
+    let earlier = session.loop_state(kind).clone();
     if session_id.is_some() {
         let state = session.loop_state_mut(kind);
         for v in &verdicts {
@@ -3456,6 +3457,7 @@ fn finish_verdicts(
             run.root,
             run.diff,
             run.turn_files,
+            Some(&earlier),
         );
         let state = session.loop_state_mut(kind);
         for conflict in &conflicts {
@@ -3731,7 +3733,7 @@ fn finish_verdicts(
         let fixed = verdicts.iter().any(|v| {
             let key = governance_session::key(&v.doc_slug, &v.rule_id);
             v.verdict == Verdict::Followed
-                && blocked_before.contains(&key)
+                && earlier.blocking.contains(&key)
                 && !session.is_overridden(&key)
         });
         governance_session::record_check(
@@ -6711,6 +6713,205 @@ pub(crate) mod tests {
             .is_empty());
     }
 
+    /// One judged round of rule R-A-002 in session `sid`, read back from
+    /// disk, and what it printed.
+    fn r_a_002_round(
+        run: &HookRun<'_>,
+        sid: &str,
+        rules_dir: &std::path::Path,
+        verdict: Verdict,
+        span: &str,
+        reason: &str,
+    ) -> String {
+        let mut session = governance_session::load(sid, rules_dir);
+        take_emitted();
+        finish_hook(
+            run,
+            &mut session,
+            verdicts_outcome(vec![checked("R-A-002", verdict, span, reason)]),
+        );
+        take_emitted().join("\n")
+    }
+
+    /// Lines 2 and 4 of `k.rs` both break the rule.
+    const TWO_BAD_LINES: &str = "diff --git a/k.rs b/k.rs\n--- a/k.rs\n+++ b/k.rs\n@@ -1,1 +1,4 @@\n x\n+log(key);\n+let y = 1;\n+print(key);\n";
+
+    /// A rule blocking again on an unchanged file keeps the place, quote and
+    /// reason it was first found with, whichever line the judge quotes next,
+    /// in every deny, the dialog and the round-limit message (#1102).
+    #[test]
+    fn test_finish_hook_keeps_a_rules_place_while_its_file_is_unchanged() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let rules_dir = crate::rules::rules_dir(repo.path());
+        let mut run = hook_run(check::ArtifactKind::Diff, Some("s-keep"), &rules_dir, 3);
+        run.diff = Some(TWO_BAD_LINES);
+        let round = |span: &str, reason: &str| {
+            r_a_002_round(
+                &run,
+                "s-keep",
+                &rules_dir,
+                Verdict::Conflicting,
+                span,
+                reason,
+            )
+        };
+        let first = round("log(key);", "R1");
+        assert!(first.contains(r#"k.rs:2: \"log(key);\""#), "{first}");
+        // Another line, then the rule's own words, which locate nothing.
+        for span in ["print(key);", "sign with RS256."] {
+            let out = round(span, "R-later");
+            assert!(out.contains(r#"k.rs:2: \"log(key);\""#), "{out}");
+            assert!(out.contains("Why: R1"), "{out}");
+            assert!(
+                !out.contains("print(key)") && !out.contains("R-later"),
+                "{out}"
+            );
+        }
+        let key = governance_session::key("cross-cutting-token-signing-1c57", "R-A-002");
+        let stored = governance_session::load("s-keep", &rules_dir);
+        assert_eq!(stored.diff.locations[&key].line, 2);
+        assert_eq!(stored.diff.reasons[&key], "R1");
+        // The dialog reads the same place and reason, and no new field.
+        let args = PlanCheckOverrideArgs {
+            gate: Some(OverrideGateArg::Impl),
+            list_blocking: true,
+            ..hook_args(repo.path())
+        };
+        let env =
+            serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": "s-keep"});
+        let listed: serde_json::Value = serde_json::from_str(
+            &exec_override_hook_with(&args, &env.to_string()).expect("hook output"),
+        )
+        .unwrap();
+        let rule = &listed["rules"][0];
+        assert_eq!(
+            (&rule["file"], &rule["line"], &rule["reason"]),
+            (
+                &serde_json::json!("k.rs"),
+                &serde_json::json!(2),
+                &serde_json::json!("R1")
+            )
+        );
+        assert!(
+            rule.get("quote").is_none() && rule.get("digest").is_none(),
+            "{rule}"
+        );
+        let limit = round("print(key);", "R4");
+        assert!(limit.contains("still broken in k.rs:2."), "{limit}");
+        assert!(!limit.contains("k.rs:4"), "{limit}");
+    }
+
+    /// The place moves once the earlier file's part of the diff changes, the
+    /// rule stops blocking in between, or the session file predates the
+    /// digest; it stays when only another file changes, and the earlier-turn
+    /// flag is worked out for this turn.
+    #[test]
+    fn test_finish_hook_moves_a_rules_place_only_when_it_should() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let rules_dir = crate::rules::rules_dir(repo.path());
+        let key = governance_session::key("cross-cutting-token-signing-1c57", "R-A-002");
+        let edited = "diff --git a/k.rs b/k.rs\n--- a/k.rs\n+++ b/k.rs\n@@ -1,1 +1,5 @@\n x\n+// note\n+log(key);\n+let y = 1;\n+print(key);\n";
+        let other = format!(
+            "{TWO_BAD_LINES}diff --git a/j.rs b/j.rs\n--- a/j.rs\n+++ b/j.rs\n@@ -1,1 +1,3 @@\n y\n+let z = 2;\n+dump(key);\n"
+        );
+        let then = super::super::impl_check::file_digests(TWO_BAD_LINES);
+        use Verdict::{Conflicting, Followed};
+        enum Step {
+            Plain,
+            EmptyReason,
+            PassBetween,
+            OldSession,
+            LaterTurn,
+        }
+        use Step::*;
+        // (session, what happens before the second round, its diff and
+        // quote, what its deny names, and doesn't)
+        let cases = [
+            (
+                "s-edit",
+                Plain,
+                edited,
+                "print(key);",
+                r#"k.rs:5: \"print(key);\""#,
+                "k.rs:3",
+            ),
+            (
+                "s-other",
+                Plain,
+                &other,
+                "dump(key);",
+                r#"k.rs:2: \"log(key);\""#,
+                "j.rs",
+            ),
+            (
+                "s-pass",
+                PassBetween,
+                TWO_BAD_LINES,
+                "print(key);",
+                r#"k.rs:4: \"print(key);\""#,
+                "k.rs:2",
+            ),
+            (
+                "s-empty",
+                EmptyReason,
+                TWO_BAD_LINES,
+                "print(key);",
+                r#"k.rs:2: \"log(key);\""#,
+                "Why: R2",
+            ),
+            (
+                "s-turn",
+                LaterTurn,
+                TWO_BAD_LINES,
+                "print(key);",
+                "k.rs, from an earlier turn, still breaks",
+                "k.rs:4",
+            ),
+            (
+                "s-old",
+                OldSession,
+                TWO_BAD_LINES,
+                "print(key);",
+                r#"k.rs:4: \"print(key);\""#,
+                "k.rs:2",
+            ),
+        ];
+        for (sid, step, second, span, expected, unexpected) in cases {
+            let reason = if matches!(step, EmptyReason) {
+                ""
+            } else {
+                "R1"
+            };
+            let mut run = hook_run(check::ArtifactKind::Diff, Some(sid), &rules_dir, 3);
+            run.diff = Some(TWO_BAD_LINES);
+            r_a_002_round(&run, sid, &rules_dir, Conflicting, "log(key);", reason);
+            match step {
+                // What 0.21.0 stored: the place, without its digest or quote.
+                OldSession => {
+                    let mut session = governance_session::load(sid, &rules_dir);
+                    let location = session.diff.locations.get_mut(&key).unwrap();
+                    (location.digest, location.quote) = (None, None);
+                    governance_session::store(sid, &rules_dir, &session);
+                }
+                PassBetween => {
+                    r_a_002_round(&run, sid, &rules_dir, Followed, "ok", "ok");
+                }
+                LaterTurn => run.turn_files = Some(&then),
+                Plain | EmptyReason => {}
+            }
+            run.diff = Some(second);
+            let out = r_a_002_round(&run, sid, &rules_dir, Conflicting, span, "R2");
+            assert!(out.contains(expected), "{sid}: {out}");
+            assert!(!out.contains(unexpected), "{sid}: {out}");
+        }
+    }
+
     /// A reason past 240 characters reaches the agent's reply whole, and is
     /// kept whole for the dialog the plugin raises from `--list-blocking`.
     #[test]
@@ -8246,6 +8447,8 @@ pub(crate) mod tests {
                 file: "src/keys.ts".to_string(),
                 line: 7,
                 earlier_turn: false,
+                digest: None,
+                quote: None,
             },
         );
         governance_session::store("sess-l1", &rules_dir, &session);

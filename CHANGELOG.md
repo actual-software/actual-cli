@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `actual models` fetches the OpenAI and Anthropic model lists again when their cached copy is dated in the future, as after the system clock moves back. Before, a copy dated up to 24 hours ahead counted as fresh, so the list could stay stale for up to two days. Reported and fixed by @Habieeb in [#1119](https://github.com/actual-software/actual-cli/issues/1119). See [actual models](https://docs.actual.ai/cli/models)
+- When the end-of-turn check blocks the same rule again and the file it pointed to hasn't changed, it names the same line, with the same quoted code and explanation, in each block, the dialog and the round-limit message. Before, where several lines break the rule, each block could name a different one, so an unchanged problem seemed to move (`src/cache.js:18` in every block, then `src/cache.js:4` when it stopped). Once that file changes, the check names the line it finds then. Reported by @Shweta488 in [actual-plugin#167](https://github.com/actual-software/actual-plugin/issues/167). See [Plan and change checks](https://docs.actual.ai/concepts/plan-and-change-checks#in-a-session)
 
 ## [0.22.0] - 2026-12-11
 
