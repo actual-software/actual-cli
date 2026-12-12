@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Signed out, and signed in with no connected repository, `actual adr create` refuses a decision that looks like one already under `docs/adr/`, as it does signed in, and writes neither the decision nor its rule file. It compares the new decision with the repository's decision docs as `actual adr check` does, and names each file it looks like (exit 1). `--allow-duplicate` writes it anyway; before, it was refused there as a signed-in flag (exit 2). Before, `create` compared with nothing there, so running it twice wrote two accepted copies, and every check judged the rule and reported its conflict twice until `actual adr check` listed the pair. Reported by @Tj-Github30 in [#1125](https://github.com/actual-software/actual-cli/issues/1125). See [Write and draft decisions](https://docs.actual.ai/guides/write-and-draft-decisions)
+- `actual models` fetches the OpenAI and Anthropic model lists again when their cached copy is dated in the future, as after the system clock moves back. Before, a copy dated up to 24 hours ahead counted as fresh, so the list could stay stale for up to two days. Reported and fixed by @Habieeb in [#1119](https://github.com/actual-software/actual-cli/issues/1119). See [actual models](https://docs.actual.ai/cli/models)
 
 ## [0.22.0] - 2026-12-11
 
