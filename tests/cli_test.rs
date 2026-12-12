@@ -3805,6 +3805,37 @@ fn test_adr_new_then_check_work_signed_out() {
         .success();
 }
 
+/// Signed out, a second `adr create` of a decision `adr check` would call a
+/// likely duplicate is refused and writes nothing, and `--allow-duplicate`
+/// writes it (#1125).
+#[test]
+fn test_adr_create_refuses_a_likely_duplicate_signed_out() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let create = |extra: &[&str]| {
+        let mut command = home_cmd(home.path());
+        command
+            .args(["adr", "create", "Use Postgres for storage"])
+            .args([
+                "--policy",
+                "MUST: Services store relational data in Postgres.",
+            ])
+            .args(extra)
+            .arg("--root")
+            .arg(dir.path());
+        command
+    };
+    let count = |sub: &str| std::fs::read_dir(dir.path().join(sub)).unwrap().count();
+    create(&[]).assert().success();
+    create(&[])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("--allow-duplicate"));
+    assert_eq!((count("docs/adr"), count(".actual/rules")), (1, 1));
+    create(&["--allow-duplicate"]).assert().success();
+    assert_eq!((count("docs/adr"), count(".actual/rules")), (2, 2));
+}
+
 /// Signed out, the commands that take an id work on the files under
 /// docs/adr in the directory they run in, and keep the rule files in step.
 #[test]

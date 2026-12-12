@@ -94,10 +94,6 @@ fn refuse_signed_in_flags(args: &AdrCreateArgs) -> Result<(), ActualError> {
     } else if args.repo.is_some() {
         "`--repo` picks a connected repository in Actual AI, which needs `actual login`. \
          Signed out, `create` writes into docs/adr/ under `--root`."
-    } else if args.allow_duplicate {
-        "`--allow-duplicate` lets Actual AI save a decision that looks like one it holds, \
-         which needs `actual login`. Signed out, `create` compares with nothing; \
-         `actual adr check` lists likely duplicates."
     } else {
         return Ok(());
     };
@@ -122,10 +118,6 @@ fn refuse_unconnected_flags(args: &AdrCreateArgs) -> Result<(), ActualError> {
         "`--status draft` saves a draft in this checkout's repository in Actual AI, and it \
          has none. In docs/adr/ `create` writes an accepted decision, so leave `--status` \
          out, or run `actual repo add` first, or pass `--repo` to save a draft in another repository."
-    } else if args.allow_duplicate {
-        "`--allow-duplicate` lets Actual AI save a decision that looks like one it holds, and \
-         this checkout has no repository there. In docs/adr/ `create` compares with nothing, \
-         so leave it out; `actual adr check` lists likely duplicates."
     } else {
         return Ok(());
     };
@@ -164,6 +156,9 @@ fn write_new_noting(
     creation.policies = doc.policies.len();
     let doc = check_document(&doc, false, today)
         .map_err(|reasons| ActualError::AdrInvalid { reasons })?;
+    if !args.allow_duplicate {
+        refuse_local_duplicates(root, &doc)?;
+    }
     let adr_id = Uuid::new_v4().to_string();
     let (doc_name, doc_text) = render_decision_doc(&doc, &adr_id, status, &args.scope);
     let decision_file = root.join(DECISION_DIR).join(doc_name);
@@ -182,6 +177,38 @@ fn write_new_noting(
         decision_file,
         rule_file: applied.written.first().map(|path| root.join(path)),
         record_problem: applied.record_problem,
+    })
+}
+
+/// Refuse a decision that looks like one the repository's decision docs
+/// already hold, before anything is written. The docs are read and compared
+/// as `actual adr check` compares them, so `create` refuses what `check`
+/// would list as a likely duplicate; signed in, `create` compares with the
+/// repository's decisions in Actual AI instead. `--allow-duplicate` skips it.
+fn refuse_local_duplicates(root: &Path, doc: &ContextFile) -> Result<(), ActualError> {
+    let existing: Vec<ExistingDecision> = discovery::discover(root)
+        .into_iter()
+        .filter_map(|entry| entry.comparable(root))
+        .collect();
+    let policies: Vec<String> = doc.policies.iter().map(|p| p.statement.clone()).collect();
+    let overlaps = find_overlaps(&doc.title, &policies, &existing);
+    if overlaps.is_empty() {
+        return Ok(());
+    }
+    let mut message = format!(
+        "This decision looks like {} already under {DECISION_DIR}/, so nothing was written:",
+        if overlaps.len() == 1 { "one" } else { "some" }
+    );
+    for overlap in &overlaps {
+        message.push_str(&format!(
+            "\n  - {} \"{}\"",
+            sanitize_server_text(&overlap.adr_id),
+            sanitize_server_text(&overlap.title)
+        ));
+    }
+    Err(ActualError::AdrDuplicate {
+        message,
+        hint: "Run the same command with --allow-duplicate to write it anyway".to_string(),
     })
 }
 
@@ -869,6 +896,156 @@ mod tests {
         assert!(exec_create(&new_args("", &[], &[])).is_err());
     }
 
+    fn files_in(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0)
+    }
+
+    /// Signed out, `create` refuses what `adr check` would list as a likely
+    /// duplicate, naming the file it looks like, and writes neither the
+    /// decision nor its rule file (#1125).
+    #[test]
+    fn create_refuses_a_likely_duplicate_and_writes_nothing() {
+        let tmp = tempdir().unwrap();
+        let args = new_args(
+            "Use Postgres for storage",
+            &["MUST: Store relational data in Postgres."],
+            &[],
+        );
+        let first = write_new(&args, tmp.path(), TODAY, None).unwrap();
+
+        let err = write_new(&args, tmp.path(), TODAY, None).unwrap_err();
+        let first_name = first.decision_file.file_name().unwrap().to_string_lossy();
+        assert!(
+            matches!(&err, ActualError::AdrDuplicate { message, hint }
+                if message.contains("nothing was written")
+                    && message.contains(&format!("{DECISION_DIR}/{first_name}"))
+                    && message.contains("\"Use Postgres for storage\"")
+                    && hint.contains("--allow-duplicate")),
+            "{err:?}"
+        );
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(files_in(&tmp.path().join(DECISION_DIR)), 1);
+        assert_eq!(files_in(&tmp.path().join(".actual/rules")), 1);
+
+        // A policy alone is enough, as `adr check` reads it.
+        let same_policy = new_args(
+            "Relational storage",
+            &["MUST: Store relational data in Postgres."],
+            &[],
+        );
+        assert!(matches!(
+            write_new(&same_policy, tmp.path(), TODAY, None),
+            Err(ActualError::AdrDuplicate { .. })
+        ));
+        assert_eq!(files_in(&tmp.path().join(DECISION_DIR)), 1);
+    }
+
+    /// `--allow-duplicate` writes the look-alike signed out, and `adr check`
+    /// then lists the pair, as it did before `create` refused it.
+    #[test]
+    fn create_with_allow_duplicate_writes_a_likely_duplicate() {
+        let tmp = tempdir().unwrap();
+        let args = new_args(
+            "Use Postgres for storage",
+            &["MUST: Store relational data in Postgres."],
+            &[],
+        );
+        write_new(&args, tmp.path(), TODAY, None).unwrap();
+        let again = AdrCreateArgs {
+            allow_duplicate: true,
+            ..args
+        };
+        let written = write_new(&again, tmp.path(), TODAY, None).unwrap();
+        assert!(written.decision_file.exists());
+        assert_eq!(files_in(&tmp.path().join(DECISION_DIR)), 2);
+        assert_eq!(files_in(&tmp.path().join(".actual/rules")), 2);
+        let report = block(run_check(&check_args(&[]), tmp.path(), TODAY));
+        assert_eq!(report.duplicates.len(), 1, "{:#?}", report.duplicates);
+    }
+
+    /// A decision that doesn't look like any other is written as before.
+    #[test]
+    fn create_writes_a_decision_unlike_the_others() {
+        let tmp = tempdir().unwrap();
+        write_new(
+            &new_args(
+                "Use Postgres for storage",
+                &["MUST: Store relational data in Postgres."],
+                &[],
+            ),
+            tmp.path(),
+            TODAY,
+            None,
+        )
+        .unwrap();
+        write_new(
+            &new_args(
+                "Cache sessions in Redis",
+                &["MUST: Keep session state in Redis."],
+                &[],
+            ),
+            tmp.path(),
+            TODAY,
+            None,
+        )
+        .unwrap();
+        assert_eq!(files_in(&tmp.path().join(DECISION_DIR)), 2);
+    }
+
+    /// `create` compares with every decision doc `adr check` compares with,
+    /// one with no ADR header included.
+    #[test]
+    fn create_refuses_a_likely_duplicate_of_a_headerless_doc() {
+        let tmp = tempdir().unwrap();
+        let adr_dir = tmp.path().join(DECISION_DIR);
+        std::fs::create_dir_all(&adr_dir).unwrap();
+        std::fs::write(
+            adr_dir.join("0007-use-postgres.md"),
+            "# Use Postgres for storage\n\n## Decision\n\nWe store relational data in Postgres.\n",
+        )
+        .unwrap();
+        let err = write_new(
+            &new_args(
+                "Use Postgres for storage",
+                &["MUST: Store relational data in Postgres."],
+                &[],
+            ),
+            tmp.path(),
+            TODAY,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, ActualError::AdrDuplicate { message, .. }
+                if message.contains("docs/adr/0007-use-postgres.md")),
+            "{err:?}"
+        );
+        assert_eq!(files_in(&adr_dir), 1);
+    }
+
+    /// The command itself: signed out and signed in with no connected
+    /// repository, a second `create` of the same decision is refused, and
+    /// `--allow-duplicate` is taken rather than refused as a sign-in flag.
+    #[test]
+    fn exec_create_refuses_a_duplicate_unless_allowed() {
+        let _config = scratch_config();
+        let tmp = tempdir().unwrap();
+        let mut args = new_args("Use Postgres", &["MUST: Store data in Postgres."], &[]);
+        args.root = Some(tmp.path().to_path_buf());
+        exec_create(&args).unwrap();
+        for create in [exec_create, exec_create_unconnected] {
+            assert!(matches!(
+                create(&args),
+                Err(ActualError::AdrDuplicate { .. })
+            ));
+        }
+        assert_eq!(files_in(&tmp.path().join(DECISION_DIR)), 1);
+        args.allow_duplicate = true;
+        exec_create(&args).unwrap();
+        exec_create_unconnected(&args).unwrap();
+        assert_eq!(files_in(&tmp.path().join(DECISION_DIR)), 3);
+    }
+
     #[test]
     fn unconnected_create_refuses_each_flag_only_a_connected_repository_takes() {
         let tmp = tempdir().unwrap();
@@ -888,16 +1065,10 @@ mod tests {
             root: root.clone(),
             ..new_args("T", &["MUST: x"], &[])
         };
-        let duplicate = AdrCreateArgs {
-            allow_duplicate: true,
-            root: root.clone(),
-            ..new_args("T", &["MUST: x"], &[])
-        };
         for (args, flag) in [
             (file, "`--file`"),
             (all, "`--all`"),
             (draft, "`--status draft`"),
-            (duplicate, "`--allow-duplicate`"),
         ] {
             let err = exec_create_unconnected(&args).unwrap_err();
             assert!(
@@ -927,10 +1098,6 @@ mod tests {
             repo: Some("web".to_string()),
             ..new_args("T", &["MUST: x"], &[])
         };
-        let duplicate = AdrCreateArgs {
-            allow_duplicate: true,
-            ..new_args("T", &["MUST: x"], &[])
-        };
         let tmp = tempdir().unwrap();
         let all = AdrCreateArgs {
             all: true,
@@ -947,7 +1114,6 @@ mod tests {
             (all, "`--all`"),
             (draft, "`--status draft`"),
             (repo, "`--repo`"),
-            (duplicate, "`--allow-duplicate`"),
         ] {
             let err = exec_create(&args).unwrap_err();
             assert!(
@@ -1037,11 +1203,14 @@ mod tests {
         let tmp = tempdir().unwrap();
         for _ in 0..2 {
             write_new(
-                &new_args(
-                    "Use Postgres for storage",
-                    &["MUST: Store relational data in Postgres."],
-                    &[],
-                ),
+                &AdrCreateArgs {
+                    allow_duplicate: true,
+                    ..new_args(
+                        "Use Postgres for storage",
+                        &["MUST: Store relational data in Postgres."],
+                        &[],
+                    )
+                },
                 tmp.path(),
                 TODAY,
                 None,
@@ -1106,11 +1275,14 @@ mod tests {
         )
         .unwrap();
         let new = write_new(
-            &new_args(
-                "Use Postgres for storage",
-                &["MUST: Store relational data in Postgres."],
-                &[],
-            ),
+            &AdrCreateArgs {
+                allow_duplicate: true,
+                ..new_args(
+                    "Use Postgres for storage",
+                    &["MUST: Store relational data in Postgres."],
+                    &[],
+                )
+            },
             tmp.path(),
             TODAY,
             None,
@@ -1135,11 +1307,14 @@ mod tests {
         // A file named alone is compared with the headed files it wasn't
         // given too, and never with itself.
         let other = write_new(
-            &new_args(
-                "Use Postgres for storage",
-                &["MUST: Store relational data in Postgres."],
-                &[],
-            ),
+            &AdrCreateArgs {
+                allow_duplicate: true,
+                ..new_args(
+                    "Use Postgres for storage",
+                    &["MUST: Store relational data in Postgres."],
+                    &[],
+                )
+            },
             tmp.path(),
             TODAY,
             None,
@@ -1390,7 +1565,10 @@ mod tests {
         mixed_repository(tmp.path());
         for _ in 0..2 {
             write_new(
-                &new_args("Zeta title", &["MUST: Zeta policy."], &["zeta/**"]),
+                &AdrCreateArgs {
+                    allow_duplicate: true,
+                    ..new_args("Zeta title", &["MUST: Zeta policy."], &["zeta/**"])
+                },
                 tmp.path(),
                 TODAY,
                 None,
