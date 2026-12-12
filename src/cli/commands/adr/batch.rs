@@ -966,6 +966,7 @@ mod tests {
             },
             scope: scope.iter().map(|s| s.to_string()).collect(),
             root: Some(root.to_path_buf()),
+            allow_duplicate: true,
             ..AdrCreateArgs::default()
         };
         let written = super::super::local::write_new(&args, root, "2026-11-11", None).unwrap();

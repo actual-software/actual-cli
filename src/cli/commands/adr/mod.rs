@@ -668,6 +668,7 @@ mod tests {
                 context: vec!["We need one relational store.".to_string()],
                 policies: vec!["MUST: Use Postgres.".to_string()],
             },
+            allow_duplicate: true,
             ..AdrCreateArgs::default()
         };
         local::write_new(&args, root, &today(), None)

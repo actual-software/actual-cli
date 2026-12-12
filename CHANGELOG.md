@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Signed out, and signed in with no connected repository, `actual adr create` refuses a decision that looks like one already under `docs/adr/`, as it does signed in, and writes neither the decision nor its rule file. It compares the new decision with the repository's decision docs as `actual adr check` does, and names each file it looks like (exit 1). `--allow-duplicate` writes it anyway; before, it was refused there as a signed-in flag (exit 2). Before, `create` compared with nothing there, so running it twice wrote two accepted copies, and every check judged the rule and reported its conflict twice until `actual adr check` listed the pair. Reported by @Tj-Github30 in [#1125](https://github.com/actual-software/actual-cli/issues/1125). See [Write and draft decisions](https://docs.actual.ai/guides/write-and-draft-decisions)
+
 ## [0.22.0] - 2026-12-11
 
 ### Added

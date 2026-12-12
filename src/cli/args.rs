@@ -1307,8 +1307,8 @@ pub struct AdrCreateArgs {
     #[arg(long, value_name = "REPO")]
     pub repo: Option<String>,
 
-    /// Signed in: send it even if the repository has decisions that look
-    /// the same.
+    /// Save it even if the repository has decisions that look the same: in
+    /// Actual AI signed in, or under docs/adr/ signed out.
     #[arg(long)]
     pub allow_duplicate: bool,
 

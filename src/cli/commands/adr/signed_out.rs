@@ -718,6 +718,7 @@ mod tests {
                 context: vec!["We need one relational store.".to_string()],
                 policies: policies.iter().map(|p| p.to_string()).collect(),
             },
+            allow_duplicate: true,
             ..AdrCreateArgs::default()
         };
         let written = write_new(&args, root, TODAY, None).unwrap();

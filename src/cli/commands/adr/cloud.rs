@@ -1615,6 +1615,7 @@ mod tests {
             scope: scope.iter().map(|s| s.to_string()).collect(),
             status: Some(SaveStatus::Accepted),
             root: Some(root.to_path_buf()),
+            allow_duplicate: true,
             ..AdrCreateArgs::default()
         };
         super::super::local::write_new(&args, root, TODAY, None)
