@@ -153,8 +153,8 @@ use crate::cli::args::PlanCheckArgs;
 use crate::cli::commands::brief_ledger::{self, LedgerKey};
 use crate::cli::commands::check_engine::{
     self, capped_read, check_json, deny_summary, direct_decision, emit, finish_hook,
-    record_direct_round, render_panel, run_pipeline, run_pipeline_filtered, CheckJson, HookRun,
-    Outcome,
+    record_direct_round, record_not_checked, render_panel, run_pipeline, run_pipeline_filtered,
+    CheckJson, HookRun, Outcome,
 };
 use crate::cli::commands::codex_rollout;
 use crate::cli::commands::governance_session::{self, GovernanceSession};
@@ -464,6 +464,9 @@ fn exec_hook_with(args: &PlanCheckArgs, host: HookHost, raw: &str) {
     ) {
         Ok(run) => run,
         Err(e) => {
+            // Counted as not checked, as `impl_check` does, so the session
+            // summary doesn't read as if this round ran (#1110).
+            record_not_checked(session_id, &rules_dir, ArtifactKind::Plan);
             emit(host.notice(&format!(
                 "plan-check could not read {}: {e}",
                 rules_dir.display()
@@ -1456,6 +1459,40 @@ mod tests {
         args.rules_dir = Some(not_a_dir);
         let raw = serde_json::json!({"tool_input": {"plan": "a plan"}}).to_string();
         exec_hook_with(&args, HookHost::Claude, &raw);
+    }
+
+    /// Rules that cannot be read leave the plan unchecked: the notice names
+    /// the path and the session summary counts the round (#1110).
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_unreadable_rules_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let root = tempdir().unwrap();
+        let not_a_dir = root.path().join("rules-dir-is-a-file");
+        std::fs::write(&not_a_dir, "not a directory").unwrap();
+        let mut args = base_args();
+        args.repo = Some(root.path().to_path_buf());
+        args.rules_dir = Some(not_a_dir.clone());
+        let raw = serde_json::json!({
+            "session_id": "sess-plan-not-checked",
+            "tool_input": {"plan": "a plan"},
+        })
+        .to_string();
+
+        crate::cli::commands::check_engine::tests::take_emitted();
+        exec_hook_with(&args, HookHost::Claude, &raw);
+        let out = crate::cli::commands::check_engine::tests::take_emitted();
+
+        assert_eq!(out.len(), 1, "{out:?}");
+        let reply: serde_json::Value = serde_json::from_str(&out[0]).unwrap();
+        let notice = reply["systemMessage"].as_str().unwrap_or_default();
+        assert!(notice.starts_with("plan-check could not read"), "{notice}");
+        assert!(notice.contains("rules-dir-is-a-file"), "{notice}");
+        let stored = governance_session::load("sess-plan-not-checked", &not_a_dir);
+        assert_eq!(stored.checks.not_checked, 1);
+        assert_eq!(stored.last_check.unwrap().gate, "plan");
     }
 
     #[test]
