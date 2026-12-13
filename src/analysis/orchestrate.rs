@@ -393,11 +393,21 @@ actix-web = "4"
             r#"{"name": "web-app", "dependencies": {"react": "^18.0.0"}}"#,
         )
         .unwrap();
+        // Ordinary nested folders are part of the member, not projects of their own.
+        std::fs::create_dir_all(dir.path().join("apps/web/src/utils")).unwrap();
+        std::fs::create_dir_all(dir.path().join("apps/web/tests")).unwrap();
+        let source: String = (0..100)
+            .map(|i| format!("export const v{i} = {i};\n"))
+            .collect();
+        std::fs::write(dir.path().join("apps/web/src/index.ts"), source).unwrap();
 
         let result = run_static_analysis(dir.path()).unwrap();
 
         assert!(result.is_monorepo);
-        assert!(!result.projects.is_empty());
+        let paths: Vec<&str> = result.projects.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(paths, vec!["apps/web"]);
+        let loc: usize = result.projects[0].languages.iter().map(|l| l.loc).sum();
+        assert_eq!(loc, 100);
     }
 
     #[test]
