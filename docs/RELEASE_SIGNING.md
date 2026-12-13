@@ -87,6 +87,16 @@ Three things stand in the way:
 
 So signing a release of your own takes a code owner's approval, or admin rights on this repository, which can change the environment and the rulesets. The signature still catches a tarball or `SHA256SUMS` changed on a release page after the run, since nothing outside a release run can sign.
 
+## Plugin releases
+
+`release-sign` also signs releases of the [Actual.AI Plugin](https://github.com/actual-software/actual-plugin). Add `--product plugin` and name the plugin's own Cloud KMS key, whose key ring maintainers will find in the team's internal docs:
+
+```bash
+cargo run -p release-sign -- release v3.8.0 --product plugin --kms-key "projects/$PROJECT/locations/$LOCATION/keyRings/$PLUGIN_KEY_RING/cryptoKeys/release-signing-primary/cryptoKeyVersions/1"
+```
+
+It makes the same three checks against actual-plugin's release run and its one release page, verifies the signature against the keys in [`release-keys/plugin/`](../release-keys/plugin), and uploads it to that page, so `gh auth login` needs write access to actual-plugin. The two products never share a key, so a plugin signature doesn't verify as a CLI release, and the reverse. Without `--product`, the tool signs an actual-cli release.
+
 ## How the signature is made
 
 A minisign signature in the prehashed format holds two Ed25519 signatures: one over the BLAKE2b-512 digest of `SHA256SUMS`, and one over that signature followed by the trusted comment. Cloud KMS signs the exact bytes it's given (PureEdDSA), so `release-sign` makes two `asymmetricSign` calls and assembles the file. The 8-byte key id isn't covered by either signature: the tool attaches the id of whichever committed key the signature verifies against, checking it with the [minisign-verify](https://crates.io/crates/minisign-verify) crate. The tool's tests make the same file with a local Ed25519 key and check it with stock `minisign -V` and with minisign-verify. No test calls Cloud KMS.

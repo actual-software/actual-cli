@@ -1,6 +1,7 @@
-//! Signs a published actual-cli release's SHA256SUMS with the org's Cloud KMS
-//! key. docs/RELEASE_SIGNING.md covers when to run it, and the one-time setup
-//! of the signing keys is in the team's internal docs.
+//! Signs a published actual-cli or actual-plugin release's SHA256SUMS with
+//! that product's Cloud KMS key. docs/RELEASE_SIGNING.md covers when to run
+//! it, and the one-time setup of the signing keys is in the team's internal
+//! docs.
 
 mod github;
 mod keys;
@@ -21,11 +22,12 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::minisign::{Signer, TrustedKey};
+use crate::release::Product;
 
 #[derive(Parser)]
 #[command(
     name = "release-sign",
-    about = "Sign actual-cli releases with the org's Cloud KMS key (see docs/RELEASE_SIGNING.md)"
+    about = "Sign actual-cli and actual-plugin releases with their Cloud KMS keys (see docs/RELEASE_SIGNING.md)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -34,10 +36,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Check a published release against the run that built it, then sign its SHA256SUMS and upload the signature to both release pages
+    /// Check a published release against the run that built it, then sign its SHA256SUMS and upload the signature to its release pages
     Release {
         /// The release tag, such as v1.2.3
         tag: String,
+        /// Whose release it is; each product has its own repository and keys
+        #[arg(long, value_enum, default_value = "cli")]
+        product: Product,
         /// The Cloud KMS key version to sign with, by its full resource name
         #[arg(long, env = "RELEASE_SIGN_KMS_KEY", value_name = "KEY_VERSION")]
         kms_key: String,
@@ -54,6 +59,9 @@ enum Command {
     /// Sign a local file into FILE.minisig, as the setup's test step does
     SignFile {
         file: PathBuf,
+        /// Whose keys the signature must verify against
+        #[arg(long, value_enum, default_value = "cli")]
+        product: Product,
         /// The Cloud KMS key version to sign with, by its full resource name
         #[arg(long, env = "RELEASE_SIGN_KMS_KEY", value_name = "KEY_VERSION")]
         kms_key: String,
@@ -83,16 +91,18 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Release {
             tag,
+            product,
             kms_key,
             run,
             no_upload,
             out_dir,
         } => {
-            let keys = keys::committed()?;
+            let keys = keys::committed(product)?;
             release::check_tag(&tag)?;
             let signer = kms_signer(&kms_key)?;
             let work = tempfile::tempdir()?;
             let options = release::Options {
+                product,
                 tag,
                 run_id: run,
                 upload: !no_upload,
@@ -123,10 +133,14 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
-        Command::SignFile { file, kms_key } => {
-            let keys = keys::committed()?;
+        Command::SignFile {
+            file,
+            product,
+            kms_key,
+        } => {
+            let keys = keys::committed(product)?;
             let signer = kms_signer(&kms_key)?;
-            let out = sign_file(&signer, &keys, &file, now()?)?;
+            let out = sign_file(&signer, product, &keys, &file, now()?)?;
             println!("Wrote {}.", out.display());
         }
         Command::PublicKey { pem, key_id } => {
@@ -148,6 +162,7 @@ fn now() -> Result<u64> {
 
 fn sign_file(
     signer: &dyn Signer,
+    product: Product,
     keys: &[TrustedKey],
     file: &Path,
     timestamp: u64,
@@ -163,7 +178,7 @@ fn sign_file(
         &data,
         &format!("timestamp:{timestamp}\tfile:{name}"),
     )?;
-    let (key, text) = minisign::encode_for_trusted_key(&signature, &data, keys)?;
+    let (key, text) = minisign::encode_for_trusted_key(&signature, &data, product.name(), keys)?;
     let out = file.with_file_name(format!("{name}.minisig"));
     fs::write(&out, text).with_context(|| format!("writing {}", out.display()))?;
     eprintln!(
@@ -215,12 +230,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("signing-test.txt");
         fs::write(&file, "test\n").unwrap();
-        let out = sign_file(&signer, &keys, &file, 1_792_800_000).unwrap();
+        let out = sign_file(&signer, Product::Cli, &keys, &file, 1_792_800_000).unwrap();
         assert_eq!(out, dir.path().join("signing-test.txt.minisig"));
         let comment =
             minisign::verify(&fs::read_to_string(&out).unwrap(), b"test\n", &keys[0].key).unwrap();
         assert_eq!(comment, "timestamp:1792800000\tfile:signing-test.txt");
-        assert!(sign_file(&signer, &keys, &dir.path().join("missing"), 1).is_err());
+        assert!(sign_file(&signer, Product::Cli, &keys, &dir.path().join("missing"), 1).is_err());
     }
 
     #[test]
@@ -239,9 +254,37 @@ mod tests {
             Command::Release {
                 no_upload: true,
                 run: None,
+                product: Product::Cli,
                 ..
             }
         ));
+        let cli = Cli::try_parse_from([
+            "release-sign",
+            "release",
+            "v1.2.3",
+            "--product",
+            "plugin",
+            "--kms-key",
+            "x",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Release {
+                product: Product::Plugin,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from([
+            "release-sign",
+            "release",
+            "v1.2.3",
+            "--product",
+            "docs",
+            "--kms-key",
+            "x"
+        ])
+        .is_err());
         let cli = Cli::try_parse_from(["release-sign", "public-key", "--pem", "k.pem"]).unwrap();
         assert!(matches!(
             cli.command,
@@ -249,7 +292,13 @@ mod tests {
         ));
         let cli =
             Cli::try_parse_from(["release-sign", "sign-file", "f", "--kms-key", "x"]).unwrap();
-        assert!(matches!(cli.command, Command::SignFile { .. }));
+        assert!(matches!(
+            cli.command,
+            Command::SignFile {
+                product: Product::Cli,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -271,22 +320,29 @@ mod tests {
     }
 
     /// Placeholder keys stop it first, real keys stop it at the tag; neither reaches gcloud.
+    /// Each product reads its own key files.
     #[test]
     fn release_stops_before_gcloud_on_a_bad_tag() {
-        let release = Cli {
-            command: Command::Release {
-                tag: "main".into(),
-                kms_key: "projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1"
-                    .into(),
-                run: None,
-                no_upload: true,
-                out_dir: ".".into(),
-            },
-        };
-        let err = format!("{:#}", run(release).unwrap_err());
-        assert!(
-            err.contains("release-keys/primary.pub") || err.contains("isn't a release tag"),
-            "{err}"
-        );
+        for (product, key_file) in [
+            (Product::Cli, "release-keys/primary.pub"),
+            (Product::Plugin, "release-keys/plugin/primary.pub"),
+        ] {
+            let release = Cli {
+                command: Command::Release {
+                    tag: "main".into(),
+                    product,
+                    kms_key: "projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1"
+                        .into(),
+                    run: None,
+                    no_upload: true,
+                    out_dir: ".".into(),
+                },
+            };
+            let err = format!("{:#}", run(release).unwrap_err());
+            assert!(
+                err.contains(key_file) || err.contains("isn't a release tag"),
+                "{product:?}: {err}"
+            );
+        }
     }
 }

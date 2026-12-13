@@ -217,7 +217,7 @@ mod tests {
             name: "primary".into(),
             key: public,
         }];
-        let (key, _) = encode_for_trusted_key(&signature, data, &keys).unwrap();
+        let (key, _) = encode_for_trusted_key(&signature, data, "actual-cli", &keys).unwrap();
         assert_eq!(key.name, "primary");
         mock.assert();
     }
