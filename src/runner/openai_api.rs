@@ -8,42 +8,10 @@ use crate::error::{sanitize_server_lines, sanitize_server_text, ActualError};
 use crate::tailoring::types::TailoringOutput;
 
 use super::http_retry::{
-    backoff_secs, extract_error_body, parse_retry_after, RetryState, MAX_RATE_LIMIT_RETRIES,
+    backoff_secs, extract_error_body, map_request_error, parse_retry_after, RetryState,
+    MAX_RATE_LIMIT_RETRIES,
 };
 use super::subprocess::TailoringRunner;
-
-/// Map a `reqwest::Error` from `send()` into an [`ActualError`].
-///
-/// The `is_timeout` predicate allows tests to inject the timeout classification
-/// without requiring a real network roundtrip to produce a timed-out error.
-fn map_send_error_with<F>(e: reqwest::Error, timeout: Duration, is_timeout: F) -> ActualError
-where
-    F: Fn(&reqwest::Error) -> bool,
-{
-    if is_timeout(&e) {
-        ActualError::RunnerTimeout {
-            seconds: timeout.as_secs(),
-        }
-    } else {
-        ActualError::RunnerFailed {
-            message: format!("OpenAI API request failed: {e}"),
-            stderr: String::new(),
-        }
-    }
-}
-
-/// Map a `reqwest::Error` from `send()` into an [`ActualError`].
-fn map_send_error(e: reqwest::Error, timeout: Duration) -> ActualError {
-    map_send_error_with(e, timeout, |err| err.is_timeout())
-}
-
-/// Map a body-read error from `response.text().await` into an [`ActualError`].
-fn map_body_read_error(e: reqwest::Error) -> ActualError {
-    ActualError::RunnerFailed {
-        message: format!("Failed to read OpenAI API response body: {e}"),
-        stderr: String::new(),
-    }
-}
 
 /// Runner that uses the OpenAI Responses API with structured JSON output.
 ///
@@ -223,7 +191,7 @@ impl OpenAiApiRunner {
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| map_send_error(e, self.timeout))?;
+                .map_err(|e| map_request_error(e, self.timeout, "OpenAI API request failed"))?;
 
             let status = response.status();
 
@@ -300,7 +268,9 @@ impl OpenAiApiRunner {
 
             // Read body as text first so we can include it in errors if
             // JSON parsing fails.
-            let body_text = response.text().await.map_err(map_body_read_error)?;
+            let body_text = response.text().await.map_err(|e| {
+                map_request_error(e, self.timeout, "Failed to read OpenAI API response body")
+            })?;
 
             break serde_json::from_str::<ApiResponse>(&body_text).map_err(|e| {
                 let truncated = if body_text.len() > 2048 {
@@ -448,6 +418,7 @@ fn inject_additional_properties_false(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{one_request_server, ServerReply};
     use mockito::Server;
 
     /// Minimal valid [`TailoringOutput`] as a JSON string.
@@ -1449,10 +1420,9 @@ mod tests {
         mock.assert_async().await;
     }
 
-    // Test 17: network error (connection refused) maps to an error
+    // Test 17: connection refused maps to RunnerFailed, not a timeout
     #[tokio::test]
     async fn test_network_error_maps_to_subprocess_failed() {
-        // Point at a port that won't be listening.
         let runner = OpenAiApiRunner::new(
             "test-key".to_string(),
             "gpt-5.2".to_string(),
@@ -1465,115 +1435,63 @@ mod tests {
             .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
             .await;
 
-        // Either RunnerFailed or RunnerTimeout depending on OS behavior.
-        assert!(
-            matches!(
-                result,
-                Err(ActualError::RunnerFailed { .. }) | Err(ActualError::RunnerTimeout { .. })
+        match result {
+            Err(ActualError::RunnerFailed { message, .. }) => assert!(
+                message.starts_with("OpenAI API request failed: "),
+                "unexpected message: {message}"
             ),
-            "expected a network-related error, got: {:?}",
-            result
-        );
-    }
-
-    // Test 18a: map_send_error_with — non-timeout classifier → RunnerFailed
-    #[tokio::test]
-    async fn test_map_send_error_non_timeout() {
-        // Connection refused produces a reliable network error on loopback.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
-        let err = client
-            .get("http://127.0.0.1:1/test") // port 1 always refused
-            .send()
-            .await
-            .unwrap_err();
-
-        // Force is_timeout → false so we always hit the RunnerFailed branch.
-        let mapped = map_send_error_with(err, Duration::from_secs(10), |_| false);
-        match mapped {
-            ActualError::RunnerFailed { message, stderr } => {
-                assert!(
-                    message.contains("OpenAI API request failed"),
-                    "expected request-failed prefix in: {message}"
-                );
-                assert!(stderr.is_empty(), "expected empty stderr, got: {stderr}");
-            }
-            other => panic!("expected RunnerFailed, got: {:?}", other),
+            other => panic!("expected RunnerFailed, got: {other:?}"),
         }
     }
 
-    // Test 18b: map_send_error_with — timeout classifier → RunnerTimeout
-    #[tokio::test]
-    async fn test_map_send_error_timeout_branch() {
-        // Connection refused produces a reliable network error on loopback.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
-        let err = client
-            .get("http://127.0.0.1:1/test") // port 1 always refused
-            .send()
-            .await
-            .unwrap_err();
-
-        // Force is_timeout → true to exercise the RunnerTimeout branch regardless
-        // of how the OS classifies the underlying network error.
-        let mapped = map_send_error_with(err, Duration::from_secs(30), |_| true);
-        match mapped {
-            ActualError::RunnerTimeout { seconds } => {
-                assert_eq!(seconds, 30, "expected timeout duration forwarded");
-            }
-            other => panic!("expected RunnerTimeout, got: {:?}", other),
-        }
+    /// A runner with `timeout` pointed at a [`one_request_server`].
+    fn runner_for(url: String, timeout: Duration) -> OpenAiApiRunner {
+        OpenAiApiRunner::new("key".to_string(), "gpt-5.2".to_string(), timeout)
+            .expect("failed to build test runner")
+            .with_base_url(url)
     }
 
-    // Test 19: RunnerTimeout produced when reqwest times out before the server responds.
-    //
-    // We start a TCP server that accepts connections but never sends an HTTP response,
-    // then send a request with a 1ms timeout.  The timeout fires before the server
-    // responds, giving us a `reqwest::Error` with `is_timeout() == true`, which
-    // `map_send_error` should turn into `ActualError::RunnerTimeout`.
+    // Test 19: a timeout before the response headers is RunnerTimeout.
     #[tokio::test]
     async fn test_run_tailoring_request_timeout() {
-        use std::net::TcpListener;
-
-        // Bind a server socket on a free port.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        // Background task: accept one connection and hold it open for 2 seconds
-        // without writing any HTTP response.  The client will time out first.
-        tokio::task::spawn_blocking(move || {
-            let (_conn, _) = listener.accept().unwrap();
-            std::thread::sleep(std::time::Duration::from_secs(2));
-        });
-
-        // Use a 1ms timeout so the client times out almost immediately.
-        let runner = OpenAiApiRunner::new(
-            "key".to_string(),
-            "gpt-5.2".to_string(),
-            Duration::from_millis(1),
-        )
-        .expect("failed to build test runner")
-        .with_base_url(format!("http://{addr}"));
-
-        let result = runner
+        let url = one_request_server(ServerReply::Nothing).await;
+        let result = runner_for(url, Duration::from_millis(1))
             .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
             .await;
-
-        // On almost all environments this will be RunnerTimeout because the 1ms
-        // timer fires before we even get HTTP headers back from the silent server.
-        // In rare environments where the OS reports an error differently, we also
-        // accept RunnerFailed.
         assert!(
-            matches!(
-                result,
-                Err(ActualError::RunnerTimeout { .. }) | Err(ActualError::RunnerFailed { .. })
-            ),
-            "expected RunnerTimeout or RunnerFailed, got: {result:?}"
+            matches!(result, Err(ActualError::RunnerTimeout { .. })),
+            "expected RunnerTimeout, got: {result:?}"
         );
+    }
+
+    // Test 19b: a timeout while a 200 response's body is still arriving is
+    // RunnerTimeout with the configured seconds, as before the headers (#1123).
+    #[tokio::test]
+    async fn test_run_tailoring_body_timeout() {
+        let url = one_request_server(ServerReply::StallAfter(r#"{"id":"resp_test","#)).await;
+        let result = runner_for(url, Duration::from_secs(1))
+            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .await;
+        assert!(
+            matches!(result, Err(ActualError::RunnerTimeout { seconds: 1 })),
+            "expected RunnerTimeout {{ seconds: 1 }}, got: {result:?}"
+        );
+    }
+
+    // Test 19c: a 200 body cut short without a timeout stays RunnerFailed.
+    #[tokio::test]
+    async fn test_run_tailoring_body_closed_early() {
+        let url = one_request_server(ServerReply::CloseAfter(r#"{"id":"resp_test","#)).await;
+        let result = runner_for(url, Duration::from_secs(10))
+            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .await;
+        match result {
+            Err(ActualError::RunnerFailed { message, .. }) => assert!(
+                message.starts_with("Failed to read OpenAI API response body: "),
+                "unexpected message: {message}"
+            ),
+            other => panic!("expected RunnerFailed, got: {other:?}"),
+        }
     }
 
     // Test 20: with_base_url for a non-localhost (https) URL does not rebuild the client.
@@ -1655,26 +1573,6 @@ mod tests {
             reqwest::header::HeaderValue::from_static("not-a-number"),
         );
         assert_eq!(parse_retry_after(&headers), None);
-    }
-
-    // Test 22: map_body_read_error formats the error correctly
-    #[tokio::test]
-    async fn test_map_body_read_error_formats_message() {
-        // Obtain a reqwest::Error by sending a request to a dead port.
-        let client = reqwest::Client::builder().build().unwrap();
-        let err = client.get("http://127.0.0.1:1/").send().await.unwrap_err();
-
-        let mapped = map_body_read_error(err);
-        match mapped {
-            ActualError::RunnerFailed { message, stderr } => {
-                assert!(
-                    message.contains("Failed to read OpenAI API response body"),
-                    "expected body-read prefix in: {message}"
-                );
-                assert!(stderr.is_empty(), "expected empty stderr, got: {stderr}");
-            }
-            other => panic!("expected RunnerFailed, got: {:?}", other),
-        }
     }
 
     // Test 23: extract_error_body with Ok result truncates to max
