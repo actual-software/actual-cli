@@ -1446,21 +1446,6 @@ mod tests {
         exec_hook_with(&base_args(), HookHost::Claude, "{}");
     }
 
-    #[test]
-    fn test_exec_hook_with_reports_a_rules_directory_load_failure() {
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let home = tempdir().unwrap();
-        let _guards = isolated_config(&home);
-        let root = tempdir().unwrap();
-        let not_a_dir = root.path().join("rules-dir-is-a-file");
-        std::fs::write(&not_a_dir, "not a directory").unwrap();
-
-        let mut args = base_args();
-        args.rules_dir = Some(not_a_dir);
-        let raw = serde_json::json!({"tool_input": {"plan": "a plan"}}).to_string();
-        exec_hook_with(&args, HookHost::Claude, &raw);
-    }
-
     /// Rules that cannot be read leave the plan unchecked: the notice names
     /// the path and the session summary counts the round (#1110).
     #[cfg(feature = "telemetry")]
@@ -1506,8 +1491,20 @@ mod tests {
         let repo = tempdir().unwrap();
         let mut args = base_args();
         args.repo = Some(repo.path().to_path_buf());
-        let raw = serde_json::json!({"tool_input": {"plan": "a plan"}}).to_string();
+        let raw = serde_json::json!({
+            "session_id": "sess-plan-nothing-applies",
+            "tool_input": {"plan": "a plan"},
+        })
+        .to_string();
         exec_hook_with(&args, HookHost::Claude, &raw);
+
+        // Nothing to judge is a normal pass, not a missed check (#1110).
+        let stored = governance_session::load(
+            "sess-plan-nothing-applies",
+            &crate::rules::rules_dir(repo.path()),
+        );
+        assert_eq!(stored.checks.not_checked, 0);
+        assert!(stored.last_check.is_none());
     }
 
     #[test]
