@@ -124,11 +124,12 @@ impl Signature {
 pub fn encode_for_trusted_key<'a>(
     signature: &Signature,
     data: &[u8],
+    product: &str,
     keys: &'a [TrustedKey],
 ) -> Result<(&'a TrustedKey, String)> {
     for candidate in keys {
         let comment = format!(
-            "signature from the actual-cli {} release key",
+            "signature from the {product} {} release key",
             candidate.name
         );
         let text = signature.encode(candidate.key.key_id, &comment);
@@ -138,7 +139,7 @@ pub fn encode_for_trusted_key<'a>(
     }
     let names: Vec<&str> = keys.iter().map(|k| k.name.as_str()).collect();
     bail!(
-        "the KMS key's signature doesn't verify against the {} key in release-keys/, so it isn't a key this repository trusts",
+        "the KMS key's signature doesn't verify against the {product} {} key, so it isn't a key this repository trusts",
         names.join(" or ")
     )
 }
@@ -240,7 +241,7 @@ mod tests {
         let signer = LocalSigner::generate();
         let keys = [release_key("primary", &signer, [7; 8])];
         let signature = sign(&signer, DATA, COMMENT).unwrap();
-        let (key, text) = encode_for_trusted_key(&signature, DATA, &keys).unwrap();
+        let (key, text) = encode_for_trusted_key(&signature, DATA, "actual-cli", &keys).unwrap();
         assert_eq!(key.name, "primary");
         assert_eq!(verify(&text, DATA, &key.key).unwrap(), COMMENT);
         assert!(text
@@ -270,7 +271,7 @@ mod tests {
             release_key("spare", &spare, [2; 8]),
         ];
         let signature = sign(&spare, DATA, COMMENT).unwrap();
-        let (key, text) = encode_for_trusted_key(&signature, DATA, &keys).unwrap();
+        let (key, text) = encode_for_trusted_key(&signature, DATA, "actual-cli", &keys).unwrap();
         assert_eq!(key.name, "spare");
         assert!(verify(&text, DATA, &keys[1].key).is_ok());
         assert!(verify(&text, DATA, &keys[0].key).is_err());
@@ -282,10 +283,10 @@ mod tests {
         let other = LocalSigner::generate();
         let keys = [release_key("primary", &committed, [1; 8])];
         let signature = sign(&other, DATA, COMMENT).unwrap();
-        let err = encode_for_trusted_key(&signature, DATA, &keys).unwrap_err();
+        let err = encode_for_trusted_key(&signature, DATA, "actual-cli", &keys).unwrap_err();
         assert!(err
             .to_string()
-            .contains("doesn't verify against the primary key"));
+            .contains("doesn't verify against the actual-cli primary key"));
     }
 
     #[test]
