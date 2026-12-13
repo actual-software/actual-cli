@@ -6,12 +6,16 @@
 //! - [`parse_retry_after`]: parse a `Retry-After` header given in seconds
 //! - [`parse_retry_after_delay`]: parse a `Retry-After` header in either form
 //! - [`extract_error_body`]: read and truncate an HTTP error body
+//! - [`map_request_error`]: turn an API runner's request or body-read error
+//!   into a runner timeout or failure
 //! - [`backoff_secs`]: compute exponential backoff wait time
 //! - [`RetryState`]: track per-loop retry attempt state
 
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+
+use crate::error::ActualError;
 
 /// Maximum number of retries on HTTP 429 / 529 rate-limit responses.
 pub const MAX_RATE_LIMIT_RETRIES: u32 = 3;
@@ -74,6 +78,25 @@ pub fn extract_error_body(
             String::from_utf8_lossy(truncated).into_owned()
         }
         Err(e) => format!("<body read error: {e}>"),
+    }
+}
+
+/// Map an API runner's error from sending a request or reading a successful
+/// response's body into an [`ActualError`].
+///
+/// The client's `timeout` covers the whole request, body included, so a
+/// timeout at either point is [`ActualError::RunnerTimeout`]. Anything else
+/// is [`ActualError::RunnerFailed`] with `context` before the error.
+pub fn map_request_error(e: reqwest::Error, timeout: Duration, context: &str) -> ActualError {
+    if e.is_timeout() {
+        ActualError::RunnerTimeout {
+            seconds: timeout.as_secs(),
+        }
+    } else {
+        ActualError::RunnerFailed {
+            message: format!("{context}: {e}"),
+            stderr: String::new(),
+        }
     }
 }
 
