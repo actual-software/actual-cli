@@ -1282,14 +1282,17 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
             repository_path(absolute.to_str().unwrap(), &real),
             some("src/a.rs")
         );
-        let link_parent = tempdir().unwrap();
-        let link = link_parent.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let through_link = link.join("src/a.rs");
-        assert_eq!(
-            repository_path(through_link.to_str().unwrap(), &real),
-            some("src/a.rs")
-        );
+        #[cfg(unix)]
+        {
+            let link_parent = tempdir().unwrap();
+            let link = link_parent.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let through_link = link.join("src/a.rs");
+            assert_eq!(
+                repository_path(through_link.to_str().unwrap(), &real),
+                some("src/a.rs")
+            );
+        }
     }
 
     /// A path that leaves the checkout, climbs with `..` or runs past the

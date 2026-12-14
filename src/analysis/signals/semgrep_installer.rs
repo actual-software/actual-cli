@@ -2,6 +2,7 @@ use anyhow::{bail, Result};
 use futures_util::StreamExt;
 use sha2::Digest;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -128,6 +129,7 @@ pub(crate) async fn ensure_semgrep_core() -> Result<PathBuf> {
     // Write to temp path, set executable, atomic rename
     let tmp_path = cache_path.with_extension("tmp");
     std::fs::write(&tmp_path, &binary)?;
+    #[cfg(unix)]
     std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
     std::fs::rename(&tmp_path, &cache_path)?;
 
