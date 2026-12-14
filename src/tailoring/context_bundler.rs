@@ -711,6 +711,7 @@ mod tests {
     // Test 20b: read_file_truncated emits a warning when a file cannot be read (permission denied)
     #[tracing_test::traced_test]
     #[test]
+    #[cfg(unix)]
     fn test_read_file_truncated_unreadable_emits_warn() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new().unwrap();

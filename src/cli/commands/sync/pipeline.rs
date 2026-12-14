@@ -3582,6 +3582,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn test_find_existing_claude_md_unreadable_dir() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -3597,6 +3598,7 @@ mod tests {
 
     #[tracing_test::traced_test]
     #[test]
+    #[cfg(unix)]
     fn test_find_existing_claude_md_unreadable_file_emits_warn() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
