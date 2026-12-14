@@ -832,6 +832,35 @@ mod tests {
                 .count(),
             1
         );
+        // The same decision again is a likely duplicate: refused, with
+        // nothing written, until `--allow-duplicate` writes it (#1125).
+        let again = |extra: &[&str]| {
+            let mut args = vec![
+                "create",
+                "Use Redis",
+                "--policy",
+                "MUST: Use Redis for caching.",
+                "--root",
+                root.to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            exec_signed_in_at(&action(&args), root)
+        };
+        let err = again(&[]).unwrap_err();
+        assert!(matches!(err, ActualError::AdrDuplicate { .. }), "{err:?}");
+        assert_eq!(files::discover(root).decisions.len(), 1);
+        #[cfg(feature = "telemetry")]
+        assert_eq!(
+            sent(crate::telemetry::otlp::ADR_CREATED)["actual.adr.command.outcome"],
+            "duplicate"
+        );
+        again(&["--allow-duplicate"]).unwrap();
+        assert_eq!(files::discover(root).decisions.len(), 2);
+        #[cfg(feature = "telemetry")]
+        assert_eq!(
+            sent(crate::telemetry::otlp::ADR_CREATED)["actual.adr.command.outcome"],
+            "succeeded"
+        );
         // A flag only a connected repository takes is refused, with no login hint.
         let err = exec_signed_in_at(
             &action(&["create", "T", "--policy", "MUST: x", "--status", "draft"]),
