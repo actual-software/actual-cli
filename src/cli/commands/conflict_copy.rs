@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::adr_report;
-use super::governance_session::{self, Location, OverrideReasonCode};
+use super::governance_session::{self, Location, LoopState, OverrideReasonCode};
 use super::hook_host::HookHost;
 use crate::cli::args::RunnerChoice;
 use crate::rules::check::{ArtifactKind, CheckedRule, Verdict};
@@ -264,12 +264,18 @@ pub(super) fn locate(
 /// The conflicts `blocking` names, with their titles from the rule files,
 /// where each is in `diff` (a diff check), and whether that file is
 /// unchanged since the turn started (`turn_files`, from the turn's start).
+///
+/// `earlier` is the loop as the previous judged round left it. A rule
+/// whose earlier location's file has the same part of the diff now keeps
+/// that place, quote and reason, so a judge quoting another line of an
+/// unchanged file doesn't move the problem.
 pub(super) fn from_verdicts(
     blocking: &[&CheckedRule],
     rules_dir: &Path,
     root: &Path,
     diff: Option<&str>,
     turn_files: Option<&BTreeMap<String, String>>,
+    earlier: Option<&LoopState>,
 ) -> Vec<Conflict> {
     let keys: Vec<String> = blocking
         .iter()
@@ -278,26 +284,50 @@ pub(super) fn from_verdicts(
     let facts = rule_facts(rules_dir, &keys);
     let now_files = diff.map(super::impl_check::file_digests);
     let url = checkout_urls(root);
+    let earlier_turn = |file: &str| match (turn_files, &now_files) {
+        (Some(then), Some(now)) => then.get(file).is_some_and(|d| now.get(file) == Some(d)),
+        _ => false,
+    };
     blocking
         .iter()
         .zip(keys)
         .map(|(c, key)| {
             let fact = facts.get(&key);
-            let location = diff
-                .and_then(|diff| locate(&c.span, &c.statement, &c.files, diff))
-                .map(|(file, line)| {
-                    let earlier_turn = match (turn_files, &now_files) {
-                        (Some(then), Some(now)) => {
-                            then.get(&file).is_some_and(|d| now.get(&file) == Some(d))
-                        }
-                        _ => false,
-                    };
-                    Location {
-                        file: display(&file, PATH_MAX),
-                        line,
-                        earlier_turn,
-                    }
-                });
+            // `Location::file` is cleaned for display, so the file is found
+            // by its digest, which covers its path.
+            let kept = earlier.and_then(|earlier| {
+                let then = earlier.locations.get(&key)?;
+                let digest = then.digest.as_deref()?;
+                let (file, _) = now_files.as_ref()?.iter().find(|(file, d)| {
+                    d.as_str() == digest && display(file, PATH_MAX) == then.file
+                })?;
+                let location = Location {
+                    earlier_turn: earlier_turn(file),
+                    ..then.clone()
+                };
+                Some((
+                    location,
+                    earlier.reasons.get(&key).cloned().unwrap_or_default(),
+                ))
+            });
+            let (location, quote, reason) = match kept {
+                Some((location, reason)) => {
+                    let quote = location.quote.clone().unwrap_or_default();
+                    (Some(location), quote, reason)
+                }
+                None => {
+                    let location = diff
+                        .and_then(|diff| locate(&c.span, &c.statement, &c.files, diff))
+                        .map(|(file, line)| Location {
+                            file: display(&file, PATH_MAX),
+                            line,
+                            earlier_turn: earlier_turn(&file),
+                            digest: now_files.as_ref().and_then(|now| now.get(&file).cloned()),
+                            quote: Some(display(&c.span, QUOTE_MAX)),
+                        });
+                    (location, c.span.clone(), c.reason.clone())
+                }
+            };
             Conflict {
                 doc_slug: c.doc_slug.clone(),
                 rule_id: c.rule_id.clone(),
@@ -306,8 +336,8 @@ pub(super) fn from_verdicts(
                 statement: c.statement.clone(),
                 location,
                 url: url(fact.and_then(|f| f.3.as_deref())),
-                quote: c.span.clone(),
-                reason: c.reason.clone(),
+                quote,
+                reason,
                 needs_decision: c.verdict == Verdict::RequiresDecision,
                 key,
             }
@@ -786,6 +816,8 @@ mod tests {
             file: display("src/x\n.ts", 120),
             line: 3,
             earlier_turn: false,
+            digest: None,
+            quote: None,
         });
         let question = dialog_question(ArtifactKind::Diff, &[evil]);
         assert_eq!(question.lines().count(), 3, "{question}");
@@ -1004,6 +1036,8 @@ mod tests {
             file: "src/a.ts".to_string(),
             line: 2,
             earlier_turn: false,
+            digest: None,
+            quote: None,
         });
         assert_eq!(
             let_through(
@@ -1029,6 +1063,8 @@ mod tests {
             file: "src/a.ts".to_string(),
             line: 2,
             earlier_turn: true,
+            digest: None,
+            quote: None,
         });
         c.quote = "+  fetch(url)".to_string();
         let body = body(ArtifactKind::Diff, &[c]);
@@ -1144,6 +1180,8 @@ mod tests {
             file: file.to_string(),
             line: 1,
             earlier_turn: true,
+            digest: None,
+            quote: None,
         };
         let mut a = conflict("a", "R-1", "A");
         a.location = Some(at("src/a.ts"));

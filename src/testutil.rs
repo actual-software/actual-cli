@@ -146,3 +146,49 @@ pub fn write_executable_script(path: &std::path::Path, content: &[u8]) {
     let parent = path.parent().expect("test script path must have a parent");
     let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
 }
+
+/// What [`one_request_server`] does once it has read the request.
+pub enum ServerReply {
+    /// Never answer, so the client times out waiting for the headers.
+    Nothing,
+    /// Send 200 headers that promise more body than `body`, send `body`, and
+    /// keep the connection open, so the client times out reading the body.
+    StallAfter(&'static str),
+    /// The same headers and `body`, then close the connection, so reading the
+    /// body fails without a timeout.
+    CloseAfter(&'static str),
+}
+
+/// Serve one HTTP request on a local port and return its base URL.
+///
+/// An open connection is held until the client hangs up, so a test waits only
+/// for its own client's timeout.
+pub async fn one_request_server(reply: ServerReply) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 8192];
+        let _ = socket.read(&mut buf).await;
+        let (body, close) = match reply {
+            ServerReply::Nothing => (None, false),
+            ServerReply::StallAfter(body) => (Some(body), false),
+            ServerReply::CloseAfter(body) => (Some(body), true),
+        };
+        if let Some(body) = body {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                body.len() + 100
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+        }
+        if close {
+            return;
+        }
+        while matches!(socket.read(&mut buf).await, Ok(n) if n > 0) {}
+    });
+    url
+}

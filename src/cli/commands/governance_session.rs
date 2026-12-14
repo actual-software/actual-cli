@@ -193,6 +193,13 @@ pub struct Location {
     /// earlier turn left this conflict, and this turn didn't touch it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub earlier_turn: bool,
+    /// The digest of the file's part of the diff when the check found this,
+    /// so the next round keeps this place while that part is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// The judge's quote that found it, as the deny prints it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
 }
 
 /// How one check round ended, as the session row and the end-of-turn line

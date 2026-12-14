@@ -488,6 +488,13 @@ fn expand_glob_patterns(root: &Path, patterns: &[String]) -> Vec<ProjectInfo> {
         .max_depth(Some(MAX_WALK_DEPTH))
         .build();
 
+    // Match like npm, pnpm and Cargo: `*` stays within one folder and only
+    // `**` crosses `/`. (Rule-scope globs in src/rules/scope match differently.)
+    let match_options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..glob::MatchOptions::new()
+    };
+
     let mut projects = Vec::new();
     for entry in walker.flatten() {
         let path = entry.path();
@@ -511,12 +518,18 @@ fn expand_glob_patterns(root: &Path, patterns: &[String]) -> Vec<ProjectInfo> {
         }
 
         // Check if the relative path matches any inclusion glob pattern
-        if !inclusion_globs.iter().any(|g| g.matches(&rel)) {
+        if !inclusion_globs
+            .iter()
+            .any(|g| g.matches_with(&rel, match_options))
+        {
             continue;
         }
 
         // Check exclusion patterns
-        if exclusion_globs.iter().any(|g| g.matches(&rel)) {
+        if exclusion_globs
+            .iter()
+            .any(|g| g.matches_with(&rel, match_options))
+        {
             continue;
         }
 
@@ -2034,6 +2047,159 @@ mod tests {
         assert!(info.is_monorepo);
         assert_eq!(info.projects.len(), 1);
         assert_eq!(info.projects[0].path, "packages/app");
+    }
+
+    /// Two members with ordinary nested folders, plus a top-level `src`.
+    fn nested_members_fixture(root: &Path) {
+        for d in [
+            "src",
+            "packages/project-000/src/utils",
+            "packages/project-000/tests",
+            "packages/project-001/src",
+        ] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+    }
+
+    fn sorted_paths(projects: Vec<ProjectInfo>) -> Vec<String> {
+        let mut paths: Vec<String> = projects.into_iter().map(|p| p.path).collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn test_workspace_star_skips_nested_folders_for_every_workspace_type() {
+        let cases: [(&str, &[(&str, &str)], WorkspaceType); 5] = [
+            (
+                "npm",
+                &[("package.json", r#"{"workspaces": ["packages/*"]}"#)],
+                WorkspaceType::Npm,
+            ),
+            (
+                "pnpm",
+                &[("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n")],
+                WorkspaceType::Pnpm,
+            ),
+            (
+                "yarn",
+                &[
+                    (
+                        "package.json",
+                        r#"{"workspaces": {"packages": ["packages/*"]}}"#,
+                    ),
+                    ("yarn.lock", ""),
+                ],
+                WorkspaceType::Yarn,
+            ),
+            (
+                "lerna",
+                &[("lerna.json", r#"{"packages": ["packages/*"]}"#)],
+                WorkspaceType::Lerna,
+            ),
+            (
+                "cargo",
+                &[("Cargo.toml", "[workspace]\nmembers = [\"packages/*\"]\n")],
+                WorkspaceType::Cargo,
+            ),
+        ];
+        for (label, files, expected_type) in cases {
+            let dir = tempdir().unwrap();
+            nested_members_fixture(dir.path());
+            for (file, content) in files {
+                fs::write(dir.path().join(file), content).unwrap();
+            }
+            let info = detect_monorepo(dir.path()).unwrap();
+            assert_eq!(info.workspace_type, Some(expected_type), "{label}");
+            assert_eq!(
+                sorted_paths(info.projects),
+                vec!["packages/project-000", "packages/project-001"],
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_glob_expansion_star_stays_in_one_folder() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (
+                &["packages/*"],
+                &["packages/project-000", "packages/project-001"],
+            ),
+            (
+                &["packages/project-*"],
+                &["packages/project-000", "packages/project-001"],
+            ),
+            (&["packages/project-000"], &["packages/project-000"]),
+            // `**` still crosses folders.
+            (
+                &["packages/**"],
+                &[
+                    "packages/project-000",
+                    "packages/project-000/src",
+                    "packages/project-000/src/utils",
+                    "packages/project-000/tests",
+                    "packages/project-001",
+                    "packages/project-001/src",
+                ],
+            ),
+            (
+                &["packages/**/src"],
+                &["packages/project-000/src", "packages/project-001/src"],
+            ),
+            (
+                &["**/src"],
+                &[
+                    "packages/project-000/src",
+                    "packages/project-001/src",
+                    "src",
+                ],
+            ),
+            // Exclusions match the same way.
+            (
+                &["packages/*", "!packages/project-001"],
+                &["packages/project-000"],
+            ),
+            (
+                &["packages/**", "!**/tests"],
+                &[
+                    "packages/project-000",
+                    "packages/project-000/src",
+                    "packages/project-000/src/utils",
+                    "packages/project-001",
+                    "packages/project-001/src",
+                ],
+            ),
+            (
+                &["packages/**", "!packages/*/tests"],
+                &[
+                    "packages/project-000",
+                    "packages/project-000/src",
+                    "packages/project-000/src/utils",
+                    "packages/project-001",
+                    "packages/project-001/src",
+                ],
+            ),
+            // `!dir/*` removes only direct children.
+            (
+                &["packages/**", "!packages/project-000/*"],
+                &[
+                    "packages/project-000",
+                    "packages/project-000/src/utils",
+                    "packages/project-001",
+                    "packages/project-001/src",
+                ],
+            ),
+        ];
+        let dir = tempdir().unwrap();
+        nested_members_fixture(dir.path());
+        for (patterns, expected) in cases {
+            let patterns: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
+            assert_eq!(
+                sorted_paths(expand_glob_patterns(dir.path(), &patterns)),
+                expected.to_vec(),
+                "{patterns:?}"
+            );
+        }
     }
 
     #[test]
