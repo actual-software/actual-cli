@@ -1308,7 +1308,7 @@ pub struct AdrCreateArgs {
     pub repo: Option<String>,
 
     /// Save it even if the repository has decisions that look the same: in
-    /// Actual AI signed in, or under docs/adr/ signed out.
+    /// Actual AI, or under docs/adr/ when `create` writes there.
     #[arg(long)]
     pub allow_duplicate: bool,
 
