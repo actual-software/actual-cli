@@ -992,6 +992,32 @@ mod tests {
         assert_eq!(files_in(&tmp.path().join(DECISION_DIR)), 2);
     }
 
+    /// `adr check` leaves `docs/adr/drafts/` out, so a look-alike there
+    /// doesn't stop `create`.
+    #[test]
+    fn create_writes_a_decision_whose_only_look_alike_is_a_draft() {
+        let tmp = tempdir().unwrap();
+        let drafts = tmp.path().join(DECISION_DIR).join("drafts");
+        std::fs::create_dir_all(&drafts).unwrap();
+        std::fs::write(
+            drafts.join("0001-use-postgres.md"),
+            "# Use Postgres for storage\n\n## Decision\n\nWe store relational data in Postgres.\n",
+        )
+        .unwrap();
+        let written = write_new(
+            &new_args(
+                "Use Postgres for storage",
+                &["MUST: Store relational data in Postgres."],
+                &[],
+            ),
+            tmp.path(),
+            TODAY,
+            None,
+        )
+        .unwrap();
+        assert!(written.decision_file.exists());
+    }
+
     /// `create` compares with every decision doc `adr check` compares with,
     /// one with no ADR header included.
     #[test]
