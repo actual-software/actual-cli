@@ -12,6 +12,12 @@
 //! no ADR", because its gaps are not every area it worked in. A rule set
 //! holding no decision has no line.
 //!
+//! **A rule set that can't be read.** The checks still count their rounds
+//! then, as not checked, so the summary still shows them: the line is
+//! "couldn't read the rules", with the checks clause when there is one, and
+//! `--json` adds the read error as `rules_error`. X and Y are 0, since there is
+//! no rule set to count them against.
+//!
 //! **X and Y.** X is the decisions [`super::brief_ledger`] recorded as added to
 //! the context of this session's agents. Y is the decisions the rule set can
 //! add to context at all, [`ScopeIndex::decision_keys`]. Both use the key
@@ -38,10 +44,10 @@
 //! envelope's `cwd` follows the agent's `cd`, so [`StopEnvelope`] has no such
 //! field.
 //!
-//! **Fail open under `--claude-hook`.** An unreadable envelope, no session, a
-//! rule set that cannot be read, nothing new to say: each prints nothing and
-//! exits 0. There is no network, runner or model call, and a cold index is
-//! built on the spot, as `rules brief` builds it.
+//! **Fail open under `--claude-hook`.** An unreadable envelope, no session,
+//! nothing new to say: each prints nothing and exits 0. There is no network,
+//! runner or model call, and a cold index is built on the spot, as `rules
+//! brief` builds it.
 //!
 //! [`ScopeIndex::decision_keys`]: crate::rules::scope::ScopeIndex::decision_keys
 
@@ -85,6 +91,9 @@ struct SummaryJson<'a> {
     last_check: Option<LastCheck>,
     /// What plain output prints, or `null` when it prints nothing.
     line: Option<String>,
+    /// Why the rule set couldn't be read, when it couldn't. X and Y are then 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules_error: Option<String>,
 }
 
 pub fn exec(args: &SessionArgs) -> Result<(), ActualError> {
@@ -155,12 +164,13 @@ fn hook_line(raw: &str, args: &SessionSummaryArgs) -> Option<String> {
     {
         return None;
     }
-    let decisions = rule_set_decisions(&root, &rules_dir).ok()?;
-    due(&recorded, &decisions, &session)?;
+    // A rule set that can't be read still shows the checks (#1140).
+    let decisions = rule_set_decisions(&root, &rules_dir).ok();
+    due(&recorded, decisions.as_ref(), &session)?;
 
     let mut shown = None;
     brief_ledger::update(&dir, &key, |ledger| {
-        shown = due(ledger, &decisions, &session);
+        shown = due(ledger, decisions.as_ref(), &session);
         if shown.is_some() {
             ledger.last_reported = shown;
         }
@@ -176,7 +186,12 @@ fn direct_output(
     args: &SessionSummaryArgs,
 ) -> Result<Option<String>, ActualError> {
     let (root, rules_dir) = locate(args);
-    let decisions = rule_set_decisions(&root, &rules_dir)?;
+    // A rule set that can't be read still shows the checks, and `--json` says
+    // why (#1140).
+    let (decisions, rules_error) = match rule_set_decisions(&root, &rules_dir) {
+        Ok(decisions) => (Some(decisions), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
     let recorded = brief_ledger::ledger_dir()
         .map(|dir| {
             brief_ledger::load(
@@ -189,10 +204,13 @@ fn direct_output(
         })
         .unwrap_or_default();
     let session = governance_session::load(session_id, &rules_dir);
-    let now = counts(&recorded, &decisions, &session);
+    let now = counts(&recorded, decisions.as_ref(), &session);
 
     if args.json {
-        let counted: Vec<&str> = added(&recorded, &decisions).map(String::as_str).collect();
+        let counted: Vec<&str> = decisions
+            .as_ref()
+            .map(|decisions| added(&recorded, decisions).map(String::as_str).collect())
+            .unwrap_or_default();
         let json = serde_json::to_string_pretty(&SummaryJson {
             x: now.added,
             y: now.available,
@@ -205,6 +223,7 @@ fn direct_output(
             turn: session.turn,
             last_check: session.last_check.clone(),
             line: line(now),
+            rules_error,
         })
         .expect("session summary is serializable — this is a programmer error");
         return Ok(Some(json));
@@ -264,21 +283,24 @@ fn checks_of(session: &GovernanceSession) -> (CheckCounts, usize, usize) {
 }
 
 /// X, Y, the gaps, the covered folders and the checks for one record against
-/// one rule set.
+/// one rule set, or against none when it couldn't be read.
 fn counts(
     recorded: &BriefLedger,
-    decisions: &BTreeSet<String>,
+    decisions: Option<&BTreeSet<String>>,
     session: &GovernanceSession,
 ) -> Reported {
     let (checks, exceptions, from_terminal) = checks_of(session);
+    let none = BTreeSet::new();
+    let rule_set = decisions.unwrap_or(&none);
     Reported {
-        added: added(recorded, decisions).count(),
-        available: decisions.len(),
+        added: added(recorded, rule_set).count(),
+        available: rule_set.len(),
         gaps: recorded.gaps().count(),
         covered: recorded.covered_folders.len(),
         checks,
         exceptions,
         from_terminal,
+        rules_unreadable: decisions.is_none(),
     }
 }
 
@@ -287,7 +309,7 @@ fn counts(
 /// the counts last shown.
 fn due(
     recorded: &BriefLedger,
-    decisions: &BTreeSet<String>,
+    decisions: Option<&BTreeSet<String>>,
     session: &GovernanceSession,
 ) -> Option<Reported> {
     let now = counts(recorded, decisions, session);
@@ -299,8 +321,18 @@ fn due(
 }
 
 /// The summary line for `counts`, or `None` when the rule set holds no
-/// decision.
+/// decision. When it couldn't be read, the line says so, beside the checks.
 fn line(counts: Reported) -> Option<String> {
+    if counts.rules_unreadable {
+        let clauses: Vec<String> = [
+            Some("couldn't read the rules".to_string()),
+            checks_clause(counts),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        return Some(format!("Actual AI: {}", clauses.join(" · ")));
+    }
     if counts.available == 0 {
         return None;
     }
@@ -475,6 +507,29 @@ mod tests {
         brief_ledger::record_folder(&dir, &key, folder, covered);
     }
 
+    /// Count `n` rounds in session `s1` that couldn't be checked, as
+    /// `plan-check` and `impl-check` do when the rules can't be read.
+    fn not_checked(rules_dir: &Path, n: usize) {
+        for _ in 0..n {
+            governance_session::record_check(
+                "s1",
+                rules_dir,
+                crate::rules::check::ArtifactKind::Plan,
+                governance_session::CheckOutcome::NotChecked,
+                Vec::new(),
+                (0, 0),
+            );
+        }
+    }
+
+    /// A repository whose rules folder is a file, so it can't be read.
+    fn repo_with_unreadable_rules() -> TempDir {
+        let root = tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".actual")).unwrap();
+        std::fs::write(crate::rules::rules_dir(root.path()), "not a directory").unwrap();
+        root
+    }
+
     fn recorded(root: &Path) -> BriefLedger {
         let rules_dir = key_dir(root);
         brief_ledger::load(
@@ -513,6 +568,7 @@ mod tests {
             checks: Default::default(),
             exceptions: 0,
             from_terminal: 0,
+            rules_unreadable: false,
         })
     }
 
@@ -574,6 +630,7 @@ mod tests {
                 checks: Default::default(),
                 exceptions: 0,
                 from_terminal: 0,
+                rules_unreadable: false,
             };
             assert_eq!(line(counts).as_deref(), Some(expected), "{counts:?}");
         }
@@ -618,6 +675,7 @@ mod tests {
             checks: checks(3, 1, 1, 2),
             exceptions: 1,
             from_terminal: 0,
+            rules_unreadable: false,
         };
         assert_eq!(
             line(all).as_deref(),
@@ -680,6 +738,31 @@ mod tests {
         }
     }
 
+    /// A rule set that couldn't be read says so, beside the checks when
+    /// there are any (#1140).
+    #[test]
+    fn test_the_line_says_when_the_rules_could_not_be_read() {
+        let unreadable = Reported {
+            rules_unreadable: true,
+            ..Reported::default()
+        };
+        assert_eq!(
+            line(unreadable).as_deref(),
+            Some("Actual AI: couldn't read the rules")
+        );
+        let with_checks = Reported {
+            checks: governance_session::CheckCounts {
+                not_checked: 2,
+                ..Default::default()
+            },
+            ..unreadable
+        };
+        assert_eq!(
+            line(with_checks).as_deref(),
+            Some("Actual AI: couldn't read the rules · checks: 2 not checked")
+        );
+    }
+
     // ── the hook ─────────────────────────────────────────────────────────
 
     /// The first response after a decision is briefed shows the count, and
@@ -704,6 +787,7 @@ mod tests {
                     checks: Default::default(),
                     exceptions: 0,
                     from_terminal: 0,
+                    rules_unreadable: false,
                 })
             );
             assert_eq!(hook_line(&stop("s1"), &hook_args(root.path())), None);
@@ -788,6 +872,7 @@ mod tests {
                     checks: Default::default(),
                     exceptions: 0,
                     from_terminal: 0,
+                    rules_unreadable: false,
                 })
             );
             assert_eq!(hook_line(&stop("s1"), &hook_args(root.path())), None);
@@ -831,6 +916,7 @@ mod tests {
                     checks: Default::default(),
                     exceptions: 0,
                     from_terminal: 0,
+                    rules_unreadable: false,
                 })
             );
             assert_eq!(hook_line(&stop("s1"), &hook_args(root.path())), None);
@@ -946,6 +1032,7 @@ mod tests {
                     checks: Default::default(),
                     exceptions: 0,
                     from_terminal: 0,
+                    rules_unreadable: false,
                 })
             );
         });
@@ -1008,16 +1095,50 @@ mod tests {
         });
     }
 
-    /// A rule set that cannot be read is silence under the hook, not an error.
+    /// A rule set that cannot be read, with no check counted, is silence
+    /// under the hook, not an error: there is nothing new to say.
     #[test]
-    fn test_an_unreadable_rule_set_is_silent_under_the_hook() {
+    fn test_an_unreadable_rule_set_with_no_checks_is_silent_under_the_hook() {
         with_scratch_config(|| {
-            let root = tempdir().unwrap();
-            std::fs::create_dir_all(root.path().join(".actual")).unwrap();
-            std::fs::write(crate::rules::rules_dir(root.path()), "not a directory").unwrap();
+            let root = repo_with_unreadable_rules();
             brief(root.path(), &["Adopt RS256"]);
 
             assert_eq!(hook_line(&stop("s1"), &hook_args(root.path())), None);
+        });
+    }
+
+    /// The rounds the checks counted as not checked because the rules couldn't
+    /// be read are shown under the hook once, with the reason (#1140).
+    #[test]
+    fn test_the_hook_shows_checks_when_the_rules_cannot_be_read() {
+        with_scratch_config(|| {
+            let root = repo_with_unreadable_rules();
+            not_checked(&crate::rules::rules_dir(root.path()), 2);
+
+            assert_eq!(
+                hook_line(&stop("s1"), &hook_args(root.path())).as_deref(),
+                Some("Actual AI: couldn't read the rules · checks: 2 not checked")
+            );
+            assert!(
+                recorded(root.path())
+                    .last_reported
+                    .unwrap()
+                    .rules_unreadable
+            );
+            assert_eq!(hook_line(&stop("s1"), &hook_args(root.path())), None);
+
+            // Readable again, the same counts are a different line, so it shows.
+            std::fs::remove_file(crate::rules::rules_dir(root.path())).unwrap();
+            std::fs::create_dir_all(crate::rules::rules_dir(root.path())).unwrap();
+            std::fs::write(
+                crate::rules::rules_dir(root.path()).join("provider-pinning.md"),
+                PINNING,
+            )
+            .unwrap();
+            assert_eq!(
+                hook_line(&stop("s1"), &hook_args(root.path())).as_deref(),
+                Some("Actual AI: 0 of 1 ADR added to context · checks: 2 not checked")
+            );
         });
     }
 
@@ -1299,17 +1420,48 @@ mod tests {
         });
     }
 
-    /// Outside the hook a rule set that cannot be read is an error, so a
-    /// person debugging sees why there is no count.
+    /// Direct mode with a rule set that cannot be read still shows the checks,
+    /// says why there is no count, and `--json` names the read error (#1140).
     #[test]
-    fn test_direct_mode_reports_an_unreadable_rule_set() {
+    fn test_direct_mode_reports_an_unreadable_rule_set_beside_the_checks() {
         with_scratch_config(|| {
             let root = tempdir().unwrap();
+            let rules_dir = root.path().join("rules-is-a-file");
+            std::fs::write(&rules_dir, "not a directory").unwrap();
+            not_checked(&rules_dir, 2);
             let mut args = direct_args(root.path());
-            args.rules_dir = Some(root.path().join("rules-is-a-file"));
-            std::fs::write(args.rules_dir.as_ref().unwrap(), "not a directory").unwrap();
+            args.rules_dir = Some(rules_dir.clone());
 
-            assert!(direct_output("s1", &args).is_err());
+            assert_eq!(
+                direct_output("s1", &args).unwrap().as_deref(),
+                Some("Actual AI: couldn't read the rules · checks: 2 not checked")
+            );
+
+            args.json = true;
+            let report: serde_json::Value =
+                serde_json::from_str(&direct_output("s1", &args).unwrap().unwrap()).unwrap();
+            assert_eq!(
+                (report["x"].as_u64(), report["y"].as_u64()),
+                (Some(0), Some(0))
+            );
+            assert_eq!(report["checks"]["not_checked"], 2);
+            assert_eq!(report["last_check"]["gate"], "plan");
+            assert_eq!(
+                report["line"],
+                "Actual AI: couldn't read the rules · checks: 2 not checked"
+            );
+            let error = report["rules_error"].as_str().unwrap();
+            assert!(error.contains("rules-is-a-file"), "{error}");
+            assert_eq!(recorded(root.path()).last_reported, None);
+        });
+    }
+
+    /// A readable rule set adds no `rules_error` to `--json`.
+    #[test]
+    fn test_direct_mode_json_has_no_rules_error_when_the_rules_are_read() {
+        with_scratch_config(|| {
+            let root = repo();
+            assert!(json(root.path()).get("rules_error").is_none());
         });
     }
 
