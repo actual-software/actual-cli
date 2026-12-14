@@ -173,6 +173,12 @@ pub struct Reported {
     /// How many of those were recorded from a terminal, not in the session.
     #[serde(default)]
     pub from_terminal: usize,
+    /// The rule set couldn't be read when these were counted, so `added` and
+    /// `available` are 0 and the line says the rules couldn't be read.
+    /// Defaulted for a record written before it existed, and left out when
+    /// false so such a record is written as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rules_unreadable: bool,
 }
 
 /// The directory the records live in, under the user's config directory.
@@ -738,6 +744,23 @@ pub(super) mod tests {
 
     /// What the user was last shown survives later decisions, which the
     /// summary needs in order to tell a changed count from a repeated one.
+    /// `rules_unreadable` is left out of a record when false, so a record is
+    /// written as before, and one written without it reads as false.
+    #[test]
+    fn test_rules_unreadable_is_written_only_when_true() {
+        let readable = Reported::default();
+        let text = serde_json::to_string(&readable).unwrap();
+        assert!(!text.contains("rules_unreadable"), "{text}");
+        assert_eq!(serde_json::from_str::<Reported>(&text).unwrap(), readable);
+
+        let unreadable = Reported {
+            rules_unreadable: true,
+            ..Reported::default()
+        };
+        let text = serde_json::to_string(&unreadable).unwrap();
+        assert_eq!(serde_json::from_str::<Reported>(&text).unwrap(), unreadable);
+    }
+
     #[test]
     fn test_last_reported_survives_a_later_decision() {
         let dir = tempdir().unwrap();
@@ -749,6 +772,7 @@ pub(super) mod tests {
             checks: Default::default(),
             exceptions: 0,
             from_terminal: 0,
+            rules_unreadable: false,
         };
         record(dir.path(), &key("s1"), ["Adopt RS256"]);
         update(dir.path(), &key("s1"), |ledger| {
@@ -970,6 +994,7 @@ pub(super) mod tests {
                 checks: Default::default(),
                 exceptions: 0,
                 from_terminal: 0,
+                rules_unreadable: false,
             })
         );
         assert_eq!(folders(dir.path(), &key("s1")).1, ["infra/terraform"]);
