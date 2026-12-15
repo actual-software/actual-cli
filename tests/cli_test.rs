@@ -625,6 +625,8 @@ fn test_sync_help_shows_all_flags() {
         .args(["adr-bot", "--help"])
         .assert()
         .success()
+        .stdout(predicate::str::contains("Deprecated:"))
+        .stdout(predicate::str::contains("actual adr create"))
         .stdout(predicate::str::contains("--dry-run"))
         .stdout(predicate::str::contains("--full"))
         .stdout(predicate::str::contains("--force"))
