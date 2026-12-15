@@ -1,7 +1,7 @@
-use std::io::Write;
 use std::path::Path;
 
 use crate::cli::args::{ConfigAction, ConfigArgs};
+use crate::cli::commands::write_stdout;
 use crate::config;
 use crate::error::ActualError;
 
@@ -72,15 +72,11 @@ fn set_for_repo(cfg: &mut config::Config, key: &str, value: &str) -> Result<(), 
 
 fn run_with_path(args: &ConfigArgs, path: &Path) -> Result<(), ActualError> {
     match &args.action {
-        ConfigAction::Path => {
-            println!("{}", path.display());
-            Ok(())
-        }
+        ConfigAction::Path => write_stdout(format_args!("{}\n", path.display())),
         ConfigAction::Show => {
             let cfg = config::paths::load_from(path)?;
             let yaml = serialize_config_for_display(&cfg)?;
-            print!("{}", redact_yaml(&yaml));
-            std::io::stdout().flush().ok();
+            write_stdout(format_args!("{}", redact_yaml(&yaml)))?;
             if has_any_api_key(&cfg) {
                 eprintln!(
                     "\nNote: API keys are stored as plaintext in ~/.actualai/actual/config.yaml \
@@ -107,8 +103,7 @@ fn run_with_path(args: &ConfigArgs, path: &Path) -> Result<(), ActualError> {
             } else {
                 args.value.clone()
             };
-            println!("Set {} = {}", args.key, display_value);
-            Ok(())
+            write_stdout(format_args!("Set {} = {}\n", args.key, display_value))
         }
     }
 }

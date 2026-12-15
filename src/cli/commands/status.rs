@@ -9,6 +9,7 @@ use crate::cli::args::StatusArgs;
 use crate::cli::commands::auth::check_auth_with_timeout;
 use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::commands::whoami::expired_note;
+use crate::cli::commands::write_stdout;
 use crate::cli::ui::header::{render_header_bar, AuthDisplay};
 use crate::cli::ui::panel::Panel;
 use crate::cli::ui::term_size;
@@ -39,8 +40,7 @@ fn load_and_run(args: &StatusArgs) -> Result<(), ActualError> {
         config_exists,
         &cwd,
         &output_format,
-    );
-    Ok(())
+    )
 }
 
 /// Attempt to detect authentication status gracefully with a timeout.
@@ -67,7 +67,7 @@ fn run_status(
     config_exists: bool,
     cwd: &Path,
     output_format: &OutputFormat,
-) {
+) -> Result<(), ActualError> {
     // Single terminal_width() query — term_size uses crossterm which makes no fd distinction,
     // so stdout and stderr always return the same value; one variable suffices.
     let width = term_size::terminal_width();
@@ -81,28 +81,32 @@ fn run_status(
     );
 
     // Config panel
-    println!(
-        "{}",
+    write_stdout(format_args!(
+        "{}\n",
         format_config_section(cfg, config_path, config_exists, args.verbose, width)
-    );
+    ))?;
 
     // Actual AI sign-in panel (the header bar shows the Claude Code login)
-    println!(
-        "{}",
+    write_stdout(format_args!(
+        "{}\n",
         format_sign_in_section(store::load(), Utc::now(), width)
-    );
+    ))?;
 
     // Output files panel (format-aware)
-    println!("{}", format_output_files_section(cwd, output_format, width));
+    write_stdout(format_args!(
+        "{}\n",
+        format_output_files_section(cwd, output_format, width)
+    ))?;
 
     // Verbose details panel
     if args.verbose {
         let cached_analysis = crate::config::cache_file::load_analysis(config_path);
-        println!(
-            "{}",
+        write_stdout(format_args!(
+            "{}\n",
             format_verbose_section(cfg, cached_analysis.as_ref(), width)
-        );
+        ))?;
     }
+    Ok(())
 }
 
 fn format_config_section(
@@ -1301,7 +1305,8 @@ mod tests {
             true,
             dir.path(),
             &OutputFormat::ClaudeMd,
-        );
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1316,6 +1321,7 @@ mod tests {
             true,
             dir.path(),
             &OutputFormat::ClaudeMd,
-        );
+        )
+        .unwrap();
     }
 }

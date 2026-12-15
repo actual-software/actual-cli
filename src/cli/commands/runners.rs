@@ -1,4 +1,5 @@
 use crate::cli::args::RunnerChoice;
+use crate::cli::commands::write_stdout;
 use crate::cli::ui::panel::Panel;
 use crate::cli::ui::term_size;
 use crate::error::ActualError;
@@ -44,8 +45,7 @@ fn runner_infos() -> Vec<RunnerInfo> {
 
 pub fn exec() -> Result<(), ActualError> {
     let width = term_size::terminal_width();
-    println!("{}", format_runners_panel(width));
-    Ok(())
+    write_stdout(format_args!("{}\n", format_runners_panel(width)))
 }
 
 fn format_runners_panel(width: usize) -> String {

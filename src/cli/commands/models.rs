@@ -3,6 +3,7 @@
 //! Prints known model names grouped by runner family so users can discover
 //! valid values for `--model` / `actual config set model`.
 
+use crate::cli::commands::write_stdout;
 use crate::config::types::DEFAULT_OPENAI_MODEL;
 use crate::error::ActualError;
 
@@ -183,18 +184,25 @@ pub fn exec(no_fetch: bool) -> Result<(), ActualError> {
         (openai, anthropic)
     };
 
-    run_models(no_fetch, &live_openai, &live_anthropic);
-    Ok(())
+    run_models(no_fetch, &live_openai, &live_anthropic)
 }
 
-fn run_models(no_fetch: bool, live_openai: &[String], live_anthropic: &[String]) {
-    println!("Known models by runner\n");
-    println!("  (default) marks the model used when none is configured");
-    println!("  Set with: actual config set model <name>\n");
+fn run_models(
+    no_fetch: bool,
+    live_openai: &[String],
+    live_anthropic: &[String],
+) -> Result<(), ActualError> {
+    write_stdout(format_args!("Known models by runner\n\n"))?;
+    write_stdout(format_args!(
+        "  (default) marks the model used when none is configured\n"
+    ))?;
+    write_stdout(format_args!(
+        "  Set with: actual config set model <name>\n\n"
+    ))?;
 
     for family in RUNNER_FAMILIES {
         let runners_str = family.runners.join(", ");
-        println!("  {} ({})", family.name, runners_str);
+        write_stdout(format_args!("  {} ({})\n", family.name, runners_str))?;
 
         // Determine which live list applies to this family
         let live_for_family: &[String] = if family.runners.contains(&"openai-api") {
@@ -210,8 +218,11 @@ fn run_models(no_fetch: bool, live_openai: &[String], live_anthropic: &[String])
         for model in family.models {
             let default_tag = if model.is_default { " (default)" } else { "" };
             match model.note {
-                Some(note) => println!("    {}{}  — {}", model.id, default_tag, note),
-                None => println!("    {}{}", model.id, default_tag),
+                Some(note) => write_stdout(format_args!(
+                    "    {}{}  — {}\n",
+                    model.id, default_tag, note
+                ))?,
+                None => write_stdout(format_args!("    {}{}\n", model.id, default_tag))?,
             }
         }
 
@@ -220,7 +231,7 @@ fn run_models(no_fetch: bool, live_openai: &[String], live_anthropic: &[String])
             family.models.iter().map(|m| m.id).collect();
         for id in live_for_family {
             if !static_ids.contains(id.as_str()) {
-                println!("    {id}  + (live)");
+                write_stdout(format_args!("    {id}  + (live)\n"))?;
             }
         }
 
@@ -235,9 +246,9 @@ fn run_models(no_fetch: bool, live_openai: &[String], live_anthropic: &[String])
             None
         };
         let provenance = provenance_line(family, no_fetch, live_for_family, timestamp);
-        println!("  {provenance}");
-        println!();
+        write_stdout(format_args!("  {provenance}\n\n"))?;
     }
+    Ok(())
 }
 
 fn provenance_line(
@@ -658,14 +669,14 @@ mod tests {
     #[test]
     fn test_run_models_no_fetch() {
         // Should not panic; no live models passed in
-        run_models(true, &[], &[]);
+        run_models(true, &[], &[]).unwrap();
     }
 
     #[test]
     fn test_run_models_with_live_models() {
         let openai = vec!["gpt-new-xyz".to_string()];
         let anthropic = vec!["claude-new-xyz".to_string()];
-        run_models(false, &openai, &anthropic);
+        run_models(false, &openai, &anthropic).unwrap();
     }
 
     // --- provenance_line() tests ---

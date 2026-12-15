@@ -20,6 +20,7 @@ use super::enforcement_log::{self, Decision, Gate, Mode, Round};
 use super::governance_session::{self, AuditEntry, AuditKind, OverrideReasonCode};
 use super::rules_brief;
 use crate::cli::args::{Since, StatsArgs};
+use crate::cli::commands::write_stdout;
 use crate::error::ActualError;
 use crate::rules::check::Verdict;
 
@@ -92,8 +93,7 @@ pub fn exec(args: &StatsArgs) -> Result<(), ActualError> {
         repo.as_deref(),
         enforcement_log::enabled(),
     );
-    println!("{}", render(&report, args.json));
-    Ok(())
+    write_stdout(format_args!("{}\n", render(&report, args.json)))
 }
 
 fn in_repo(rules_dir: &str, repo: Option<&Path>) -> bool {

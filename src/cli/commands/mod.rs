@@ -22,6 +22,7 @@ pub(crate) mod check_engine;
 mod check_telemetry;
 mod codex_paths;
 mod codex_rollout;
+#[deny(clippy::print_stdout)]
 pub mod config;
 mod conflict_copy;
 pub mod create_token;
@@ -33,6 +34,7 @@ mod impl_check_hook;
 pub mod login;
 pub mod logout;
 pub mod mint_token;
+#[deny(clippy::print_stdout)]
 pub mod models;
 #[cfg(feature = "telemetry")]
 mod override_telemetry;
@@ -45,20 +47,25 @@ pub mod rules;
 pub mod rules_brief;
 pub mod rules_rank;
 pub mod rules_scope;
+#[deny(clippy::print_stdout)]
 pub mod runners;
 pub mod self_update;
 pub mod session_end;
 pub mod session_summary;
 #[cfg(feature = "telemetry")]
 mod session_usage;
+#[deny(clippy::print_stdout)]
 pub mod stats;
+#[deny(clippy::print_stdout)]
 pub mod status;
 pub mod sync;
 pub(crate) mod sync_kb_poller;
 pub(crate) mod sync_wiring;
 pub(crate) mod task_rank;
 pub mod telemetry_flush;
+#[deny(clippy::print_stdout)]
 pub mod version;
+#[deny(clippy::print_stdout)]
 pub mod whoami;
 
 /// Non-hidden directory names to skip when walking the file tree for
@@ -166,6 +173,29 @@ fn walk_for_cursor_rules(dir: &Path, results: &mut Vec<PathBuf>) {
     }
 }
 
+/// Write a command's output to stdout. `println!` panics when stdout is a
+/// closed pipe or a full disk; this returns the failure instead, as an
+/// [`ActualError::IoError`] (exit 5) that keeps the OS error's kind, so
+/// [`handle_result`] can tell a reader that stopped reading from a real
+/// write failure.
+pub(crate) fn write_stdout(args: std::fmt::Arguments<'_>) -> Result<(), ActualError> {
+    use std::io::Write;
+
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_fmt(args)
+        .and_then(|()| stdout.flush())
+        .map_err(|e| {
+            let reason = if e.kind() == std::io::ErrorKind::StorageFull {
+                "the disk is full. Free up space and run it again".to_string()
+            } else {
+                e.to_string()
+            };
+            std::io::Error::new(e.kind(), format!("couldn't write the output: {reason}"))
+        })?;
+    Ok(())
+}
+
 /// Convert a command result to an exit code, printing any error to stderr.
 ///
 /// Renders a styled error panel (including an optional hint) and returns the
@@ -180,6 +210,13 @@ pub fn handle_result(result: Result<(), ActualError>) -> i32 {
     match result {
         Ok(()) => 0,
         Err(ActualError::Reported(code)) => code,
+        // The program reading the output stopped reading, as `| head` does:
+        // it left on purpose, so no panel, but still exit 5 so a pipeline
+        // under `pipefail` can't read a lost result as success. Any output
+        // written to a closed pipe that returns its error lands here.
+        Err(ActualError::IoError(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+            ActualError::IoError(e).exit_code()
+        }
         Err(e) => {
             let e = crate::auth::actual_token::explain(e);
             eprintln!("{}", render_error(&e, term_size::terminal_width()));

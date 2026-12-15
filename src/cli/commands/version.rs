@@ -7,12 +7,15 @@
 use serde::Serialize;
 
 use crate::cli::args::VersionArgs;
+use crate::cli::commands::write_stdout;
 use crate::error::ActualError;
 use crate::update_check::{self, Channel, Latest, CURRENT_VERSION, RELEASE_URL};
 
 pub fn exec(args: &VersionArgs) -> Result<(), ActualError> {
-    println!("{}", report(args, &update_check::registry_url()));
-    Ok(())
+    write_stdout(format_args!(
+        "{}\n",
+        report(args, &update_check::registry_url())
+    ))
 }
 
 /// What `actual version` prints, asking `url` for the latest release with

@@ -4953,3 +4953,68 @@ fn test_a_refused_actual_token_never_asks_for_actual_login() {
         assert!(!unwrapped(&out.stderr).contains("actual login"), "{out:?}");
     }
 }
+
+/// #1148: the commands that write their output through `write_stdout` exit 5
+/// when stdout can't take it, instead of panicking with 101. A full disk shows
+/// the error; a reader that stopped reading shows none. A signed-out `whoami`
+/// keeps its exit 2.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_unwritable_stdout_exits_5_without_panicking() {
+    use std::process::Stdio;
+
+    let commands: &[&[&str]] = &[
+        &["version"],
+        &["version", "--json"],
+        &["models", "--no-fetch"],
+        &["config", "path"],
+        &["config", "show"],
+        &["config", "set", "model", "gpt-5"],
+        &["runners"],
+        &["stats"],
+        &["stats", "--json"],
+        &["status"],
+        &["whoami"],
+    ];
+    for args in commands {
+        for full_disk in [true, false] {
+            let config_dir = tempfile::tempdir().unwrap();
+            let stdout = if full_disk {
+                Stdio::from(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open("/dev/full")
+                        .unwrap(),
+                )
+            } else {
+                let (reader, writer) = std::io::pipe().unwrap();
+                drop(reader);
+                Stdio::from(writer)
+            };
+            let out = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
+                .args(*args)
+                .current_dir(config_dir.path())
+                .env("ACTUAL_CONFIG_DIR", config_dir.path())
+                .env_remove("ACTUAL_CONFIG")
+                .env_remove("ACTUAL_TOKEN")
+                .env("ACTUAL_NO_TELEMETRY", "1")
+                .stdin(Stdio::null())
+                .stdout(stdout)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let case = format!("{args:?} full_disk={full_disk}: {stderr}");
+            let expected = if args[0] == "whoami" { 2 } else { 5 };
+            assert_eq!(out.status.code(), Some(expected), "{case}");
+            assert!(!stderr.contains("panicked"), "{case}");
+            if full_disk && expected == 5 {
+                assert!(
+                    stderr.contains("couldn't write the output: the disk is full. Free up space"),
+                    "{case}"
+                );
+            } else {
+                assert!(!stderr.contains("Error"), "{case}");
+            }
+        }
+    }
+}
