@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use crate::auth::store::{self, StoredCredentials};
 use crate::auth::{actual_token, oauth, refresh};
 use crate::cli::args::WhoamiArgs;
+use crate::cli::commands::write_stdout;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
 
@@ -26,20 +27,20 @@ pub fn exec(args: &WhoamiArgs) -> Result<(), ActualError> {
         } else {
             actual_token::identity(&token)?
         };
-        print!("{}", format_token_identity(&token, identity));
-        return Ok(());
+        return write_stdout(format_args!("{}", format_token_identity(&token, identity)));
     }
     let Some(creds) = store::load()? else {
-        print!("{SIGNED_OUT}");
+        // Signed out is the answer, and exit 2 carries it even when the text
+        // can't be written, so a script still tells it from a failure.
+        let _ = write_stdout(format_args!("{SIGNED_OUT}"));
         return Err(ActualError::Reported(2));
     };
     if args.check {
         let creds = build_runtime()?.block_on(check(creds))?;
-        print!("{}", format_checked(&creds, Utc::now()));
+        write_stdout(format_args!("{}", format_checked(&creds, Utc::now())))
     } else {
-        print_identity(&creds);
+        print_identity(&creds)
     }
-    Ok(())
 }
 
 /// What `whoami` prints signed out: a mode, not a failure.
@@ -74,8 +75,8 @@ fn format_checked(creds: &StoredCredentials, now: DateTime<Utc>) -> String {
 }
 
 /// Print the cached identity. **Never prints token material.**
-fn print_identity(creds: &StoredCredentials) {
-    print!("{}", format_identity(creds, Utc::now()));
+fn print_identity(creds: &StoredCredentials) -> Result<(), ActualError> {
+    write_stdout(format_args!("{}", format_identity(creds, Utc::now())))
 }
 
 /// The identity as `print_identity` prints it at `now`. The auth server
@@ -198,7 +199,7 @@ mod tests {
         c.email = None;
         c.subject = None;
         c.scope = None;
-        print_identity(&c);
+        print_identity(&c).unwrap();
     }
 
     #[test]
@@ -207,7 +208,7 @@ mod tests {
         let mut c = creds();
         c.email = None;
         c.subject = Some("sub-123".to_string());
-        print_identity(&c);
+        print_identity(&c).unwrap();
     }
 
     #[test]
@@ -251,7 +252,7 @@ mod tests {
     fn test_print_identity_with_expired_access_token() {
         let mut c = creds();
         c.expires_at = Some(Utc::now() - chrono::Duration::hours(1));
-        print_identity(&c);
+        print_identity(&c).unwrap();
     }
 
     #[test]
