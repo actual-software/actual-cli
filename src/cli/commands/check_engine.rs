@@ -5994,6 +5994,10 @@ pub(crate) mod tests {
         };
         let index = crate::rules::scope::ScopeIndex::build(&report, root.path(), digest);
         crate::rules::scope::cache::store(&rules_dir, root.path(), &index);
+        // The race needs the planted index to be what the pipeline reads: a
+        // miss would rebuild from boring.md and pass for the wrong reason.
+        let planted = crate::rules::scope::resolve_in(&rules_dir, root.path(), false).unwrap();
+        assert!(planted.index.documents.iter().any(|d| d.slug == "phantom"));
 
         let bin = tempdir().unwrap();
         let _binary = EnvGuard::set(

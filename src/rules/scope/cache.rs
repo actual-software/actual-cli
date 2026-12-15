@@ -55,6 +55,12 @@ pub fn cache_dir() -> Option<PathBuf> {
 /// canonical root. The index stores rule paths relative to the root it was
 /// built with, so one rules directory used from two roots needs two entries,
 /// and two checkouts of the same repository cache independently.
+///
+/// The rules directory is hashed as spelled, not canonicalized: each stored
+/// path is built from that spelling, so `link/a.md` indexed through a symlink
+/// would point at another folder once the symlink moves, while a reader
+/// spelling the real folder would still match a canonical key and hit it.
+/// Two spellings cost a rebuild instead.
 pub fn cache_path(rules_dir: &Path, root: &Path) -> Option<PathBuf> {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut hasher = Sha256::new();
@@ -105,13 +111,6 @@ pub fn store(rules_dir: &Path, root: &Path, index: &ScopeIndex) {
     // also removes the write-then-chmod window a plain `std::fs::write` +
     // `set_permissions` pair used to leave open.
     let _ = crate::config::paths::write_secure(&path, json.as_bytes());
-}
-
-/// Remove the cached index for `rules_dir` and `root`. Best-effort.
-pub fn clear(rules_dir: &Path, root: &Path) {
-    if let Some(path) = cache_path(rules_dir, root) {
-        let _ = std::fs::remove_file(path);
-    }
 }
 
 /// Remove every cached index. Best-effort.
@@ -200,7 +199,6 @@ mod tests {
         assert!(cache_path(&dir, repo.path()).is_none());
         // Must not panic, and must report nothing pruned.
         store(&dir, repo.path(), &build(repo.path()));
-        clear(&dir, repo.path());
         assert_eq!(clear_all(), 0);
         assert!(load(&dir, repo.path(), "anything").is_none());
     }
@@ -387,25 +385,6 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "{ not json").unwrap();
         assert!(load(&dir, repo.path(), "anything").is_none());
-    }
-
-    #[test]
-    fn test_clear_removes_the_entry() {
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let home = tempdir().unwrap();
-        let _guard = EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap());
-        let _clear = EnvGuard::remove("ACTUAL_CONFIG");
-
-        let repo = seed(&[("a.md", DOC)]);
-        let dir = rules_dir(repo.path());
-        let index = build(repo.path());
-        store(&dir, repo.path(), &index);
-        assert!(load(&dir, repo.path(), &index.content_digest).is_some());
-
-        clear(&dir, repo.path());
-        assert!(load(&dir, repo.path(), &index.content_digest).is_none());
-        // Clearing an absent entry is a no-op, not a failure.
-        clear(&dir, repo.path());
     }
 
     /// One file per rules directory and root, so a machine that works in many

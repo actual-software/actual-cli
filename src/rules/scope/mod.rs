@@ -143,7 +143,8 @@ pub fn resolve(root: &Path, force_rebuild: bool) -> Result<ResolvedIndex, Actual
 /// silently ignore that override, and re-validating `root` would reject the
 /// legitimate case of a rules directory that lives outside this checkout.
 ///
-/// `root` is used only to shorten the paths stored in the index. A rules
+/// `root` shortens the paths stored in the index, so it is part of the cache
+/// key too: one rules directory indexed from two roots gets two entries. A rules
 /// directory outside `root` keeps its absolute paths, which is the honest
 /// rendering for a directory that is not part of this checkout.
 pub fn resolve_in(
@@ -459,5 +460,34 @@ mod tests {
         assert_eq!(IndexSource::Built.label(), "(built)");
         assert_eq!(IndexSource::Rebuilt.label(), "(rebuilt)");
         assert_eq!(IndexSource::Cached, IndexSource::Cached);
+    }
+
+    /// The cache key keeps the rules directory as spelled. An index built
+    /// through a symlink stores `link/a.md`; once the symlink moves, that
+    /// path names another folder, so a reader spelling the real folder must
+    /// rebuild rather than reuse it.
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_in_does_not_share_an_index_across_rules_dir_spellings() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guard = EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap());
+        let _clear = EnvGuard::remove("ACTUAL_CONFIG");
+
+        let top = tempdir().unwrap();
+        let (real, other) = (top.path().join("real"), top.path().join("other"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(real.join("a.md"), DOC).unwrap();
+        std::fs::write(other.join("a.md"), OTHER).unwrap();
+        let link = top.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        resolve_in(&link, top.path(), false).unwrap();
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let resolved = resolve_in(&real, top.path(), false).unwrap();
+        let path = top.path().join(&resolved.index.documents[0].relative_path);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), DOC);
     }
 }
