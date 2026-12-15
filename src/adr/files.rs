@@ -44,12 +44,13 @@ impl DecisionFile {
             .filter(|id| !id.is_empty())
     }
 
-    /// Whether the header marks the decision a draft.
+    /// Whether the header marks the decision a draft: `draft`, or a word
+    /// such as `proposed` that `normalize` reads as one.
     pub fn is_draft(&self) -> bool {
         self.meta
             .as_ref()
             .and_then(|meta| meta.status.as_deref())
-            .is_some_and(|status| status.trim().eq_ignore_ascii_case("draft"))
+            .is_some_and(crate::rules::types::is_draft_status)
     }
 }
 

@@ -53,7 +53,9 @@ use crate::rules::{RuleDocument, RuleLevel, RuleSetLoadReport};
 ///
 /// 11: a generated name's 16-hex hash is no longer read as slug terms.
 /// 12: a v2 header with no include paths and no derived glob covers its root.
-pub const INDEX_FORMAT_VERSION: u32 = 12;
+/// 13: proposed, pending, review, open, wip, retired, obsolete, declined,
+///     abandoned and superceded no longer govern.
+pub const INDEX_FORMAT_VERSION: u32 = 13;
 
 /// Which signal a match came from. Ordered as the fields are documented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -213,28 +213,23 @@ pub struct AdrMeta {
     pub languages: Vec<String>,
 }
 
-/// `metadata.actual.status` values under which a decision does not govern.
+/// `metadata.actual.status` values under which a decision does not govern,
+/// besides [`DRAFT_STATUSES`] and [`RETIRED_STATUSES`]: sprintreview's own
+/// non-enforceable statuses (`adr-status-utils.ts`), which it withholds from
+/// rule files, PR comments and content hashes, and `suggested`, an AI
+/// proposal the user has not accepted yet.
 ///
-/// The first four are sprintreview's own non-enforceable statuses
-/// (`adr-status-utils.ts`): it withholds them from rule files, PR comments and
-/// content hashes. `rejected` is a suggestion the user turned down, and
-/// `suggested` is an AI proposal the user has not accepted yet. The last two
-/// are not statuses sprintreview defines today; they are listed so a file
-/// carrying one is treated as retired rather than enforced.
-///
-/// A deny-list on purpose: a status this build has never heard of is treated
-/// as active, because wrongly briefing an agent on a rule is a smaller failure
-/// than silently dropping a rule a newer generator meant to be enforced.
-const INACTIVE_STATUSES: &[&str] = &[
-    "deleted",
-    "draft",
-    "archived-draft",
-    "deferred",
-    "rejected",
-    "suggested",
-    "superseded",
-    "deprecated",
-];
+/// Together the three lists are a deny-list on purpose: a status this build
+/// has never heard of is treated as active, because wrongly briefing an agent
+/// on a rule is a smaller failure than silently dropping a rule a newer
+/// generator meant to be enforced.
+const INACTIVE_STATUSES: &[&str] = &["deleted", "archived-draft", "deferred", "suggested"];
+
+/// Statuses of a decision still waiting to be accepted: `draft`, and the
+/// words `actual adr normalize` reads as a draft, so a header a person edits
+/// to one of them stops governing until `publish` accepts it.
+pub(crate) const DRAFT_STATUSES: &[&str] =
+    &["draft", "proposed", "pending", "review", "open", "wip"];
 
 /// `metadata.actual.status` values that are enforced. Not an allow-list: an
 /// unlisted status is still active (see [`INACTIVE_STATUSES`]), but the parser
@@ -249,11 +244,36 @@ pub const KNOWN_ACTIVE_STATUSES: &[&str] = &[
 /// Inactive statuses that record a decision the team set aside: replaced by
 /// another, deprecated, or decided against. Unlike a draft, such a decision is
 /// not waiting to be accepted, so nothing offers to publish it, and a
-/// signed-out `publish` refuses it.
-const RETIRED_STATUSES: &[&str] = &["superseded", "deprecated", "rejected"];
+/// signed-out `publish` refuses it. `rejected` is also a suggestion the user
+/// turned down. The words after the first three are those `actual adr
+/// normalize` reads as retired, including adr-tools' spelling `superceded`.
+pub(crate) const RETIRED_STATUSES: &[&str] = &[
+    "superseded",
+    "deprecated",
+    "rejected",
+    "retired",
+    "obsolete",
+    "declined",
+    "abandoned",
+    "superceded",
+];
 
 fn normalize_status(status: &str) -> String {
     status.trim().to_ascii_lowercase()
+}
+
+/// Whether `status` is one under which a decision does not govern.
+fn is_inactive_status(status: &str) -> bool {
+    let status = normalize_status(status);
+    [INACTIVE_STATUSES, DRAFT_STATUSES, RETIRED_STATUSES]
+        .iter()
+        .any(|list| list.contains(&status.as_str()))
+}
+
+/// Whether `status` marks a decision waiting to be accepted (see
+/// [`DRAFT_STATUSES`]).
+pub fn is_draft_status(status: &str) -> bool {
+    DRAFT_STATUSES.contains(&normalize_status(status).as_str())
 }
 
 /// `status` lower-cased when it is one of [`RETIRED_STATUSES`].
@@ -276,15 +296,14 @@ impl AdrMeta {
     pub fn is_active(&self) -> bool {
         self.status
             .as_deref()
-            .is_none_or(|status| !INACTIVE_STATUSES.contains(&normalize_status(status).as_str()))
+            .is_none_or(|status| !is_inactive_status(status))
     }
 
     /// Whether `status` is absent or one this build knows, active or not.
     pub fn has_known_status(&self) -> bool {
         self.status.as_deref().is_none_or(|status| {
-            let status = normalize_status(status);
-            INACTIVE_STATUSES.contains(&status.as_str())
-                || KNOWN_ACTIVE_STATUSES.contains(&status.as_str())
+            is_inactive_status(status)
+                || KNOWN_ACTIVE_STATUSES.contains(&normalize_status(status).as_str())
         })
     }
 
@@ -450,12 +469,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retired_status_names_only_superseded_deprecated_and_rejected() {
+    fn retired_status_names_only_statuses_that_set_a_decision_aside() {
         for (status, retired) in [
             ("superseded", Some("superseded")),
             (" Deprecated ", Some("deprecated")),
             ("REJECTED", Some("rejected")),
+            ("Retired", Some("retired")),
+            ("obsolete", Some("obsolete")),
+            ("declined", Some("declined")),
+            ("abandoned", Some("abandoned")),
+            ("superceded", Some("superceded")),
             ("draft", None),
+            ("proposed", None),
             ("accepted", None),
             ("deleted", None),
             ("superseded by ADR-9", None),
@@ -543,11 +568,40 @@ mod tests {
             "suggested",
             "superseded",
             "deprecated",
+            "proposed",
+            "pending",
+            "review",
+            "open",
+            "wip",
+            "retired",
+            "obsolete",
+            "declined",
+            "abandoned",
+            "superceded",
         ] {
             assert!(!with(Some(retired)).is_active(), "{retired}");
         }
         // Spelling and case do not matter.
         assert!(!with(Some("  Superseded ")).is_active());
+        assert!(!with(Some(" WIP ")).is_active());
+        // A status of more than one word is unknown, so it stays active.
+        assert!(with(Some("proposed by Ann")).is_active());
+    }
+
+    #[test]
+    fn is_draft_status_names_decisions_waiting_to_be_accepted() {
+        for draft in ["draft", " Proposed ", "pending", "review", "open", "WIP"] {
+            assert!(is_draft_status(draft), "{draft}");
+        }
+        for other in [
+            "accepted",
+            "retired",
+            "superseded",
+            "deferred",
+            "proposed by Ann",
+        ] {
+            assert!(!is_draft_status(other), "{other}");
+        }
     }
 
     #[test]
@@ -561,10 +615,12 @@ mod tests {
             Some("accepted"),
             Some(" Superseded "),
             Some("suggested"),
+            Some("retired"),
+            Some("proposed"),
         ] {
             assert!(with(known).has_known_status(), "{known:?}");
         }
-        for typo in ["supersede", "retired", "archived_draft", "deprecated."] {
+        for typo in ["supersede", "retird", "archived_draft", "deprecated."] {
             assert!(!with(Some(typo)).has_known_status(), "{typo}");
             assert!(with(Some(typo)).is_active(), "{typo}");
         }

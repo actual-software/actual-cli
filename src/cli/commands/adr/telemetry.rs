@@ -116,6 +116,8 @@ impl Reviewed {
         let meta = file.meta.clone().unwrap_or_default();
         let state = if meta.is_active() {
             Some(DecisionState::Active)
+        } else if file.is_draft() {
+            Some(DecisionState::Draft)
         } else {
             meta.status
                 .as_deref()
@@ -625,6 +627,8 @@ pub(super) mod tests {
             (Some("accepted"), "active"),
             (Some("created-from-user"), "active"),
             (Some("Draft"), "draft"),
+            (Some("proposed"), "draft"),
+            (Some(" WIP "), "draft"),
             (Some("suggested"), "suggested"),
             (Some(" archived-draft "), "archived"),
             (Some("rejected"), "archived"),
