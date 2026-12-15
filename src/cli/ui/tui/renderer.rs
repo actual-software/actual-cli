@@ -736,14 +736,57 @@ impl TuiRenderer {
     /// The backend is wrapped in [`BufWriter`] so that ratatui's per-cell writes
     /// are buffered and flushed as a single atomic write per frame, eliminating
     /// visible tearing on slow terminals.
+    ///
+    /// A failure after raw mode is on puts the terminal back as it was before
+    /// returning (see [`Self::setup_or_restore`]): the renderer then falls back
+    /// to [`Mode::Plain`], whose drop restores nothing.
     fn try_setup_tui() -> Option<Mode> {
-        enable_raw_mode().ok()?;
-        execute!(io::stderr(), EnterAlternateScreen, Hide).ok()?;
-        Terminal::new(ratatui::backend::CrosstermBackend::new(BufWriter::new(
-            io::stderr(),
-        )))
-        .ok()
+        Self::setup_or_restore(
+            enable_raw_mode,
+            || execute!(io::stderr(), EnterAlternateScreen, Hide),
+            || {
+                Terminal::new(ratatui::backend::CrosstermBackend::new(BufWriter::new(
+                    io::stderr(),
+                )))
+            },
+            |entered_screen| {
+                // The same cleanup as `Drop`, errors ignored: stderr may be the
+                // thing that failed. The screen is left only when the setup
+                // tried to enter it, since leaving the alternate screen also
+                // restores a saved cursor position.
+                let _ = disable_raw_mode();
+                if entered_screen {
+                    let _ = execute!(io::stderr(), LeaveAlternateScreen, Show);
+                }
+            },
+        )
         .map(|t| Mode::Tui(Box::new(TuiTerminalImpl(t)) as Box<dyn TuiTerminal>))
+    }
+
+    /// Run the TUI setup's steps in order: turn on raw mode, enter the
+    /// alternate screen (hiding the cursor), then build the terminal. When a
+    /// step after raw mode fails, `restore` runs once before returning `None`,
+    /// with `true` when the screen step was attempted (part of its escape
+    /// sequence may have reached the terminal). A failure to turn on raw mode
+    /// changed nothing, so nothing is restored.
+    fn setup_or_restore<T, E1, E2, E3>(
+        enable_raw: impl FnOnce() -> Result<(), E1>,
+        enter_screen: impl FnOnce() -> Result<(), E2>,
+        build: impl FnOnce() -> Result<T, E3>,
+        restore: impl FnOnce(bool),
+    ) -> Option<T> {
+        enable_raw().ok()?;
+        if enter_screen().is_err() {
+            restore(true);
+            return None;
+        }
+        match build() {
+            Ok(terminal) => Some(terminal),
+            Err(_) => {
+                restore(true);
+                None
+            }
+        }
     }
 
     /// Construct a renderer in Tui mode using the given backend (for tests).
@@ -2058,6 +2101,72 @@ mod tests {
         // On a real TTY it returns Some(Mode::Tui(...)) — we clean up via drop.
         let result = TuiRenderer::try_setup_tui();
         drop(result); // Mode::Tui Drop impl restores terminal state if entered
+    }
+
+    /// Runs `setup_or_restore` with steps that fail as told, and returns
+    /// whether it built a terminal and the steps it ran, in order.
+    fn setup_steps(raw_ok: bool, screen_ok: bool, build_ok: bool) -> (bool, Vec<String>) {
+        let log = std::cell::RefCell::new(Vec::<String>::new());
+        let step = |name: &str, ok: bool| {
+            log.borrow_mut().push(name.to_string());
+            if ok {
+                Ok(())
+            } else {
+                Err(io::Error::other(name.to_string()))
+            }
+        };
+        let built = TuiRenderer::setup_or_restore(
+            || step("raw", raw_ok),
+            || step("screen", screen_ok),
+            || step("build", build_ok),
+            |entered_screen| {
+                log.borrow_mut()
+                    .push(format!("restore(screen={entered_screen})"))
+            },
+        )
+        .is_some();
+        (built, log.into_inner())
+    }
+
+    #[test]
+    fn test_setup_failing_after_raw_mode_restores_the_terminal() {
+        // #1130: a failure after raw mode is on used to return None with raw
+        // mode still on, and the Plain fallback's drop restores nothing.
+        assert_eq!(
+            setup_steps(true, false, true),
+            (
+                false,
+                vec!["raw".into(), "screen".into(), "restore(screen=true)".into()]
+            ),
+            "entering the alternate screen failed"
+        );
+        assert_eq!(
+            setup_steps(true, true, false),
+            (
+                false,
+                vec![
+                    "raw".into(),
+                    "screen".into(),
+                    "build".into(),
+                    "restore(screen=true)".into()
+                ]
+            ),
+            "building the terminal failed"
+        );
+    }
+
+    #[test]
+    fn test_setup_restores_nothing_when_raw_mode_fails_or_setup_succeeds() {
+        assert_eq!(
+            setup_steps(false, true, true),
+            (false, vec!["raw".into()]),
+            "raw mode never turned on, so nothing is restored and nothing else runs"
+        );
+        assert_eq!(
+            setup_steps(true, true, true),
+            (true, vec!["raw".into(), "screen".into(), "build".into()]),
+            "a working setup is left to Drop"
+        );
     }
 
     #[test]
