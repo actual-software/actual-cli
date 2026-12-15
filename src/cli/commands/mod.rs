@@ -166,6 +166,18 @@ fn walk_for_cursor_rules(dir: &Path, results: &mut Vec<PathBuf>) {
     }
 }
 
+/// Write a line to stdout and propagate write/flush failures as
+/// [`ActualError::IoError`] instead of panicking, the way `println!` does
+/// when the write fails (e.g. a closed pipe or a full disk).
+pub(crate) fn write_stdout_line(args: std::fmt::Arguments<'_>) -> Result<(), ActualError> {
+    use std::io::Write;
+
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{args}")?;
+    stdout.flush()?;
+    Ok(())
+}
+
 /// Convert a command result to an exit code, printing any error to stderr.
 ///
 /// Renders a styled error panel (including an optional hint) and returns the

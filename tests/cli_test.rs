@@ -517,6 +517,107 @@ fn test_config_path() {
         .stdout(predicate::str::contains(config_str));
 }
 
+/// AK-1148: `actual version`, `actual version --json`, `actual models
+/// --no-fetch` and `actual config path` write their output with `println!`,
+/// which panics rather than returning an error when the write fails. A pipe
+/// whose read end is already closed before the child ever runs reproduces
+/// that deterministically, the same way the issue's Python repro does with
+/// `os.pipe()` — `assert_cmd::Command::assert()` can't be used here since it
+/// pipes stdout itself to capture it, leaving no way to hand the child a
+/// stdout that's already broken.
+///
+/// Fixed, each of these exits with the CLI's existing I/O error (exit 5,
+/// "I/O error: ...") instead of panicking (exit 101, "panicked at ...").
+#[cfg(unix)]
+fn assert_command_reports_a_controlled_io_error_on_a_closed_stdout_pipe(
+    args: &[&str],
+    envs: &[(&str, &str)],
+    removes: &[&str],
+) {
+    use std::process::Stdio;
+
+    let (read_end, write_end) = std::io::pipe().unwrap();
+    drop(read_end); // closed before the child ever writes, like the issue's repro
+
+    let bin = assert_cmd::cargo::cargo_bin!("actual");
+    let mut command = std::process::Command::new(bin);
+    command
+        .args(args)
+        .env_remove("ACTUAL_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(write_end)
+        .stderr(Stdio::piped());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    for key in removes {
+        command.env_remove(key);
+    }
+
+    let output = command.spawn().unwrap().wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let command_str = args.join(" ");
+    assert!(
+        !stderr.contains("panicked"),
+        "{command_str} panicked on a closed stdout pipe instead of returning a controlled I/O error: {stderr}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "{command_str} did not exit with the existing I/O error code on a closed stdout pipe: status={:?} stderr={stderr}",
+        output.status
+    );
+    assert!(
+        stderr.contains("I/O error"),
+        "{command_str} did not report the existing I/O error on a closed stdout pipe: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_config_path_does_not_panic_on_a_closed_stdout_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_file = dir.path().join("config.yaml");
+    assert_command_reports_a_controlled_io_error_on_a_closed_stdout_pipe(
+        &["config", "path"],
+        &[("ACTUAL_CONFIG", config_file.to_str().unwrap())],
+        &[],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_version_does_not_panic_on_a_closed_stdout_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_command_reports_a_controlled_io_error_on_a_closed_stdout_pipe(
+        &["version"],
+        &[("ACTUAL_CONFIG_DIR", dir.path().to_str().unwrap())],
+        &["ACTUAL_CONFIG"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_version_json_does_not_panic_on_a_closed_stdout_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_command_reports_a_controlled_io_error_on_a_closed_stdout_pipe(
+        &["version", "--json"],
+        &[("ACTUAL_CONFIG_DIR", dir.path().to_str().unwrap())],
+        &["ACTUAL_CONFIG"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_models_no_fetch_does_not_panic_on_a_closed_stdout_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_command_reports_a_controlled_io_error_on_a_closed_stdout_pipe(
+        &["models", "--no-fetch"],
+        &[("ACTUAL_CONFIG_DIR", dir.path().to_str().unwrap())],
+        &["ACTUAL_CONFIG"],
+    );
+}
+
 #[test]
 fn test_no_args_shows_error() {
     cmd()

@@ -72,10 +72,7 @@ fn set_for_repo(cfg: &mut config::Config, key: &str, value: &str) -> Result<(), 
 
 fn run_with_path(args: &ConfigArgs, path: &Path) -> Result<(), ActualError> {
     match &args.action {
-        ConfigAction::Path => {
-            println!("{}", path.display());
-            Ok(())
-        }
+        ConfigAction::Path => super::write_stdout_line(format_args!("{}", path.display())),
         ConfigAction::Show => {
             let cfg = config::paths::load_from(path)?;
             let yaml = serialize_config_for_display(&cfg)?;
