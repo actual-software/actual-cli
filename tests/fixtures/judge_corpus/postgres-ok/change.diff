@@ -1,0 +1,7 @@
+diff --git a/PaymentsRepository.java b/PaymentsRepository.java
+new file mode 100644
+index 0000000..3b18e51
+--- /dev/null
++++ b/PaymentsRepository.java
+@@ -0,0 +1 @@
++public interface PaymentsRepository extends JpaRepository<Payment, Long> {}

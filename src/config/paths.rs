@@ -88,20 +88,23 @@ pub fn load() -> Result<Config, ActualError> {
 /// If the file does not exist, creates it with [`Config::default()`] and returns
 /// that default. On unix, the created file has permissions `0600`.
 pub fn load_from(path: &Path) -> Result<Config, ActualError> {
-    const MAX_CONFIG_SIZE: u64 = 1024 * 1024; // 1 MiB
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            if bytes.len() as u64 > MAX_CONFIG_SIZE {
-                return Err(config_error(format!(
-                    "Config file is too large ({} bytes, max {} bytes)",
-                    bytes.len(),
-                    MAX_CONFIG_SIZE
-                )));
-            }
+    match read_capped(path, MAX_LEGACY_CONFIG_SIZE) {
+        Ok((bytes, _)) if bytes.len() > MAX_LEGACY_CONFIG_SIZE => Err(config_error(format!(
+            "Config file {} is too large (over 30 MiB). Move it aside and set your settings \
+             again with `actual config set`.",
+            path.display()
+        ))),
+        Ok((bytes, read_stamp)) => {
+            let oversized = bytes.len() > MAX_CONFIG_SIZE;
             let contents = String::from_utf8(bytes)
                 .map_err(|e| config_error(format!("Config file is not valid UTF-8: {e}")))?;
-            crate::yaml::from_str(&contents)
-                .map_err(|e| config_error(format!("Failed to parse config YAML: {e}")))
+            let config = crate::yaml::from_str(&contents)
+                .map_err(|e| config_error(format!("Failed to parse config YAML: {e}")))?;
+            let (old_analysis, old_tailoring) = legacy_cache_keys(&contents);
+            if oversized || old_analysis || old_tailoring {
+                drop_legacy_caches(path, &config, read_stamp, oversized)?;
+            }
+            Ok(config)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let default = Config::default();
@@ -130,11 +133,120 @@ pub fn save_to(config: &Config, path: &Path) -> Result<(), ActualError> {
             .map_err(|e| config_error(format!("Failed to create config directory: {e}")))?;
     }
 
-    let yaml = crate::yaml::to_string(config)
-        .map_err(|e| config_error(format!("Failed to serialize config to YAML: {e}")))?;
+    let yaml = config_yaml(config, path)?;
     write_config_secure(path, &yaml)?;
 
     Ok(())
+}
+
+/// The largest config file this version writes or loads as-is. The file
+/// holds settings and per-repo state only; caches live in their own files
+/// (see [`crate::config::cache_file`]).
+pub const MAX_CONFIG_SIZE: usize = 1024 * 1024;
+
+/// The largest config file an earlier version could write: two caches of up
+/// to [`CACHE_MAX_SIZE_BYTES`](crate::config::types::CACHE_MAX_SIZE_BYTES)
+/// each, measured before they gained a level of indentation inside the file
+/// (at most half again on the shortest lines). Such a file still loads, and
+/// [`drop_legacy_caches`] rewrites it without the caches, as it does a
+/// smaller file that still holds them.
+///
+/// Remove this, [`drop_legacy_caches`] and the old-entry scrub in
+/// `actual cache clear` once the update check's `minimum_version` is at or
+/// past the release that moved the caches out (actual-cli #1107). The empty
+/// `config.yaml.lock` a rewrite leaves beside the config can stay: holders
+/// only ever `try_lock` it, and a later release can delete it.
+pub(crate) const MAX_LEGACY_CONFIG_SIZE: usize = 30 * 1024 * 1024;
+
+/// Whether config text an earlier version wrote still holds its top-level
+/// `cached_analysis` and `cached_tailoring` blocks.
+pub(crate) fn legacy_cache_keys(contents: &str) -> (bool, bool) {
+    let has = |key: &str| contents.lines().any(|line| line.starts_with(key));
+    (has("cached_analysis:"), has("cached_tailoring:"))
+}
+
+/// What a mtime and length looked like when a file was read, to tell whether
+/// another process rewrote it since.
+type ReadStamp = (u64, Option<std::time::SystemTime>);
+
+fn stamp(metadata: &std::fs::Metadata) -> ReadStamp {
+    (metadata.len(), metadata.modified().ok())
+}
+
+/// Read at most `limit + 1` bytes of `path` through one open handle, with
+/// the handle's stamp. A result longer than `limit` means the file is too
+/// large; memory stays bounded however large the file is.
+pub(crate) fn read_capped(path: &Path, limit: usize) -> std::io::Result<(Vec<u8>, ReadStamp)> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let read_stamp = stamp(&file.metadata()?);
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    Ok((bytes, read_stamp))
+}
+
+/// `config` as YAML, or an error naming `path` when it would be over
+/// [`MAX_CONFIG_SIZE`]. Every config write goes through this.
+fn config_yaml(config: &Config, path: &Path) -> Result<String, ActualError> {
+    let yaml = crate::yaml::to_string(config)
+        .map_err(|e| config_error(format!("Failed to serialize config to YAML: {e}")))?;
+    if yaml.len() > MAX_CONFIG_SIZE {
+        return Err(config_error(format!(
+            "Config file {} is too large (over 1 MiB). Run `actual adr-bot --reset-rejections` \
+             in repositories whose rejected ADRs you no longer need, or move the file aside and \
+             set your settings again with `actual config set`.",
+            path.display()
+        )));
+    }
+    Ok(yaml)
+}
+
+/// Rewrite a config file that still holds the cache blocks an earlier
+/// version kept in it, once: the rewritten file has none, so later loads
+/// neither rewrite nor write. `config` was parsed from it, so the caches are
+/// already gone; settings too large on their own still fail.
+///
+/// Several `actual` processes can load the same file at once (agent hooks),
+/// so only the one holding `config.yaml.lock` rewrites it, and only if the
+/// file is unchanged since `read_stamp`. Any other outcome leaves the file to
+/// the next load; the parsed config is good either way.
+fn drop_legacy_caches(
+    path: &Path,
+    config: &Config,
+    read_stamp: ReadStamp,
+    oversized: bool,
+) -> Result<(), ActualError> {
+    let yaml = config_yaml(config, path)?;
+    let mut lock_name = path.file_name().unwrap_or_default().to_os_string();
+    lock_name.push(".lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let Ok(lock) = options.open(path.with_file_name(lock_name)) else {
+        if oversized {
+            warn_not_rewritten(path);
+        }
+        return Ok(());
+    };
+    if lock.try_lock().is_err() {
+        return Ok(());
+    }
+    let unchanged = std::fs::metadata(path).is_ok_and(|m| stamp(&m) == read_stamp);
+    if unchanged && write_config_secure(path, &yaml).is_err() && oversized {
+        warn_not_rewritten(path);
+    }
+    Ok(())
+}
+
+/// Each load of a config that can't be rewritten parses all of it again, so
+/// say how to make loads fast.
+fn warn_not_rewritten(path: &Path) {
+    tracing::warn!(
+        "{} still holds old caches and couldn't be shrunk, so every command reads all of it. \
+         Make it writable, or run `actual cache clear` where it is.",
+        path.display()
+    );
 }
 
 /// Write config content to a file, ensuring it is never world-readable.
@@ -804,49 +916,151 @@ mod tests {
         remove_secure(&path).unwrap();
     }
 
-    #[test]
-    fn test_save_to_with_cached_tailoring_succeeds() {
-        use crate::config::types::CachedTailoring;
-        use crate::tailoring::types::{TailoringOutput, TailoringSummary};
-
-        let dir = tempdir().unwrap();
-        let config_file = dir.path().join("config.yaml");
-
-        let config = Config {
-            cached_tailoring: Some(CachedTailoring {
-                cache_key: "key".to_string(),
-                repo_path: "/tmp/repo".to_string(),
-                tailoring: TailoringOutput {
-                    files: vec![],
-                    skipped_adrs: vec![],
-                    summary: TailoringSummary::default(),
-                },
-                tailored_at: chrono::Utc::now(),
-            }),
-            ..Config::default()
-        };
-
-        save_to(&config, &config_file).unwrap();
-        let loaded = load_from(&config_file).unwrap();
-        assert!(loaded.cached_tailoring.is_some());
-        assert_eq!(loaded.cached_tailoring.unwrap().cache_key, "key");
+    /// A config of `rejected_adrs` entries just over [`MAX_CONFIG_SIZE`]:
+    /// settings too large on their own, with no cache to drop.
+    fn oversized_settings_yaml() -> String {
+        let mut yaml = String::from("model: opus\nrejected_adrs:\n  repo-key:\n");
+        while yaml.len() <= MAX_CONFIG_SIZE {
+            yaml.push_str("  - 01da20f8-3923-4a2e-bd3f-1449f44f1fbf\n");
+        }
+        yaml
     }
 
-    // Tests for g5j.20: config file size limit
+    /// The reported bug (#1107): an earlier version left a config over
+    /// 1 MiB because of its cache blocks. It loads with its settings, and is
+    /// rewritten without the caches.
     #[test]
-    fn test_load_from_rejects_oversized_file() {
+    fn test_load_from_drops_caches_from_oversized_legacy_config() {
         let dir = tempdir().unwrap();
-        let config_file = dir.path().join("big_config.yaml");
-
-        // Write slightly more than 1 MiB
-        let big_content = vec![b'#'; 1024 * 1024 + 1];
-        std::fs::write(&config_file, &big_content).unwrap();
-
-        let err = load_from(&config_file).unwrap_err();
-        assert!(
-            err.to_string().contains("Config file is too large"),
-            "Expected size-limit error, got: {err}"
+        let config_file = dir.path().join("config.yaml");
+        let section =
+            "    - adr_id: adr-1\n      content: Use the repository's error type everywhere.\n";
+        let mut yaml = String::from(
+            "model: opus\nbatch_size: 20\ncached_tailoring:\n  cache_key: k\n  repo_path: /r\n  tailored_at: 2026-12-01T00:00:00Z\n  tailoring:\n    skipped_adrs: []\n    files:\n    - path: CLAUDE.md\n      reasoning: r\n      sections:\n",
         );
+        while yaml.len() <= MAX_CONFIG_SIZE {
+            yaml.push_str(section);
+        }
+        std::fs::write(&config_file, &yaml).unwrap();
+
+        let loaded = load_from(&config_file).unwrap();
+
+        assert_eq!(loaded.model.as_deref(), Some("opus"));
+        assert_eq!(loaded.batch_size, Some(20));
+        let rewritten = std::fs::read_to_string(&config_file).unwrap();
+        assert!(
+            rewritten.len() < MAX_CONFIG_SIZE,
+            "{} bytes",
+            rewritten.len()
+        );
+        assert!(!rewritten.contains("cached_"), "{rewritten}");
+        assert_eq!(load_from(&config_file).unwrap(), loaded);
+    }
+
+    /// A config under 1 MiB that still holds an earlier version's cache
+    /// blocks loses them on its first load, and later loads write nothing.
+    #[test]
+    fn test_load_from_drops_legacy_caches_once_from_small_config() {
+        let dir = tempdir().unwrap();
+        let config_file = dir.path().join("config.yaml");
+        std::fs::write(
+            &config_file,
+            "model: opus\ncached_analysis:\n  repo_path: /r\ncached_tailoring:\n  cache_key: k\n",
+        )
+        .unwrap();
+
+        let first = load_from(&config_file).unwrap();
+        assert_eq!(first.model.as_deref(), Some("opus"));
+        let rewritten = std::fs::read_to_string(&config_file).unwrap();
+        assert!(!rewritten.contains("cached_"), "{rewritten}");
+
+        // Backdate the file: any later write would move its mtime.
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&config_file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(load_from(&config_file).unwrap(), first);
+        }
+        assert_eq!(
+            std::fs::metadata(&config_file).unwrap().modified().unwrap(),
+            old
+        );
+        assert_eq!(std::fs::read_to_string(&config_file).unwrap(), rewritten);
+    }
+
+    /// While another process holds the rewrite lock, a legacy config still
+    /// loads, and only the lock holder rewrites it.
+    #[test]
+    fn test_load_from_leaves_legacy_config_to_the_lock_holder() {
+        let dir = tempdir().unwrap();
+        let config_file = dir.path().join("config.yaml");
+        let yaml = format!(
+            "model: opus\ncached_tailoring: '{}'\n",
+            "x".repeat(MAX_CONFIG_SIZE)
+        );
+        std::fs::write(&config_file, &yaml).unwrap();
+        let held = std::fs::File::create(dir.path().join("config.yaml.lock")).unwrap();
+        held.try_lock().unwrap();
+
+        let loaded = load_from(&config_file).unwrap();
+
+        assert_eq!(loaded.model.as_deref(), Some("opus"));
+        assert_eq!(std::fs::read_to_string(&config_file).unwrap(), yaml);
+    }
+
+    #[test]
+    fn test_load_from_rejects_oversized_settings_and_leaves_file() {
+        let dir = tempdir().unwrap();
+        let config_file = dir.path().join("config.yaml");
+        let yaml = oversized_settings_yaml();
+        std::fs::write(&config_file, &yaml).unwrap();
+
+        let err = load_from(&config_file).unwrap_err().to_string();
+
+        assert!(err.contains("is too large"), "{err}");
+        assert!(err.contains(&config_file.display().to_string()), "{err}");
+        assert_eq!(std::fs::read_to_string(&config_file).unwrap(), yaml);
+    }
+
+    #[test]
+    fn test_load_from_rejects_file_over_legacy_limit_without_parsing() {
+        let dir = tempdir().unwrap();
+        let config_file = dir.path().join("config.yaml");
+        let file = std::fs::File::create(&config_file).unwrap();
+        file.set_len(MAX_LEGACY_CONFIG_SIZE as u64 + 1).unwrap();
+
+        let err = load_from(&config_file).unwrap_err().to_string();
+
+        assert!(err.contains("is too large"), "{err}");
+        assert_eq!(
+            std::fs::metadata(&config_file).unwrap().len(),
+            MAX_LEGACY_CONFIG_SIZE as u64 + 1
+        );
+    }
+
+    #[test]
+    fn test_save_to_refuses_oversized_config_and_keeps_previous_file() {
+        let dir = tempdir().unwrap();
+        let config_file = dir.path().join("config.yaml");
+        save_to(
+            &Config {
+                model: Some("kept".into()),
+                ..Config::default()
+            },
+            &config_file,
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(&config_file).unwrap();
+        let big: Config = crate::yaml::from_str(&oversized_settings_yaml()).unwrap();
+
+        let err = save_to(&big, &config_file).unwrap_err().to_string();
+
+        assert!(err.contains("is too large"), "{err}");
+        assert_eq!(std::fs::read_to_string(&config_file).unwrap(), before);
     }
 
     #[test]
@@ -862,7 +1076,7 @@ mod tests {
 
         let err = load_from(&config_file).unwrap_err();
         assert!(
-            !err.to_string().contains("Config file is too large"),
+            !err.to_string().contains("is too large"),
             "A file exactly at the limit should not trigger the size-limit error, got: {err}"
         );
         assert!(

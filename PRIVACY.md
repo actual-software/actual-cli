@@ -39,8 +39,7 @@ in and on who processes it. This notice is explicit about both:
 stops every telemetry event in this notice: the counters, the plan-governance
 events that reach PostHog through Actual's proxy, and the ADR, check and session-end events.
 You don't need a second switch for any of them. It covers telemetry, not every
-network request: "How to opt out of telemetry" below says what it leaves running,
-and to change it when no `actual adr-bot` run is in progress.
+network request: "How to opt out of telemetry" below says what it leaves running.
 
 This document describes exactly what data is collected, its privacy class, where
 it goes, who can attribute it to you, how long it is kept, and how to opt out.
@@ -119,9 +118,9 @@ the governance outcome, proxied through `api-service.api.prod.actual.ai` to
 PostHog. The CLI never talks to PostHog directly and holds no PostHog
 credentials — the proxy is its only outbound path for this data.
 
-A run that fails open before reaching a verdict -- no rules apply, no runner
-is available, or the check itself fails -- sends no plan-governance events at
-all. This stream cannot be used to measure how often `plan-check`/`impl-check`
+A run that ends before reaching a verdict -- no rule applies, no runner is
+available, the check itself fails, or the diff is empty, couldn't be read or
+had every file left out -- sends no plan-governance events at all. This stream cannot be used to measure how often `plan-check`/`impl-check`
 run in total, or how often either fails open versus produces a verdict; it
 only describes verdicts that were actually reached.
 
@@ -348,7 +347,7 @@ While telemetry is on, or in debug mode, the gates keep each open block in the s
 
 While telemetry is on, at the end of each Claude Code turn that changed files, `impl-check --claude-hook` asks the agent which of the session's ADRs it used, and the agent answers with `actual rules report-use`, naming an ADR and a line for each claim, with the file's path relative to the repository root. Nothing on your machine reads the answer, so with telemetry off, or in a build without telemetry, the question isn't asked; debug mode still asks, and logs the events it would have sent. The CLI checks each claim on your machine: it holds when the ADR was one the question listed and the line is one the turn added or changed (or within three lines of one, in the same hunk), or a line of the plan `plan-check` judged that turn. For each listed ADR the answer names it sends `actual.adr.reported`, with the turn and the check's verdict on the claim. Every name the question never listed shares one more event, with an empty ADR reference, and the names themselves are never sent. Only a verified diff claim sends its file's repository path, and only in a signed-in request; an unverified claim sends no path. A path outside the repository, one that climbs with `..` and one longer than 1024 bytes name no file, so their claims are unverified and the session state keeps no path for them. The claims, the lines they point to and anything the agent wrote beside them stay in the session's state under `plan-check-sessions/` in the user config directory, which is pruned after 7 days like the rest of that state. So that a claim can point at a plan line, `plan-check` keeps the full text of the plan it judged in the same state until that turn's answer is recorded or the next prompt starts, and then only the plan's line count. A session that ends before either keeps the plan until the 7-day prune. With telemetry off, outside debug mode, no plan is kept. An answer of `--none` sends nothing.
 
-To show you what a check found and how the session's checks went, the gates also keep, in the same session state under `plan-check-sessions/`, with telemetry on or off and also after a round that couldn't check anything: for each rule a check is blocking, the changed file and line the check quoted and whether an earlier turn left it there, and the judge's explanation (one sanitized line, at most 240 characters, replaced on the next judged round); a digest of each changed file's content when the turn started, which is how a check tells an earlier turn's conflict from this one's; how many of the session's checks passed, were fixed, were let through at the round limit or couldn't run; and the latest check's gate, outcome, rule counts and the titles of the decisions it blocked on. Each override also keeps the turn it was made in and whether you've been shown it. None of this is sent anywhere, and it is pruned after 7 days with the rest of that state. `actual session summary` and `actual check-override --list-blocking` read it to show you the session line and the dialog's question, and send no telemetry: they only read state on your machine for display, run on every turn and every block, and the check events already describe the same rounds.
+To show you what a check found and how the session's checks went, the gates also keep, in the same session state under `plan-check-sessions/`, with telemetry on or off and also after a round that couldn't check anything: for each rule a check is blocking, the changed file and line the check quoted, the quoted code (one sanitized line, at most 240 characters), a digest of that file's changes when it was found, whether an earlier turn left it there, and the judge's explanation (one sanitized line); the next judged round replaces these, or keeps them while that file's changes are the same; a digest of each changed file's content when the turn started, which is how a check tells an earlier turn's conflict from this one's; how many of the session's checks passed, were fixed, were let through at the round limit or couldn't run; and the latest check's gate, outcome, rule counts and the titles of the decisions it blocked on. Each override also keeps the turn it was made in and whether you've been shown it. None of this is sent anywhere, and it is pruned after 7 days with the rest of that state. `actual session summary` and `actual check-override --list-blocking` read it to show you the session line and the dialog's question, and send no telemetry: they only read state on your machine for display, run on every turn and every block, and the check events already describe the same rounds.
 
 When an `impl-check` hook round judges only some of the rules that apply, it also keeps the diff it judged, in a `.diff` file beside the session's state under `plan-check-sessions/` in the user config directory, readable only by you (`0600`). The note it prints names that file in the command that checks the rest, `actual impl-check --diff-file <that file> --max-rules N`, so the command reads the same diff however the work has moved on since. The next prompt of the session removes the file, so does a round that judges every rule, and it is pruned after 7 days with the rest of that state. With telemetry off, outside debug mode, no diff is kept and the note names no file. The diff stays on your machine; the file is not sent anywhere.
 
@@ -1085,9 +1084,8 @@ Events an earlier run left queued in the local spools stay on your machine,
 unsent, while telemetry is off, and the uploader sends them if you turn it back
 on. An upload already running when you change the setting finishes.
 
-Change the setting when no `actual adr-bot` run is in progress. A run that's
-already going still sends its counters, and the config it saves at the end can
-put the old value back, which leaves telemetry on.
+A run of `actual adr-bot` that's already going when you change the setting
+still sends its counters.
 
 The setting covers telemetry, not every network request. The update check has
 its own switch (see "Update check" above), and so does the local enforcement

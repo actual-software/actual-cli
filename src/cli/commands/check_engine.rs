@@ -191,8 +191,8 @@ impl PlanCheckArgs {
 
 /// What the pipeline produced, before either caller decides what to do with
 /// it. Every variant except [`Outcome::Verdicts`] is a "could not check"
-/// state rather than a finding — direct mode surfaces these as informational
-/// output with a clean exit; `--claude-hook` treats every one of them as
+/// state rather than a finding — direct mode prints them and exits as
+/// [`direct_exit`] decides; `--claude-hook` treats every one of them as
 /// fail-open. The non-`Verdicts` variants carry how many documents were under
 /// consideration when the pipeline stopped, so neither caller has to report a
 /// misleading zero for a failure that happened after selection ran.
@@ -222,6 +222,10 @@ pub(super) enum Outcome {
         selection: Selection,
         verdicts: Vec<CheckedRule>,
         runner_label: Option<String>,
+        /// Inside Codex, the runner that judged and the one a check from a
+        /// terminal would judge with, when they differ (see
+        /// [`rules_rank::terminal_choice`]). `None` everywhere else.
+        terminal_runner: Option<(RunnerChoice, RunnerChoice)>,
         /// `Some((judged, total))` when the selected documents held more
         /// individual rules than [`MAX_RULES_JUDGED`] and only a
         /// deterministically-prioritized prefix was actually judged this
@@ -317,6 +321,7 @@ pub(super) fn run_pipeline_filtered(
                 selection,
                 verdicts: Vec::new(),
                 runner_label: None,
+                terminal_runner: None,
                 partial: None,
                 headers: gathered.headers,
             }
@@ -356,6 +361,12 @@ pub(super) fn run_pipeline_filtered(
         }
     };
     let label = resolved_runner.label();
+    let terminal_runner = (knobs.default_runners == rules_rank::CODEX_DEFAULT_RUNNERS)
+        .then(|| {
+            rules_rank::terminal_choice(&resolved_runner.choice, knobs.runner, knobs.model, &cfg)
+        })
+        .flatten()
+        .map(|terminal| (resolved_runner.choice.clone(), terminal));
 
     let judge_started = std::time::Instant::now();
     let answer = runtime.block_on(check::check(
@@ -378,6 +389,7 @@ pub(super) fn run_pipeline_filtered(
             selection,
             verdicts,
             runner_label: Some(label),
+            terminal_runner,
             partial: gathered
                 .truncated
                 .then_some((gathered.rules.len(), gathered.considered)),
@@ -1111,14 +1123,21 @@ pub(super) fn render_panel(
     }
 }
 
+/// How many columns in from its `CONFLICT` or `DECISION` label a verdict's
+/// statement, reason and quote start.
+const VERDICT_INDENT: usize = 6;
+
+/// A verdict's label, then the rule's statement, the judge's reason and the
+/// quoted span, each wrapped to the panel's width under the label.
 fn render_verdict_line(panel: Panel, label: &str, rule: &CheckedRule) -> Panel {
-    let panel = panel.kv(
-        label,
-        &format!("{} ({})", rule.rule_id, rule.level.as_str()),
-    );
-    let panel = panel.line(&format!("      {}", truncate_line(&rule.statement, 68)));
-    let panel = panel.line(&format!("      {}", truncate_line(&rule.reason, 68)));
-    panel.line(&format!("      \"{}\"", truncate_line(&rule.span, 68)))
+    panel
+        .kv(
+            label,
+            &format!("{} ({})", rule.rule_id, rule.level.as_str()),
+        )
+        .wrapped_indented(VERDICT_INDENT, &one_line(&rule.statement))
+        .wrapped_indented(VERDICT_INDENT, &one_line(&rule.reason))
+        .wrapped_indented(VERDICT_INDENT, &format!("\"{}\"", one_line(&rule.span)))
 }
 
 #[derive(Serialize)]
@@ -1132,6 +1151,10 @@ struct PartialCoverage {
 #[derive(Serialize)]
 pub(super) struct CheckJson {
     status: &'static str,
+    /// Why nothing was judged, when nothing was: a fixed word a script can
+    /// match, beside `detail`'s sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1183,7 +1206,7 @@ impl CheckJson {
     /// files in `rules_dir` and checkout `root`.
     pub(super) fn locate(mut self, rules_dir: &Path, root: &Path, diff: Option<&str>) -> Self {
         let rules: Vec<&CheckedRule> = self.verdicts.iter().map(|v| &v.rule).collect();
-        let conflicts = conflict_copy::from_verdicts(&rules, rules_dir, root, diff, None);
+        let conflicts = conflict_copy::from_verdicts(&rules, rules_dir, root, diff, None, None);
         for (verdict, conflict) in self.verdicts.iter_mut().zip(conflicts) {
             verdict.title = Some(conflict.title).filter(|t| !t.is_empty());
             verdict.file = conflict.location.as_ref().map(|l| l.file.clone());
@@ -1194,6 +1217,27 @@ impl CheckJson {
     }
 }
 
+/// The exit code of a direct `plan-check` or `impl-check` run that judged
+/// nothing, or, under `--strict`, judged less than every rule that applies.
+/// A conflict keeps its own exit 1, so this is consulted only without one.
+pub(super) const NOT_CHECKED_EXIT: i32 = 6;
+
+/// How a direct run without a conflict ends. A check that couldn't run (no
+/// runner, a failed judge call) exits [`NOT_CHECKED_EXIT`]; with `strict`, so
+/// does one with nothing to judge, and one that judged only some of the rules.
+pub(super) fn direct_exit(outcome: &Outcome, strict: bool) -> Result<(), ActualError> {
+    let unchecked = match outcome {
+        Outcome::NoRunner { .. } | Outcome::CheckFailed { .. } => true,
+        Outcome::NothingApplies => strict,
+        Outcome::Verdicts { partial, .. } => strict && partial.is_some(),
+    };
+    if unchecked {
+        Err(ActualError::Reported(NOT_CHECKED_EXIT))
+    } else {
+        Ok(())
+    }
+}
+
 /// A direct run's `--json` report, which each command prints with fields of
 /// its own beside it.
 pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJson {
@@ -1201,6 +1245,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
     match outcome {
         Outcome::NothingApplies => CheckJson {
             status: "not_checked",
+            reason: Some("no_rules_apply"),
             detail: Some(format!(
                 "no committed rule document applies to this {}",
                 copy.noun
@@ -1217,6 +1262,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             reason,
         } => CheckJson {
             status: "not_checked",
+            reason: Some("no_runner"),
             detail: Some(format!("no runner available: {reason}")),
             runner: None,
             documents_selected: *documents_selected,
@@ -1230,6 +1276,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             reason,
         } => CheckJson {
             status: "not_checked",
+            reason: Some("check_failed"),
             detail: Some(reason.clone()),
             runner: None,
             documents_selected: *documents_selected,
@@ -1257,6 +1304,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             };
             CheckJson {
                 status,
+                reason: None,
                 detail: None,
                 runner: runner_label.clone(),
                 documents_selected: selection.selected.len(),
@@ -1278,20 +1326,16 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
     }
 }
 
-/// The direct-mode error summary: every conflicting rule id, one per line.
-pub(super) fn deny_summary(conflicts: &[&CheckedRule], kind: check::ArtifactKind) -> String {
-    let copy = artifact_copy(kind);
-    conflicts
-        .iter()
-        .map(|c| {
-            format!(
-                "{}: {}",
-                c.rule_id,
-                non_empty_or(&c.reason, &format!("conflicts with the {}", copy.noun))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
+/// The rules a direct-mode error names: each conflicting rule's id once, in
+/// the panel's order. The panel, or `--json`, gives each rule's reason.
+pub(super) fn deny_summary(conflicts: &[&CheckedRule]) -> String {
+    let mut ids: Vec<&str> = Vec::new();
+    for conflict in conflicts {
+        if !ids.contains(&conflict.rule_id.as_str()) {
+            ids.push(&conflict.rule_id);
+        }
+    }
+    ids.join(", ")
 }
 
 // ── plan-governance telemetry (AK-678) ──────────────────────────────────
@@ -1981,7 +2025,7 @@ fn exec_override_hook_with(args: &PlanCheckOverrideArgs, raw: &str) -> Option<St
                     "line": location.map(|l| l.line),
                     "earlier_turn": location.map(|l| l.earlier_turn),
                     "url": c.url,
-                    "reason": conflict_copy::display(&c.reason, 240),
+                    "reason": conflict_copy::display_whole(&c.reason),
                 })
             })
             .collect();
@@ -2204,7 +2248,14 @@ pub(super) fn hook_deny_reason(
     kind: check::ArtifactKind,
 ) -> String {
     let conflicts = conflicts_of(blocking);
-    hook_deny_reason_for(HookHost::Claude, &conflicts, session_id, partial, kind)
+    hook_deny_reason_for(
+        HookHost::Claude,
+        &conflicts,
+        session_id,
+        partial,
+        kind,
+        None,
+    )
 }
 
 /// `blocking` as conflicts with no title, place or link, for tests that
@@ -2240,11 +2291,15 @@ pub(super) fn hook_deny_reason_for(
     session_id: Option<&str>,
     partial: Option<(usize, usize)>,
     kind: check::ArtifactKind,
+    checked: Option<&str>,
 ) -> String {
     let copy = artifact_copy(kind);
     let mut lines = vec![conflict_copy::body(kind, conflicts)];
     if let Some((judged, total)) = partial {
         lines.push(partial_coverage_note(judged, total, kind, session_id));
+    }
+    if let Some(checked) = checked {
+        lines.push(checked.to_string());
     }
     if let Some(session_id) = session_id {
         lines.push(String::new());
@@ -2277,8 +2332,9 @@ fn codex_ask_reason(
     conflicts: &[conflict_copy::Conflict],
     partial: Option<(usize, usize)>,
     kind: check::ArtifactKind,
+    checked: Option<&str>,
 ) -> String {
-    let lines = hook_deny_reason_for(HookHost::Codex, conflicts, None, partial, kind);
+    let lines = hook_deny_reason_for(HookHost::Codex, conflicts, None, partial, kind, checked);
     conflict_copy::codex_stop(kind, &lines, "")
 }
 
@@ -2384,9 +2440,10 @@ fn codex_picker_reason(
     partial: Option<(usize, usize)>,
     kind: check::ArtifactKind,
     picker: &PickerAsk,
+    checked: Option<&str>,
 ) -> String {
     let words = picker_copy(kind);
-    let lines = hook_deny_reason_for(HookHost::Codex, conflicts, None, partial, kind);
+    let lines = hook_deny_reason_for(HookHost::Codex, conflicts, None, partial, kind, checked);
     let arguments = picker_arguments(
         format!("actual_choice_{}", picker.nonce),
         words.header,
@@ -2925,6 +2982,33 @@ pub(super) fn emit(json: String) {
     println!("{json}");
 }
 
+/// Which runner judged a round, worded for its reply (see
+/// [`conflict_copy::checked_with`]).
+struct Judge {
+    /// `Checked with …`, in every reply that shows a verdict.
+    checked: String,
+    /// Inside Codex, on a diff check, when a terminal may judge with another
+    /// runner: the advice, for the user alone. It never goes where the agent
+    /// reads it, and never into text kept and shown again later. Not on a
+    /// plan check, whose Codex gate forwards no notice beside a block.
+    advice: Option<String>,
+}
+
+impl Judge {
+    fn new(
+        label: &str,
+        terminal: Option<&(RunnerChoice, RunnerChoice)>,
+        kind: check::ArtifactKind,
+    ) -> Self {
+        Self {
+            checked: conflict_copy::checked_with(label),
+            advice: terminal
+                .filter(|_| kind == check::ArtifactKind::Diff)
+                .map(|(used, terminal)| conflict_copy::terminal_advice(used, terminal)),
+        }
+    }
+}
+
 /// What a hook round answers, before the ADR question is folded in.
 enum Reply {
     /// A round that judged its rules and found nothing blocking: silent, or
@@ -2933,6 +3017,9 @@ enum Reply {
     Passed {
         headline: String,
         notes: Option<String>,
+        /// Which runner judged, already in `headline`; added to `notes` when
+        /// they are shown without it.
+        checked: Option<String>,
     },
     /// Information only: a notice on Claude Code, silence on Codex.
     Status(String),
@@ -2945,7 +3032,7 @@ enum Reply {
 /// fixed, as the reason of a block that would
 /// otherwise have been a notice (which stays beside it for the user), or as
 /// the reason of a block on an otherwise silent pass.
-fn reply(run: &HookRun<'_>, reply: Reply) {
+fn reply(run: &HookRun<'_>, reply: Reply, advice: Option<&str>) {
     let on_block = matches!(reply, Reply::Deny(_));
     let question = run
         .ask
@@ -2959,42 +3046,71 @@ fn reply(run: &HookRun<'_>, reply: Reply) {
         None => note.to_string(),
     };
     let reply = match (reply, run.note) {
-        (Reply::Passed { headline, notes }, Some(note)) => Reply::Passed {
+        (
+            Reply::Passed {
+                headline,
+                notes,
+                checked,
+            },
+            Some(note),
+        ) => Reply::Passed {
             headline,
             notes: Some(join(notes, note)),
+            checked,
         },
         (Reply::Status(message) | Reply::Notice(message), Some(note)) => {
             Reply::Notice(join(Some(message), note))
         }
         (reply, _) => reply,
     };
-    let deny = |reason: &str| match run.note {
-        Some(note) => run.host.deny_with_notice(reason, note),
-        None => run.host.deny(reason),
+    // `advice` is for the user: it rides in a notice, never in what the
+    // agent reads, and a reply that would be silent stays silent.
+    let with_advice = |message: &str| match advice {
+        Some(advice) => format!("{message}\n\n{advice}"),
+        None => message.to_string(),
+    };
+    let deny = |reason: &str| match (run.note, advice) {
+        (None, None) => run.host.deny(reason),
+        (Some(note), None) => run.host.deny_with_notice(reason, note),
+        (None, Some(advice)) => run.host.deny_with_notice(reason, advice),
+        (Some(note), Some(_)) => run.host.deny_with_notice(reason, &with_advice(note)),
     };
     let json = match (reply, question) {
         (Reply::Passed { notes: None, .. }, None) => return,
         (
             Reply::Passed {
-                notes: Some(notes), ..
+                notes: Some(notes),
+                checked,
+                ..
             },
             None,
-        ) => run.host.notice(&notes),
-        (Reply::Passed { headline, notes }, Some(question)) => {
+        ) => match checked {
+            Some(checked) => run
+                .host
+                .notice(&with_advice(&format!("{notes}\n{checked}"))),
+            None => run.host.notice(&with_advice(&notes)),
+        },
+        (
+            Reply::Passed {
+                headline, notes, ..
+            },
+            Some(question),
+        ) => {
             let reason = format!("{headline}\n\n{question}");
-            match notes {
-                Some(notes) => run.host.deny_with_notice(&reason, &notes),
-                None => run.host.deny(&reason),
+            match (notes, advice) {
+                (Some(notes), _) => run.host.deny_with_notice(&reason, &with_advice(&notes)),
+                (None, Some(advice)) => run.host.deny_with_notice(&reason, advice),
+                (None, None) => run.host.deny(&reason),
             }
         }
         (Reply::Status(message), None) => match run.host.status(&message) {
             Some(json) => json,
             None => return,
         },
-        (Reply::Notice(message), None) => run.host.notice(&message),
+        (Reply::Notice(message), None) => run.host.notice(&with_advice(&message)),
         (Reply::Deny(reason), None) => deny(&reason),
         (Reply::Status(message) | Reply::Notice(message), Some(question)) => {
-            run.host.deny_with_notice(&question, &message)
+            run.host.deny_with_notice(&question, &with_advice(&message))
         }
         (Reply::Deny(reason), Some(question)) => deny(&format!("{reason}\n\n{question}")),
     };
@@ -3026,6 +3142,7 @@ fn not_checked(run: &HookRun<'_>, cause: &conflict_copy::NotChecked) {
     reply(
         run,
         Reply::Notice(conflict_copy::not_checked(run.kind, run.host, cause)),
+        None,
     );
 }
 
@@ -3090,6 +3207,10 @@ pub(super) struct HookRun<'a> {
     /// round diffs from that same start: a conflict in a file whose part is
     /// unchanged came from an earlier turn.
     pub turn_files: Option<&'a BTreeMap<String, String>>,
+    /// The turn's commits went unjudged (only what was left uncommitted
+    /// was), so a round that passes, or that no rule applied to, counts as
+    /// not checked.
+    pub commits_unchecked: bool,
     /// `--codex-ask`: on Codex, a conflict ends the turn for the user to
     /// answer (see [`HookHost::stop`]) instead of sending the agent back.
     pub codex_ask: bool,
@@ -3221,12 +3342,16 @@ pub(super) fn finish_hook(run: &HookRun<'_>, session: &mut GovernanceSession, ou
                 #[cfg(feature = "telemetry")]
                 super::check_telemetry::report_resolved(run.session_id, run.agent_id, &ended);
             }
+            if run.commits_unchecked {
+                record_not_checked(run.session_id, run.rules_dir, run.kind);
+            }
             reply(
                 run,
                 Reply::Status(format!(
                     "No committed rule under .actual/rules/ applies to this {}.",
                     copy.noun
                 )),
+                None,
             );
         }
         Outcome::NoRunner { reason, .. } => {
@@ -3241,6 +3366,7 @@ pub(super) fn finish_hook(run: &HookRun<'_>, session: &mut GovernanceSession, ou
         Outcome::Verdicts {
             verdicts,
             runner_label,
+            terminal_runner,
             partial,
             headers,
             ..
@@ -3248,7 +3374,9 @@ pub(super) fn finish_hook(run: &HookRun<'_>, session: &mut GovernanceSession, ou
             run,
             session,
             verdicts,
-            runner_label.is_some(),
+            runner_label
+                .as_deref()
+                .map(|label| Judge::new(label, terminal_runner.as_ref(), run.kind)),
             partial,
             &headers,
         ),
@@ -3261,17 +3389,21 @@ fn finish_verdicts(
     run: &HookRun<'_>,
     session: &mut GovernanceSession,
     verdicts: Vec<CheckedRule>,
-    // A round is one *completed judge call* — `runner_label` is only ever
-    // `Some` when `check::check` actually ran (never for the "everything was
+    // A round is one *completed judge call* — `judge` is only ever `Some`
+    // when `check::check` actually ran (never for the "everything was
     // already excluded" shortcut in `run_pipeline`).
-    judge_ran: bool,
+    judge: Option<Judge>,
     partial: Option<(usize, usize)>,
     headers: &BTreeMap<String, AdrMeta>,
 ) {
+    let judge_ran = judge.is_some();
+    let checked_line = judge.as_ref().map(|judge| judge.checked.as_str());
+    let advice = judge.as_ref().and_then(|judge| judge.advice.as_deref());
     let kind = run.kind;
     let session_id = run.session_id;
-    // What blocked before this round, to tell a fix from a plain pass.
-    let blocked_before = session.loop_state(kind).blocking.clone();
+    // The loop as the previous round left it: what blocked, to tell a fix
+    // from a plain pass, and where, so an unchanged file keeps its place.
+    let earlier = session.loop_state(kind).clone();
     if session_id.is_some() {
         let state = session.loop_state_mut(kind);
         for v in &verdicts {
@@ -3340,13 +3472,14 @@ fn finish_verdicts(
             run.root,
             run.diff,
             run.turn_files,
+            Some(&earlier),
         );
         let state = session.loop_state_mut(kind);
         for conflict in &conflicts {
             if session_id.is_some() && !conflict.reason.is_empty() {
                 state.reasons.insert(
                     conflict.key.clone(),
-                    conflict_copy::display(&conflict.reason, 240),
+                    conflict_copy::display_whole(&conflict.reason),
                 );
             }
             if let Some(location) = &conflict.location {
@@ -3378,8 +3511,11 @@ fn finish_verdicts(
                     .iter()
                     .map(|c| governance_session::key(&c.doc_slug, &c.rule_id))
                     .collect();
-                let message =
+                let mut message =
                     conflict_copy::let_through(kind, run.host, &conflicts, run.max_rounds);
+                if let Some(checked) = checked_line {
+                    message = format!("{message}\n{checked}");
+                }
                 governance_session::record_round_limit(
                     session_id,
                     run.rules_dir,
@@ -3422,6 +3558,7 @@ fn finish_verdicts(
                         run.rules_dir,
                         Some(session_id),
                     )),
+                    advice,
                 );
                 // Every rule here is `blocked: false` -- the round limit let
                 // the call through this round -- so this is `warn`, not
@@ -3465,7 +3602,8 @@ fn finish_verdicts(
                 // Worded for the agent, without the line telling it how the
                 // user overrides: the user is told that in the stop reason,
                 // or chooses in the picker.
-                let text = hook_deny_reason_for(run.host, &conflicts, None, partial, kind);
+                let text =
+                    hook_deny_reason_for(run.host, &conflicts, None, partial, kind, checked_line);
                 let ask = run.picker.then(|| PickerAsk {
                     nonce: picker_nonce(),
                     stage: PickerStage::Choice,
@@ -3509,14 +3647,30 @@ fn finish_verdicts(
             |text: String| with_override_reminder(text, session, run.rules_dir, session_id);
         if let Some(picker) = picker {
             // Sent back to the agent, which shows the user the picker.
-            let reason = codex_picker_reason(&conflicts, partial, kind, &picker);
-            emit(run.host.deny(&remind(reason)));
+            let reason = codex_picker_reason(&conflicts, partial, kind, &picker, checked_line);
+            // The reason goes to the agent; the advice, beside it, to the user.
+            emit(match advice {
+                Some(advice) => run.host.deny_with_notice(&remind(reason), advice),
+                None => run.host.deny(&remind(reason)),
+            });
         } else if ask {
-            let reason = codex_ask_reason(&conflicts, partial, kind);
+            // Codex shows a stop reason to the user only.
+            let reason = codex_ask_reason(&conflicts, partial, kind, checked_line);
+            let reason = match advice {
+                Some(advice) => format!("{reason}\n\n{advice}"),
+                None => reason,
+            };
             emit(run.host.stop(&remind(reason)));
         } else {
-            let deny_reason = hook_deny_reason_for(run.host, &conflicts, session_id, partial, kind);
-            reply(run, Reply::Deny(remind(deny_reason)));
+            let deny_reason = hook_deny_reason_for(
+                run.host,
+                &conflicts,
+                session_id,
+                partial,
+                kind,
+                checked_line,
+            );
+            reply(run, Reply::Deny(remind(deny_reason)), advice);
         }
         record_hook_round(
             run,
@@ -3594,14 +3748,16 @@ fn finish_verdicts(
         let fixed = verdicts.iter().any(|v| {
             let key = governance_session::key(&v.doc_slug, &v.rule_id);
             v.verdict == Verdict::Followed
-                && blocked_before.contains(&key)
+                && earlier.blocking.contains(&key)
                 && !session.is_overridden(&key)
         });
         governance_session::record_check(
             session_id,
             run.rules_dir,
             kind,
-            if fixed {
+            if run.commits_unchecked {
+                governance_session::CheckOutcome::NotChecked
+            } else if fixed {
                 governance_session::CheckOutcome::Fixed
             } else {
                 governance_session::CheckOutcome::Passed
@@ -3613,9 +3769,11 @@ fn finish_verdicts(
     reply(
         run,
         Reply::Passed {
-            headline: conflict_copy::passed(checked, total),
+            headline: conflict_copy::passed(checked, total, checked_line),
             notes: Some(notes.trim_start().to_string()).filter(|n| !n.is_empty()),
+            checked: checked_line.map(str::to_string),
         },
+        advice,
     );
     let decision = if partial.is_some() || has_override_reminder {
         PlanGovernanceDecision::Warn
@@ -3787,14 +3945,6 @@ pub(super) fn with_override_reminder(
     message
 }
 
-fn non_empty_or<'a>(s: &'a str, fallback: &'a str) -> &'a str {
-    if s.trim().is_empty() {
-        fallback
-    } else {
-        s
-    }
-}
-
 /// Shorten to `width` characters with an ellipsis, counting characters rather
 /// than bytes so a multi-byte plan cannot panic.
 fn truncate(text: &str, width: usize) -> String {
@@ -3805,15 +3955,17 @@ fn truncate(text: &str, width: usize) -> String {
     format!("{kept}…")
 }
 
-/// [`truncate`] for a single panel row: a panel row is one terminal line, so
-/// a raw newline (a diff, a multi-line plan, a span quoted across lines) would
-/// break the box borders. Runs of whitespace, newlines and tabs included,
-/// collapse to one space before shortening.
+/// `text` with each run of whitespace, newlines and tabs included, collapsed
+/// to one space. A raw newline in a panel row (a diff, a multi-line plan, a
+/// span quoted across lines) would break the box borders, and a tab has no
+/// width to pad against.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// [`truncate`] for a single panel row: [`one_line`], then shortened.
 fn truncate_line(text: &str, width: usize) -> String {
-    truncate(
-        &text.split_whitespace().collect::<Vec<_>>().join(" "),
-        width,
-    )
+    truncate(&one_line(text), width)
 }
 
 #[cfg(test)]
@@ -3950,6 +4102,7 @@ pub(crate) mod tests {
             runner: None,
             model: None,
             json: false,
+            strict: false,
             rebuild: false,
             max_rounds: DEFAULT_MAX_ROUNDS,
         }
@@ -4484,6 +4637,7 @@ pub(crate) mod tests {
             selection: selection(unjudged),
             verdicts: vec![],
             runner_label: None,
+            terminal_runner: None,
             partial: Some((40, 90)),
             headers: BTreeMap::new(),
         };
@@ -4791,6 +4945,7 @@ pub(crate) mod tests {
             Some("sess-1"),
             None,
             check::ArtifactKind::Plan,
+            None,
         );
         let codex = hook_deny_reason_for(
             HookHost::Codex,
@@ -4798,6 +4953,7 @@ pub(crate) mod tests {
             Some("sess-1"),
             None,
             check::ArtifactKind::Plan,
+            None,
         );
         assert!(claude.contains(OVERRIDE_COMMAND), "{claude}");
         assert!(!codex.contains(OVERRIDE_COMMAND), "{codex}");
@@ -4829,6 +4985,7 @@ pub(crate) mod tests {
             runner: None,
             model: Some("m".to_string()),
             json: false,
+            strict: false,
             rebuild: true,
             max_rounds: 3,
         };
@@ -5020,6 +5177,7 @@ pub(crate) mod tests {
                 "uses RS256",
             )],
             runner_label: Some("claude-cli (sonnet)".to_string()),
+            terminal_runner: None,
             partial: None,
             headers: BTreeMap::new(),
         };
@@ -5058,6 +5216,7 @@ pub(crate) mod tests {
                 "uses RS256",
             )],
             runner_label: Some("claude-cli (sonnet)".to_string()),
+            terminal_runner: None,
             partial: Some((60, 85)),
             headers: BTreeMap::new(),
         };
@@ -5095,6 +5254,7 @@ pub(crate) mod tests {
                 ),
             ],
             runner_label: None,
+            terminal_runner: None,
             partial: None,
             headers: BTreeMap::new(),
         };
@@ -5132,6 +5292,7 @@ pub(crate) mod tests {
                 checked("R-A-002", Verdict::NotApplicable, "", ""),
             ],
             runner_label: None,
+            terminal_runner: None,
             partial: None,
             headers: BTreeMap::new(),
         };
@@ -5148,6 +5309,7 @@ pub(crate) mod tests {
             selection: selection.clone(),
             verdicts: vec![checked("R-A-002", Verdict::Conflicting, "x", "y")],
             runner_label: None,
+            terminal_runner: None,
             partial: None,
             headers: BTreeMap::new(),
         };
@@ -5159,6 +5321,7 @@ pub(crate) mod tests {
             selection: selection.clone(),
             verdicts: vec![checked("R-A-003", Verdict::RequiresDecision, "x", "y")],
             runner_label: None,
+            terminal_runner: None,
             partial: None,
             headers: BTreeMap::new(),
         };
@@ -5170,6 +5333,7 @@ pub(crate) mod tests {
             selection: selection.clone(),
             verdicts: vec![checked("R-A-001", Verdict::NotApplicable, "", "")],
             runner_label: None,
+            terminal_runner: None,
             partial: Some((60, 85)),
             headers: BTreeMap::new(),
         };
@@ -5291,6 +5455,7 @@ pub(crate) mod tests {
                 "hardcodes\na secret",
             )],
             runner_label: None,
+            terminal_runner: None,
             partial: None,
             headers: BTreeMap::new(),
         };
@@ -5315,6 +5480,73 @@ pub(crate) mod tests {
         );
         assert!(plain.contains("+let key = + \"sk-live\";"), "{plain}");
         assert!(plain.contains("hardcodes a secret"), "{plain}");
+    }
+
+    const LONG_STATEMENT: &str =
+        "Services store relational data in Postgres, and no service keeps its own copy of \
+         another service's tables.";
+    const LONG_REASON: &str = "The plan keeps the orders service's data in MongoDB, so order \
+                               records, which are relational, would sit outside Postgres and \
+                               outside the joins and constraints the other services rely on.";
+    const LONG_SPAN: &str = "Add an orders service that keeps its data in MongoDB, next to the \
+                             inventory and billing services.";
+
+    /// Renders a conflict whose statement, reason and quote each run past the
+    /// 68 characters a row used to keep, and checks that every line is
+    /// `width` columns, nothing is cut off, and the rows under the label hold
+    /// all three texts, in order, six columns in. Returns those rows.
+    fn assert_long_verdict_wraps_whole(width: usize) -> Vec<String> {
+        let mut rule = checked("R-A-001", Verdict::Conflicting, LONG_SPAN, LONG_REASON);
+        rule.statement = LONG_STATEMENT.to_string();
+        let panel = render_panel(
+            &verdicts_outcome(vec![rule]),
+            "a plan",
+            Path::new("/x/.actual/rules"),
+            width,
+            check::ArtifactKind::Plan,
+        );
+        let plain = console::strip_ansi_codes(&panel).into_owned();
+
+        for line in plain.lines() {
+            assert_eq!(line.chars().count(), width, "{line:?} in:\n{plain}");
+        }
+        assert!(!plain.contains('…'), "nothing is cut off:\n{plain}");
+        let rows: Vec<String> = plain
+            .lines()
+            .skip_while(|line| !line.contains("CONFLICT: R-A-001 (MUST)"))
+            .skip(1)
+            .filter_map(|line| line.strip_prefix("│ "))
+            .map(|row| row.trim_end_matches('│').trim_end().to_string())
+            .collect();
+        for row in &rows {
+            assert!(
+                row.starts_with("      ") && !row.starts_with("       "),
+                "{row:?} starts six columns in:\n{plain}"
+            );
+        }
+        let text: Vec<&str> = rows.iter().map(|row| row.trim_start()).collect();
+        assert_eq!(
+            text.join(" "),
+            format!("{LONG_STATEMENT} {LONG_REASON} \"{LONG_SPAN}\""),
+            "{plain}"
+        );
+        rows
+    }
+
+    /// The bug this guards: each verdict row was cut at 68 characters whatever
+    /// the terminal's width, so the reason ended mid-sentence and only the
+    /// error printed after the panel had all of it.
+    #[test]
+    fn test_render_panel_wraps_a_long_verdict_in_a_narrow_terminal() {
+        let rows = assert_long_verdict_wraps_whole(60);
+        assert!(rows.len() > 3, "60 columns wrap the rows: {rows:#?}");
+    }
+
+    #[test]
+    fn test_render_panel_shows_a_long_verdict_whole_in_a_full_screen_terminal() {
+        let rows = assert_long_verdict_wraps_whole(200);
+        assert_eq!(rows.len(), 3, "a row each at 200 columns: {rows:#?}");
+        assert_eq!(rows[1].trim_start(), LONG_REASON);
     }
 
     #[test]
@@ -5776,7 +6008,11 @@ pub(crate) mod tests {
             digest: digest.clone(),
         };
         let index = crate::rules::scope::ScopeIndex::build(&report, root.path(), digest);
-        crate::rules::scope::cache::store(&rules_dir, &index);
+        crate::rules::scope::cache::store(&rules_dir, root.path(), &index);
+        // The race needs the planted index to be what the pipeline reads: a
+        // miss would rebuild from boring.md and pass for the wrong reason.
+        let planted = crate::rules::scope::resolve_in(&rules_dir, root.path(), false).unwrap();
+        assert!(planted.index.documents.iter().any(|d| d.slug == "phantom"));
 
         let bin = tempdir().unwrap();
         let _binary = EnvGuard::set(
@@ -6258,6 +6494,7 @@ pub(crate) mod tests {
             },
             verdicts,
             runner_label: Some("claude-cli (sonnet)".to_string()),
+            terminal_runner: None,
             partial: None,
             headers: BTreeMap::new(),
         }
@@ -6289,7 +6526,98 @@ pub(crate) mod tests {
             filter: None,
             diff: None,
             turn_files: None,
+            commits_unchecked: false,
         }
+    }
+
+    /// Inside Codex, a block names the runner where the agent reads it, and
+    /// the terminal advice only in the notice beside it; the conflicts kept
+    /// for the user's next message, and a plan check, carry no advice; the
+    /// round limit's notice names the runner.
+    #[test]
+    fn test_codex_block_keeps_the_terminal_advice_out_of_the_agents_text() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = seed(&[("doc.md", OAUTH_DOC)]);
+        let rules_dir = crate::rules::rules_dir(repo.path());
+        let codex = |verdict| {
+            let mut outcome = verdicts_outcome(vec![checked(
+                "R-A-001",
+                verdict,
+                "hs256",
+                "signs with HS256",
+            )]);
+            if let Outcome::Verdicts {
+                runner_label,
+                terminal_runner,
+                ..
+            } = &mut outcome
+            {
+                *runner_label = Some("codex-cli".to_string());
+                *terminal_runner = Some((RunnerChoice::CodexCli, RunnerChoice::ClaudeCli));
+            }
+            outcome
+        };
+        let advice = "may use claude-cli and give a different result";
+        let mut run = hook_run(check::ArtifactKind::Diff, Some("s-adv"), &rules_dir, 2);
+        run.host = HookHost::Codex;
+
+        let mut session = governance_session::load("s-adv", &rules_dir);
+        take_emitted();
+        finish_hook(&run, &mut session, codex(Verdict::Conflicting));
+        let out: serde_json::Value = serde_json::from_str(&take_emitted()[0]).unwrap();
+        let reason = out["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("Checked with codex-cli (your Codex default model)."),
+            "{reason}"
+        );
+        assert!(!reason.contains(advice), "{reason}");
+        assert!(
+            out["systemMessage"].as_str().unwrap().contains(advice),
+            "{out}"
+        );
+
+        // `--codex-ask`: the stop reason reaches the user alone and carries
+        // the advice; the text kept for the agent does not.
+        run.codex_ask = true;
+        let mut session = governance_session::load("s-adv", &rules_dir);
+        finish_hook(&run, &mut session, codex(Verdict::Conflicting));
+        let out: serde_json::Value = serde_json::from_str(&take_emitted()[0]).unwrap();
+        assert!(
+            out["stopReason"].as_str().unwrap().contains(advice),
+            "{out}"
+        );
+        let kept = governance_session::load("s-adv", &rules_dir)
+            .diff
+            .pending
+            .unwrap();
+        assert!(
+            kept.text.contains("Checked with codex-cli"),
+            "{}",
+            kept.text
+        );
+        assert!(!kept.text.contains(advice), "{}", kept.text);
+
+        // The third block is past the round limit of 2: the notice that lets
+        // it through names the runner too.
+        run.codex_ask = false;
+        let mut session = governance_session::load("s-adv", &rules_dir);
+        finish_hook(&run, &mut session, codex(Verdict::Conflicting));
+        let out: serde_json::Value = serde_json::from_str(&take_emitted()[0]).unwrap();
+        let notice = out["systemMessage"].as_str().unwrap();
+        assert!(notice.contains("still broken"), "{notice}");
+        assert!(notice.contains("Checked with codex-cli"), "{notice}");
+
+        // A plan check in Codex: the plan gate forwards no notice beside a
+        // block, so the reply is a plain block with no advice anywhere.
+        let mut plan = hook_run(check::ArtifactKind::Plan, Some("s-adv-plan"), &rules_dir, 3);
+        plan.host = HookHost::Codex;
+        let mut session = governance_session::load("s-adv-plan", &rules_dir);
+        finish_hook(&plan, &mut session, codex(Verdict::Conflicting));
+        let out = take_emitted().remove(0);
+        assert!(!out.contains(advice), "{out}");
+        assert!(!out.contains("systemMessage"), "{out}");
     }
 
     /// A terminal override is told at the session's next check, beside
@@ -6404,16 +6732,269 @@ pub(crate) mod tests {
             .is_empty());
     }
 
-    /// A conflict the judge gave no reason for still says what it conflicts
-    /// with in the direct-mode summary.
-    #[test]
-    fn test_deny_summary_fills_in_a_missing_reason() {
-        let rule = checked("R-A-001", Verdict::Conflicting, "x", " ");
-        let summary = deny_summary(&[&rule], check::ArtifactKind::Diff);
-        assert!(
-            summary.contains("R-A-001: conflicts with the "),
-            "{summary}"
+    /// One judged round of rule R-A-002 in session `sid`, read back from
+    /// disk, and what it printed.
+    fn r_a_002_round(
+        run: &HookRun<'_>,
+        sid: &str,
+        rules_dir: &std::path::Path,
+        verdict: Verdict,
+        span: &str,
+        reason: &str,
+    ) -> String {
+        let mut session = governance_session::load(sid, rules_dir);
+        take_emitted();
+        finish_hook(
+            run,
+            &mut session,
+            verdicts_outcome(vec![checked("R-A-002", verdict, span, reason)]),
         );
+        take_emitted().join("\n")
+    }
+
+    /// Lines 2 and 4 of `k.rs` both break the rule.
+    const TWO_BAD_LINES: &str = "diff --git a/k.rs b/k.rs\n--- a/k.rs\n+++ b/k.rs\n@@ -1,1 +1,4 @@\n x\n+log(key);\n+let y = 1;\n+print(key);\n";
+
+    /// A rule blocking again on an unchanged file keeps the place, quote and
+    /// reason it was first found with, whichever line the judge quotes next,
+    /// in every deny, the dialog and the round-limit message (#1102).
+    #[test]
+    fn test_finish_hook_keeps_a_rules_place_while_its_file_is_unchanged() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let rules_dir = crate::rules::rules_dir(repo.path());
+        let mut run = hook_run(check::ArtifactKind::Diff, Some("s-keep"), &rules_dir, 3);
+        run.diff = Some(TWO_BAD_LINES);
+        let round = |span: &str, reason: &str| {
+            r_a_002_round(
+                &run,
+                "s-keep",
+                &rules_dir,
+                Verdict::Conflicting,
+                span,
+                reason,
+            )
+        };
+        let first = round("log(key);", "R1");
+        assert!(first.contains(r#"k.rs:2: \"log(key);\""#), "{first}");
+        // Another line, then the rule's own words, which locate nothing.
+        for span in ["print(key);", "sign with RS256."] {
+            let out = round(span, "R-later");
+            assert!(out.contains(r#"k.rs:2: \"log(key);\""#), "{out}");
+            assert!(out.contains("Why: R1"), "{out}");
+            assert!(
+                !out.contains("print(key)") && !out.contains("R-later"),
+                "{out}"
+            );
+        }
+        let key = governance_session::key("cross-cutting-token-signing-1c57", "R-A-002");
+        let stored = governance_session::load("s-keep", &rules_dir);
+        assert_eq!(stored.diff.locations[&key].line, 2);
+        assert_eq!(stored.diff.reasons[&key], "R1");
+        // The dialog reads the same place and reason, and no new field.
+        let args = PlanCheckOverrideArgs {
+            gate: Some(OverrideGateArg::Impl),
+            list_blocking: true,
+            ..hook_args(repo.path())
+        };
+        let env =
+            serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": "s-keep"});
+        let listed: serde_json::Value = serde_json::from_str(
+            &exec_override_hook_with(&args, &env.to_string()).expect("hook output"),
+        )
+        .unwrap();
+        let rule = &listed["rules"][0];
+        assert_eq!(
+            (&rule["file"], &rule["line"], &rule["reason"]),
+            (
+                &serde_json::json!("k.rs"),
+                &serde_json::json!(2),
+                &serde_json::json!("R1")
+            )
+        );
+        assert!(
+            rule.get("quote").is_none() && rule.get("digest").is_none(),
+            "{rule}"
+        );
+        let limit = round("print(key);", "R4");
+        assert!(limit.contains("still broken in k.rs:2."), "{limit}");
+        assert!(!limit.contains("k.rs:4"), "{limit}");
+    }
+
+    /// The place moves once the earlier file's part of the diff changes, the
+    /// rule stops blocking in between, or the session file predates the
+    /// digest; it stays when only another file changes, and the earlier-turn
+    /// flag is worked out for this turn.
+    #[test]
+    fn test_finish_hook_moves_a_rules_place_only_when_it_should() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let rules_dir = crate::rules::rules_dir(repo.path());
+        let key = governance_session::key("cross-cutting-token-signing-1c57", "R-A-002");
+        let edited = "diff --git a/k.rs b/k.rs\n--- a/k.rs\n+++ b/k.rs\n@@ -1,1 +1,5 @@\n x\n+// note\n+log(key);\n+let y = 1;\n+print(key);\n";
+        let other = format!(
+            "{TWO_BAD_LINES}diff --git a/j.rs b/j.rs\n--- a/j.rs\n+++ b/j.rs\n@@ -1,1 +1,3 @@\n y\n+let z = 2;\n+dump(key);\n"
+        );
+        let then = super::super::impl_check::file_digests(TWO_BAD_LINES);
+        use Verdict::{Conflicting, Followed};
+        enum Step {
+            Plain,
+            EmptyReason,
+            PassBetween,
+            OldSession,
+            LaterTurn,
+        }
+        use Step::*;
+        // (session, what happens before the second round, its diff and
+        // quote, what its deny names, and doesn't)
+        let cases = [
+            (
+                "s-edit",
+                Plain,
+                edited,
+                "print(key);",
+                r#"k.rs:5: \"print(key);\""#,
+                "k.rs:3",
+            ),
+            (
+                "s-other",
+                Plain,
+                &other,
+                "dump(key);",
+                r#"k.rs:2: \"log(key);\""#,
+                "j.rs",
+            ),
+            (
+                "s-pass",
+                PassBetween,
+                TWO_BAD_LINES,
+                "print(key);",
+                r#"k.rs:4: \"print(key);\""#,
+                "k.rs:2",
+            ),
+            (
+                "s-empty",
+                EmptyReason,
+                TWO_BAD_LINES,
+                "print(key);",
+                r#"k.rs:2: \"log(key);\""#,
+                "Why: R2",
+            ),
+            (
+                "s-turn",
+                LaterTurn,
+                TWO_BAD_LINES,
+                "print(key);",
+                "k.rs, from an earlier turn, still breaks",
+                "k.rs:4",
+            ),
+            (
+                "s-old",
+                OldSession,
+                TWO_BAD_LINES,
+                "print(key);",
+                r#"k.rs:4: \"print(key);\""#,
+                "k.rs:2",
+            ),
+        ];
+        for (sid, step, second, span, expected, unexpected) in cases {
+            let reason = if matches!(step, EmptyReason) {
+                ""
+            } else {
+                "R1"
+            };
+            let mut run = hook_run(check::ArtifactKind::Diff, Some(sid), &rules_dir, 3);
+            run.diff = Some(TWO_BAD_LINES);
+            r_a_002_round(&run, sid, &rules_dir, Conflicting, "log(key);", reason);
+            match step {
+                // What 0.21.0 stored: the place, without its digest or quote.
+                OldSession => {
+                    let mut session = governance_session::load(sid, &rules_dir);
+                    let location = session.diff.locations.get_mut(&key).unwrap();
+                    (location.digest, location.quote) = (None, None);
+                    governance_session::store(sid, &rules_dir, &session);
+                }
+                PassBetween => {
+                    r_a_002_round(&run, sid, &rules_dir, Followed, "ok", "ok");
+                }
+                LaterTurn => run.turn_files = Some(&then),
+                Plain | EmptyReason => {}
+            }
+            run.diff = Some(second);
+            let out = r_a_002_round(&run, sid, &rules_dir, Conflicting, span, "R2");
+            assert!(out.contains(expected), "{sid}: {out}");
+            assert!(!out.contains(unexpected), "{sid}: {out}");
+        }
+    }
+
+    /// A reason past 240 characters reaches the agent's reply whole, and is
+    /// kept whole for the dialog the plugin raises from `--list-blocking`.
+    #[test]
+    fn test_finish_hook_keeps_the_whole_reason_for_the_reply_and_the_dialog() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let rules_dir = crate::rules::rules_dir(repo.path());
+        let reason = "Signing with a shared secret lets every service that verifies tokens \
+                      also mint them, so a leak from any verifier, including the logging and \
+                      analytics services that only read tokens today, would let an attacker \
+                      sign tokens the auth service accepts as its own.";
+        assert!(reason.chars().count() > 240);
+        let run = hook_run(check::ArtifactKind::Plan, Some("s-whole"), &rules_dir, 3);
+        let mut session = governance_session::load("s-whole", &rules_dir);
+        take_emitted();
+        finish_hook(
+            &run,
+            &mut session,
+            verdicts_outcome(vec![checked(
+                "R-A-001",
+                Verdict::Conflicting,
+                "sign with HS256",
+                reason,
+            )]),
+        );
+        let out = take_emitted().join("\n");
+        assert!(out.contains(&format!("Why: {reason}")), "{out}");
+        assert!(!out.contains('…'), "{out}");
+
+        let key = governance_session::key("cross-cutting-token-signing-1c57", "R-A-001");
+        let stored = governance_session::load("s-whole", &rules_dir);
+        assert_eq!(stored.plan.reasons[&key], reason);
+
+        let args = PlanCheckOverrideArgs {
+            gate: Some(OverrideGateArg::Plan),
+            list_blocking: true,
+            ..hook_args(repo.path())
+        };
+        let env =
+            serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": "s-whole"});
+        let listed: serde_json::Value = serde_json::from_str(
+            &exec_override_hook_with(&args, &env.to_string()).expect("hook output"),
+        )
+        .unwrap();
+        assert_eq!(listed["rules"][0]["reason"], reason);
+        let question = listed["question"].as_str().unwrap();
+        assert!(
+            question.contains(&format!("    Why: {reason}\n")),
+            "{question}"
+        );
+    }
+
+    /// The direct-mode error names each conflicting rule once, in the panel's
+    /// order, and leaves the reasons to the panel above it.
+    #[test]
+    fn test_deny_summary_names_each_conflicting_rule_once() {
+        let a = checked("R-A-001", Verdict::Conflicting, "x", "the panel shows this");
+        let b = checked("R-B-002", Verdict::Conflicting, "y", "and this");
+        let a_elsewhere = checked("R-A-001", Verdict::Conflicting, "z", "another doc");
+
+        assert_eq!(deny_summary(&[&a]), "R-A-001");
+        assert_eq!(deny_summary(&[&a, &b, &a_elsewhere]), "R-A-001, R-B-002");
     }
 
     /// Direct `--json` names a verdict's decision and where the quote is, and
@@ -7885,6 +8466,8 @@ pub(crate) mod tests {
                 file: "src/keys.ts".to_string(),
                 line: 7,
                 earlier_turn: false,
+                digest: None,
+                quote: None,
             },
         );
         governance_session::store("sess-l1", &rules_dir, &session);
@@ -9339,6 +9922,7 @@ pub(crate) mod tests {
             },
             verdicts,
             runner_label: Some("claude-cli (sonnet)".to_string()),
+            terminal_runner: None,
             partial: None,
             headers: [
                 ("signing-1", header("adr-sign-1", Some("grp-sign"))),
@@ -10028,7 +10612,12 @@ pub(crate) mod tests {
     #[test]
     fn test_codex_ask_reason_offers_revise_or_override() {
         let rule = checked("R-A-002", Verdict::Conflicting, "log(key)", "logs it");
-        let diff = codex_ask_reason(&conflicts_of(&[&rule]), None, check::ArtifactKind::Diff);
+        let diff = codex_ask_reason(
+            &conflicts_of(&[&rule]),
+            None,
+            check::ArtifactKind::Diff,
+            Some("Checked with codex-cli (gpt-x)."),
+        );
         assert!(
             diff.starts_with(
                 "Actual AI stopped this turn.\nYour changes break an architecture decision"
@@ -10048,7 +10637,16 @@ pub(crate) mod tests {
             "{diff}"
         );
         assert!(!diff.contains("Session:"), "{diff}");
-        let plan = codex_ask_reason(&conflicts_of(&[&rule]), None, check::ArtifactKind::Plan);
+        // The runner sits after the conflicts, before the ways to answer.
+        let at = diff.find("Checked with codex-cli (gpt-x).").expect(&diff);
+        assert!(at > diff.find("(R-A-002)").unwrap(), "{diff}");
+        assert!(at < diff.find("Reply `fix it`").unwrap(), "{diff}");
+        let plan = codex_ask_reason(
+            &conflicts_of(&[&rule]),
+            None,
+            check::ArtifactKind::Plan,
+            None,
+        );
         assert!(
             plan.contains("This plan breaks an architecture decision"),
             "{plan}"
@@ -10343,9 +10941,14 @@ pub(crate) mod tests {
             None,
             check::ArtifactKind::Diff,
             &ask,
+            Some("Checked with codex-cli (gpt-x)."),
         );
         assert!(
             reason.starts_with("Your changes break an architecture decision"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Checked with codex-cli (gpt-x)."),
             "{reason}"
         );
         let call = picker_call(&reason);
@@ -10657,6 +11260,7 @@ pub(crate) mod tests {
             None,
             check::ArtifactKind::Plan,
             &ask,
+            None,
         );
         assert!(
             reason.starts_with("This plan breaks an architecture decision"),

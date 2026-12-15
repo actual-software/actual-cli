@@ -9,14 +9,18 @@
 //! from rule files and paths from the diff, and the agent writes the diff: a
 //! file named with a newline must not add a line of its own to the dialog,
 //! the one surface the user trusts to come from Actual. So control
-//! characters become spaces and each field is capped.
+//! characters become spaces and each field is capped, except the judge's
+//! reason ([`display_whole`]): it is one sentence, and neither Claude Code
+//! nor Codex folds these surfaces, so a cut reason has no other place to be
+//! read in full.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::adr_report;
-use super::governance_session::{self, Location, OverrideReasonCode};
+use super::governance_session::{self, Location, LoopState, OverrideReasonCode};
 use super::hook_host::HookHost;
+use crate::cli::args::RunnerChoice;
 use crate::rules::check::{ArtifactKind, CheckedRule, Verdict};
 use crate::rules::types::RuleLevel;
 
@@ -49,6 +53,11 @@ pub(super) fn display(text: &str, max: usize) -> String {
     }
     let kept: String = clean.chars().take(max.saturating_sub(1)).collect();
     format!("{kept}…")
+}
+
+/// [`display`] with no cap, for the judge's reason.
+pub(super) fn display_whole(text: &str) -> String {
+    display(text, usize::MAX)
 }
 
 /// Unicode format characters that change how text around them renders:
@@ -255,12 +264,18 @@ pub(super) fn locate(
 /// The conflicts `blocking` names, with their titles from the rule files,
 /// where each is in `diff` (a diff check), and whether that file is
 /// unchanged since the turn started (`turn_files`, from the turn's start).
+///
+/// `earlier` is the loop as the previous judged round left it. A rule
+/// whose earlier location's file has the same part of the diff now keeps
+/// that place, quote and reason, so a judge quoting another line of an
+/// unchanged file doesn't move the problem.
 pub(super) fn from_verdicts(
     blocking: &[&CheckedRule],
     rules_dir: &Path,
     root: &Path,
     diff: Option<&str>,
     turn_files: Option<&BTreeMap<String, String>>,
+    earlier: Option<&LoopState>,
 ) -> Vec<Conflict> {
     let keys: Vec<String> = blocking
         .iter()
@@ -269,26 +284,50 @@ pub(super) fn from_verdicts(
     let facts = rule_facts(rules_dir, &keys);
     let now_files = diff.map(super::impl_check::file_digests);
     let url = checkout_urls(root);
+    let earlier_turn = |file: &str| match (turn_files, &now_files) {
+        (Some(then), Some(now)) => then.get(file).is_some_and(|d| now.get(file) == Some(d)),
+        _ => false,
+    };
     blocking
         .iter()
         .zip(keys)
         .map(|(c, key)| {
             let fact = facts.get(&key);
-            let location = diff
-                .and_then(|diff| locate(&c.span, &c.statement, &c.files, diff))
-                .map(|(file, line)| {
-                    let earlier_turn = match (turn_files, &now_files) {
-                        (Some(then), Some(now)) => {
-                            then.get(&file).is_some_and(|d| now.get(&file) == Some(d))
-                        }
-                        _ => false,
-                    };
-                    Location {
-                        file: display(&file, PATH_MAX),
-                        line,
-                        earlier_turn,
-                    }
-                });
+            // `Location::file` is cleaned for display, so the file is found
+            // by its digest, which covers its path.
+            let kept = earlier.and_then(|earlier| {
+                let then = earlier.locations.get(&key)?;
+                let digest = then.digest.as_deref()?;
+                let (file, _) = now_files.as_ref()?.iter().find(|(file, d)| {
+                    d.as_str() == digest && display(file, PATH_MAX) == then.file
+                })?;
+                let location = Location {
+                    earlier_turn: earlier_turn(file),
+                    ..then.clone()
+                };
+                Some((
+                    location,
+                    earlier.reasons.get(&key).cloned().unwrap_or_default(),
+                ))
+            });
+            let (location, quote, reason) = match kept {
+                Some((location, reason)) => {
+                    let quote = location.quote.clone().unwrap_or_default();
+                    (Some(location), quote, reason)
+                }
+                None => {
+                    let location = diff
+                        .and_then(|diff| locate(&c.span, &c.statement, &c.files, diff))
+                        .map(|(file, line)| Location {
+                            file: display(&file, PATH_MAX),
+                            line,
+                            earlier_turn: earlier_turn(&file),
+                            digest: now_files.as_ref().and_then(|now| now.get(&file).cloned()),
+                            quote: Some(display(&c.span, QUOTE_MAX)),
+                        });
+                    (location, c.span.clone(), c.reason.clone())
+                }
+            };
             Conflict {
                 doc_slug: c.doc_slug.clone(),
                 rule_id: c.rule_id.clone(),
@@ -297,8 +336,8 @@ pub(super) fn from_verdicts(
                 statement: c.statement.clone(),
                 location,
                 url: url(fact.and_then(|f| f.3.as_deref())),
-                quote: c.span.clone(),
-                reason: c.reason.clone(),
+                quote,
+                reason,
                 needs_decision: c.verdict == Verdict::RequiresDecision,
                 key,
             }
@@ -462,7 +501,7 @@ pub(super) fn body(kind: ArtifactKind, conflicts: &[Conflict]) -> String {
             if !quote.is_empty() {
                 lines.push(format!("{indent}    {at}: \"{quote}\""));
             }
-            let reason = display(&conflict.reason, AGENT_STATEMENT_MAX);
+            let reason = display_whole(&conflict.reason);
             if !reason.is_empty() {
                 lines.push(format!("{indent}    Why: {reason}"));
             }
@@ -499,7 +538,7 @@ pub(super) fn dialog_question(kind: ArtifactKind, conflicts: &[Conflict]) -> Str
                 "{indent}  {}{at}",
                 rule_line(conflict, DIALOG_STATEMENT_MAX)
             ));
-            let reason = display(&conflict.reason, AGENT_STATEMENT_MAX);
+            let reason = display_whole(&conflict.reason);
             if !reason.is_empty() {
                 lines.push(format!("{indent}    Why: {reason}"));
             }
@@ -683,16 +722,43 @@ pub(super) fn exceptions(conflicts: &[Conflict]) -> String {
         .join(", ")
 }
 
+/// Which runner judged a round, for every reply that shows a verdict:
+/// `Checked with claude-cli (claude-sonnet-5-5).`, or, for a backend that
+/// judged with the model in its own config, says so.
+pub(super) fn checked_with(label: &str) -> String {
+    let label = match label {
+        "codex-cli" => "codex-cli (your Codex default model)",
+        "cursor-cli" => "cursor-cli (your Cursor default model)",
+        label => label,
+    };
+    format!("Checked with {label}.")
+}
+
+/// For the user alone, inside Codex: a check from a terminal may judge with
+/// `terminal` rather than `used`, and how to make both use one runner.
+pub(super) fn terminal_advice(used: &RunnerChoice, terminal: &RunnerChoice) -> String {
+    format!(
+        "A check you run from a terminal on this machine may use {t} and give a different \
+         result. To use one runner for both, run `actual config set runner {u}` or `actual \
+         config set runner {t}`.",
+        t = terminal.display_name(),
+        u = used.display_name(),
+    )
+}
+
 /// The first line of a passing round's reply when it carries the ADR question:
 /// that there is nothing for the user to do, and, when the round judged only
 /// some of the rules, how many. The full count is the plugin's PASSED row.
-pub(super) fn passed(checked: usize, total: usize) -> String {
+pub(super) fn passed(checked: usize, total: usize, judge: Option<&str>) -> String {
     let partly = if checked < total {
         format!(" ({checked} of {total} rules checked)")
     } else {
         String::new()
     };
-    format!("Nothing for you to do: this turn's changes follow your ADRs{partly}. For the agent:")
+    let judge = judge.map(|line| format!(" {line}")).unwrap_or_default();
+    format!(
+        "Nothing for you to do: this turn's changes follow your ADRs{partly}.{judge} For the agent:"
+    )
 }
 
 #[cfg(test)]
@@ -750,6 +816,8 @@ mod tests {
             file: display("src/x\n.ts", 120),
             line: 3,
             earlier_turn: false,
+            digest: None,
+            quote: None,
         });
         let question = dialog_question(ArtifactKind::Diff, &[evil]);
         assert_eq!(question.lines().count(), 3, "{question}");
@@ -784,10 +852,39 @@ mod tests {
     #[test]
     fn test_passed_names_a_partial_count_only() {
         assert_eq!(
-            passed(12, 12),
+            passed(12, 12, None),
             "Nothing for you to do: this turn's changes follow your ADRs. For the agent:"
         );
-        assert!(passed(40, 90).contains("ADRs (40 of 90 rules checked). For"));
+        assert!(passed(40, 90, None).contains("ADRs (40 of 90 rules checked). For"));
+        assert_eq!(
+            passed(40, 90, Some("Checked with claude-cli (claude-sonnet-5-5).")),
+            "Nothing for you to do: this turn's changes follow your ADRs (40 of 90 rules \
+             checked). Checked with claude-cli (claude-sonnet-5-5). For the agent:"
+        );
+    }
+
+    /// A backend that judged with its own config's model says so, a named
+    /// model is shown as is, and the terminal advice offers both runners.
+    #[test]
+    fn test_checked_with_names_the_runner_and_the_advice_offers_both() {
+        assert_eq!(
+            checked_with("claude-cli (claude-sonnet-5-5)"),
+            "Checked with claude-cli (claude-sonnet-5-5)."
+        );
+        assert_eq!(
+            checked_with("codex-cli"),
+            "Checked with codex-cli (your Codex default model)."
+        );
+        assert_eq!(
+            checked_with("codex-cli (gpt-x)"),
+            "Checked with codex-cli (gpt-x)."
+        );
+        assert_eq!(
+            terminal_advice(&RunnerChoice::CodexCli, &RunnerChoice::ClaudeCli),
+            "A check you run from a terminal on this machine may use claude-cli and give a \
+             different result. To use one runner for both, run `actual config set runner \
+             codex-cli` or `actual config set runner claude-cli`."
+        );
     }
 
     /// Only a UUID repository and a decision id ending in 7 hex digits make a
@@ -939,6 +1036,8 @@ mod tests {
             file: "src/a.ts".to_string(),
             line: 2,
             earlier_turn: false,
+            digest: None,
+            quote: None,
         });
         assert_eq!(
             let_through(
@@ -964,6 +1063,8 @@ mod tests {
             file: "src/a.ts".to_string(),
             line: 2,
             earlier_turn: true,
+            digest: None,
+            quote: None,
         });
         c.quote = "+  fetch(url)".to_string();
         let body = body(ArtifactKind::Diff, &[c]);
@@ -979,6 +1080,36 @@ mod tests {
     fn test_display_cuts_long_text() {
         assert_eq!(display("abcdef", 4), "abc…");
         assert_eq!(display("abcd", 4), "abcd");
+    }
+
+    /// The judge's reason reaches the agent's reply (and so the Codex stop
+    /// entry) and the dialog whole, however long, still on one line with its
+    /// control characters made spaces. The statement keeps its cap.
+    #[test]
+    fn test_body_and_dialog_keep_the_whole_reason() {
+        let reason = "The plan keeps the new orders service's data in MongoDB, so order \
+                      records, which are relational and joined against customers and \
+                      payments, would sit outside Postgres, where the other services' \
+                      constraints, joins and backups can't reach them, and every report \
+                      that joins orders to payments would read two stores.";
+        assert!(reason.chars().count() > 300);
+        let mut c = conflict("doc", "R-A-001", "Use Postgres for storage");
+        c.reason = format!("{reason}\n\u{1b}[2J");
+        c.statement = format!(
+            "Services store relational data in Postgres{}",
+            ".".repeat(120)
+        );
+        let whole = format!("    Why: {reason} [2J");
+
+        let body = body(ArtifactKind::Plan, std::slice::from_ref(&c));
+        assert!(body.lines().any(|line| line == whole), "{body}");
+        assert!(!body.contains('\u{1b}'), "{body}");
+
+        let question = dialog_question(ArtifactKind::Plan, std::slice::from_ref(&c));
+        assert!(question.lines().any(|line| line == whole), "{question}");
+        let statement = display(&c.statement, DIALOG_STATEMENT_MAX);
+        assert!(statement.ends_with('…'), "{statement}");
+        assert!(question.contains(&statement), "{question}");
     }
 
     /// Each reason code reads as words, with typed text after it.
@@ -1049,6 +1180,8 @@ mod tests {
             file: file.to_string(),
             line: 1,
             earlier_turn: true,
+            digest: None,
+            quote: None,
         };
         let mut a = conflict("a", "R-1", "A");
         a.location = Some(at("src/a.ts"));

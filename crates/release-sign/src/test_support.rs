@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::github::{ReleaseHost, Run};
 use crate::minisign::{PublicKey, Signer, TrustedKey};
-use crate::release::{ARTIFACT, MIRROR_REPO, SOURCE_REPO};
+use crate::release::{Product, ARTIFACT};
 
 pub const TAG: &str = "v1.2.3";
 pub const COMMIT: &str = "768473505d1c4bfd566cb0a5339e42b23ccfdd64";
@@ -58,30 +58,52 @@ pub fn release_key(name: &str, signer: &LocalSigner, key_id: [u8; 8]) -> Trusted
     }
 }
 
-/// A release run's artifact and the two release pages, as directories under one temp dir.
+pub const CLI_REPO: &str = "actual-software/actual-cli";
+pub const MIRROR_REPO: &str = "actual-software/actual-releases";
+pub const PLUGIN_REPO: &str = "actual-software/actual-plugin";
+
+/// A release run's artifact and the product's release pages, as directories
+/// under one temp dir. Any call naming another repository fails the test.
 pub struct FakeHost {
+    product: Product,
     root: tempfile::TempDir,
     uploads: RefCell<Vec<String>>,
     failing_repo: RefCell<Option<String>>,
 }
 
-const TARBALLS: [&str; 4] = [
+const CLI_TARBALLS: &[&str] = &[
     "actual-darwin-arm64.tar.gz",
     "actual-darwin-x64.tar.gz",
     "actual-linux-x64.tar.gz",
     "actual-linux-arm64.tar.gz",
 ];
 
+const PLUGIN_TARBALLS: &[&str] = &["actual-plugin-v1.2.3.tar.gz"];
+
 impl FakeHost {
-    /// Both pages carry exactly what the run built.
+    /// An actual-cli release whose two pages carry exactly what the run built.
     pub fn consistent_release() -> Self {
+        Self::consistent(Product::Cli)
+    }
+
+    /// An actual-plugin release whose one page carries exactly what the run built.
+    pub fn consistent_plugin_release() -> Self {
+        Self::consistent(Product::Plugin)
+    }
+
+    fn consistent(product: Product) -> Self {
+        let tarballs = match product {
+            Product::Cli => CLI_TARBALLS,
+            Product::Plugin => PLUGIN_TARBALLS,
+        };
         let host = Self {
+            product,
             root: tempfile::tempdir().unwrap(),
             uploads: RefCell::new(Vec::new()),
             failing_repo: RefCell::new(None),
         };
         let mut sums = String::new();
-        for name in TARBALLS {
+        for &name in tarballs {
             let content = format!("the {name} binary");
             sums.push_str(&format!(
                 "{:x}  {name}\n",
@@ -138,12 +160,30 @@ impl FakeHost {
         self.root.path().join("pages").join(repo.replace('/', "_"))
     }
 
-    fn all_dirs(&self) -> [PathBuf; 3] {
-        [
-            self.artifact_dir(),
-            self.page_dir(SOURCE_REPO),
-            self.page_dir(MIRROR_REPO),
-        ]
+    /// The repositories each product's release lives in, written out here
+    /// rather than read from `Product`, so a wrong mapping fails the tests.
+    fn pages(&self) -> &'static [&'static str] {
+        match self.product {
+            Product::Cli => &[CLI_REPO, MIRROR_REPO],
+            Product::Plugin => &[PLUGIN_REPO],
+        }
+    }
+
+    fn all_dirs(&self) -> Vec<PathBuf> {
+        let pages = self.pages().iter().map(|repo| self.page_dir(repo));
+        std::iter::once(self.artifact_dir()).chain(pages).collect()
+    }
+
+    fn assert_source(&self, repo: &str) {
+        assert_eq!(repo, self.pages()[0], "a call to another repository");
+    }
+
+    fn assert_page(&self, repo: &str) {
+        assert!(
+            self.pages().contains(&repo),
+            "{repo} isn't a release page of {:?}",
+            self.product
+        );
     }
 }
 
@@ -162,12 +202,14 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
 
 impl ReleaseHost for FakeHost {
     fn tag_commit(&self, repo: &str, tag: &str) -> Result<String> {
-        assert_eq!((repo, tag), (SOURCE_REPO, TAG));
+        self.assert_source(repo);
+        assert_eq!(tag, TAG);
         Ok(COMMIT.into())
     }
 
     fn release_runs(&self, repo: &str, workflow: &str, tag: &str) -> Result<Vec<Run>> {
-        assert_eq!((repo, workflow, tag), (SOURCE_REPO, "release.yml", TAG));
+        self.assert_source(repo);
+        assert_eq!((workflow, tag), ("release.yml", TAG));
         Ok(vec![Run {
             id: RUN_ID,
             event: "push".into(),
@@ -186,16 +228,19 @@ impl ReleaseHost for FakeHost {
         artifact: &str,
         dir: &Path,
     ) -> Result<()> {
-        assert_eq!((repo, run_id, artifact), (SOURCE_REPO, RUN_ID, ARTIFACT));
+        self.assert_source(repo);
+        assert_eq!((run_id, artifact), (RUN_ID, ARTIFACT));
         copy_dir(&self.artifact_dir(), dir)
     }
 
     fn download_release(&self, repo: &str, tag: &str, dir: &Path) -> Result<()> {
+        self.assert_page(repo);
         assert_eq!(tag, TAG);
         copy_dir(&self.page_dir(repo), dir)
     }
 
     fn upload_release_asset(&self, repo: &str, tag: &str, file: &Path) -> Result<()> {
+        self.assert_page(repo);
         assert_eq!(tag, TAG);
         assert!(file.ends_with("SHA256SUMS.minisig"));
         if self.failing_repo.borrow().as_deref() == Some(repo) {

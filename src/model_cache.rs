@@ -28,14 +28,16 @@ pub(crate) struct ProviderCache {
 
 impl ProviderCache {
     /// Returns `true` if the cache was fetched within the last `ttl_hours` hours.
+    ///
+    /// A `fetched_at` in the future, as after the system clock moves back, is
+    /// not fresh, so the list is fetched again; a successful fetch rewrites the
+    /// timestamp.
     pub fn is_fresh(&self, ttl_hours: u32) -> bool {
         self.fetched_at
             .map(|t| {
-                Utc::now()
-                    .signed_duration_since(t)
-                    .num_hours()
-                    .unsigned_abs()
-                    < ttl_hours as u64
+                let age = Utc::now().signed_duration_since(t);
+                age >= chrono::Duration::zero()
+                    && age < chrono::Duration::hours(i64::from(ttl_hours))
             })
             .unwrap_or(false)
     }
@@ -575,6 +577,50 @@ mod tests {
             models: vec!["gpt-4o".to_string()],
         };
         assert!(!cache.is_fresh(24), "25h-old cache should be expired");
+    }
+
+    fn cache_fetched_at(offset: chrono::Duration) -> ProviderCache {
+        ProviderCache {
+            fetched_at: Some(Utc::now() + offset),
+            models: vec!["gpt-4o".to_string()],
+        }
+    }
+
+    // Regression cases from #1119, by @Habieeb.
+    #[test]
+    fn test_provider_cache_future_timestamp_is_not_fresh() {
+        for offset in [
+            chrono::Duration::seconds(1),
+            chrono::Duration::hours(1),
+            chrono::Duration::hours(23),
+        ] {
+            assert!(
+                !cache_fetched_at(offset).is_fresh(24),
+                "cache dated {offset} in the future should not be fresh"
+            );
+        }
+    }
+
+    #[test]
+    fn test_provider_cache_ttl_boundary() {
+        assert!(
+            cache_fetched_at(-chrono::Duration::hours(1)).is_fresh(24),
+            "1h-old cache should be fresh"
+        );
+        assert!(
+            cache_fetched_at(-(chrono::Duration::hours(24) - chrono::Duration::minutes(1)))
+                .is_fresh(24),
+            "23h59m-old cache should be fresh"
+        );
+        assert!(
+            !cache_fetched_at(-chrono::Duration::hours(24)).is_fresh(24),
+            "24h-old cache should be expired"
+        );
+    }
+
+    #[test]
+    fn test_provider_cache_without_timestamp_is_not_fresh() {
+        assert!(!ProviderCache::default().is_fresh(24));
     }
 
     // -----------------------------------------------------------------------

@@ -459,37 +459,6 @@ mod tests {
     // --- Tests for config set redaction via run_with_path ---
 
     #[test]
-    fn test_serialize_config_for_display_with_cached_tailoring_succeeds() {
-        use crate::config::types::CachedTailoring;
-        use crate::tailoring::types::{TailoringOutput, TailoringSummary};
-
-        let cfg = config::Config {
-            cached_tailoring: Some(CachedTailoring {
-                cache_key: "key".to_string(),
-                repo_path: "/tmp/repo".to_string(),
-                tailoring: TailoringOutput {
-                    files: vec![],
-                    skipped_adrs: vec![],
-                    summary: TailoringSummary::default(),
-                },
-                tailored_at: chrono::Utc::now(),
-            }),
-            ..config::Config::default()
-        };
-
-        let result = serialize_config_for_display(&cfg);
-        assert!(
-            result.is_ok(),
-            "display serialization must succeed with typed TailoringOutput"
-        );
-        let yaml = result.unwrap();
-        assert!(
-            yaml.contains("cached_tailoring"),
-            "yaml must contain cached_tailoring key"
-        );
-    }
-
-    #[test]
     fn test_set_api_key_does_not_echo_raw_value() {
         // We exercise run_with_path directly and verify the result is Ok.
         // The stdout check verifies no panic; the actual stdout capture would

@@ -8,7 +8,8 @@ use crate::error::{sanitize_server_lines, ActualError};
 use crate::tailoring::types::TailoringOutput;
 
 use super::http_retry::{
-    backoff_secs, extract_error_body, parse_retry_after, RetryState, MAX_RATE_LIMIT_RETRIES,
+    backoff_secs, extract_error_body, map_request_error, parse_retry_after, RetryState,
+    MAX_RATE_LIMIT_RETRIES,
 };
 use super::subprocess::TailoringRunner;
 
@@ -122,18 +123,7 @@ impl AnthropicApiRunner {
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| {
-                    if e.is_timeout() {
-                        ActualError::RunnerTimeout {
-                            seconds: self.timeout.as_secs(),
-                        }
-                    } else {
-                        ActualError::RunnerFailed {
-                            message: format!("HTTP request failed: {e}"),
-                            stderr: String::new(),
-                        }
-                    }
-                })?;
+                .map_err(|e| map_request_error(e, self.timeout, "HTTP request failed"))?;
 
             let status = response.status();
 
@@ -259,13 +249,9 @@ impl AnthropicApiRunner {
                 });
             }
 
-            let json: Value = response
-                .json()
-                .await
-                .map_err(|e| ActualError::RunnerFailed {
-                    message: format!("Failed to parse Anthropic API response: {e}"),
-                    stderr: String::new(),
-                })?;
+            let json: Value = response.json().await.map_err(|e| {
+                map_request_error(e, self.timeout, "Failed to parse Anthropic API response")
+            })?;
 
             return Ok(json);
         }
@@ -450,6 +436,7 @@ impl crate::runner::structured::StructuredRunner for AnthropicApiRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{one_request_server, ServerReply};
     use mockito::Server;
 
     /// Create a runner pointed at `server_url` instead of the production API.
@@ -1073,11 +1060,13 @@ mod tests {
         let result = runner.run_tailoring("prompt", schema, None, None).await;
 
         mock.assert_async().await;
-        assert!(
-            matches!(result, Err(ActualError::RunnerFailed { .. })),
-            "expected RunnerFailed for non-JSON 200 body, got: {:?}",
-            result
-        );
+        match result {
+            Err(ActualError::RunnerFailed { message, .. }) => assert!(
+                message.starts_with("Failed to parse Anthropic API response: "),
+                "unexpected message: {message}"
+            ),
+            other => panic!("expected RunnerFailed for non-JSON 200 body, got: {other:?}"),
+        }
     }
 
     // Test 12: tool_use input that doesn't match TailoringOutput schema maps to RunnerOutputParse
@@ -1117,49 +1106,51 @@ mod tests {
         let schema = r#"{"type":"object"}"#;
         let result = runner.run_tailoring("prompt", schema, None, None).await;
 
+        match result {
+            Err(ActualError::RunnerFailed { message, .. }) => assert!(
+                message.starts_with("HTTP request failed: "),
+                "unexpected message: {message}"
+            ),
+            other => panic!("expected RunnerFailed for connection refused, got: {other:?}"),
+        }
+    }
+
+    /// A runner with `timeout` pointed at a [`one_request_server`].
+    fn runner_for(url: String, timeout: Duration) -> AnthropicApiRunner {
+        AnthropicApiRunner::with_base_url(
+            "test-key".to_string(),
+            "claude-sonnet-4-6".to_string(),
+            timeout,
+            url,
+            DEFAULT_MAX_TOKENS,
+        )
+        .expect("failed to build test runner")
+    }
+
+    // Test 14: a timeout before the response headers is RunnerTimeout.
+    #[tokio::test]
+    async fn test_request_timeout_maps_to_claude_timeout() {
+        let url = one_request_server(ServerReply::Nothing).await;
+        let result = runner_for(url, Duration::from_millis(1))
+            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .await;
         assert!(
-            matches!(result, Err(ActualError::RunnerFailed { .. })),
-            "expected RunnerFailed for connection refused, got: {:?}",
-            result
+            matches!(result, Err(ActualError::RunnerTimeout { .. })),
+            "expected RunnerTimeout, got: {result:?}"
         );
     }
 
-    // Test 14: request timeout maps to RunnerTimeout
+    // Test 14b: a timeout while a 200 response's body is still arriving is
+    // RunnerTimeout with the configured seconds, not a parse failure (#1123).
     #[tokio::test]
-    async fn test_request_timeout_maps_to_claude_timeout() {
-        // Bind a TCP listener that accepts connections but never sends data,
-        // so the request hangs until our very short timeout fires.
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind failed");
-        let port = listener.local_addr().unwrap().port();
-
-        // Spawn a thread that accepts the connection and sits on it so the HTTP
-        // request times out waiting for the response headers.
-        std::thread::spawn(move || {
-            // Accept one connection then drop it after a brief delay.
-            if let Ok((_stream, _)) = listener.accept() {
-                std::thread::sleep(std::time::Duration::from_secs(5));
-            }
-        });
-
-        // Use a 1 ms timeout — the request will time out before headers arrive.
-        let runner = AnthropicApiRunner::with_base_url(
-            "test-key".to_string(),
-            "claude-sonnet-4-6".to_string(),
-            Duration::from_millis(1),
-            format!("http://127.0.0.1:{port}"),
-            DEFAULT_MAX_TOKENS,
-        )
-        .expect("failed to build test runner");
-
-        let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
-
+    async fn test_body_timeout_maps_to_claude_timeout() {
+        let url = one_request_server(ServerReply::StallAfter(r#"{"id":"msg_test","#)).await;
+        let result = runner_for(url, Duration::from_secs(1))
+            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .await;
         assert!(
-            matches!(result, Err(ActualError::RunnerTimeout { .. })),
-            "expected RunnerTimeout, got: {:?}",
-            result
+            matches!(result, Err(ActualError::RunnerTimeout { seconds: 1 })),
+            "expected RunnerTimeout {{ seconds: 1 }}, got: {result:?}"
         );
     }
 

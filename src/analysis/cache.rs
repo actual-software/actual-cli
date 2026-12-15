@@ -172,32 +172,6 @@ pub fn get_git_branch(repo_path: &Path) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Returns `true` if the serialized form of `cached` exceeds [`CACHE_MAX_SIZE_BYTES`].
-///
-/// When this returns `true`, the caller should skip persisting the cache entry.
-fn is_analysis_cache_oversized(cached: &CachedAnalysis) -> bool {
-    let size_result = crate::yaml::to_string(cached)
-        .map(|s| s.len())
-        .map_err(|e| e.to_string());
-    is_analysis_cache_oversized_inner(size_result)
-}
-
-/// Inner implementation that accepts a pre-computed serialized-size result,
-/// enabling tests to simulate serialization failures.
-fn is_analysis_cache_oversized_inner(size_result: Result<usize, String>) -> bool {
-    use crate::config::types::CACHE_MAX_SIZE_BYTES;
-    let serialized_size = match size_result {
-        Ok(size) => size,
-        Err(e) => {
-            tracing::warn!(
-                "failed to serialize analysis cache for size check: {e}; treating as oversized"
-            );
-            return true;
-        }
-    };
-    serialized_size > CACHE_MAX_SIZE_BYTES
-}
-
 /// Run repository analysis with caching based on git HEAD.
 ///
 /// If the repository has a git HEAD that matches the cached analysis,
@@ -226,19 +200,19 @@ pub fn run_analysis_cached(
         }
     };
 
-    let mut cfg = config::paths::load_from(config_path)?;
+    let cfg = config::paths::load_from(config_path)?;
     let cfg_hash = compute_config_hash(&cfg);
 
     // Check for cache hit (skip when force=true)
     let cache_status = if !force {
-        if let Some(ref cached) = cfg.cached_analysis {
+        if let Some(cached) = config::cache_file::load_analysis(config_path) {
             if cached.repo_path == repo_path.to_string_lossy().as_ref()
                 && cached.head_commit.as_deref() == Some(&head_hash)
                 && cached.config_hash.as_deref() == Some(cfg_hash.as_str())
                 && !cached.is_expired()
             {
                 return Ok(AnalysisOutcome {
-                    analysis: cached.analysis.clone(),
+                    analysis: cached.analysis,
                     cache_status: CacheStatus::Hit,
                 });
             }
@@ -251,7 +225,7 @@ pub fn run_analysis_cached(
     // Cache miss: run fresh analysis
     let analysis = run_static_analysis(repo_path)?;
 
-    // Cache the result (skips write if analysis is too large).
+    // Cache the result (best-effort; skipped if too large).
     let cached_analysis = CachedAnalysis {
         repo_path: repo_path.to_string_lossy().to_string(),
         head_commit: Some(head_hash),
@@ -259,29 +233,12 @@ pub fn run_analysis_cached(
         analysis: analysis.clone(),
         analyzed_at: chrono::Utc::now(),
     };
-    try_save_analysis_cache(&mut cfg, config_path, cached_analysis)?;
+    config::cache_file::save_analysis(config_path, &cached_analysis);
 
     Ok(AnalysisOutcome {
         analysis,
         cache_status,
     })
-}
-
-/// Persist `cached` to disk unless it exceeds the size limit.
-///
-/// This is extracted so it can be unit-tested independently of `run_analysis_cached`
-/// (which cannot easily produce an oversized analysis in tests).
-fn try_save_analysis_cache(
-    cfg: &mut config::types::Config,
-    config_path: &Path,
-    cached: CachedAnalysis,
-) -> Result<(), ActualError> {
-    if is_analysis_cache_oversized(&cached) {
-        tracing::warn!("analysis cache exceeds size limit; skipping cache write");
-        return Ok(());
-    }
-    cfg.cached_analysis = Some(cached);
-    config::paths::save_to(cfg, config_path)
 }
 
 #[cfg(test)]
@@ -346,7 +303,7 @@ mod tests {
         }
     }
 
-    /// Write a config with a pre-populated CachedAnalysis to disk.
+    /// Write a default config and a pre-populated analysis cache beside it.
     ///
     /// `config_hash` is the pre-computed config hash to store in the cached entry.
     /// Pass `None` to simulate a cache entry written before the config_hash field existed
@@ -358,17 +315,17 @@ mod tests {
         config_hash: Option<&str>,
         analysis: RepoAnalysis,
     ) {
-        let cfg = config::Config {
-            cached_analysis: Some(CachedAnalysis {
+        config::paths::save_to(&config::Config::default(), config_path).unwrap();
+        config::cache_file::save_analysis(
+            config_path,
+            &CachedAnalysis {
                 repo_path: repo_path.to_string(),
                 head_commit: head_commit.map(|s| s.to_string()),
                 config_hash: config_hash.map(|s| s.to_string()),
                 analysis,
                 analyzed_at: chrono::Utc::now(),
-            }),
-            ..config::Config::default()
-        };
-        config::paths::save_to(&cfg, config_path).unwrap();
+            },
+        );
     }
 
     // -- Tests --
@@ -550,8 +507,7 @@ mod tests {
         assert_eq!(outcome.analysis.projects.len(), 1);
 
         // Verify the config was updated with the new HEAD
-        let cfg = config::paths::load_from(&config_path).unwrap();
-        let cached = cfg.cached_analysis.unwrap();
+        let cached = config::cache_file::load_analysis(&config_path).unwrap();
         assert_eq!(cached.head_commit, Some(head_hash));
         assert_eq!(cached.repo_path, repo_dir.path().to_string_lossy().as_ref());
     }
@@ -592,8 +548,7 @@ mod tests {
         assert_eq!(outcome.analysis.projects.len(), 1);
 
         // Verify result was cached
-        let cfg = config::paths::load_from(&config_path).unwrap();
-        let cached = cfg.cached_analysis.unwrap();
+        let cached = config::cache_file::load_analysis(&config_path).unwrap();
         assert_eq!(cached.head_commit, Some(head_hash));
     }
 
@@ -622,8 +577,7 @@ mod tests {
         assert_eq!(outcome.analysis.projects.len(), 1);
 
         // Verify config now has the correct repo_path
-        let cfg = config::paths::load_from(&config_path).unwrap();
-        let cached = cfg.cached_analysis.unwrap();
+        let cached = config::cache_file::load_analysis(&config_path).unwrap();
         assert_eq!(cached.repo_path, repo_dir.path().to_string_lossy().as_ref());
     }
 
@@ -675,7 +629,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_cache_miss_save_error_propagates() {
+    fn test_cache_write_failure_still_returns_the_analysis() {
         use std::os::unix::fs::PermissionsExt;
 
         let repo_dir = tempdir().unwrap();
@@ -690,12 +644,11 @@ mod tests {
         std::fs::set_permissions(config_dir.path(), std::fs::Permissions::from_mode(0o555))
             .unwrap();
 
-        let err = run_analysis_cached(repo_dir.path(), &config_path, false).unwrap_err();
-
-        assert!(
-            err.to_string().contains("Failed to write config file"),
-            "Unexpected error: {err}"
-        );
+        // The cache is an optimisation: a directory it can't be written to
+        // costs the cache, not the analysis.
+        let outcome = run_analysis_cached(repo_dir.path(), &config_path, false).unwrap();
+        assert_eq!(outcome.analysis.projects.len(), 1);
+        assert!(config::cache_file::load_analysis(&config_path).is_none());
 
         // Restore permissions for cleanup
         std::fs::set_permissions(config_dir.path(), std::fs::Permissions::from_mode(0o755))
@@ -737,8 +690,7 @@ mod tests {
         );
 
         // Verify the cache was updated afterward
-        let cfg = config::paths::load_from(&config_path).unwrap();
-        let cached = cfg.cached_analysis.unwrap();
+        let cached = config::cache_file::load_analysis(&config_path).unwrap();
         assert_eq!(cached.head_commit, Some(head_hash));
         assert_eq!(cached.repo_path, repo_dir.path().to_string_lossy().as_ref());
     }
@@ -756,17 +708,16 @@ mod tests {
         let analysis = valid_analysis();
         let base_cfg = config::Config::default();
         let cfg_hash = compute_config_hash(&base_cfg);
-        let cfg = config::Config {
-            cached_analysis: Some(CachedAnalysis {
+        config::cache_file::save_analysis(
+            &config_path,
+            &CachedAnalysis {
                 repo_path: repo_dir.path().to_string_lossy().to_string(),
                 head_commit: Some(head_hash.clone()),
                 config_hash: Some(cfg_hash),
                 analysis,
                 analyzed_at: old_time,
-            }),
-            ..config::Config::default()
-        };
-        config::paths::save_to(&cfg, &config_path).unwrap();
+            },
+        );
 
         // Call with force=true
         let outcome = run_analysis_cached(repo_dir.path(), &config_path, true).unwrap();
@@ -774,8 +725,7 @@ mod tests {
         assert_eq!(outcome.analysis.projects.len(), 1);
 
         // Verify the cache was updated with a fresh timestamp
-        let updated_cfg = config::paths::load_from(&config_path).unwrap();
-        let updated_cached = updated_cfg.cached_analysis.unwrap();
+        let updated_cached = config::cache_file::load_analysis(&config_path).unwrap();
         assert_eq!(updated_cached.head_commit, Some(head_hash));
         assert!(
             updated_cached.analyzed_at > old_time,
@@ -801,8 +751,7 @@ mod tests {
         assert_eq!(outcome.analysis.projects.len(), 1);
 
         // Verify the analysis was saved to cache
-        let saved_cfg = config::paths::load_from(&config_path).unwrap();
-        let cached = saved_cfg.cached_analysis.unwrap();
+        let cached = config::cache_file::load_analysis(&config_path).unwrap();
         assert_eq!(cached.head_commit, Some(head_hash));
 
         // Verify the cached analysis is the typed RepoAnalysis directly
@@ -944,8 +893,7 @@ mod tests {
         );
 
         // Verify the updated cache now contains a config_hash
-        let cfg = config::paths::load_from(&config_path).unwrap();
-        let cached = cfg.cached_analysis.unwrap();
+        let cached = config::cache_file::load_analysis(&config_path).unwrap();
         assert!(
             cached.config_hash.is_some(),
             "updated cache entry must include config_hash"
@@ -976,9 +924,6 @@ mod tests {
         // Now write a config file with different settings (include_categories changed)
         let modified_cfg = config::Config {
             include_categories: Some(vec!["security".to_string()]),
-            cached_analysis: config::paths::load_from(&config_path)
-                .unwrap()
-                .cached_analysis,
             ..config::Config::default()
         };
         config::paths::save_to(&modified_cfg, &config_path).unwrap();
@@ -992,8 +937,7 @@ mod tests {
         );
 
         // Verify the cache was updated with the new config hash
-        let updated_cfg = config::paths::load_from(&config_path).unwrap();
-        let updated_cached = updated_cfg.cached_analysis.unwrap();
+        let updated_cached = config::cache_file::load_analysis(&config_path).unwrap();
         let expected_hash = compute_config_hash(&config::Config {
             include_categories: Some(vec!["security".to_string()]),
             ..config::Config::default()
@@ -1003,41 +947,6 @@ mod tests {
             Some(expected_hash),
             "updated cache must reflect new config hash"
         );
-    }
-
-    /// Backward-compat regression test: old cache files (written when analysis was stored as
-    /// serde_yml::Value) can still be deserialized correctly because RepoAnalysis serializes
-    /// to the same YAML format. This test constructs the YAML representation directly and
-    /// deserializes it into a Config containing a CachedAnalysis with a typed RepoAnalysis.
-    #[test]
-    fn test_old_cache_format_deserializes_correctly() {
-        // Construct the YAML that an old-format cache entry would have produced.
-        // The on-disk format is identical: serde_yml::Value would serialize RepoAnalysis
-        // to the same YAML structure that the typed RepoAnalysis field now deserializes.
-        let yaml = r#"
-cached_analysis:
-  repo_path: /home/user/project
-  head_commit: abc123def456
-  config_hash: deadbeef
-  analysis:
-    is_monorepo: false
-    projects:
-      - path: .
-        name: legacy-project
-        languages:
-          - language: rust
-            loc: 500
-        frameworks: []
-  analyzed_at: "2024-01-01T00:00:00Z"
-"#;
-
-        let cfg: config::Config = crate::yaml::from_str(yaml).expect("should parse old cache YAML");
-        let cached = cfg.cached_analysis.expect("should have cached_analysis");
-        assert_eq!(cached.repo_path, "/home/user/project");
-        assert_eq!(cached.head_commit.as_deref(), Some("abc123def456"));
-        assert!(!cached.analysis.is_monorepo);
-        assert_eq!(cached.analysis.projects.len(), 1);
-        assert_eq!(cached.analysis.projects[0].name, "legacy-project");
     }
 
     /// Cache hit round-trip test with a full RepoAnalysis including all fields.
@@ -1106,125 +1015,6 @@ cached_analysis:
     }
 
     #[test]
-    fn test_try_save_analysis_cache_skips_oversized_result() {
-        use crate::analysis::types::Project;
-        use crate::config::types::CACHE_MAX_SIZE_BYTES;
-
-        let config_dir = tempdir().unwrap();
-        let config_path = config_dir.path().join("config.yaml");
-
-        // Build an oversized CachedAnalysis (12 MiB > 10 MiB limit).
-        let big_description = "x".repeat(1024);
-        let projects: Vec<Project> = (0..12_000)
-            .map(|i| Project {
-                path: format!("proj-{i}"),
-                name: format!("project-{i}"),
-                languages: vec![],
-                frameworks: vec![],
-                package_manager: None,
-                description: Some(big_description.clone()),
-                dep_count: 0,
-                dev_dep_count: 0,
-                selection: None,
-            })
-            .collect();
-        let big_cached = CachedAnalysis {
-            repo_path: "/fake/repo".to_string(),
-            head_commit: Some("abc123".to_string()),
-            config_hash: Some("cfghash".to_string()),
-            analysis: RepoAnalysis {
-                is_monorepo: true,
-                workspace_type: None,
-                projects,
-            },
-            analyzed_at: chrono::Utc::now(),
-        };
-
-        // Sanity-check the fixture.
-        let size = crate::yaml::to_string(&big_cached)
-            .map(|s| s.len())
-            .unwrap_or(0);
-        assert!(size > CACHE_MAX_SIZE_BYTES, "fixture must exceed limit");
-
-        let mut cfg = config::Config::default();
-        let result = try_save_analysis_cache(&mut cfg, &config_path, big_cached);
-
-        // Should succeed (not an error) but the cache should NOT have been written.
-        assert!(
-            result.is_ok(),
-            "oversized cache skipping must not be an error"
-        );
-        assert!(
-            cfg.cached_analysis.is_none(),
-            "oversized cache must not be stored in cfg"
-        );
-        assert!(
-            !config_path.exists(),
-            "oversized cache must not be written to disk"
-        );
-    }
-
-    #[test]
-    fn test_is_analysis_cache_oversized_returns_false_for_small_analysis() {
-        let cached = CachedAnalysis {
-            repo_path: "/fake/repo".to_string(),
-            head_commit: Some("abc123".to_string()),
-            config_hash: Some("cfghash".to_string()),
-            analysis: valid_analysis(),
-            analyzed_at: chrono::Utc::now(),
-        };
-        assert!(
-            !is_analysis_cache_oversized(&cached),
-            "small analysis should not be considered oversized"
-        );
-    }
-
-    #[test]
-    fn test_is_analysis_cache_oversized_returns_true_for_large_analysis() {
-        use crate::analysis::types::Project;
-        use crate::config::types::CACHE_MAX_SIZE_BYTES;
-
-        // Each project description is 1 KiB; 12_000 projects ≈ 12 MiB > 10 MiB limit.
-        let big_description = "x".repeat(1024);
-        let projects: Vec<Project> = (0..12_000)
-            .map(|i| Project {
-                path: format!("proj-{i}"),
-                name: format!("project-{i}"),
-                languages: vec![],
-                frameworks: vec![],
-                package_manager: None,
-                description: Some(big_description.clone()),
-                dep_count: 0,
-                dev_dep_count: 0,
-                selection: None,
-            })
-            .collect();
-        let big_analysis = RepoAnalysis {
-            is_monorepo: true,
-            workspace_type: None,
-            projects,
-        };
-        let cached = CachedAnalysis {
-            repo_path: "/fake/repo".to_string(),
-            head_commit: Some("abc123".to_string()),
-            config_hash: Some("cfghash".to_string()),
-            analysis: big_analysis,
-            analyzed_at: chrono::Utc::now(),
-        };
-        let size = crate::yaml::to_string(&cached)
-            .map(|s| s.len())
-            .unwrap_or(0);
-        assert!(
-            size > CACHE_MAX_SIZE_BYTES,
-            "test fixture must exceed the limit ({size} bytes vs {CACHE_MAX_SIZE_BYTES} bytes)"
-        );
-        assert!(
-            is_analysis_cache_oversized(&cached),
-            "large analysis must be flagged as oversized"
-        );
-    }
-
-    #[test]
     fn test_analysis_cache_expired_is_treated_as_miss() {
         let repo_dir = tempdir().unwrap();
         let head_hash = create_git_repo(repo_dir.path());
@@ -1236,17 +1026,16 @@ cached_analysis:
         let analysis = valid_analysis();
         let base_cfg = config::Config::default();
         let cfg_hash = compute_config_hash(&base_cfg);
-        let cfg = config::Config {
-            cached_analysis: Some(CachedAnalysis {
+        config::cache_file::save_analysis(
+            &config_path,
+            &CachedAnalysis {
                 repo_path: repo_dir.path().to_string_lossy().to_string(),
                 head_commit: Some(head_hash.clone()),
                 config_hash: Some(cfg_hash),
                 analysis,
                 analyzed_at: chrono::Utc::now() - chrono::Duration::days(8),
-            }),
-            ..config::Config::default()
-        };
-        config::paths::save_to(&cfg, &config_path).unwrap();
+            },
+        );
 
         // Even though head commit and config hash match, TTL expired → cache miss
         let outcome = run_analysis_cached(repo_dir.path(), &config_path, false).unwrap();
@@ -1259,32 +1048,6 @@ cached_analysis:
         assert_ne!(
             outcome.analysis.projects[0].name, "test-project",
             "expired cache should not return stale data"
-        );
-    }
-
-    #[test]
-    fn test_is_analysis_cache_oversized_inner_returns_true_on_serialization_failure() {
-        // Simulate a serialization failure — should be treated as oversized
-        assert!(
-            is_analysis_cache_oversized_inner(Err("simulated failure".to_string())),
-            "serialization failure should be treated as oversized"
-        );
-    }
-
-    #[test]
-    fn test_is_analysis_cache_oversized_inner_returns_false_for_small_size() {
-        assert!(
-            !is_analysis_cache_oversized_inner(Ok(100)),
-            "small size should not be oversized"
-        );
-    }
-
-    #[test]
-    fn test_is_analysis_cache_oversized_inner_returns_true_for_large_size() {
-        use crate::config::types::CACHE_MAX_SIZE_BYTES;
-        assert!(
-            is_analysis_cache_oversized_inner(Ok(CACHE_MAX_SIZE_BYTES + 1)),
-            "size exceeding limit should be oversized"
         );
     }
 }

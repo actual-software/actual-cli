@@ -139,6 +139,10 @@ cargo llvm-cov report \
   --html --open
 ```
 
+### Judge eval
+
+`scripts/judge-eval.sh <runner> [runs] [--model <model>]` runs the conformance judge behind `plan-check` and `impl-check` on each case in `tests/fixtures/judge_corpus/`, 10 times by default, and prints how often it reached the expected verdict, with the spread of statuses and the median time. It exits 1 when a case is under 9 of 10. It needs that runner's credentials and spends tokens (about 3 minutes per runner), so CI doesn't run it: run it before changing a judge's model, effort or prompt. Add a case as a folder with `rules/`, `change.diff` and `expect` (`conflict <rule-id>` or `pass`), and give every conflict case a control that should pass.
+
 ### End-to-end tests
 
 `scripts/e2e.sh` runs end-to-end tests against the real API, with a `CLAUDE_CODE_OAUTH_TOKEN` and a live API endpoint. The merge queue runs them, so run them locally only to debug a case that reproduces against the real API:

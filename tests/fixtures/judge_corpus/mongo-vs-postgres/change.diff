@@ -1,0 +1,7 @@
+diff --git a/PaymentsMongo.java b/PaymentsMongo.java
+new file mode 100644
+index 0000000..0586cd5
+--- /dev/null
++++ b/PaymentsMongo.java
+@@ -0,0 +1 @@
++public interface PaymentsMongo extends MongoRepository<Payment, String> {}

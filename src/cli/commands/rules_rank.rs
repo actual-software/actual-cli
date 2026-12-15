@@ -271,6 +271,38 @@ pub const CODEX_DEFAULT_RUNNERS: &[RunnerChoice] = &[
     RunnerChoice::AnthropicApi,
 ];
 
+/// The runner a check run from a terminal would judge with, when it differs
+/// from `used`: what a Codex hook's reply warns about, since a hook there tries
+/// [`CODEX_DEFAULT_RUNNERS`] and a terminal tries [`DEFAULT_RUNNERS`].
+///
+/// `None` when a flag, a configured `runner:` or a model decides the runner,
+/// since those decide it the same way in both places. Decided without starting
+/// a process, so it costs a hook no time: an installed `claude` counts even
+/// when it is signed out, and the reply words the warning as a possibility.
+pub fn terminal_choice(
+    used: &RunnerChoice,
+    explicit: Option<&RunnerChoice>,
+    model: Option<&str>,
+    cfg: &Config,
+) -> Option<RunnerChoice> {
+    let (choices, origin) = candidates(
+        explicit,
+        model.or(cfg.model.as_deref()),
+        cfg,
+        DEFAULT_RUNNERS,
+    );
+    if origin != Origin::Default {
+        return None;
+    }
+    // `claude auth status` would start a process, so finding `claude` is
+    // enough; the other backends' probes read only keys and files.
+    let terminal = choices.into_iter().find(|choice| match choice {
+        RunnerChoice::ClaudeCli => find_claude_binary().is_ok(),
+        other => probe(other, cfg).is_ok(),
+    })?;
+    (terminal != *used).then_some(terminal)
+}
+
 /// Is this backend usable right now?
 fn probe(choice: &RunnerChoice, cfg: &Config) -> Result<(), String> {
     match choice {
@@ -1147,6 +1179,59 @@ mod tests {
             &JUDGE_MODELS,
         );
         assert_eq!(anthropic.unwrap().model.as_deref(), Some(DEFAULT_MODEL));
+    }
+
+    /// A terminal's runner is reported only when nothing narrowed the choice
+    /// and it differs from the one that judged; finding it starts no process.
+    #[test]
+    #[cfg(unix)]
+    fn test_terminal_choice_reports_only_a_differing_default() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        // A `claude` that would fail any call: finding it must be enough.
+        let claude = dir.path().join("claude");
+        std::fs::write(&claude, "#!/bin/sh\nexit 1\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _claude = EnvGuard::set("CLAUDE_BINARY", claude.to_str().unwrap());
+        let _key = EnvGuard::remove("ANTHROPIC_API_KEY");
+        let codex = RunnerChoice::CodexCli;
+        let cfg = config();
+
+        assert_eq!(
+            terminal_choice(&codex, None, None, &cfg),
+            Some(RunnerChoice::ClaudeCli)
+        );
+        assert_eq!(
+            terminal_choice(&RunnerChoice::ClaudeCli, None, None, &cfg),
+            None
+        );
+        assert_eq!(
+            terminal_choice(&codex, Some(&RunnerChoice::CodexCli), None, &cfg),
+            None
+        );
+        assert_eq!(terminal_choice(&codex, None, Some("gpt-x"), &cfg), None);
+        let pinned = Config {
+            runner: Some("codex-cli".to_string()),
+            ..config()
+        };
+        assert_eq!(terminal_choice(&codex, None, None, &pinned), None);
+        let modelled = Config {
+            model: Some("gpt-x".to_string()),
+            ..config()
+        };
+        assert_eq!(terminal_choice(&codex, None, None, &modelled), None);
+
+        let missing = dir.path().join("no-claude");
+        let _gone = EnvGuard::set("CLAUDE_BINARY", missing.to_str().unwrap());
+        assert_eq!(terminal_choice(&codex, None, None, &cfg), None);
+        let _anthropic = EnvGuard::set("ANTHROPIC_API_KEY", "test-key");
+        assert_eq!(
+            terminal_choice(&codex, None, None, &cfg),
+            Some(RunnerChoice::AnthropicApi)
+        );
     }
 
     /// A backend that picks its own model has no model to display, and the

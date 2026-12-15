@@ -22,10 +22,9 @@
 //! repos sharing a synced corpus) are the expected case, not a coincidence.
 //! Keying on `session_id` alone would let a pass in one context silently
 //! suppress judging in the other. `rules_dir`'s *path* is hashed into the key
-//! (the same construction `rules::scope::cache::cache_path` uses for its own
-//! key) rather than its content: two repos with byte-identical rule text
-//! must still get independent state, because a clearance is a fact about
-//! "this artifact, in this governed context," never about the rule's wording.
+//! rather than its content: two repos with byte-identical rule text must
+//! still get independent state, because a clearance is a fact about "this
+//! artifact, in this governed context," never about the rule's wording.
 //! Direct-mode (e.g. `actual plan-check` with no `--claude-hook`) has no
 //! `session_id` and so never engages this module at all — the caller passes
 //! an empty, default session and skips loading/storing one, the same
@@ -193,6 +192,13 @@ pub struct Location {
     /// earlier turn left this conflict, and this turn didn't touch it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub earlier_turn: bool,
+    /// The digest of the file's part of the diff when the check found this,
+    /// so the next round keeps this place while that part is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// The judge's quote that found it, as the deny prints it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
 }
 
 /// How one check round ended, as the session row and the end-of-turn line
@@ -561,6 +567,10 @@ pub struct TurnStart {
     /// turn came from an earlier turn.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub file_digests: BTreeMap<String, String>,
+    /// When the turn started, in seconds since the Unix epoch. A commit made
+    /// before then, with an older committer date, isn't the turn's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
 }
 
 /// One explicit override: a human, outside the agent's control, telling this
@@ -1750,6 +1760,7 @@ mod tests {
             head: "a".repeat(40),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         };
         update("session-race", &rd(), |s| s.turn_start = Some(turn.clone()));
         update("session-race", &rd(), |s| {
@@ -1781,6 +1792,7 @@ mod tests {
                 head: "b".repeat(40),
                 diff_digest: None,
                 file_digests: Default::default(),
+                started: None,
             });
         });
         let loaded = load("session-turn-race", &rd());
@@ -2089,6 +2101,7 @@ mod tests {
             head: "a".repeat(40),
             diff_digest: None,
             file_digests: Default::default(),
+            started: None,
         };
         let session = GovernanceSession {
             turn_start: Some(turn.clone()),

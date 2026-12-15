@@ -37,8 +37,9 @@ const ANSI_RESET: &str = "\x1b[0m";
 enum PanelRow {
     /// Full-width content line.
     Line(String),
-    /// Content that wraps onto as many lines as it needs.
-    Wrapped(String),
+    /// Content that wraps onto as many lines as it needs, each line starting
+    /// `indent` columns in.
+    Wrapped { text: String, indent: usize },
     /// Key-value pair with optional right-aligned annotation.
     KeyValue {
         key: String,
@@ -86,8 +87,17 @@ impl Panel {
 
     /// Add content that wraps onto as many lines as it needs, where
     /// [`Panel::line`] would truncate it.
-    pub fn wrapped(mut self, text: &str) -> Self {
-        self.rows.push(PanelRow::Wrapped(text.to_string()));
+    pub fn wrapped(self, text: &str) -> Self {
+        self.wrapped_indented(0, text)
+    }
+
+    /// Add content that wraps like [`Panel::wrapped`], with every line,
+    /// continuation lines included, starting `indent` columns in.
+    pub fn wrapped_indented(mut self, indent: usize, text: &str) -> Self {
+        self.rows.push(PanelRow::Wrapped {
+            text: text.to_string(),
+            indent,
+        });
         self
     }
 
@@ -157,14 +167,18 @@ impl Panel {
                         theme::border("│"),
                     );
                 }
-                PanelRow::Wrapped(text) => {
-                    for line in Self::wrap(text, inner) {
+                PanelRow::Wrapped { text, indent } => {
+                    // An indent as wide as the box still leaves the text a column.
+                    let indent = (*indent).min(inner.saturating_sub(1));
+                    let lead = " ".repeat(indent);
+                    for line in Self::wrap(text, inner - indent) {
                         let _ = writeln!(
                             out,
-                            "{} {}{} {}",
+                            "{} {}{}{} {}",
                             theme::border("│"),
+                            lead,
                             line,
-                            Self::padding(inner, Self::visual_width(&line)),
+                            Self::padding(inner, indent + Self::visual_width(&line)),
                             theme::border("│"),
                         );
                     }
@@ -431,8 +445,11 @@ impl Panel {
 
         for row in &self.rows {
             match row {
-                PanelRow::Line(text) | PanelRow::Wrapped(text) => {
+                PanelRow::Line(text) => {
                     let _ = writeln!(out, "{text}");
+                }
+                PanelRow::Wrapped { text, indent } => {
+                    let _ = writeln!(out, "{}{text}", " ".repeat(*indent));
                 }
                 PanelRow::KeyValue {
                     key,
@@ -1135,5 +1152,67 @@ mod tests {
             !content[1].contains('…') && !content[2].contains('…'),
             "wrapped() does not: {p}"
         );
+    }
+
+    #[test]
+    fn wrapped_indented_starts_every_line_at_the_indent() {
+        let text = "The plan keeps the orders service's data in MongoDB, so order records \
+                    sit outside Postgres and outside the joins the other services rely on.";
+        for width in [40, 80] {
+            let p = plain(&Panel::new().wrapped_indented(6, text).render(width));
+            let content = wrapped_content(&p);
+
+            assert!(content.len() > 1, "text should take several lines: {p}");
+            for line in p.lines() {
+                assert_eq!(
+                    line.chars().count(),
+                    width,
+                    "line should be {width} chars: '{line}'"
+                );
+                assert!(
+                    !line.contains('…'),
+                    "wrapped text is never truncated: '{line}'"
+                );
+            }
+            for line in &content {
+                assert!(
+                    line.starts_with("      ") && !line.starts_with("       "),
+                    "every line starts six columns in: '{line}'"
+                );
+            }
+            let words: Vec<&str> = content.iter().map(|line| line.trim_start()).collect();
+            assert_eq!(words.join(" "), text);
+        }
+    }
+
+    #[test]
+    fn wrapped_indent_as_wide_as_the_box_still_leaves_a_column() {
+        let p = plain(&Panel::new().wrapped_indented(100, "abc").render(40));
+
+        // 36 columns inside the borders: a 35-column indent and one for the text.
+        let indent = " ".repeat(35);
+        assert_eq!(
+            wrapped_content(&p),
+            [
+                format!("{indent}a"),
+                format!("{indent}b"),
+                format!("{indent}c")
+            ]
+        );
+        for line in p.lines() {
+            assert_eq!(
+                line.chars().count(),
+                40,
+                "line should be 40 chars: '{line}'"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_text_wrapped_indented_row_keeps_its_indent() {
+        let text = "a line long enough that the terminal wraps it on its own";
+        let rendered = Panel::new().wrapped_indented(6, text).render(30);
+
+        assert_eq!(rendered, format!("      {text}\n"));
     }
 }

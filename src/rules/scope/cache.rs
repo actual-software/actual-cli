@@ -24,8 +24,8 @@
 //! The cache lives under the user's config directory, **never** inside the
 //! repository. `.actual/rules/` is committed, and writing a derived artifact
 //! next to committed source invites it into a commit. One file is stored per
-//! `rules_dir`, so [`clear_all`] is the prune for entries left by repositories
-//! that are no longer in play.
+//! rules directory and root, so [`clear_all`] is the prune for entries left by
+//! repositories that are no longer in play.
 //!
 //! Every cache operation is best-effort. A cache that cannot be read, written
 //! or parsed degrades to a rebuild, which is slower and always correct. Cache
@@ -48,14 +48,25 @@ pub fn cache_dir() -> Option<PathBuf> {
         .map(|dir| dir.join(CACHE_DIR_NAME))
 }
 
-/// Where the cache entry for the rule set under `rules_dir` lives.
+/// Where the cache entry for the rule set under `rules_dir`, indexed from
+/// `root`, lives.
 ///
-/// The file is named for a hash of the absolute rules directory, so two
-/// checkouts of the same repository cache independently and neither can be
-/// confused for the other.
-pub fn cache_path(rules_dir: &Path) -> Option<PathBuf> {
+/// The file is named for a hash of the absolute rules directory and the
+/// canonical root. The index stores rule paths relative to the root it was
+/// built with, so one rules directory used from two roots needs two entries,
+/// and two checkouts of the same repository cache independently.
+///
+/// The rules directory is hashed as spelled, not canonicalized: each stored
+/// path is built from that spelling, so `link/a.md` indexed through a symlink
+/// would point at another folder once the symlink moves, while a reader
+/// spelling the real folder would still match a canonical key and hit it.
+/// Two spellings cost a rebuild instead.
+pub fn cache_path(rules_dir: &Path, root: &Path) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut hasher = Sha256::new();
     hasher.update(rules_dir.as_os_str().as_encoded_bytes());
+    hasher.update([0]);
+    hasher.update(root.as_os_str().as_encoded_bytes());
     let key = hex(&hasher.finalize());
     cache_dir().map(|dir| dir.join(format!("{key}.json")))
 }
@@ -65,8 +76,8 @@ pub fn cache_path(rules_dir: &Path) -> Option<PathBuf> {
 /// Returns `None` for every failure mode — absent, unreadable, unparseable,
 /// written by an older format, or stale — because all of them have the same
 /// remedy: rebuild.
-pub fn load(rules_dir: &Path, content_digest: &str) -> Option<ScopeIndex> {
-    let path = cache_path(rules_dir)?;
+pub fn load(rules_dir: &Path, root: &Path, content_digest: &str) -> Option<ScopeIndex> {
+    let path = cache_path(rules_dir, root)?;
     let text = std::fs::read_to_string(path).ok()?;
     let index: ScopeIndex = serde_json::from_str(&text).ok()?;
     if index.format_version != INDEX_FORMAT_VERSION || index.content_digest != content_digest {
@@ -77,8 +88,8 @@ pub fn load(rules_dir: &Path, content_digest: &str) -> Option<ScopeIndex> {
 
 /// Write `index` to the cache. Best-effort: failure is silent, and costs only a
 /// rebuild next time.
-pub fn store(rules_dir: &Path, index: &ScopeIndex) {
-    let Some(path) = cache_path(rules_dir) else {
+pub fn store(rules_dir: &Path, root: &Path, index: &ScopeIndex) {
+    let Some(path) = cache_path(rules_dir, root) else {
         return;
     };
     // `ScopeIndex` is plain owned data with no map keys that can fail to
@@ -102,19 +113,12 @@ pub fn store(rules_dir: &Path, index: &ScopeIndex) {
     let _ = crate::config::paths::write_secure(&path, json.as_bytes());
 }
 
-/// Remove the cached index for `rules_dir`. Best-effort.
-pub fn clear(rules_dir: &Path) {
-    if let Some(path) = cache_path(rules_dir) {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
 /// Remove every cached index. Best-effort.
 ///
-/// One file is stored per `rules_dir` ever seen, so a machine that works in
-/// many repositories accumulates stale entries. This is the prune. Returns
-/// how many entries were present; an absent or unreadable cache is zero, not
-/// an error.
+/// One file is stored per rules directory and root ever seen, so a machine that
+/// works in many repositories accumulates stale entries. This is the prune.
+/// Returns how many entries were present; an absent or unreadable cache is
+/// zero, not an error.
 ///
 /// Removal itself is a single `remove_dir_all` on the whole cache directory,
 /// so it is not limited to `.json` entries: a `<key>.json.tmp` sibling
@@ -192,12 +196,11 @@ mod tests {
         let dir = rules_dir(repo.path());
 
         assert!(cache_dir().is_none());
-        assert!(cache_path(&dir).is_none());
+        assert!(cache_path(&dir, repo.path()).is_none());
         // Must not panic, and must report nothing pruned.
-        store(&dir, &build(repo.path()));
-        clear(&dir);
+        store(&dir, repo.path(), &build(repo.path()));
         assert_eq!(clear_all(), 0);
-        assert!(load(&dir, "anything").is_none());
+        assert!(load(&dir, repo.path(), "anything").is_none());
     }
 
     // ── cache location ───────────────────────────────────────────────────
@@ -213,7 +216,7 @@ mod tests {
         let _clear = EnvGuard::remove("ACTUAL_CONFIG");
 
         let repo = seed(&[("a.md", DOC)]);
-        let path = cache_path(&rules_dir(repo.path())).unwrap();
+        let path = cache_path(&rules_dir(repo.path()), repo.path()).unwrap();
         assert!(path.starts_with(home.path()));
         assert!(!path.starts_with(repo.path()));
         assert_eq!(path.parent().unwrap().file_name().unwrap(), CACHE_DIR_NAME);
@@ -226,9 +229,28 @@ mod tests {
         let _guard = EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap());
         let _clear = EnvGuard::remove("ACTUAL_CONFIG");
 
-        let a = cache_path(Path::new("/repo-one/.actual/rules")).unwrap();
-        let b = cache_path(Path::new("/repo-two/.actual/rules")).unwrap();
+        let root = Path::new("/repo");
+        let a = cache_path(Path::new("/repo-one/.actual/rules"), root).unwrap();
+        let b = cache_path(Path::new("/repo-two/.actual/rules"), root).unwrap();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn test_cache_path_differs_per_root_for_one_rules_directory() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guard = EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap());
+        let _clear = EnvGuard::remove("ACTUAL_CONFIG");
+
+        let repo = seed(&[("a.md", DOC)]);
+        let dir = rules_dir(repo.path());
+        let sub = repo.path().join("pkg");
+        std::fs::create_dir(&sub).unwrap();
+        let dotted = sub.join("..").join("pkg");
+
+        assert_ne!(cache_path(&dir, repo.path()), cache_path(&dir, &sub));
+        // The same root spelled two ways is one entry.
+        assert_eq!(cache_path(&dir, &sub), cache_path(&dir, &dotted));
     }
 
     // ── store and load ───────────────────────────────────────────────────
@@ -243,9 +265,9 @@ mod tests {
         let repo = seed(&[("a.md", DOC)]);
         let dir = rules_dir(repo.path());
         let index = build(repo.path());
-        store(&dir, &index);
+        store(&dir, repo.path(), &index);
 
-        let loaded = load(&dir, &index.content_digest).expect("cache hit");
+        let loaded = load(&dir, repo.path(), &index.content_digest).expect("cache hit");
         assert_eq!(loaded, index);
     }
 
@@ -269,9 +291,9 @@ mod tests {
         let dir = rules_dir(repo.path());
         let index = build(repo.path());
         assert_eq!(index.inactive_documents, 1);
-        store(&dir, &index);
+        store(&dir, repo.path(), &index);
 
-        let loaded = load(&dir, &index.content_digest).expect("cache hit");
+        let loaded = load(&dir, repo.path(), &index.content_digest).expect("cache hit");
         assert_eq!(loaded, index);
         let web = loaded.documents.iter().find(|d| d.slug == "a").unwrap();
         assert_eq!(web.root, "packages/web");
@@ -291,9 +313,9 @@ mod tests {
 
         let repo = seed(&[("a.md", DOC)]);
         let dir = rules_dir(repo.path());
-        store(&dir, &build(repo.path()));
+        store(&dir, repo.path(), &build(repo.path()));
 
-        assert!(load(&dir, "some-other-digest").is_none());
+        assert!(load(&dir, repo.path(), "some-other-digest").is_none());
     }
 
     #[test]
@@ -307,9 +329,9 @@ mod tests {
         let dir = rules_dir(repo.path());
         let mut index = build(repo.path());
         index.format_version = INDEX_FORMAT_VERSION + 1;
-        store(&dir, &index);
+        store(&dir, repo.path(), &index);
 
-        assert!(load(&dir, &index.content_digest).is_none());
+        assert!(load(&dir, repo.path(), &index.content_digest).is_none());
     }
 
     #[test]
@@ -324,9 +346,9 @@ mod tests {
         let mut index = build(repo.path());
         // v9 held inactive documents; it must rebuild, not be misread.
         index.format_version = INDEX_FORMAT_VERSION - 1;
-        store(&dir, &index);
+        store(&dir, repo.path(), &index);
 
-        assert!(load(&dir, &index.content_digest).is_none());
+        assert!(load(&dir, repo.path(), &index.content_digest).is_none());
     }
 
     /// v10 read a generated name's 16-hex hash as words, so its slug terms
@@ -343,9 +365,9 @@ mod tests {
         let dir = rules_dir(repo.path());
         let mut index = build(repo.path());
         index.format_version = 10;
-        store(&dir, &index);
+        store(&dir, repo.path(), &index);
 
-        assert!(load(&dir, &index.content_digest).is_none());
+        assert!(load(&dir, repo.path(), &index.content_digest).is_none());
     }
 
     #[test]
@@ -357,34 +379,15 @@ mod tests {
 
         let repo = seed(&[("a.md", DOC)]);
         let dir = rules_dir(repo.path());
-        assert!(load(&dir, "anything").is_none());
+        assert!(load(&dir, repo.path(), "anything").is_none());
 
-        let path = cache_path(&dir).unwrap();
+        let path = cache_path(&dir, repo.path()).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "{ not json").unwrap();
-        assert!(load(&dir, "anything").is_none());
+        assert!(load(&dir, repo.path(), "anything").is_none());
     }
 
-    #[test]
-    fn test_clear_removes_the_entry() {
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let home = tempdir().unwrap();
-        let _guard = EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap());
-        let _clear = EnvGuard::remove("ACTUAL_CONFIG");
-
-        let repo = seed(&[("a.md", DOC)]);
-        let dir = rules_dir(repo.path());
-        let index = build(repo.path());
-        store(&dir, &index);
-        assert!(load(&dir, &index.content_digest).is_some());
-
-        clear(&dir);
-        assert!(load(&dir, &index.content_digest).is_none());
-        // Clearing an absent entry is a no-op, not a failure.
-        clear(&dir);
-    }
-
-    /// One file per rules directory, so a machine that works in many
+    /// One file per rules directory and root, so a machine that works in many
     /// repositories accumulates stale entries. `clear_all` is the prune.
     #[test]
     fn test_clear_all_removes_every_entry() {
@@ -399,14 +402,14 @@ mod tests {
         let dir_b = rules_dir(b.path());
         let index_a = build(a.path());
         let index_b = build(b.path());
-        store(&dir_a, &index_a);
-        store(&dir_b, &index_b);
-        assert!(load(&dir_a, &index_a.content_digest).is_some());
-        assert!(load(&dir_b, &index_b.content_digest).is_some());
+        store(&dir_a, a.path(), &index_a);
+        store(&dir_b, b.path(), &index_b);
+        assert!(load(&dir_a, a.path(), &index_a.content_digest).is_some());
+        assert!(load(&dir_b, b.path(), &index_b.content_digest).is_some());
 
         assert_eq!(clear_all(), 2);
-        assert!(load(&dir_a, &index_a.content_digest).is_none());
-        assert!(load(&dir_b, &index_b.content_digest).is_none());
+        assert!(load(&dir_a, a.path(), &index_a.content_digest).is_none());
+        assert!(load(&dir_b, b.path(), &index_b.content_digest).is_none());
         // Clearing an empty cache is a no-op, not a failure.
         assert_eq!(clear_all(), 0);
     }
@@ -426,8 +429,8 @@ mod tests {
 
         let a = seed(&[("a.md", DOC)]);
         let dir_a = rules_dir(a.path());
-        store(&dir_a, &build(a.path()));
-        assert!(load(&dir_a, &build(a.path()).content_digest).is_some());
+        store(&dir_a, a.path(), &build(a.path()));
+        assert!(load(&dir_a, a.path(), &build(a.path()).content_digest).is_some());
 
         let orphan = cache_dir()
             .unwrap()
@@ -436,7 +439,7 @@ mod tests {
 
         assert_eq!(clear_all(), 2);
         assert!(!orphan.exists());
-        assert!(load(&dir_a, &build(a.path()).content_digest).is_none());
+        assert!(load(&dir_a, a.path(), &build(a.path()).content_digest).is_none());
     }
 
     /// Every cache operation is best-effort: an unwritable location degrades to
@@ -453,8 +456,8 @@ mod tests {
         let repo = seed(&[("a.md", DOC)]);
         let dir = rules_dir(repo.path());
         // Must not panic; the next load simply misses.
-        store(&dir, &build(repo.path()));
-        assert!(load(&dir, "anything").is_none());
+        store(&dir, repo.path(), &build(repo.path()));
+        assert!(load(&dir, repo.path(), "anything").is_none());
     }
 
     #[cfg(unix)]
@@ -469,9 +472,9 @@ mod tests {
 
         let repo = seed(&[("a.md", DOC)]);
         let dir = rules_dir(repo.path());
-        store(&dir, &build(repo.path()));
+        store(&dir, repo.path(), &build(repo.path()));
 
-        let mode = std::fs::metadata(cache_path(&dir).unwrap())
+        let mode = std::fs::metadata(cache_path(&dir, repo.path()).unwrap())
             .unwrap()
             .permissions()
             .mode();

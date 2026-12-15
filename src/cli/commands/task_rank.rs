@@ -778,7 +778,16 @@ mod tests {
         let scratch = scratch();
         let out = scratch.path().join("stdin.json");
         let script = scratch.path().join("fake-actual");
-        std::fs::write(&script, format!("#!/bin/sh\ncat > '{}'\n", out.display())).unwrap();
+        // A redirect creates its file before `cat` writes anything, so the
+        // child renames a finished file into place for the wait below.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat > '{0}.tmp' && mv '{0}.tmp' '{0}'\n",
+                out.display()
+            ),
+        )
+        .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let spec = PromptRank {
@@ -789,14 +798,12 @@ mod tests {
             codex: true,
         };
         assert!(spawn_child_from(Ok(script), &spec));
-        let mut waited = 0;
-        while !out.exists() && waited < 100 {
-            std::thread::sleep(Duration::from_millis(50));
-            waited += 1;
+        let started = std::time::Instant::now();
+        while !out.exists() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
         }
-        std::thread::sleep(Duration::from_millis(100));
-        let got: PromptRank =
-            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let json = std::fs::read_to_string(&out).expect("the child should have run");
+        let got: PromptRank = serde_json::from_str(&json).unwrap();
         assert_eq!(got, spec);
     }
 

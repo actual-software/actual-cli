@@ -17,12 +17,31 @@ fn run_with_resolver(
 fn run_with_path(args: &CacheArgs, path: &std::path::Path) -> Result<(), ActualError> {
     match &args.action {
         CacheAction::Clear => {
-            let mut cfg = config::paths::load_from(path)?;
+            let (mut had_analysis, mut had_tailoring) = config::cache_file::clear(path)
+                .map_err(|e| ActualError::ConfigError(format!("Failed to clear cache: {e}")))?;
 
-            let had_analysis = cfg.cached_analysis.take().is_some();
-            let had_tailoring = cfg.cached_tailoring.take().is_some();
-
-            config::paths::save_to(&cfg, path)?;
+            // Earlier versions kept the caches in the config file itself.
+            // Loading and saving it drops them; a config that won't load
+            // still had its cache files cleared above.
+            let raw = config::paths::read_capped(path, config::paths::MAX_LEGACY_CONFIG_SIZE)
+                .map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
+            let (old_analysis, old_tailoring) = config::paths::legacy_cache_keys(&raw);
+            if old_analysis || old_tailoring {
+                match config::paths::load_from(path)
+                    .and_then(|cfg| config::paths::save_to(&cfg, path))
+                {
+                    Ok(()) => {
+                        had_analysis |= old_analysis;
+                        had_tailoring |= old_tailoring;
+                    }
+                    Err(e) => eprintln!(
+                        "Couldn't remove old cache entries from {}: {e}\nFix or move that file, \
+                         then run `actual cache clear` again.",
+                        path.display()
+                    ),
+                }
+            }
 
             match (had_analysis, had_tailoring) {
                 (false, false) => println!("No cache entries to clear."),
@@ -57,40 +76,45 @@ mod tests {
         }
     }
 
+    fn sample_analysis() -> CachedAnalysis {
+        CachedAnalysis {
+            repo_path: "/repo".to_string(),
+            head_commit: Some("abc123".to_string()),
+            config_hash: Some("hash".to_string()),
+            analysis: RepoAnalysis {
+                is_monorepo: false,
+                workspace_type: None,
+                projects: vec![],
+            },
+            analyzed_at: chrono::Utc::now(),
+        }
+    }
+
     #[test]
     fn test_clear_when_no_cache_reports_nothing_to_clear() {
         let dir = tempdir().unwrap();
         let config_file = dir.path().join("config.yaml");
         config::paths::save_to(&config::Config::default(), &config_file).unwrap();
 
-        let args = make_args_clear();
-        let result = run_with_path(&args, &config_file);
-        assert!(result.is_ok());
-
-        // Verify config is still intact
-        let loaded = config::paths::load_from(&config_file).unwrap();
-        assert!(loaded.cached_analysis.is_none());
-        assert!(loaded.cached_tailoring.is_none());
+        run_with_path(&make_args_clear(), &config_file).unwrap();
+        config::paths::load_from(&config_file).unwrap();
     }
 
+    /// Both cache files, a staging copy, and the cache blocks an earlier
+    /// version left in the config all go; the settings stay.
     #[test]
-    fn test_clear_removes_analysis_and_tailoring_cache() {
+    fn test_clear_removes_cache_files_and_old_config_blocks() {
         let dir = tempdir().unwrap();
         let config_file = dir.path().join("config.yaml");
-
-        let cfg = config::Config {
-            cached_analysis: Some(CachedAnalysis {
-                repo_path: "/repo".to_string(),
-                head_commit: Some("abc123".to_string()),
-                config_hash: Some("hash".to_string()),
-                analysis: RepoAnalysis {
-                    is_monorepo: false,
-                    workspace_type: None,
-                    projects: vec![],
-                },
-                analyzed_at: chrono::Utc::now(),
-            }),
-            cached_tailoring: Some(CachedTailoring {
+        std::fs::write(
+            &config_file,
+            "model: opus\nbatch_size: 20\ncached_tailoring:\n  cache_key: old\n",
+        )
+        .unwrap();
+        config::cache_file::save_analysis(&config_file, &sample_analysis());
+        config::cache_file::save_tailoring(
+            &config_file,
+            &CachedTailoring {
                 cache_key: "key".to_string(),
                 repo_path: "/repo".to_string(),
                 tailoring: TailoringOutput {
@@ -99,67 +123,38 @@ mod tests {
                     summary: TailoringSummary::default(),
                 },
                 tailored_at: chrono::Utc::now(),
-            }),
-            ..config::Config::default()
-        };
-        config::paths::save_to(&cfg, &config_file).unwrap();
+            },
+        );
+        std::fs::write(dir.path().join("tailoring-cache.yaml.tmp"), "staged").unwrap();
 
-        let args = make_args_clear();
-        let result = run_with_path(&args, &config_file);
-        assert!(result.is_ok());
+        run_with_path(&make_args_clear(), &config_file).unwrap();
 
-        // Verify both caches cleared
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        // The empty lock is what rewriting the old config leaves behind.
+        assert_eq!(left, ["config.yaml", "config.yaml.lock"]);
+        let raw = std::fs::read_to_string(&config_file).unwrap();
+        assert!(!raw.contains("cached_"), "{raw}");
         let loaded = config::paths::load_from(&config_file).unwrap();
-        assert!(
-            loaded.cached_analysis.is_none(),
-            "analysis cache should be cleared"
-        );
-        assert!(
-            loaded.cached_tailoring.is_none(),
-            "tailoring cache should be cleared"
-        );
+        assert_eq!(loaded.model.as_deref(), Some("opus"));
+        assert_eq!(loaded.batch_size, Some(20));
     }
 
+    /// A config that won't load can't stop `cache clear` from deleting the
+    /// cache files.
     #[test]
-    fn test_clear_preserves_other_config_fields() {
+    fn test_clear_works_when_config_does_not_load() {
         let dir = tempdir().unwrap();
         let config_file = dir.path().join("config.yaml");
+        std::fs::write(&config_file, "cached_analysis: {{{{ not yaml").unwrap();
+        config::cache_file::save_analysis(&config_file, &sample_analysis());
 
-        let cfg = config::Config {
-            model: Some("opus".to_string()),
-            batch_size: Some(20),
-            cached_tailoring: Some(CachedTailoring {
-                cache_key: "key".to_string(),
-                repo_path: "/repo".to_string(),
-                tailoring: TailoringOutput {
-                    files: vec![],
-                    skipped_adrs: vec![],
-                    summary: TailoringSummary::default(),
-                },
-                tailored_at: chrono::Utc::now(),
-            }),
-            ..config::Config::default()
-        };
-        config::paths::save_to(&cfg, &config_file).unwrap();
+        run_with_path(&make_args_clear(), &config_file).unwrap();
 
-        let args = make_args_clear();
-        run_with_path(&args, &config_file).unwrap();
-
-        let loaded = config::paths::load_from(&config_file).unwrap();
-        assert_eq!(
-            loaded.model,
-            Some("opus".to_string()),
-            "model should be preserved"
-        );
-        assert_eq!(
-            loaded.batch_size,
-            Some(20),
-            "batch_size should be preserved"
-        );
-        assert!(
-            loaded.cached_tailoring.is_none(),
-            "tailoring cache should be cleared"
-        );
+        assert!(!dir.path().join("analysis-cache.yaml").exists());
     }
 
     #[test]

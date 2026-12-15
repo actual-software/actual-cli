@@ -1,3 +1,4 @@
+pub mod cache_file;
 pub mod dotpath;
 pub mod paths;
 pub mod rejections;

@@ -10,14 +10,13 @@ use serde::Serialize;
 /// Parses YAML the CLI wrote itself: its config file, stored credentials and
 /// caches.
 ///
-/// The parse budget is off because the config file carries the analysis and
-/// tailoring caches, each allowed up to
+/// The parse budget is off because the analysis and tailoring cache files are
+/// each allowed up to
 /// [`CACHE_MAX_SIZE_BYTES`](crate::config::types::CACHE_MAX_SIZE_BYTES)
 /// serialized, which can pass serde-saphyr's default node and event limits.
 /// Snippets are off because these files hold tokens and API keys, and a
 /// snippet quotes the lines around an error into its message. Non-finite
-/// floats reach a `serde_json::Value` as null instead of failing the whole
-/// document, so the config's lenient cache fields stay lenient.
+/// floats parse as written instead of failing the whole document.
 pub(crate) fn from_str<T: DeserializeOwned>(input: &str) -> Result<T, serde_saphyr::Error> {
     serde_saphyr::from_str_with_options(
         input,

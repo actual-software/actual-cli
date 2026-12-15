@@ -85,7 +85,7 @@ static WORD: LazyLock<Regex> =
 
 /// A word built to be a verb.
 static VERB_SUFFIX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:ize|ify)(?:s|d)?$").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?:ize|izes|ized|ify|ifies|ified)$").expect("valid regex"));
 
 /// A bound a policy block lists beside its policies, read as a policy.
 static BOUND_LABEL: LazyLock<Regex> = LazyLock::new(|| {
@@ -200,6 +200,7 @@ mod tests {
             "Exceptions: test fixtures",
             "The following modules:",
             "`src/legacy/**`",
+            "Request classifiers per tenant",
         ] {
             assert!(states_no_requirement(statement), "{statement}");
         }
@@ -212,6 +213,8 @@ mod tests {
             "Services store relational data in Postgres.",
             "Prefer composition over inheritance",
             "Memoize selectors",
+            "The gateway classifies requests by tenant",
+            "Personal data classified by sensitivity",
             "Never block the event loop",
             "All workflow input and output types MUST inherit from Pydantic BaseModel",
             "Workflow code performs network, database, or file I/O directly.",

@@ -109,7 +109,7 @@ pub fn resolve(root: &Path, force_rebuild: bool) -> Result<ResolvedIndex, Actual
     let sources = read_rule_sources(root)?;
 
     if !force_rebuild {
-        if let Some(index) = cache::load(&dir, &sources.digest) {
+        if let Some(index) = cache::load(&dir, root, &sources.digest) {
             return Ok(ResolvedIndex {
                 index,
                 source: IndexSource::Cached,
@@ -120,7 +120,7 @@ pub fn resolve(root: &Path, force_rebuild: bool) -> Result<ResolvedIndex, Actual
 
     let report = parse_rule_sources(sources);
     let index = ScopeIndex::build(&report, root, report.digest.clone());
-    cache::store(&dir, &index);
+    cache::store(&dir, root, &index);
     Ok(ResolvedIndex {
         index,
         source: if force_rebuild {
@@ -143,7 +143,8 @@ pub fn resolve(root: &Path, force_rebuild: bool) -> Result<ResolvedIndex, Actual
 /// silently ignore that override, and re-validating `root` would reject the
 /// legitimate case of a rules directory that lives outside this checkout.
 ///
-/// `root` is used only to shorten the paths stored in the index. A rules
+/// `root` shortens the paths stored in the index, so it is part of the cache
+/// key too: one rules directory indexed from two roots gets two entries. A rules
 /// directory outside `root` keeps its absolute paths, which is the honest
 /// rendering for a directory that is not part of this checkout.
 pub fn resolve_in(
@@ -156,7 +157,7 @@ pub fn resolve_in(
     let sources = read_rule_sources_in(dir)?;
 
     if !force_rebuild {
-        if let Some(index) = cache::load(dir, &sources.digest) {
+        if let Some(index) = cache::load(dir, root, &sources.digest) {
             return Ok(ResolvedIndex {
                 index,
                 source: IndexSource::Cached,
@@ -167,7 +168,7 @@ pub fn resolve_in(
 
     let report = parse_rule_sources(sources);
     let index = ScopeIndex::build(&report, root, report.digest.clone());
-    cache::store(dir, &index);
+    cache::store(dir, root, &index);
     Ok(ResolvedIndex {
         index,
         source: if force_rebuild {
@@ -221,6 +222,40 @@ mod tests {
         assert_eq!(second.index, first.index);
         // A cache hit does not read the rule files, which is the point of it.
         assert!(second.report.is_none());
+    }
+
+    /// Rule paths in the index are relative to the root it was built with, so
+    /// one rules directory used from two roots must not share an entry, in
+    /// either order.
+    #[test]
+    fn test_resolve_in_keeps_a_separate_index_per_root() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guard = EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap());
+        let _clear = EnvGuard::remove("ACTUAL_CONFIG");
+
+        let top = seed(&[("a.md", DOC)]);
+        let dir = rules_dir(top.path());
+        let sub = top.path().join("pkg");
+        std::fs::create_dir(&sub).unwrap();
+        let path_under = |root: &Path| {
+            resolve_in(&dir, root, true).unwrap().index.documents[0]
+                .relative_path
+                .clone()
+        };
+        let (top_path, sub_path) = (path_under(top.path()), path_under(&sub));
+        assert_ne!(top_path, sub_path);
+
+        for (first, second, expected) in [
+            (top.path(), sub.as_path(), &sub_path),
+            (sub.as_path(), top.path(), &top_path),
+        ] {
+            cache::clear_all();
+            resolve_in(&dir, first, false).unwrap();
+            let resolved = resolve_in(&dir, second, false).unwrap();
+            assert_eq!(resolved.source, IndexSource::Built);
+            assert_eq!(&resolved.index.documents[0].relative_path, expected);
+        }
     }
 
     #[test]
@@ -425,5 +460,34 @@ mod tests {
         assert_eq!(IndexSource::Built.label(), "(built)");
         assert_eq!(IndexSource::Rebuilt.label(), "(rebuilt)");
         assert_eq!(IndexSource::Cached, IndexSource::Cached);
+    }
+
+    /// The cache key keeps the rules directory as spelled. An index built
+    /// through a symlink stores `link/a.md`; once the symlink moves, that
+    /// path names another folder, so a reader spelling the real folder must
+    /// rebuild rather than reuse it.
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_in_does_not_share_an_index_across_rules_dir_spellings() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guard = EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap());
+        let _clear = EnvGuard::remove("ACTUAL_CONFIG");
+
+        let top = tempdir().unwrap();
+        let (real, other) = (top.path().join("real"), top.path().join("other"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(real.join("a.md"), DOC).unwrap();
+        std::fs::write(other.join("a.md"), OTHER).unwrap();
+        let link = top.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        resolve_in(&link, top.path(), false).unwrap();
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let resolved = resolve_in(&real, top.path(), false).unwrap();
+        let path = top.path().join(&resolved.index.documents[0].relative_path);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), DOC);
     }
 }

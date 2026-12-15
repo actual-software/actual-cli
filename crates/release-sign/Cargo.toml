@@ -2,7 +2,7 @@
 name = "release-sign"
 version = "0.1.0"
 edition = "2021"
-description = "Signs a published actual-cli release's SHA256SUMS with the org's Cloud KMS key"
+description = "Signs a published actual-cli or actual-plugin release's SHA256SUMS with that product's Cloud KMS key"
 license = "MIT"
 publish = false
 

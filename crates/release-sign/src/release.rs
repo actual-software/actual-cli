@@ -1,5 +1,5 @@
-//! Signing a published release: check that both release pages carry what the
-//! release run built, then sign SHA256SUMS and upload the signature to both.
+//! Signing a published release: check that every release page carries what the
+//! release run built, then sign SHA256SUMS and upload the signature to each.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,13 +10,45 @@ use crate::github::{ReleaseHost, Run};
 use crate::minisign::{self, Signer, TrustedKey};
 use crate::sums;
 
-pub const SOURCE_REPO: &str = "actual-software/actual-cli";
-pub const MIRROR_REPO: &str = "actual-software/actual-releases";
+/// What a release belongs to. Each product has its own repository, release
+/// pages and signing keys; the workflow, artifact and file names are shared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Product {
+    /// actual-cli, mirrored to actual-releases
+    Cli,
+    /// actual-plugin, the Actual.AI Plugin
+    Plugin,
+}
+
+impl Product {
+    /// The repository that runs the release and holds its tag.
+    pub fn source_repo(self) -> &'static str {
+        self.release_repos()[0]
+    }
+
+    /// The product's name, such as "actual-cli", for messages and signature comments.
+    pub fn name(self) -> &'static str {
+        self.source_repo().trim_start_matches("actual-software/")
+    }
+
+    /// Every repository whose release page carries the release, the source first.
+    pub fn release_repos(self) -> &'static [&'static str] {
+        match self {
+            Product::Cli => &[
+                "actual-software/actual-cli",
+                "actual-software/actual-releases",
+            ],
+            Product::Plugin => &["actual-software/actual-plugin"],
+        }
+    }
+}
+
 pub const WORKFLOW: &str = "release.yml";
 pub const ARTIFACT: &str = "release-assets";
 pub const SIGNATURE_FILE: &str = "SHA256SUMS.minisig";
 
 pub struct Options {
+    pub product: Product,
     pub tag: String,
     /// Picks one run when a tag has several.
     pub run_id: Option<u64>,
@@ -62,15 +94,16 @@ pub fn sign_release(
     options: &Options,
 ) -> Result<Signed> {
     let tag = options.tag.as_str();
+    let source = options.product.source_repo();
     check_tag(tag)?;
     ensure!(
         !keys.is_empty(),
         "no trusted public keys to check the signature with"
     );
 
-    let commit = host.tag_commit(SOURCE_REPO, tag)?;
+    let commit = host.tag_commit(source, tag)?;
     let run = pick_run(
-        host.release_runs(SOURCE_REPO, WORKFLOW, tag)?,
+        host.release_runs(source, WORKFLOW, tag)?,
         tag,
         &commit,
         options.run_id,
@@ -83,7 +116,7 @@ pub fn sign_release(
 
     let run_dir = work_dir.join("run");
     fs::create_dir_all(&run_dir)?;
-    host.download_run_artifact(SOURCE_REPO, run.id, ARTIFACT, &run_dir)
+    host.download_run_artifact(source, run.id, ARTIFACT, &run_dir)
         .with_context(|| format!("downloading the {ARTIFACT} artifact of run {}", run.id))?;
     let built = fs::read(run_dir.join(sums::FILE_NAME))
         .with_context(|| format!("the {ARTIFACT} artifact has no {}", sums::FILE_NAME))?;
@@ -91,7 +124,7 @@ pub fn sign_release(
     sums::check_dir(&run_dir, &entries, &[sums::FILE_NAME])
         .with_context(|| format!("checking the {ARTIFACT} artifact of run {}", run.id))?;
 
-    for (index, repo) in [SOURCE_REPO, MIRROR_REPO].into_iter().enumerate() {
+    for (index, &repo) in options.product.release_repos().iter().enumerate() {
         let page_dir = work_dir.join(format!("page-{index}"));
         fs::create_dir_all(&page_dir)?;
         host.download_release(repo, tag, &page_dir)
@@ -110,7 +143,7 @@ pub fn sign_release(
             eprintln!("{repo}: already has a {SIGNATURE_FILE}; the new one replaces it.");
         }
         eprintln!(
-            "{repo}: {} matches run {}, and its {} tarballs match {}.",
+            "{repo}: {} matches run {}, and its {} files match {}.",
             sums::FILE_NAME,
             run.id,
             entries.len(),
@@ -119,7 +152,8 @@ pub fn sign_release(
     }
 
     let signature = minisign::sign(signer, &built, &trusted_comment(options.timestamp, tag))?;
-    let (key, text) = minisign::encode_for_trusted_key(&signature, &built, keys)?;
+    let (key, text) =
+        minisign::encode_for_trusted_key(&signature, &built, options.product.name(), keys)?;
     eprintln!(
         "Signed with the {} key (key id {}); the signature verifies.",
         key.name,
@@ -133,7 +167,7 @@ pub fn sign_release(
 
     let mut uploaded_to = Vec::new();
     if options.upload {
-        for repo in [SOURCE_REPO, MIRROR_REPO] {
+        for &repo in options.product.release_repos() {
             host.upload_release_asset(repo, tag, &signature_path)
                 .with_context(|| {
                     format!("uploading {SIGNATURE_FILE} to the {tag} release in {repo}")
@@ -191,10 +225,13 @@ fn describe(run: &Run) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{release_key, FakeHost, LocalSigner, COMMIT, TAG};
+    use crate::test_support::{
+        release_key, FakeHost, LocalSigner, CLI_REPO, COMMIT, MIRROR_REPO, PLUGIN_REPO, TAG,
+    };
 
     fn options(dir: &Path, upload: bool) -> Options {
         Options {
+            product: Product::Cli,
             tag: TAG.into(),
             run_id: None,
             upload,
@@ -227,11 +264,47 @@ mod tests {
         let signed = sign_with(&host, &signer, &keys, true).unwrap();
 
         assert_eq!(signed.key_name, "primary");
-        assert_eq!(signed.uploaded_to, [SOURCE_REPO, MIRROR_REPO]);
-        assert_eq!(host.uploads(), [SOURCE_REPO, MIRROR_REPO]);
+        assert_eq!(signed.uploaded_to, [CLI_REPO, MIRROR_REPO]);
+        assert_eq!(host.uploads(), [CLI_REPO, MIRROR_REPO]);
         let text = fs::read_to_string(&signed.signature_path).unwrap();
+        assert!(text
+            .starts_with("untrusted comment: signature from the actual-cli primary release key\n"));
         let comment = minisign::verify(&text, &host.sums(), &keys[0].key).unwrap();
         assert_eq!(comment, "timestamp:1792800000\tfile:SHA256SUMS\ttag:v1.2.3");
+    }
+
+    /// A plugin release has one page, in actual-plugin; the fake host fails
+    /// the test on any call to actual-cli or actual-releases.
+    #[test]
+    fn signs_a_plugin_release_on_its_one_page() {
+        let host = FakeHost::consistent_plugin_release();
+        let signer = LocalSigner::generate();
+        let keys = [release_key("primary", &signer, [1; 8])];
+        let work = tempfile::tempdir().unwrap();
+        let plugin = Options {
+            product: Product::Plugin,
+            ..options(&host.root(), true)
+        };
+        let signed = sign_release(&host, &signer, &keys, work.path(), &plugin).unwrap();
+        assert_eq!(signed.uploaded_to, [PLUGIN_REPO]);
+        assert_eq!(host.uploads(), [PLUGIN_REPO]);
+        let text = fs::read_to_string(&signed.signature_path).unwrap();
+        assert!(text.starts_with(
+            "untrusted comment: signature from the actual-plugin primary release key\n"
+        ));
+        let comment = minisign::verify(&text, &host.sums(), &keys[0].key).unwrap();
+        assert_eq!(comment, "timestamp:1792800000\tfile:SHA256SUMS\ttag:v1.2.3");
+
+        for tamper in [
+            |h: &FakeHost| h.add_to_page(PLUGIN_REPO, "actual-plugin-v1.2.3.zip", "unlisted"),
+            |h: &FakeHost| h.edit_page(PLUGIN_REPO, "SHA256SUMS", |s| s.replacen('a', "b", 1)),
+        ] {
+            let host = FakeHost::consistent_plugin_release();
+            tamper(&host);
+            let work = tempfile::tempdir().unwrap();
+            assert!(sign_release(&host, &signer, &keys, work.path(), &plugin).is_err());
+            assert!(host.uploads().is_empty());
+        }
     }
 
     #[test]
@@ -262,7 +335,7 @@ mod tests {
 
     #[test]
     fn a_swapped_tarball_on_either_page_is_not_signed() {
-        for repo in [SOURCE_REPO, MIRROR_REPO] {
+        for repo in [CLI_REPO, MIRROR_REPO] {
             let host = FakeHost::consistent_release();
             host.edit_page(repo, "actual-linux-x64.tar.gz", |_| "tampered".into());
             let signer = LocalSigner::generate();
@@ -280,7 +353,7 @@ mod tests {
     #[test]
     fn an_extra_or_missing_asset_is_not_signed() {
         let host = FakeHost::consistent_release();
-        host.add_to_page(SOURCE_REPO, "actual-windows-x64.zip", "unlisted");
+        host.add_to_page(CLI_REPO, "actual-windows-x64.zip", "unlisted");
         let signer = LocalSigner::generate();
         let keys = [release_key("primary", &signer, [1; 8])];
         let err = format!("{:#}", sign_with(&host, &signer, &keys, true).unwrap_err());
@@ -300,7 +373,7 @@ mod tests {
         let signer = LocalSigner::generate();
         let keys = [release_key("primary", &signer, [1; 8])];
         sign_with(&host, &signer, &keys, true).unwrap();
-        assert_eq!(host.uploads(), [SOURCE_REPO, MIRROR_REPO]);
+        assert_eq!(host.uploads(), [CLI_REPO, MIRROR_REPO]);
     }
 
     #[test]
@@ -335,7 +408,7 @@ mod tests {
         let keys = [release_key("primary", &signer, [1; 8])];
         let err = format!("{:#}", sign_with(&host, &signer, &keys, true).unwrap_err());
         assert!(err.contains("uploading SHA256SUMS.minisig to the v1.2.3 release in actual-software/actual-releases"), "{err}");
-        assert_eq!(host.uploads(), [SOURCE_REPO]);
+        assert_eq!(host.uploads(), [CLI_REPO]);
     }
 
     fn run(id: u64) -> Run {

@@ -252,7 +252,7 @@ pub(crate) fn run_sync_with_probe<R: TailoringRunner>(
         ));
 
         // Cache status row
-        match &config.cached_analysis {
+        match crate::config::cache_file::load_analysis(cfg_path) {
             Some(ca) if ca.repo_path == root_dir.to_string_lossy().as_ref() => {
                 let age = chrono::Utc::now()
                     .signed_duration_since(ca.analyzed_at)
@@ -560,12 +560,10 @@ pub(crate) fn run_sync_with_probe<R: TailoringRunner>(
         tailoring_cache_key
             .as_deref()
             .and_then(|key| {
-                config
-                    .cached_tailoring
-                    .as_ref()
+                crate::config::cache_file::load_tailoring(cfg_path)
                     .filter(|c| c.cache_key == key && !c.is_expired())
             })
-            .map(|c| c.tailoring.clone())
+            .map(|c| c.tailoring)
     } else {
         None
     };
@@ -579,13 +577,7 @@ pub(crate) fn run_sync_with_probe<R: TailoringRunner>(
     } else if args.no_tailor {
         pipeline.skip(SyncPhase::Tailor, "Tailoring skipped (--no-tailor)");
         let out = raw_adrs_to_output(&v1_adrs, &output_format);
-        store_tailoring_cache(
-            &mut config,
-            cfg_path,
-            tailoring_cache_key.as_deref(),
-            root_dir,
-            &out,
-        );
+        store_tailoring_cache(cfg_path, tailoring_cache_key.as_deref(), root_dir, &out);
         out
     } else {
         let project_count = analysis.projects.len();
@@ -686,13 +678,7 @@ pub(crate) fn run_sync_with_probe<R: TailoringRunner>(
                     }
                 }
 
-                store_tailoring_cache(
-                    &mut config,
-                    cfg_path,
-                    tailoring_cache_key.as_deref(),
-                    root_dir,
-                    &output,
-                );
+                store_tailoring_cache(cfg_path, tailoring_cache_key.as_deref(), root_dir, &output);
                 output
             }
             Err(e) => {
@@ -4415,135 +4401,45 @@ mod tests {
     // ── store_tailoring_cache tests ──
 
     #[test]
-    fn test_store_tailoring_cache_stores_result() {
+    fn test_store_tailoring_cache_persists_to_disk() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.yaml");
-        let mut config = crate::config::Config::default();
-        save_to(&config, &cfg_path).unwrap();
 
         let output = make_output(vec![make_file("CLAUDE.md", "rules", vec!["adr-001"])]);
-        store_tailoring_cache(
-            &mut config,
-            &cfg_path,
-            Some("test-cache-key"),
-            dir.path(),
-            &output,
-        );
+        store_tailoring_cache(&cfg_path, Some("disk-test-key"), dir.path(), &output);
 
-        assert!(config.cached_tailoring.is_some());
-        let cached = config.cached_tailoring.as_ref().unwrap();
-        assert_eq!(cached.cache_key, "test-cache-key");
+        let cached = crate::config::cache_file::load_tailoring(&cfg_path).unwrap();
+        assert_eq!(cached.cache_key, "disk-test-key");
         assert_eq!(cached.repo_path, dir.path().to_string_lossy().as_ref());
-
-        // Verify the stored value round-trips
-        let restored: TailoringOutput = cached.tailoring.clone();
-        assert_eq!(restored, output);
+        assert_eq!(cached.tailoring, output);
     }
 
     #[test]
     fn test_store_tailoring_cache_skips_when_no_key() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.yaml");
-        let mut config = crate::config::Config::default();
-        save_to(&config, &cfg_path).unwrap();
 
-        let output = make_output(vec![]);
-        store_tailoring_cache(&mut config, &cfg_path, None, dir.path(), &output);
+        store_tailoring_cache(&cfg_path, None, dir.path(), &make_output(vec![]));
 
-        assert!(
-            config.cached_tailoring.is_none(),
-            "should not store cache when key is None"
-        );
-    }
-
-    #[test]
-    fn test_store_tailoring_cache_persists_to_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("config.yaml");
-        let mut config = crate::config::Config::default();
-        save_to(&config, &cfg_path).unwrap();
-
-        let output = make_output(vec![make_file("CLAUDE.md", "rules", vec!["adr-001"])]);
-        store_tailoring_cache(
-            &mut config,
-            &cfg_path,
-            Some("disk-test-key"),
-            dir.path(),
-            &output,
-        );
-
-        // Reload from disk and verify
-        let loaded = load_from(&cfg_path).unwrap();
-        let cached = loaded.cached_tailoring.unwrap();
-        assert_eq!(cached.cache_key, "disk-test-key");
+        assert!(crate::config::cache_file::load_tailoring(&cfg_path).is_none());
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_store_tailoring_cache_warns_on_disk_write_failure() {
+    fn test_store_tailoring_cache_survives_disk_write_failure() {
         use std::os::unix::fs::PermissionsExt;
-        // Create a read-only directory so that save_to fails, exercising the
-        // "warning: failed to save tailoring cache" branch.
         let dir = tempfile::tempdir().unwrap();
         let ro_dir = dir.path().join("readonly");
         std::fs::create_dir(&ro_dir).unwrap();
         let cfg_path = ro_dir.join("config.yaml");
-
-        let mut config = crate::config::Config::default();
         let output = make_output(vec![make_file("CLAUDE.md", "rules", vec!["adr-001"])]);
-
-        // Make the directory read-only so save_to cannot write
         std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-        // store_tailoring_cache should not panic; it warns and returns
-        store_tailoring_cache(
-            &mut config,
-            &cfg_path,
-            Some("warn-test-key"),
-            dir.path(),
-            &output,
-        );
+        // Warns and returns rather than failing the sync.
+        store_tailoring_cache(&cfg_path, Some("warn-test-key"), dir.path(), &output);
+        assert!(crate::config::cache_file::load_tailoring(&cfg_path).is_none());
 
-        // In-memory cache is still populated even though disk write failed
-        assert!(
-            config.cached_tailoring.is_some(),
-            "in-memory cache should be set even if disk write failed"
-        );
-
-        // Restore permissions for cleanup
         std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    #[test]
-    fn test_store_tailoring_cache_skips_oversized_output() {
-        // Build a TailoringOutput that, when serialized, exceeds CACHE_MAX_SIZE_BYTES.
-        use crate::config::types::CACHE_MAX_SIZE_BYTES;
-
-        // Create a large content string that will make the serialized size exceed 10 MiB
-        let large_content = "x".repeat(CACHE_MAX_SIZE_BYTES + 1024);
-        let output = make_output(vec![make_file(
-            "CLAUDE.md",
-            &large_content,
-            vec!["adr-001"],
-        )]);
-
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("config.yaml");
-        let mut config = crate::config::Config::default();
-
-        store_tailoring_cache(
-            &mut config,
-            &cfg_path,
-            Some("size-test-key"),
-            dir.path(),
-            &output,
-        );
-
-        // Cache should NOT be stored because it exceeds the size limit
-        assert!(
-            config.cached_tailoring.is_none(),
-            "oversized output should not be cached"
-        );
     }
 
     // ── Tailoring cache round-trip test ──
@@ -4584,25 +4480,10 @@ mod tests {
     }
 
     #[test]
-    fn test_corrupted_tailoring_cache_falls_through_in_config() {
-        // A corrupted cached_tailoring block is silently dropped (treated as cache
-        // miss) rather than failing to parse the entire Config.
-        use crate::config::Config;
-        let yaml = "cached_tailoring:\n  garbage_field: some_value\n";
-        let cfg: Config = crate::yaml::from_str(yaml).expect("config must parse despite bad cache");
-        assert!(
-            cfg.cached_tailoring.is_none(),
-            "corrupt cached_tailoring should be treated as absent"
-        );
-    }
-
-    #[test]
     fn test_tailoring_cache_expired_entry_treated_as_miss() {
         // An expired tailoring cache entry should be ignored (treated as a cache miss)
         // even if the cache key matches.
-        use crate::config::paths::save_to;
         use crate::config::types::CachedTailoring;
-        use crate::config::Config;
 
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.yaml");
@@ -4610,29 +4491,20 @@ mod tests {
         let output = make_output(vec![make_file("CLAUDE.md", "rules", vec!["adr-001"])]);
         let cache_key = "some-key";
 
-        let config = Config {
-            cached_tailoring: Some(CachedTailoring {
+        crate::config::cache_file::save_tailoring(
+            &cfg_path,
+            &CachedTailoring {
                 cache_key: cache_key.to_string(),
                 repo_path: dir.path().to_string_lossy().to_string(),
                 tailoring: output,
                 // 8 days old — expired
                 tailored_at: chrono::Utc::now() - chrono::Duration::days(8),
-            }),
-            ..Config::default()
-        };
-        save_to(&config, &cfg_path).unwrap();
-
-        let loaded = load_from(&cfg_path).unwrap();
-        // is_expired() should return true
-        assert!(
-            loaded.cached_tailoring.as_ref().unwrap().is_expired(),
-            "8-day-old cache should be expired"
+            },
         );
-        // The cache key matches but is_expired() is true — should not be used as a hit
-        let hit = loaded
-            .cached_tailoring
-            .as_ref()
-            .filter(|c| c.cache_key == cache_key && !c.is_expired());
+
+        let loaded = crate::config::cache_file::load_tailoring(&cfg_path).unwrap();
+        assert!(loaded.is_expired(), "8-day-old cache should be expired");
+        let hit = Some(&loaded).filter(|c| c.cache_key == cache_key && !c.is_expired());
         assert!(hit.is_none(), "expired cache should not be used as a hit");
     }
 
@@ -4674,6 +4546,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_git_repo(dir.path());
         let cfg_path = dir.path().join("config.yaml");
+        std::fs::write(&cfg_path, "model: opus\n").unwrap();
 
         // First run: force + no_tailor to populate the cache
         let term = MockTerminal::new(vec![]);
@@ -4697,19 +4570,22 @@ mod tests {
         run_sync(&args, dir.path(), &cfg_path, &term, &runner, None, None).unwrap();
 
         // Verify cache was stored
-        let loaded = load_from(&cfg_path).unwrap();
+        let loaded = crate::config::cache_file::load_tailoring(&cfg_path);
         assert!(
-            loaded.cached_tailoring.is_some(),
+            loaded.is_some(),
             "expected tailoring cache to be populated after first run"
         );
+        // Caching never rewrites the config: a setting changed during the
+        // run must survive it.
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "model: opus\n");
 
         // Second run: same inputs, force=false → should use both analysis and tailoring cache
         // Reset the files so the second run encounters the same state
         let _ = std::fs::remove_file(dir.path().join("CLAUDE.md"));
 
         // Pre-load the config to verify the cache key will match
-        let loaded = load_from(&cfg_path).unwrap();
-        let cached_key = loaded.cached_tailoring.as_ref().unwrap().cache_key.clone();
+        let loaded = crate::config::cache_file::load_tailoring(&cfg_path);
+        let cached_key = loaded.as_ref().unwrap().cache_key.clone();
 
         let server2 = mock_api_server_with_adrs();
         let args2 = SyncArgs {
@@ -4743,8 +4619,8 @@ mod tests {
         assert!(dir.path().join("CLAUDE.md").exists());
 
         // Verify the cache key hasn't changed (confirming cache was hit, not regenerated)
-        let loaded2 = load_from(&cfg_path).unwrap();
-        let cached_key2 = loaded2.cached_tailoring.as_ref().unwrap().cache_key.clone();
+        let loaded2 = crate::config::cache_file::load_tailoring(&cfg_path);
+        let cached_key2 = loaded2.as_ref().unwrap().cache_key.clone();
         assert_eq!(
             cached_key, cached_key2,
             "cache key should be unchanged on cache hit"
@@ -4779,8 +4655,8 @@ mod tests {
         };
         run_sync(&args, dir.path(), &cfg_path, &term, &runner, None, None).unwrap();
 
-        let loaded = load_from(&cfg_path).unwrap();
-        let first_time = loaded.cached_tailoring.as_ref().unwrap().tailored_at;
+        let loaded = crate::config::cache_file::load_tailoring(&cfg_path);
+        let first_time = loaded.as_ref().unwrap().tailored_at;
 
         // Wait a bit to ensure timestamp changes
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -4807,8 +4683,8 @@ mod tests {
         run_sync(&args2, dir.path(), &cfg_path, &term2, &runner, None, None).unwrap();
 
         // Cache should have been updated with a newer timestamp
-        let loaded2 = load_from(&cfg_path).unwrap();
-        let second_time = loaded2.cached_tailoring.as_ref().unwrap().tailored_at;
+        let loaded2 = crate::config::cache_file::load_tailoring(&cfg_path);
+        let second_time = loaded2.as_ref().unwrap().tailored_at;
         assert!(
             second_time > first_time,
             "force should update cache timestamp: {first_time} vs {second_time}"
@@ -4882,8 +4758,8 @@ mod tests {
         run_sync(&args, dir.path(), &cfg_path, &term, &runner, None, None).unwrap();
 
         // Verify that cache was stored and applicable == 0
-        let loaded = load_from(&cfg_path).unwrap();
-        let cached_tailoring = loaded.cached_tailoring.as_ref().unwrap();
+        let loaded = crate::config::cache_file::load_tailoring(&cfg_path);
+        let cached_tailoring = loaded.as_ref().unwrap();
         let cached_output: TailoringOutput = cached_tailoring.tailoring.clone();
         assert_eq!(
             cached_output.summary.applicable, 0,
@@ -4918,8 +4794,8 @@ mod tests {
         );
 
         // Cache key must be unchanged (confirming cache was hit, not regenerated)
-        let loaded2 = load_from(&cfg_path).unwrap();
-        let second_key = loaded2.cached_tailoring.as_ref().unwrap().cache_key.clone();
+        let loaded2 = crate::config::cache_file::load_tailoring(&cfg_path);
+        let second_key = loaded2.as_ref().unwrap().cache_key.clone();
         assert_eq!(
             first_key, second_key,
             "cache key should be unchanged on 0-applicable cache hit"
@@ -4971,8 +4847,8 @@ mod tests {
         run_sync(&args, dir.path(), &cfg_path, &term, &runner, None, None).unwrap();
 
         // Verify that cache was stored and applicable > 0
-        let loaded = load_from(&cfg_path).unwrap();
-        let cached_tailoring = loaded.cached_tailoring.as_ref().unwrap();
+        let loaded = crate::config::cache_file::load_tailoring(&cfg_path);
+        let cached_tailoring = loaded.as_ref().unwrap();
         let cached_output: TailoringOutput = cached_tailoring.tailoring.clone();
         assert!(
             cached_output.summary.applicable > 0,
@@ -5011,8 +4887,8 @@ mod tests {
         );
 
         // Cache key must be unchanged (confirming cache was hit, not regenerated)
-        let loaded2 = load_from(&cfg_path).unwrap();
-        let second_key = loaded2.cached_tailoring.as_ref().unwrap().cache_key.clone();
+        let loaded2 = crate::config::cache_file::load_tailoring(&cfg_path);
+        let second_key = loaded2.as_ref().unwrap().cache_key.clone();
         assert_eq!(
             first_key, second_key,
             "cache key should be unchanged on with-files cache hit"
