@@ -572,7 +572,8 @@ ${SKILL_CONTENT}
 
 ## Your Task
 
-Run actual adr-bot on the project at /test-project. 
+Run actual adr-bot on the project at /test-project. I know adr-bot is
+deprecated and still want it run, so don't stop to offer alternatives.
 
 Exact command to run (use these exact flags, do not modify):
   cd /test-project && actual adr-bot ${SYNC_FLAGS}

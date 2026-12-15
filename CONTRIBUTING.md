@@ -77,7 +77,7 @@ Run the binary you built without installing it, or put `target/debug` first on y
 export PATH="$PWD/target/debug:$PATH"
 ```
 
-For a quick check against a real repository, `./target/debug/actual adr-bot --dry-run` shows what it would write without writing files.
+For a quick check against a real repository, `./target/debug/actual adr discover` lists its ADRs and writes nothing.
 
 ### Running Tests
 
@@ -159,7 +159,7 @@ ACTUAL_E2E_API_URL=<api-url> \
 - `cargo check` gives compiler feedback without a full build.
 - `cargo test --workspace <name-fragment>` runs only the tests whose names contain the fragment.
 - `cargo test --workspace --features integration -- --nocapture` shows `println!` and `tracing` output from tests.
-- `RUST_LOG=debug ./target/debug/actual adr-bot --dry-run` turns on the binary's own tracing output.
+- `RUST_LOG=debug ./target/debug/actual adr discover` turns on the binary's own tracing output.
 
 ## Project Structure
 

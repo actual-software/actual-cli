@@ -444,7 +444,12 @@ pub enum Command {
     /// Show which repository in Actual AI this checkout uses, and add it
     /// there or point the checkout at one
     Repo(RepoArgs),
-    /// Analyze repo, fetch ADRs, tailor and write AI context files
+    /// Deprecated: analyze repo, fetch ADRs, tailor and write AI context files
+    ///
+    /// adr-bot will be removed in a later release. Write new decisions with
+    /// `actual adr create`. To have the checks enforce the ADRs adr-bot wrote
+    /// under docs/adr/, run `actual adr normalize --all --legacy`, which asks
+    /// which ones to enforce.
     AdrBot(SyncArgs),
     /// Check output file state
     Status(StatusArgs),

@@ -39,7 +39,13 @@ mod tests {
                 &env.api_url,
             ])
             .assert()
-            .success();
+            .success()
+            .stderr(predicate::str::contains(
+                "warning: `actual adr-bot` is deprecated",
+            ))
+            .stderr(predicate::str::contains(
+                "actual adr normalize --all --legacy",
+            ));
 
         assert!(env.file_exists("CLAUDE.md"));
         let content = env.read_file("CLAUDE.md");
