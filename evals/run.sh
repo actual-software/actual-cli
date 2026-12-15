@@ -70,7 +70,9 @@ else
   dir="${dir/#\~/$HOME}"
   first="${first:-10}"
 fi
-case "$dir" in "$ROOT"|"$ROOT"/*) die "--dir is inside this checkout; it holds another repository's PR text" ;; esac
+realpath_of() { python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
+dir="$(realpath_of "$dir")"
+case "$dir" in "$(realpath_of "$ROOT")"|"$(realpath_of "$ROOT")"/*) die "--dir is inside this checkout; it holds another repository's PR text" ;; esac
 if [ -z "$actual" ]; then
   if [ -x "$ROOT/target/debug/actual" ]; then actual="$ROOT/target/debug/actual"
   else actual="$(command -v actual || true)"; fi
@@ -104,12 +106,17 @@ rule_count() {
 
 ceil_div() { echo $(( ($1 + $2 - 1) / $2 )); }
 
+# The model CLIs, for a stage that calls models.
+need_judges() {
+  need claude "one of the two labelling judges"
+  need codex "the other labelling judge"
+}
+
+# What every stage needs; a real repository also needs gh for its PRs.
 stage_check() {
   need python3 "the scripts use only the standard library"
   need git "needed to freeze the rules and read diffs"
-  need gh "authenticate with gh auth login"
-  need claude "one of the two labelling judges"
-  need codex "the other labelling judge"
+  [ "$synthetic" = 1 ] || need gh "authenticate with gh auth login"
   [ -n "$actual" ] && [ -x "$actual" ] || die "no actual binary: build one (cargo build) or pass --actual"
   flag_in() { "$actual" "${@:2}" --help 2>&1 | grep -q -- "$1" \
     || die "$actual lacks $1 on \`${*:2}\`: build from this branch (cargo build)"; }
@@ -137,6 +144,7 @@ stage_golden() {
 stage_label() {
   [ "$synthetic" = 0 ] || die "the synthetic corpus is already labelled; run arms or gates"
   stage_check
+  need_judges
   local rules chunk=40 pool=200 scan pooled
   rules="$(rule_count)"
   if [ "$rules" = 0 ]; then rules=100; echo "note: no frozen rules in $dir yet; assuming 100 for the estimate"; fi
@@ -148,6 +156,7 @@ stage_label() {
 
 stage_arms() {
   stage_check
+  [ "$dry" = 1 ] || need_judges
   [ -f "$dir/golden.labelled.json" ] || [ "$dry" = 1 ] || die "no $dir/golden.labelled.json: run the label stage and merge first"
   # The default arms: three index arms (no model) and six stage-2 arms that call a model once per case.
   confirm "up to $(( first * 6 )) ($first PRs x 6 default arms that call a model; the index arms need none)"
@@ -156,6 +165,7 @@ stage_arms() {
 
 stage_gates() {
   stage_check
+  [ "$synthetic" = 1 ] || [ "$dry" = 1 ] || need_judges
   [ -f "$dir/golden.labelled.json" ] || [ "$dry" = 1 ] || die "no $dir/golden.labelled.json: run the label stage and merge first"
   if [ "$synthetic" = 0 ]; then
     run python3 -I "$HERE/pool-gate-queries.py" --dir "$dir" --repo "$repo" --actual "$actual" --first "$first"
@@ -169,7 +179,7 @@ stage_gates() {
 }
 
 case "$stage" in
-  check) stage_check ;;
+  check) stage_check; [ "$synthetic" = 1 ] || need_judges ;;
   synthetic) stage_synthetic ;;
   golden) stage_golden ;;
   label) stage_label ;;

@@ -175,7 +175,16 @@ def serve(out, port):
     page_path = os.path.join(out, "conflicts.html")
     answers_path = os.path.join(out, ANSWERS)
 
+    own = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
     class Handler(http.server.BaseHTTPRequestHandler):
+        def foreign(self):
+            """Another site, or a rebound DNS name, rather than this page: the
+            page holds another repository's diffs and its answers are labels."""
+            origin = self.headers.get("Origin")
+            return (self.headers.get("Host") not in own
+                    or (origin is not None and origin.split("://", 1)[-1] not in own))
+
         def reply(self, code, body, kind):
             data = body.encode()
             self.send_response(code)
@@ -186,6 +195,8 @@ def serve(out, port):
             self.wfile.write(data)
 
         def do_GET(self):
+            if self.foreign():
+                return self.reply(403, "forbidden", "text/plain")
             if self.path in ("/", "/conflicts.html"):
                 with open(page_path) as f:
                     self.reply(200, f.read(), "text/html; charset=utf-8")
@@ -198,6 +209,11 @@ def serve(out, port):
         def do_POST(self):
             if self.path != "/answers":
                 return self.reply(404, "not found", "text/plain")
+            # JSON only: a cross-site form or `text/plain` post needs no
+            # preflight, and this server answers none.
+            kind = self.headers.get("Content-Type", "").split(";")[0].strip()
+            if self.foreign() or kind != "application/json":
+                return self.reply(403, "forbidden", "text/plain")
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
                 answers, rows = body["answers"], body["jsonl"]

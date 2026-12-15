@@ -304,6 +304,15 @@ def ask_codex_text(model, prompt, effort):
     return {"result": text, "duration_ms": (time.monotonic() - started) * 1000}
 
 
+def first_json(text):
+    """The JSON report at the start of `text`, or None. `impl-check` can print
+    a note after it, such as the files it left out as too large."""
+    try:
+        return json.JSONDecoder().raw_decode(text.lstrip())[0]
+    except json.JSONDecodeError:
+        return None
+
+
 def run_compact(case, args, rules, backend, model, settings, record):
     cmd = [args.actual, "rules", "select", "--repo", args.corpus, "--no-rank",
            "--limit", str(COMPACT_CANDIDATES), "--json"]
@@ -355,16 +364,34 @@ def run_arm_case(arm, case, args, rules):
         record["selected"] = [s for s in dict.fromkeys(slugs) if s in rules][:args.limit]
         record["invented"] = len([s for s in slugs if s not in rules])
         record["status"] = "ok" if out is not None else "failed"
+    elif settings.get("query") == "diff":
+        # The implementation gate's own selection: `impl-check` builds its
+        # query from the diff (`Query::for_diff`), which `rules select` does
+        # not, and keeps the documents that cover a changed file.
+        diff = hook_diff(case, args)
+        record["diff_bytes"] = len(diff.encode())
+        cmd = [args.actual, "impl-check", "--diff-file",
+               os.path.join(args.dir, "hook-diffs", f"{case['name']}.diff"),
+               "--repo", args.corpus, "--selection-only", "--limit", str(args.limit)]
+        cmd += (["--no-rank"] if kind == "index"
+                else ["--runner", backend] + (["--model", model] if model else []))
+        result = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                env=dict(os.environ, ACTUAL_NO_TELEMETRY="1", **env))
+        report = first_json(result.stdout) if result.returncode == 0 else None
+        if report is None:
+            record["selected"], record["status"] = [], "error"
+            record["error"] = (result.stderr or result.stdout).strip()[-300:]
+        else:
+            selection = report.get("selection") or {}
+            record["selected"] = [s["slug"] for s in selection.get("selected", [])]
+            stage2 = selection.get("stage2")
+            record["stage2"] = stage2
+            record["status"] = (stage2.get("status") if isinstance(stage2, dict)
+                                else str(stage2)).lower()
     else:
         cmd = [args.actual, "rules", "select", "--repo", args.corpus,
                "--limit", str(args.limit), "--json"]
-        if settings.get("query") == "diff":
-            # `rules select` builds the same query `Query::for_diff` does:
-            # the diff as text, with its header paths.
-            query = hook_diff(case, args)
-            paths = diff_header_paths(query)
-            record["diff_bytes"] = len(query.encode())
-        elif settings.get("query") == "body":
+        if settings.get("query") == "body":
             # Title first, so the query never starts with a `-` the CLI
             # would read as a flag.
             query = f"{case['title']}\n\n{case.get('body') or ''}".strip()
