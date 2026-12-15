@@ -6,7 +6,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fail=0
 for f in "$HERE"/*.py; do
   name="$(basename "$f")"
-  # -B and PYTHONDONTWRITEBYTECODE keep the checkout free of __pycache__.
+  # -B keeps the checkout free of __pycache__.
   if python3 -I -B -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$f" \
      && python3 -I -B "$f" --help >/dev/null 2>&1; then
     echo "ok   $name"
@@ -24,6 +24,28 @@ elif echo "$out" | grep -q "inside this checkout"; then
 else
   echo "FAIL run.sh did not give the --dir error: $out" >&2; fail=1
 fi
+# The same guard on a relative --dir, which used to slip past it.
+if out="$(cd "$HERE/.." && "$HERE/run.sh" label --repo . --dir x --dry-run 2>&1)"; then
+  echo "FAIL run.sh accepted a relative --dir inside the checkout" >&2; fail=1
+elif echo "$out" | grep -q "inside this checkout"; then
+  echo "ok   run.sh rejects a relative --dir inside the checkout"
+else
+  echo "FAIL run.sh did not give the --dir error for a relative path: $out" >&2; fail=1
+fi
+# A dry run on the synthetic corpus needs no gh and no model CLI. A stub binary
+# that names every flag run.sh probes for stands in for actual.
+stub="$(mktemp -d)"
+printf '#!/bin/sh\necho "--no-rank --selection-only --claude-hook"\n' >"$stub/actual"
+chmod +x "$stub/actual"
+for stage in arms gates; do
+  if env PATH="$(dirname "$(command -v python3)"):$(dirname "$(command -v git)"):/usr/bin:/bin" \
+     "$HERE/run.sh" "$stage" --synthetic --dir "$stub/syn" --actual "$stub/actual" --dry-run --yes >/dev/null 2>&1; then
+    echo "ok   run.sh $stage --synthetic --dry-run without gh or model CLIs"
+  else
+    echo "FAIL run.sh $stage --synthetic --dry-run needs gh or a model CLI" >&2; fail=1
+  fi
+done
+rm -rf "$stub"
 # The synthetic corpus builds, and what it builds is consistent: every case has a
 # non-empty diff, every (case, rule) pair is labelled, and the labels name only
 # rules that exist.

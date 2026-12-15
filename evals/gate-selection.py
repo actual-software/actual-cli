@@ -102,9 +102,10 @@ def run_selection(case, query, args, extra):
         result = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
                                 env=dict(os.environ, ACTUAL_NO_TELEMETRY="1"))
     seconds = round(time.monotonic() - started, 2)
-    if result.returncode != 0:
-        return {"case": case["name"], "error": result.stderr.strip()[-300:], "seconds": seconds}
-    report = json.loads(result.stdout)
+    report = compare_arms.first_json(result.stdout) if result.returncode == 0 else None
+    if report is None:
+        error = (result.stderr or result.stdout).strip()[-300:]
+        return {"case": case["name"], "error": error, "seconds": seconds}
     selection = report.get("selection") or {}
     stage2 = selection.get("stage2")
     return {
