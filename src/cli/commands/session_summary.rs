@@ -763,6 +763,26 @@ mod tests {
         );
     }
 
+    /// When the rules couldn't be read, the line leaves out the gaps and the
+    /// covered folders, since both are measured against the rule set.
+    #[test]
+    fn test_the_line_leaves_out_gaps_when_the_rules_could_not_be_read() {
+        let counts = Reported {
+            gaps: 2,
+            covered: 1,
+            checks: governance_session::CheckCounts {
+                not_checked: 1,
+                ..Default::default()
+            },
+            rules_unreadable: true,
+            ..Reported::default()
+        };
+        assert_eq!(
+            line(counts).as_deref(),
+            Some("Actual AI: couldn't read the rules · checks: 1 not checked")
+        );
+    }
+
     // ── the hook ─────────────────────────────────────────────────────────
 
     /// The first response after a decision is briefed shows the count, and
