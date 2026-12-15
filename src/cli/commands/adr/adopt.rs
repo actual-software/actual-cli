@@ -1443,6 +1443,10 @@ async fn convert(
     }
     .is_active();
 
+    let drafted_for_model = ready
+        .defaulted
+        .iter()
+        .any(|note| note == normalize::MODEL_POLICIES_DRAFTED);
     let mut outcome = FileOutcome {
         adr_id: Some(adr_id.clone()),
         status: Some(ready.status.clone()),
@@ -1458,7 +1462,9 @@ async fn convert(
                     relative(root, path)
                 )
             })
-            .chain(by_model.then(|| {
+            // When `plan` drafted it for the model's policies, its note
+            // already says so.
+            .chain((by_model && !drafted_for_model).then(|| {
                 "A model wrote its policies from the decision's prose; review them in the doc."
                     .to_string()
             }))
@@ -2612,6 +2618,19 @@ mod tests {
         assert_eq!(
             file(&written, "0008-cache.md").status.as_deref(),
             Some("draft")
+        );
+        // One note says why: a model wrote its policies, so it's a draft.
+        let drafted = file(&written, "0008-cache.md");
+        let model_notes: Vec<&String> = drafted
+            .defaulted
+            .iter()
+            .chain(&drafted.follow_ups)
+            .filter(|note| note.contains("a model") || note.contains("A model"))
+            .collect();
+        assert_eq!(
+            model_notes,
+            [normalize::MODEL_POLICIES_DRAFTED],
+            "{drafted:#?}"
         );
         let text = std::fs::read_to_string(&doc).unwrap();
         assert!(

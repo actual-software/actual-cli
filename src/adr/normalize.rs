@@ -48,6 +48,11 @@ use crate::adr::pair::rule_spelling;
 use crate::adr::save_check::check_document;
 use crate::rules::types::{retired_status, RuleLevel};
 
+/// The note [`plan`] gives a decision it drafts because a model or an agent
+/// wrote its policies. `normalize` gives no second note saying the same.
+pub const MODEL_POLICIES_DRAFTED: &str =
+    "The policies were extracted by a model, so it is a draft.";
+
 /// The fields a conversion settles. Every one is optional: [`read`] fills
 /// what the file says, a model or an agent fills the rest, and a person's
 /// answers override both. The same shape is what `--extracted` and
@@ -1144,8 +1149,7 @@ pub fn plan(read: &Read, merged: &Extraction, settings: &Settings) -> Plan {
             // A retired one's note would only repeat `normalize`'s "review
             // them in the doc".
             if retired.is_none() {
-                defaulted
-                    .push("The policies were extracted by a model, so it is a draft.".to_string());
+                defaulted.push(MODEL_POLICIES_DRAFTED.to_string());
             }
         } else {
             questions.push(ask_policies(
@@ -2309,7 +2313,7 @@ It should be modular.
         assert!(drafted
             .defaulted
             .iter()
-            .any(|note| note == "The policies were extracted by a model, so it is a draft."));
+            .any(|note| note == MODEL_POLICIES_DRAFTED));
 
         // A person's answer replaces the model's reading, and the doc's own
         // status stands.
