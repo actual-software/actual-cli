@@ -22,10 +22,9 @@
 //! repos sharing a synced corpus) are the expected case, not a coincidence.
 //! Keying on `session_id` alone would let a pass in one context silently
 //! suppress judging in the other. `rules_dir`'s *path* is hashed into the key
-//! (the same construction `rules::scope::cache::cache_path` uses for its own
-//! key) rather than its content: two repos with byte-identical rule text
-//! must still get independent state, because a clearance is a fact about
-//! "this artifact, in this governed context," never about the rule's wording.
+//! rather than its content: two repos with byte-identical rule text must
+//! still get independent state, because a clearance is a fact about "this
+//! artifact, in this governed context," never about the rule's wording.
 //! Direct-mode (e.g. `actual plan-check` with no `--claude-hook`) has no
 //! `session_id` and so never engages this module at all — the caller passes
 //! an empty, default session and skips loading/storing one, the same
