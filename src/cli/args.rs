@@ -1679,8 +1679,9 @@ pub enum SessionAction {
 #[derive(Parser, Debug)]
 pub struct SessionSummaryArgs {
     /// Read a Claude Code `Stop` envelope from stdin and print the line when
-    /// an ADR was added or an area with no ADR found, and the line changed
-    /// since it was last shown, recording it as shown. Prints nothing
+    /// an ADR was added, an area with no ADR found or a check counted, and the
+    /// line changed since it was last shown, recording it as shown. When the
+    /// rules can't be read, the line says so beside the checks. Prints nothing
     /// otherwise, and always exits 0.
     #[arg(long)]
     pub claude_hook: bool,
@@ -1692,7 +1693,8 @@ pub struct SessionSummaryArgs {
 
     /// The session to summarize, in direct mode, which prints the current
     /// line and never records it as shown. A rule set holding no decision
-    /// has no line.
+    /// has no line. A rules folder that can't be read gives "couldn't read
+    /// the rules" beside the checks, and still exits 0.
     #[arg(
         long,
         value_name = "ID",
@@ -1711,7 +1713,8 @@ pub struct SessionSummaryArgs {
     pub rules_dir: Option<std::path::PathBuf>,
 
     /// Print the counts, the decisions added, the areas with no ADR and the
-    /// line as JSON, in direct mode.
+    /// line as JSON, in direct mode. When the rules can't be read, X and Y
+    /// are 0 and `rules_error` says why.
     #[arg(long, conflicts_with_all = ["claude_hook", "codex_hook"])]
     pub json: bool,
 }
