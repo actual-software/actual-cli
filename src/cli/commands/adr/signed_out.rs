@@ -169,6 +169,8 @@ fn view(file: &DecisionFile) -> Decision {
         .unwrap_or_else(|| "accepted".to_string());
     let state = if meta.is_active() {
         DecisionState::Active.as_str().to_string()
+    } else if file.is_draft() {
+        DecisionState::Draft.as_str().to_string()
     } else {
         status.trim().to_lowercase()
     };
@@ -840,6 +842,34 @@ mod tests {
             .unwrap()
             .starts_with("docs/adr/"));
 
+        // A decision taken back to `wip` lists as a draft, its status as written.
+        let path = find(root, &accepted).unwrap().path;
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replacen("    status: accepted\n", "    status: wip\n", 1),
+        )
+        .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&run_list(&drafts, root).unwrap()).unwrap();
+        assert_eq!(json["total"], 2);
+        let wip = json["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == accepted.as_str())
+            .unwrap();
+        assert_eq!(
+            (&wip["state"], &wip["status"]),
+            (&"draft".into(), &"wip".into())
+        );
+        let mut active = list_args();
+        active.state = Some(DecisionState::Active);
+        active.api.json = true;
+        let json: serde_json::Value =
+            serde_json::from_str(&run_list(&active, root).unwrap()).unwrap();
+        assert_eq!(json["total"], 0);
+
         let mut first = list_args();
         first.limit = 1;
         let text = run_list(&first, root).unwrap();
@@ -1100,6 +1130,23 @@ mod tests {
         .unwrap();
         assert_eq!(json["status"], "accepted");
         assert_eq!(json["rule_files"]["written"].as_array().unwrap().len(), 1);
+
+        // A decision a person moved back to `proposed` is waiting to be
+        // accepted again, so publish takes it.
+        let path = find(root, &id).unwrap().path;
+        let accepted = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            accepted.replacen("    status: accepted\n", "    status: proposed\n", 1),
+        )
+        .unwrap();
+        let text = run_publish(&id_args(&id, false), root, TODAY, None, &mut None).unwrap();
+        assert!(text.contains("Published"), "{text}");
+        assert_eq!(
+            find(root, &id).unwrap().meta.unwrap().status.as_deref(),
+            Some("accepted")
+        );
+        assert!(rule_text(root, &id).is_some());
     }
     #[test]
     fn publish_refuses_a_retired_decision_and_leaves_it_as_it_was() {
@@ -1113,7 +1160,15 @@ mod tests {
         );
         let path = find(root, &id).unwrap().path;
         let draft = std::fs::read_to_string(&path).unwrap();
-        for status in ["superseded", "Deprecated", "rejected"] {
+        for status in [
+            "superseded",
+            "Deprecated",
+            "rejected",
+            "retired",
+            "Obsolete",
+            "declined",
+            "abandoned",
+        ] {
             let retired =
                 draft.replacen("    status: draft\n", &format!("    status: {status}\n"), 1);
             std::fs::write(&path, &retired).unwrap();

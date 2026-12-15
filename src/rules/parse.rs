@@ -718,7 +718,7 @@ Claude Code MUST NOT skip or defer verification of these rules. Pull requests us
 
     #[test]
     fn test_an_unknown_status_is_warned_but_stays_active() {
-        for typo in ["supersede", "retired", "archived_draft", "deprecated."] {
+        for typo in ["supersede", "retird", "archived_draft", "deprecated."] {
             let warnings = status_warnings(typo);
             assert_eq!(warnings.len(), 1, "{typo}: {warnings:?}");
             assert!(warnings[0].contains(typo), "{warnings:?}");
@@ -727,7 +727,15 @@ Claude Code MUST NOT skip or defer verification of these rules. Pull requests us
 
     #[test]
     fn test_known_statuses_do_not_warn() {
-        for status in ["accepted", "updated", "suggested", " Superseded ", "draft"] {
+        for status in [
+            "accepted",
+            "updated",
+            "suggested",
+            " Superseded ",
+            "draft",
+            "proposed",
+            "retired",
+        ] {
             assert!(status_warnings(status).is_empty(), "{status}");
         }
     }

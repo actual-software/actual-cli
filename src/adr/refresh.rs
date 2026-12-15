@@ -1330,6 +1330,24 @@ mod tests {
         assert_eq!(retired.removed.len(), 1);
         assert!(record.rules.is_empty());
 
+        // A decision a person took back for review stops governing too.
+        for status in ["proposed", "WIP"] {
+            std::fs::write(
+                &doc,
+                decision_file(ID, "accepted", "Use Postgres", "MUST: Use Postgres."),
+            )
+            .unwrap();
+            run(root, &mut record);
+            assert_eq!(record.rules.len(), 1, "{status}");
+            std::fs::write(
+                &doc,
+                decision_file(ID, status, "Use Postgres", "MUST: Use Postgres."),
+            )
+            .unwrap();
+            assert_eq!(run(root, &mut record).removed.len(), 1, "{status}");
+            assert!(record.rules.is_empty(), "{status}");
+        }
+
         // A draft's rule file goes even when the record never met it, as an
         // older `adr new` left one beside each draft.
         let draft_rule = write(

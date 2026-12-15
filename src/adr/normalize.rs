@@ -335,7 +335,7 @@ pub fn header_status(said: &str) -> Option<&'static str> {
         | "created-from-user"
         | "created-from-suggestion"
         | "updated" => "accepted",
-        "proposed" | "draft" | "pending" | "review" | "open" | "wip" => "draft",
+        w if crate::rules::types::is_draft_status(w) => "draft",
         // adr-tools spells it `Superceded`.
         "superseded" | "superceded" => "superseded",
         "deprecated" | "retired" | "obsolete" => "deprecated",
@@ -2166,6 +2166,46 @@ It should be modular.
             ("", None),
         ] {
             assert_eq!(header_status(said), status, "{said}");
+        }
+    }
+
+    /// A header word governs exactly when normalize would make it accepted,
+    /// so editing a header by hand and normalizing it agree. `header_status`
+    /// reads its draft words from `DRAFT_STATUSES`; every word in
+    /// `RETIRED_STATUSES` must have an arm in `header_status`, or this fails.
+    #[test]
+    fn a_header_word_governs_only_when_normalize_reads_it_as_accepted() {
+        use crate::rules::types::{
+            is_draft_status, retired_status, AdrMeta, DRAFT_STATUSES, RETIRED_STATUSES,
+        };
+        let accepted = [
+            "accepted",
+            "approved",
+            "adopted",
+            "decided",
+            "active",
+            "implemented",
+            "created-from-user",
+            "created-from-suggestion",
+            "updated",
+        ];
+        for word in accepted
+            .iter()
+            .chain(DRAFT_STATUSES)
+            .chain(RETIRED_STATUSES)
+        {
+            let status = header_status(word).unwrap_or_else(|| panic!("{word} is unmapped"));
+            let meta = AdrMeta {
+                status: Some(word.to_string()),
+                ..AdrMeta::default()
+            };
+            assert_eq!(meta.is_active(), status == "accepted", "{word}");
+            assert_eq!(is_draft_status(word), status == "draft", "{word}");
+            assert_eq!(
+                retired_status(word).is_some(),
+                !matches!(status, "accepted" | "draft"),
+                "{word}"
+            );
         }
     }
 

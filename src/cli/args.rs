@@ -1315,7 +1315,8 @@ pub struct AdrCreateArgs {
     /// Signed in: send every decision file under docs/adr/ that Actual AI
     /// doesn't have yet, one at a time, keyed on its path. Each keeps the
     /// status its header names: an accepted one is published at once, with or
-    /// without a terminal, and a draft or proposed one becomes a draft.
+    /// without a terminal, and a draft, proposed, pending, review, open or wip
+    /// one becomes a draft.
     #[arg(
         long,
         conflicts_with_all = ["context", "policies", "deciders", "scope", "status"]

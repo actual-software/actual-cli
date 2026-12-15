@@ -8,11 +8,11 @@
 //! and listed, and so is one whose status doesn't govern and one that looks
 //! like a decision already there. Each save names the file's path, so a
 //! second save of one file, from any checkout, returns the decision the
-//! first made, and a draft takes the new text. A draft or proposed file
-//! becomes a cloud draft and keeps its name. An accepted file is accepted at
-//! once and renamed to the decision's own names, from a terminal or an
-//! agent's shell alike; one whose publish fails stays a draft that the next
-//! run sends again and accepts.
+//! first made, and a draft takes the new text. A draft, proposed, pending,
+//! review, open or wip file becomes a cloud draft and keeps its name. An
+//! accepted file is accepted at once and renamed to the decision's own
+//! names, from a terminal or an agent's shell alike; one whose publish
+//! fails stays a draft that the next run sends again and accepts.
 //!
 //! A run reads the repository's decisions once, then takes the files in path
 //! order. It stops at the first save whose outcome is unknown, and at the
@@ -730,16 +730,13 @@ fn statements(doc: &ContextFile) -> Vec<String> {
     doc.policies.iter().map(|p| p.statement.clone()).collect()
 }
 
-/// What a file becomes, by its own status: a draft or proposed file a cloud
-/// draft, and a file under a status that governs here an accepted decision.
-/// Any other status keeps the file from being sent.
+/// What a file becomes, by its own status: a draft, proposed or other
+/// not-yet-accepted file a cloud draft, and a file under a status that
+/// governs here an accepted decision. Any other status keeps the file from
+/// being sent.
 fn own_status(file: &DecisionFile) -> Result<SaveStatus, String> {
     let meta = file.meta.clone().unwrap_or_default();
-    let proposed = meta
-        .status
-        .as_deref()
-        .is_some_and(|status| status.trim().eq_ignore_ascii_case("proposed"));
-    if file.is_draft() || proposed {
+    if file.is_draft() {
         Ok(SaveStatus::Draft)
     } else if meta.is_active() {
         Ok(SaveStatus::Accepted)
@@ -2185,7 +2182,21 @@ mod tests {
             body: String::new(),
         };
         assert_eq!(own_status(&file(Some("Draft"))), Ok(SaveStatus::Draft));
-        assert_eq!(own_status(&file(Some("Proposed"))), Ok(SaveStatus::Draft));
+        for draft in ["Proposed", "pending", "review", "open", " WIP "] {
+            assert_eq!(
+                own_status(&file(Some(draft))),
+                Ok(SaveStatus::Draft),
+                "{draft}"
+            );
+        }
+        for set_aside in ["deferred", "suggested", "retired", "abandoned"] {
+            assert_eq!(
+                own_status(&file(Some(set_aside))),
+                Err(format!(
+                    "its status is {set_aside}, under which it doesn't govern"
+                )),
+            );
+        }
         assert_eq!(
             own_status(&file(Some("Accepted"))),
             Ok(SaveStatus::Accepted)
