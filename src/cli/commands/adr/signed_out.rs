@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::adopt::{exec_discover, exec_normalize};
+use super::adopt::{exec_discover, exec_normalize, unmatched_scope_warning, RepoFiles};
 use super::cloud::{print_and_report, render_decision, render_list, update_edit};
 use super::local::{exec_check, exec_create, render_applied};
 use super::refresh::{exec_refresh, record_dir, refresh_decision};
@@ -320,6 +320,10 @@ struct Changed {
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<String>,
     rule_files: Applied,
+    /// What the person changing the decision should know about it, such as
+    /// a scope glob that matches no file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 /// What the rule file of `file`'s decision, under `root`, is written from,
@@ -521,6 +525,16 @@ fn run_update(
     let after = fingerprint(&rule_source(root, &file, &changed));
     let applied = refresh_decision(root, &adr_id, today, record, before != after);
     let shown = relative(root, &path);
+    let warnings: Vec<String> = edit
+        .scope
+        .as_ref()
+        .and_then(|paths| {
+            let unmatched = RepoFiles::new(root).unmatched(&header.scope_root, paths);
+            (!unmatched.is_empty())
+                .then(|| unmatched_scope_warning(Some(&adr_id), paths, &unmatched))
+        })
+        .into_iter()
+        .collect();
     if args.api.json {
         return Ok(format!(
             "{}\n",
@@ -530,16 +544,21 @@ fn run_update(
                 file: shown,
                 status: None,
                 rule_files: applied,
+                warnings,
             })
         ));
     }
-    Ok(format!(
+    let mut out = format!(
         "{} Updated {} in {shown}.\n\n{}{}",
         theme::success(&theme::SUCCESS),
         sanitize_server_text(&adr_id),
         render_decision(&view(&file), Some(&shown)),
         render_applied(&applied)
-    ))
+    );
+    for warning in &warnings {
+        out.push_str(&format!("{} {warning}\n", theme::warning("warning:")));
+    }
+    Ok(out)
 }
 
 /// `text` with its header's status set to `status` and its Context File's
@@ -634,6 +653,7 @@ fn run_publish(
                 file: shown,
                 status: Some("accepted".to_string()),
                 rule_files: applied,
+                warnings: Vec::new(),
             })
         ));
     }
@@ -668,6 +688,7 @@ fn run_delete(
                 file: shown,
                 status: None,
                 rule_files: applied,
+                warnings: Vec::new(),
             })
         ));
     }
@@ -969,6 +990,14 @@ mod tests {
         let text = run_update(&args, root, TODAY, Some(records.path()), &mut None).unwrap();
         assert!(text.contains("Updated"), "{text}");
         assert!(text.contains("Rewrote rule file"), "{text}");
+        // No file is under services/ yet: written all the same, with a warning.
+        assert!(
+            text.contains(&format!(
+                "warning: No file matches services/**. Fix it with `actual adr update {id} \
+                 --scope <GLOB>`"
+            )),
+            "{text}"
+        );
         let renamed = root
             .join(DECISION_DIR)
             .join(decision_doc_file_name(&id, "Use Postgres for storage"));
@@ -990,6 +1019,14 @@ mod tests {
         assert_eq!(source.unwrap().path, discovery::relative(root, &renamed));
         assert!(managed(root, &id));
 
+        // Once a file is there, the same scope gives no warning.
+        std::fs::create_dir_all(root.join("services")).unwrap();
+        std::fs::write(root.join("services/db.py"), "").unwrap();
+        let mut args = update_args(&id);
+        args.scope = vec!["services/**".to_string()];
+        let text = run_update(&args, root, TODAY, Some(records.path()), &mut None).unwrap();
+        assert!(!text.contains("warning:"), "{text}");
+
         // The whole policy list, one kept by id and one new; context cleared.
         let mut args = update_args(&id);
         args.policies = vec![
@@ -1004,6 +1041,7 @@ mod tests {
         .unwrap();
         assert_eq!(json["adr_id"], id.as_str());
         assert_eq!(json["rule_files"]["rewritten"].as_array().unwrap().len(), 1);
+        assert!(json.get("warnings").is_none(), "{json}");
         let file = files::read_decision_file(&renamed).unwrap();
         let doc = context_file::parse(&file.body).unwrap().doc;
         assert!(doc.context.is_empty());

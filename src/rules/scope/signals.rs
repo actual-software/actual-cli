@@ -830,7 +830,7 @@ pub fn declared_root(doc: &crate::rules::RuleDocument) -> Option<String> {
 ///
 /// A leading `/` anchors the pattern at the root in gitignore style, so it is
 /// dropped before prefixing. Root `.` adds no prefix.
-fn rebase_onto_root(root: &str, pattern: &str) -> String {
+pub(crate) fn rebase_onto_root(root: &str, pattern: &str) -> String {
     let pattern = pattern.trim_start_matches('/');
     if root == "." {
         pattern.to_string()
