@@ -19,6 +19,7 @@ fn run_with_path(args: &CacheArgs, path: &std::path::Path) -> Result<(), ActualE
         CacheAction::Clear => {
             let (mut had_analysis, mut had_tailoring) = config::cache_file::clear(path)
                 .map_err(|e| ActualError::ConfigError(format!("Failed to clear cache: {e}")))?;
+            let mut legacy_cleanup_failed = false;
 
             // Earlier versions kept the caches in the config file itself.
             // Loading and saving it drops them; a config that won't load
@@ -35,16 +36,21 @@ fn run_with_path(args: &CacheArgs, path: &std::path::Path) -> Result<(), ActualE
                         had_analysis |= old_analysis;
                         had_tailoring |= old_tailoring;
                     }
-                    Err(e) => eprintln!(
-                        "Couldn't remove old cache entries from {}: {e}\nFix or move that file, \
-                         then run `actual cache clear` again.",
-                        path.display()
-                    ),
+                    Err(e) => {
+                        legacy_cleanup_failed = true;
+                        eprintln!(
+                            "Couldn't remove old cache entries from {}: {e}\nFix or move that file, \
+                             then run `actual cache clear` again.",
+                            path.display()
+                        );
+                    }
                 }
             }
 
             match (had_analysis, had_tailoring) {
-                (false, false) => println!("No cache entries to clear."),
+                (false, false) if !legacy_cleanup_failed => {
+                    println!("No cache entries to clear.");
+                }
                 _ => {
                     if had_analysis {
                         println!("Cleared cached analysis.");
@@ -53,6 +59,10 @@ fn run_with_path(args: &CacheArgs, path: &std::path::Path) -> Result<(), ActualE
                         println!("Cleared cached tailoring.");
                     }
                 }
+            }
+
+            if legacy_cleanup_failed {
+                eprintln!("Cache cleanup incomplete: legacy cache entries remain.");
             }
 
             Ok(())
