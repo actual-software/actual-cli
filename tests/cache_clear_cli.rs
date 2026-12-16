@@ -40,6 +40,7 @@ fn test_cache_clear_malformed_legacy_config_reports_incomplete() {
 /// A read-only directory stops the legacy rewrite. The warning is reported,
 /// the cache is still there, and the output must say cleanup is incomplete.
 #[test]
+#[cfg(unix)]
 fn test_cache_clear_readonly_dir_reports_incomplete() {
     use std::os::unix::fs::PermissionsExt;
 
