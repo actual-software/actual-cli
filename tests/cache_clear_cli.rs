@@ -37,6 +37,20 @@ fn test_cache_clear_malformed_legacy_config_reports_incomplete() {
     assert_eq!(std::fs::read_to_string(&config_file).unwrap(), original);
 }
 
+/// With nothing cached and nothing failing, `cache clear` says so, and
+/// doesn't call the clear incomplete.
+#[test]
+fn test_cache_clear_empty_reports_nothing_to_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_file = dir.path().join("config.yaml");
+    std::fs::write(&config_file, "model: opus\n").unwrap();
+
+    clear(&config_file)
+        .success()
+        .stdout(predicate::str::contains("No cache entries to clear."))
+        .stderr(predicate::str::contains("incomplete").not());
+}
+
 /// A read-only directory stops the legacy rewrite. The warning is reported,
 /// the cache is still there, and the output must say cleanup is incomplete.
 #[test]
