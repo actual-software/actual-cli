@@ -35,7 +35,7 @@ use crate::cli::ui::real_terminal::RealTerminal;
 use crate::cli::ui::terminal::TerminalIO;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
-use crate::rules::scope::signals::PathGlob;
+use crate::rules::scope::signals::{normalize_root, rebase_onto_root, PathGlob};
 use crate::rules::types::{retired_status, AdrMeta};
 use crate::runner::structured::StructuredRunner;
 
@@ -673,7 +673,7 @@ fn targets(
 }
 
 /// The repository's files, listed once, for checking scope globs.
-struct RepoFiles<'a> {
+pub(super) struct RepoFiles<'a> {
     root: &'a Path,
     /// The most files listed; past it a glob is taken to match.
     limit: usize,
@@ -720,11 +720,61 @@ fn config_or_docs(file: &str) -> bool {
     }
 }
 
+/// The warning for a decision whose `scope` has the include globs
+/// `unmatched` that match no file: it names them and, when `update` can
+/// rewrite the decision, whose id is `update_id`, gives the `update` that
+/// replaces them while keeping the rest of the scope. Globs and ids come
+/// from decision files too, so only a UUID id is printed in the command,
+/// and the globs are made safe to print and quoted for a shell.
+pub(super) fn unmatched_scope_warning(
+    update_id: Option<&str>,
+    scope: &[String],
+    unmatched: &[String],
+) -> String {
+    let names: Vec<String> = unmatched
+        .iter()
+        .map(|glob| sanitize_server_text(glob))
+        .collect();
+    let names = names.join(", ");
+    let Some(id) = update_id.and_then(|id| Uuid::parse_str(id).ok()) else {
+        return format!(
+            "No file matches {names}. Fix the glob in this decision's scope, or leave it if \
+             those files come later."
+        );
+    };
+    let quoted = |glob: &str| format!("'{}'", sanitize_server_text(glob).replace('\'', "'\\''"));
+    let mut update = format!("actual adr update {id}");
+    for glob in scope
+        .iter()
+        .map(|glob| js_trim(glob))
+        .filter(|glob| !glob.is_empty())
+    {
+        if unmatched.iter().any(|missing| missing == glob) {
+            update.push_str(" --scope <GLOB>");
+        } else {
+            update.push_str(&format!(" --scope {}", quoted(glob)));
+        }
+    }
+    format!(
+        "No file matches {names}. Fix it with `{update}` (the new list replaces the whole \
+         scope), or leave it if those files come later."
+    )
+}
+
+/// The include globs of `scope`, trimmed: every glob but blanks and
+/// exclusions (`!…`).
+pub(super) fn include_globs(scope: &[String]) -> impl Iterator<Item = &str> {
+    scope
+        .iter()
+        .map(|glob| js_trim(glob))
+        .filter(|glob| !glob.is_empty() && !glob.starts_with('!'))
+}
+
 /// The most files listed for scope checks.
 const MAX_REPO_FILES: usize = 50_000;
 
 impl<'a> RepoFiles<'a> {
-    fn new(root: &'a Path) -> Self {
+    pub(super) fn new(root: &'a Path) -> Self {
         RepoFiles {
             root,
             limit: MAX_REPO_FILES,
@@ -776,6 +826,17 @@ impl<'a> RepoFiles<'a> {
             keep(file)
                 && (matcher.as_ref().is_some_and(|matches| matches(file)) || file.starts_with(&dir))
         })
+    }
+
+    /// The include globs of a decision's `scope`, written against its scope
+    /// `root`, that match no file, as written. Exclusions (`!…`) are left
+    /// out: an exclusion that matches nothing excludes nothing.
+    pub(super) fn unmatched(&self, root: &str, scope: &[String]) -> Vec<String> {
+        let root = normalize_root(Some(root));
+        include_globs(scope)
+            .filter(|glob| !self.matches(&rebase_onto_root(&root, glob)))
+            .map(str::to_string)
+            .collect()
     }
 
     /// The top-level directories, for a model to name a scope with.
@@ -3014,6 +3075,61 @@ mod tests {
             ..RepoFiles::new(root)
         };
         assert!(cut.matches("lib/**"));
+    }
+
+    #[test]
+    fn unmatched_names_the_include_globs_no_file_matches() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("pkg/src/a.rs"), "");
+        write(&root.join("services/x.py"), "");
+        let files = RepoFiles::new(root);
+        let unmatched = |root: &str, scope: &[&str]| {
+            let scope: Vec<String> = scope.iter().map(|glob| glob.to_string()).collect();
+            files.unmatched(root, &scope)
+        };
+        // Globs are read against the decision's scope root, as briefs read them.
+        assert!(unmatched("pkg/", &["src/**", "/src/a.rs"]).is_empty());
+        assert_eq!(unmatched(".", &["src/**"]), ["src/**"]);
+        assert_eq!(unmatched("./", &[" services/** ", "lib/**"]), ["lib/**"]);
+        // Exclusions and blanks are never named; order is as written.
+        assert_eq!(
+            unmatched(
+                ".",
+                &["zz/**", "!nothing/**", "", "services/*.{py,rs}", "aa/**"]
+            ),
+            ["zz/**", "aa/**"]
+        );
+        // A listing cut short can't say a glob matches nothing.
+        let cut = RepoFiles {
+            limit: 1,
+            ..RepoFiles::new(root)
+        };
+        assert!(cut.unmatched(".", &["lib/**".to_string()]).is_empty());
+
+        // The fix keeps the rest of the scope, quoted for a shell.
+        let scope: Vec<String> = ["src/**", "it's/**", "!gen/**"]
+            .iter()
+            .map(|glob| glob.to_string())
+            .collect();
+        let src = ["src/**".to_string()];
+        assert_eq!(
+            unmatched_scope_warning(Some(ID), &scope, &src),
+            format!(
+                "No file matches src/**. Fix it with `actual adr update {ID} --scope <GLOB> \
+                 --scope 'it'\\''s/**' --scope '!gen/**'` (the new list replaces the whole \
+                 scope), or leave it if those files come later."
+            )
+        );
+        // An id that isn't a UUID, as a decision file can hold, never goes
+        // into a command; nor does a decision `update` can't rewrite.
+        let generic = "No file matches src/**. Fix the glob in this decision's scope, or leave \
+                       it if those files come later.";
+        assert_eq!(
+            unmatched_scope_warning(Some("x; touch PWNED #"), &scope, &src),
+            generic
+        );
+        assert_eq!(unmatched_scope_warning(None, &scope, &src), generic);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use uuid::Uuid;
 
+use super::adopt::{include_globs, unmatched_scope_warning, RepoFiles};
 use super::refresh::{record_dir, refresh_decision};
 use super::telemetry::{CheckCounts, Creation};
 use super::{content_from_flags, json_text, pick_repo, runtime, session, today, RepoPick};
@@ -41,6 +42,14 @@ pub(super) struct Written {
     /// Why the refresh record couldn't be saved, when it couldn't.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) record_problem: Option<String>,
+    /// What the person writing the decision should know about it, such as
+    /// a scope glob that matches no file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) warnings: Vec<String>,
+    /// Whether no file matches any of its include globs, so the checks
+    /// apply it to no file yet.
+    #[serde(skip)]
+    pub(super) applies_nowhere: bool,
 }
 
 pub(super) fn exec_create(args: &AdrCreateArgs) -> Result<(), ActualError> {
@@ -160,6 +169,9 @@ fn write_new_noting(
         refuse_local_duplicates(root, &doc)?;
     }
     let adr_id = Uuid::new_v4().to_string();
+    // Read before the decision file is written, which a scope could match.
+    let unmatched = RepoFiles::new(root).unmatched(REPOSITORY_ROOT, &args.scope);
+    let includes = include_globs(&args.scope).count();
     let (doc_name, doc_text) = render_decision_doc(&doc, &adr_id, status, &args.scope);
     let decision_file = root.join(DECISION_DIR).join(doc_name);
     write_new_file(&decision_file, &doc_text)?;
@@ -172,11 +184,21 @@ fn write_new_noting(
         ))));
     }
     Ok(Written {
-        adr_id,
         status,
         decision_file,
         rule_file: applied.written.first().map(|path| root.join(path)),
         record_problem: applied.record_problem,
+        applies_nowhere: !unmatched.is_empty() && unmatched.len() == includes,
+        warnings: if unmatched.is_empty() {
+            Vec::new()
+        } else {
+            vec![unmatched_scope_warning(
+                Some(&adr_id),
+                &args.scope,
+                &unmatched,
+            )]
+        },
+        adr_id,
     })
 }
 
@@ -254,7 +276,17 @@ fn render_written(written: &Written) -> String {
     if let Some(rule_file) = &written.rule_file {
         out.push_str(&format!("  {}\n", rule_file.display()));
     }
-    out.push_str("It is accepted, so plan-check and impl-check enforce it now.\n");
+    if written.applies_nowhere {
+        out.push_str(
+            "It is accepted, but no file matches its scope yet, so plan-check and impl-check \
+             don't apply it.\n",
+        );
+    } else {
+        out.push_str("It is accepted, so plan-check and impl-check enforce it now.\n");
+    }
+    for warning in &written.warnings {
+        out.push_str(&format!("{} {warning}\n", theme::warning("warning:")));
+    }
     out.push_str("Next: `actual adr check` checks it with Actual AI's save rules.\n");
     out.push_str(&record_warning(written.record_problem.as_deref()));
     out
@@ -397,9 +429,10 @@ async fn run_check(args: &AdrCheckArgs, root: &Path, today: &str) -> CheckReport
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let checked_paths: HashSet<PathBuf> = files.iter().map(|file| canonical(&file.path)).collect();
+    let repo_files = RepoFiles::new(root);
     let mut checked: Vec<Checked> = files
         .iter()
-        .map(|file| check_file(root, file, today))
+        .map(|file| check_file(root, &repo_files, file, today))
         .collect();
     checked.extend(unreadable.into_iter().map(|(path, reason)| Checked {
         result: FileResult {
@@ -435,7 +468,7 @@ async fn run_check(args: &AdrCheckArgs, root: &Path, today: &str) -> CheckReport
     }
 }
 
-fn check_file(root: &Path, file: &DecisionFile, today: &str) -> Checked {
+fn check_file(root: &Path, repo_files: &RepoFiles, file: &DecisionFile, today: &str) -> Checked {
     let checked = check_markdown(&file.body, file.is_draft(), today);
     let doc = context_file::parse(&file.body)
         .ok()
@@ -455,10 +488,28 @@ fn check_file(root: &Path, file: &DecisionFile, today: &str) -> Checked {
                 .warnings
                 .into_iter()
                 .chain(doc.as_ref().map(policy_warnings).unwrap_or_default())
+                .chain(unmatched_scope(repo_files, file))
                 .collect(),
         },
         doc,
     }
+}
+
+/// The warning for `file`'s scope globs that match no file, if any. A
+/// decision set aside gets none: the code it was about is often gone. Only
+/// an accepted decision, which `update` can rewrite, is given the `update`
+/// that fixes it.
+fn unmatched_scope(repo_files: &RepoFiles, file: &DecisionFile) -> Option<String> {
+    let meta = file.meta.as_ref()?;
+    if meta.retired_status().is_some() {
+        return None;
+    }
+    let root = meta.root.as_deref().unwrap_or(REPOSITORY_ROOT);
+    let unmatched = repo_files.unmatched(root, &meta.paths);
+    let update_id = file
+        .adr_id()
+        .filter(|_| meta.is_active() && !file.is_draft());
+    (!unmatched.is_empty()).then(|| unmatched_scope_warning(update_id, &meta.paths, &unmatched))
 }
 
 /// `path` relative to `root` when it is inside it.
@@ -751,6 +802,8 @@ mod tests {
             ],
             &["src/**"],
         );
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join("src/lib.rs"), "").unwrap();
         // The tests run with no person at the terminal: signed out, a new
         // decision is accepted all the same.
         let written = write_new(&args, tmp.path(), TODAY, Some(records.path())).unwrap();
@@ -805,6 +858,134 @@ mod tests {
         let entries = crate::adr::discovery::discover(tmp.path());
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].state, crate::adr::discovery::State::Managed);
+    }
+
+    #[test]
+    fn create_and_check_warn_of_a_scope_glob_that_matches_no_file() {
+        let _config = scratch_config();
+        let tmp = tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("services/cache")).unwrap();
+        std::fs::write(tmp.path().join("services/cache/client.py"), "").unwrap();
+        let records = tempdir().unwrap();
+        let create = |title: &str, policy: &str, scope: &[&str]| {
+            let args = new_args(title, &[policy], scope);
+            write_new(&args, tmp.path(), TODAY, Some(records.path())).unwrap()
+        };
+
+        // One glob of three is a typo: the decision is enforced on the rest,
+        // and the fix keeps them.
+        let partial = create(
+            "Use gRPC between services",
+            "MUST: Services call each other over gRPC.",
+            &["services/**", "servcies/**", "!nothing/**"],
+        );
+        let fix = format!(
+            "No file matches servcies/**. Fix it with `actual adr update {} --scope \
+             'services/**' --scope <GLOB> --scope '!nothing/**'`",
+            partial.adr_id
+        );
+        assert_eq!(partial.warnings.len(), 1, "{:?}", partial.warnings);
+        assert!(
+            partial.warnings[0].starts_with(&fix),
+            "{}",
+            partial.warnings[0]
+        );
+        let text = render_written(&partial);
+        assert!(text.contains("enforce it now"), "{text}");
+        assert!(text.contains(&format!("warning: {fix}")), "{text}");
+
+        // Every include glob is a typo: written all the same, but not said
+        // to be enforced.
+        let nowhere = create(
+            "Cache through Redis",
+            "MUST: Cache reads through Redis.",
+            &["servcies/**"],
+        );
+        let text = render_written(&nowhere);
+        assert!(!text.contains("enforce it now"), "{text}");
+        assert!(text.contains("no file matches its scope yet"), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&json_text(&nowhere)).unwrap();
+        assert!(json["warnings"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("No file matches servcies/**."));
+        assert!(nowhere.decision_file.exists());
+
+        // An exclusion alone, or no scope, covers the whole repository.
+        for (title, policy, scope) in [
+            (
+                "Log as JSON",
+                "MUST: Log each line as JSON.",
+                &["!gen/**"][..],
+            ),
+            ("Two-space indent", "MUST: Indent with two spaces.", &[][..]),
+        ] {
+            let written = create(title, policy, scope);
+            let text = render_written(&written);
+            assert!(
+                text.contains("enforce it now") && !text.contains("warning:"),
+                "{text}"
+            );
+            assert!(!json_text(&written).contains("warnings"));
+        }
+
+        // `check` says the same of the file, and still passes it; a glob a
+        // decision file holds is printed with no control characters.
+        let path = nowhere.decision_file.clone();
+        let report = block(run_check(
+            &check_args(std::slice::from_ref(&path)),
+            tmp.path(),
+            TODAY,
+        ));
+        assert!(report.files[0].ok, "{:#?}", report.files);
+        assert_eq!(report.files[0].warnings.len(), 1, "{:#?}", report.files);
+        assert!(report.files[0].warnings[0].starts_with("No file matches servcies/**."));
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("- servcies/**", "- \"lib/\\e[2J**\"")).unwrap();
+        let report = block(run_check(
+            &check_args(std::slice::from_ref(&path)),
+            tmp.path(),
+            TODAY,
+        ));
+        let text = render_report(&report);
+        assert!(text.contains("No file matches lib/[2J**."), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+
+        // `update` can't rewrite a draft, so its warning names no command;
+        // a decision set aside gets none.
+        let accepted = std::fs::read_to_string(&path).unwrap();
+        let warnings = |status: &str| {
+            std::fs::write(&path, accepted.replacen("status: accepted", status, 1)).unwrap();
+            let report = block(run_check(
+                &check_args(std::slice::from_ref(&path)),
+                tmp.path(),
+                TODAY,
+            ));
+            report.files[0].warnings.clone()
+        };
+        let draft = warnings("status: proposed");
+        assert!(
+            draft
+                .iter()
+                .any(|w| w.starts_with("No file matches lib/[2J**. Fix the glob in")),
+            "{draft:?}"
+        );
+        let superseded = warnings("status: superseded");
+        assert!(
+            !superseded.iter().any(|w| w.contains("No file matches")),
+            "{superseded:?}"
+        );
+
+        let partial = block(run_check(
+            &check_args(&[partial.decision_file]),
+            tmp.path(),
+            TODAY,
+        ));
+        assert!(
+            partial.files[0].warnings[0].starts_with(&fix),
+            "{:#?}",
+            partial.files
+        );
     }
 
     #[test]
