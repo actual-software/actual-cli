@@ -399,8 +399,8 @@ fn try_lock(lock_path: &Path) -> Option<std::fs::File> {
 /// The lock `update --auto` holds, for `actual plugin update`. When another
 /// run holds it, wait for it, saying what that run is doing and how long this
 /// one has waited, for at most `bound`; then give up with an error that says
-/// how to go on. `Ok(None)` when the lock can't be opened at all, as before:
-/// the command goes on without it.
+/// how to go on. `Ok(None)` when the lock can't be opened or its filesystem
+/// can't lock, as before: the command goes on without it.
 pub(crate) fn lock(
     dir: &Path,
     bound: Duration,
@@ -415,19 +415,27 @@ fn wait_for_lock(
     every: Duration,
     err: &mut dyn Write,
 ) -> Result<Option<std::fs::File>, ActualError> {
-    let path = dir.join(LOCK_FILENAME);
-    if let Some(file) = try_lock(&path) {
-        return Ok(Some(file));
-    }
-    if std::fs::create_dir_all(dir).is_err()
-        || std::fs::OpenOptions::new()
+    let Ok(file) = std::fs::create_dir_all(dir).and_then(|()| {
+        std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
-            .open(&path)
-            .is_err()
-    {
+            .open(dir.join(LOCK_FILENAME))
+    }) else {
         return Ok(None);
+    };
+    // Wait only while another process holds the lock. A filesystem that
+    // can't lock at all means going on without it, as before the wait had a
+    // bound.
+    let taken = |file: &std::fs::File| match file.try_lock() {
+        Ok(()) => Some(true),
+        Err(std::fs::TryLockError::WouldBlock) => Some(false),
+        Err(std::fs::TryLockError::Error(_)) => None,
+    };
+    match taken(&file) {
+        Some(true) => return Ok(Some(file)),
+        None => return Ok(None),
+        Some(false) => {}
     }
     let _ = writeln!(
         err,
@@ -438,8 +446,10 @@ fn wait_for_lock(
     let mut next_report = every;
     loop {
         std::thread::sleep(Duration::from_millis(100).min(bound));
-        if let Some(file) = try_lock(&path) {
-            return Ok(Some(file));
+        match taken(&file) {
+            Some(true) => return Ok(Some(file)),
+            None => return Ok(None),
+            Some(false) => {}
         }
         let waited = started.elapsed();
         if waited >= bound {
