@@ -589,14 +589,32 @@ static DATED_NAME: LazyLock<Regex> =
 /// folders and `node_modules`. Each is [`State::Elsewhere`], with a hint to move it into
 /// `docs/adr/`. Nothing is moved or written.
 pub fn elsewhere(root: &Path) -> Vec<Entry> {
-    let skip = [root.join(DECISION_DIR), root.join(ARCHIVE_DIR)];
+    let Ok(real_root) = root.canonicalize() else {
+        return Vec::new();
+    };
+    let skip: Vec<PathBuf> = [DECISION_DIR, ARCHIVE_DIR]
+        .iter()
+        .filter_map(|dir| root.join(dir).canonicalize().ok())
+        .collect();
     let mut paths = std::collections::BTreeSet::new();
-    walk(&root.join("docs"), DOCS_DEPTH, &skip, &mut paths);
+    walk(
+        &root.join("docs"),
+        DOCS_DEPTH,
+        &real_root,
+        &skip,
+        &mut paths,
+    );
     for dir in OTHER_ADR_DIRS
         .iter()
         .filter(|dir| !dir.starts_with("docs/"))
     {
-        walk(&root.join(dir), files::MAX_DEPTH, &skip, &mut paths);
+        walk(
+            &root.join(dir),
+            files::MAX_DEPTH,
+            &real_root,
+            &skip,
+            &mut paths,
+        );
     }
     let found: Vec<DecisionFile> = paths
         .into_iter()
@@ -626,9 +644,21 @@ pub fn elsewhere(root: &Path) -> Vec<Entry> {
 
 /// Push every `.md` file under `dir`, `depth` levels down, except under
 /// `skip` (`docs/adr/`, which [`discover`] reads, and the archive), hidden
-/// folders and `node_modules`. Symlinks are not followed.
-fn walk(dir: &Path, depth: usize, skip: &[PathBuf], out: &mut std::collections::BTreeSet<PathBuf>) {
-    if skip.iter().any(|skip| dir == skip) {
+/// folders and `node_modules`. Folders are compared by their real path, so
+/// `dir` is skipped when it leads outside `root`, as a symlink can, or into
+/// `skip`, as a symlink or `docs/ADR/` on a case-insensitive file system can.
+/// Symlinks below `dir` are not followed.
+fn walk(
+    dir: &Path,
+    depth: usize,
+    root: &Path,
+    skip: &[PathBuf],
+    out: &mut std::collections::BTreeSet<PathBuf>,
+) {
+    let Ok(real) = dir.canonicalize() else {
+        return;
+    };
+    if !real.starts_with(root) || skip.iter().any(|skip| real.starts_with(skip)) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -643,13 +673,9 @@ fn walk(dir: &Path, depth: usize, skip: &[PathBuf], out: &mut std::collections::
         let name = name.to_string_lossy();
         if kind.is_dir() {
             if depth > 1 && !name.starts_with('.') && name != "node_modules" {
-                walk(&path, depth - 1, skip, out);
+                walk(&path, depth - 1, root, skip, out);
             }
-        } else if kind.is_file()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-        {
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "md") {
             out.insert(path);
         }
     }
@@ -965,6 +991,8 @@ mod tests {
             &format!("{NYGARD_ADR}\n{IGNORE_MARKER}\n"),
         );
         write(&docs.join("notes.txt"), NYGARD_ADR);
+        // docs/adr/ reads only lowercase .md, so neither does this.
+        write(&docs.join("decisions/0003-upper.MD"), NYGARD_ADR);
         assert!(
             elsewhere(root).is_empty(),
             "{:?}",
@@ -1014,6 +1042,49 @@ mod tests {
                 .contains("docs/adr/0001-use-postgres.md exists already"),
             "{}",
             found[1].reason
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elsewhere_reads_no_folder_through_a_symlink_into_docs_adr_or_out_of_the_repository() {
+        use std::os::unix::fs::symlink;
+        // A folder left as a link to docs/adr/ after a move lists nothing twice.
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("docs/adr/0001-use-postgres.md"), NYGARD_ADR);
+        std::fs::create_dir_all(root.join("doc")).unwrap();
+        symlink("../docs/adr", root.join("doc/adr")).unwrap();
+        symlink("docs/adr", root.join("adr")).unwrap();
+        assert!(
+            elsewhere(root).is_empty(),
+            "{:?}",
+            names(&elsewhere(root), root)
+        );
+
+        // docs/adr/ as a link to another tool's folder: that folder is docs/adr/.
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("doc/adr/0001-use-postgres.md"), NYGARD_ADR);
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        symlink("../doc/adr", root.join("docs/adr")).unwrap();
+        assert!(
+            elsewhere(root).is_empty(),
+            "{:?}",
+            names(&elsewhere(root), root)
+        );
+
+        // Links out of the repository are not read.
+        let outside = tempdir().unwrap();
+        write(&outside.path().join("0001-secret.md"), NYGARD_ADR);
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        symlink(outside.path(), root.join("decisions")).unwrap();
+        symlink(outside.path(), root.join("docs")).unwrap();
+        assert!(
+            elsewhere(root).is_empty(),
+            "{:?}",
+            names(&elsewhere(root), root)
         );
     }
 
