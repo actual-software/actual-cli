@@ -589,6 +589,13 @@ static DATED_NAME: LazyLock<Regex> =
 /// folders and `node_modules`. Each is [`State::Elsewhere`], with a hint to move it into
 /// `docs/adr/`. Nothing is moved or written.
 pub fn elsewhere(root: &Path) -> Vec<Entry> {
+    elsewhere_within(root, usize::MAX)
+}
+
+/// [`elsewhere`], reading at most `limit` Markdown files: other ADR tools'
+/// folders first, then the rest of `docs/`. `refresh` runs in the plugin's
+/// hooks, which a huge `docs/` would otherwise outlast.
+pub fn elsewhere_within(root: &Path, limit: usize) -> Vec<Entry> {
     let Ok(real_root) = root.canonicalize() else {
         return Vec::new();
     };
@@ -597,25 +604,12 @@ pub fn elsewhere(root: &Path) -> Vec<Entry> {
         .filter_map(|dir| root.join(dir).canonicalize().ok())
         .collect();
     let mut paths = std::collections::BTreeSet::new();
-    walk(
-        &root.join("docs"),
-        DOCS_DEPTH,
-        &real_root,
-        &skip,
-        &mut paths,
-    );
-    for dir in OTHER_ADR_DIRS
-        .iter()
-        .filter(|dir| !dir.starts_with("docs/"))
-    {
-        walk(
-            &root.join(dir),
-            files::MAX_DEPTH,
-            &real_root,
-            &skip,
-            &mut paths,
-        );
+    for dir in OTHER_ADR_DIRS {
+        let dir = root.join(dir);
+        walk(&dir, files::MAX_DEPTH, &real_root, &skip, limit, &mut paths);
     }
+    let docs = root.join("docs");
+    walk(&docs, DOCS_DEPTH, &real_root, &skip, limit, &mut paths);
     let found: Vec<DecisionFile> = paths
         .into_iter()
         .filter_map(|path| {
@@ -653,6 +647,7 @@ fn walk(
     depth: usize,
     root: &Path,
     skip: &[PathBuf],
+    limit: usize,
     out: &mut std::collections::BTreeSet<PathBuf>,
 ) {
     let Ok(real) = dir.canonicalize() else {
@@ -665,6 +660,9 @@ fn walk(
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= limit {
+            return;
+        }
         let Ok(kind) = entry.file_type() else {
             continue;
         };
@@ -673,7 +671,7 @@ fn walk(
         let name = name.to_string_lossy();
         if kind.is_dir() {
             if depth > 1 && !name.starts_with('.') && name != "node_modules" {
-                walk(&path, depth - 1, root, skip, out);
+                walk(&path, depth - 1, root, skip, limit, out);
             }
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "md") {
             out.insert(path);
@@ -1124,6 +1122,31 @@ mod tests {
                 entry.reason
             );
         }
+    }
+
+    #[test]
+    fn elsewhere_within_reads_other_tools_folders_before_the_rest_of_docs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..5 {
+            write(&root.join(format!("docs/guide/page-{i}.md")), "# Page\n");
+        }
+        write(
+            &root.join("docs/decision-records/0001-use-postgres.md"),
+            NYGARD_ADR,
+        );
+        write(&root.join("adr/0002-use-kafka.md"), NYGARD_ADR);
+        // Past the limit: an ADR elsewhere under docs/ waits for discover.
+        write(&root.join("docs/notes/redis.md"), NYGARD_ADR);
+        let found = elsewhere_within(root, 2);
+        assert_eq!(
+            names(&found, root),
+            [
+                "adr/0002-use-kafka.md",
+                "docs/decision-records/0001-use-postgres.md"
+            ]
+        );
+        assert_eq!(elsewhere(root).len(), 3);
     }
 
     #[test]

@@ -78,6 +78,11 @@ pub(super) const BOOTSTRAP_SKILL: &str = "adr-bootstrap";
 /// normalize` before drafting new ones, so the new ones don't repeat them.
 pub(super) const NORMALIZE: &str = "normalize";
 
+/// How many Markdown files outside `docs/adr/` a refresh reads, at most, to
+/// learn whether ADRs sit there: the plugin's hooks run it within a second or
+/// two, and a few hundred small files take well under that.
+const ELSEWHERE_LIMIT: usize = 500;
+
 /// Which decisions the refresh followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -397,9 +402,17 @@ pub(super) fn refresh(
         (Some(list), None) => !list.is_empty(),
         (None, _) => false,
     };
-    let recommendation = governing
-        .is_some_and(|found| found.none_is_news(record.governing))
-        .then_some(if scan.unnormalized.is_empty() {
+    let none_governs_is_news = governing.is_some_and(|found| found.none_is_news(record.governing));
+    // ADRs kept outside docs/adr/ come before drafting new ones: they need
+    // moving and converting, so the recommendation is `normalize`. Looked
+    // for only when the bootstrap advice is news, so at most once a change.
+    let elsewhere = if none_governs_is_news && scan.unnormalized.is_empty() {
+        crate::adr::discovery::elsewhere_within(root, ELSEWHERE_LIMIT).len()
+    } else {
+        0
+    };
+    let recommendation =
+        none_governs_is_news.then_some(if scan.unnormalized.is_empty() && elsewhere == 0 {
             BOOTSTRAP_SKILL
         } else {
             NORMALIZE
@@ -492,7 +505,7 @@ pub(super) fn refresh(
         create_all.as_deref().filter(|_| create_all_changed),
         recommendation.map(|next| {
             let legacy = scan.unnormalized.iter().filter(|file| file.legacy).count();
-            (next, scan.unnormalized.len(), legacy)
+            (next, scan.unnormalized.len(), legacy, elsewhere)
         }),
         no_repo.as_deref(),
     );
@@ -1225,14 +1238,15 @@ fn save(dir: &Path, root: &Path, change: impl FnOnce(&mut Record)) -> Result<(),
 /// What a person should hear about a refresh: the rule files it changed;
 /// the files that aren't normalized and the files `create --all` would send,
 /// each list when it changed; and, when `recommend` names what to do next
-/// (with the count of files that aren't normalized, and how many of those
-/// adr-bot wrote), that no decision governs and how to get the first.
+/// (with the count of files that aren't normalized, how many of those
+/// adr-bot wrote, and how many outside `docs/adr/` read as ADRs), that no
+/// decision governs and how to get the first.
 fn message(
     mode: Mode,
     applied: &Applied,
     unnormalized: Option<&[Unnormalized]>,
     create_all: Option<&[String]>,
-    recommend: Option<(&str, usize, usize)>,
+    recommend: Option<(&str, usize, usize, usize)>,
     no_repo: Option<&str>,
 ) -> Option<String> {
     let mut lines = Vec::new();
@@ -1316,7 +1330,42 @@ fn message(
         }
         None => {}
     }
-    if let Some((NORMALIZE, count, legacy)) = recommend {
+    if let Some((NORMALIZE, 0, _, elsewhere)) = recommend {
+        let one = elsewhere == 1;
+        let files = if one {
+            format!("1 file outside {DECISION_DIR}/ looks like an ADR")
+        } else {
+            format!("{elsewhere} files outside {DECISION_DIR}/ look like ADRs")
+        };
+        let (them, they, they_dont) = if one {
+            ("it", "it is", "it doesn't")
+        } else {
+            ("them", "they are", "they don't")
+        };
+        let (none, convert) = match (mode, no_repo) {
+            (Mode::SignedIn, None) => (
+                "None of this repository's decisions in Actual AI governs yet".to_string(),
+                format!(
+                    "`actual adr normalize --all --push` converts {them} and saves each to \
+                     Actual AI"
+                ),
+            ),
+            _ => (
+                format!("No decision under {DECISION_DIR}/ governs yet"),
+                format!(
+                    "`actual adr normalize --all --dry-run` shows how {} would convert",
+                    if one { "it" } else { "they" }
+                ),
+            ),
+        };
+        lines.push(format!(
+            "{none}, but {files}, which no check reads until {they} moved there. Move {them} \
+             into {DECISION_DIR}/ and convert {them} before drafting new ones: `actual adr \
+             discover` lists each with the `git mv` that moves it, then {convert}. The \
+             plugin's `{BOOTSTRAP_SKILL}` skill can then draft ADRs for what {they_dont} \
+             cover."
+        ));
+    } else if let Some((NORMALIZE, count, legacy, _)) = recommend {
         let (files, record, them, they_dont) = if count == 1 {
             ("1 file".to_string(), "records", "it", "it doesn't")
         } else {
@@ -3331,6 +3380,37 @@ mod tests {
             json_text(&again).contains("\"recommendation\": \"adr-bootstrap\""),
             "{again:?}"
         );
+    }
+
+    #[test]
+    fn adrs_only_outside_docs_adr_are_recommended_for_moving_not_drafting_again() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = signed_out(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let records = config.path().join(DIR_NAME);
+        write(
+            root,
+            "docs/decision-records/0001-use-postgres.md",
+            "# 1. Use Postgres\n\n## Status\n\nAccepted\n\n## Context\n\nOne store.\n\n## Decision\n\nUse Postgres.\n",
+        );
+        write(root, "doc/adr/0002-use-kafka.md", "# 2. Use Kafka\n");
+        let out = refresh(root, &args(None), TODAY, Some(&records));
+        assert_eq!(out.recommendation, Some(NORMALIZE), "{out:?}");
+        let message = out.message.unwrap();
+        assert!(
+            message.ends_with(
+                "No decision under docs/adr/ governs yet, but 2 files outside docs/adr/ look \
+                 like ADRs, which no check reads until they are moved there. Move them into \
+                 docs/adr/ and convert them before drafting new ones: `actual adr discover` \
+                 lists each with the `git mv` that moves it, then `actual adr normalize --all \
+                 --dry-run` shows how they would convert. The plugin's `adr-bootstrap` skill can \
+                 then draft ADRs for what they don't cover."
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("first ADRs"), "{message}");
     }
 
     #[test]
