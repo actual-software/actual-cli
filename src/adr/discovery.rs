@@ -598,7 +598,7 @@ pub fn elsewhere(root: &Path) -> Vec<Entry> {
     {
         walk(&root.join(dir), files::MAX_DEPTH, &skip, &mut paths);
     }
-    paths
+    let found: Vec<DecisionFile> = paths
         .into_iter()
         .filter_map(|path| {
             let text = files::read_text(&path).ok()?;
@@ -606,8 +606,20 @@ pub fn elsewhere(root: &Path) -> Vec<Entry> {
             let in_adr_folder = OTHER_ADR_DIRS
                 .iter()
                 .any(|dir| path.starts_with(root.join(dir)));
-            (!ignored(&file) && reads_as_adr(&path, &text, in_adr_folder))
-                .then(|| elsewhere_entry(root, &file))
+            (!ignored(&file) && reads_as_adr(&path, &text, in_adr_folder)).then_some(file)
+        })
+        .collect();
+    let mut names: HashMap<&std::ffi::OsStr, usize> = HashMap::new();
+    for file in &found {
+        if let Some(name) = file.path.file_name() {
+            *names.entry(name).or_default() += 1;
+        }
+    }
+    found
+        .iter()
+        .map(|file| {
+            let shared = file.path.file_name().is_some_and(|name| names[name] > 1);
+            elsewhere_entry(root, file, shared)
         })
         .collect()
 }
@@ -708,7 +720,9 @@ fn has_madr_front_matter(text: &str) -> bool {
     has("status") && (has("date") || has("deciders") || has("decision-makers"))
 }
 
-fn elsewhere_entry(root: &Path, file: &DecisionFile) -> Entry {
+/// `shared`: another file outside `docs/adr/` has the same name, so both
+/// can't move there under it.
+fn elsewhere_entry(root: &Path, file: &DecisionFile, shared: bool) -> Entry {
     let rel = relative(root, &file.path);
     let name = file
         .path
@@ -716,10 +730,18 @@ fn elsewhere_entry(root: &Path, file: &DecisionFile) -> Entry {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let target = format!("{DECISION_DIR}/{name}");
-    let taken = root.join(DECISION_DIR).join(&name).exists();
-    let reason = if taken {
+    let clash = if root.join(DECISION_DIR).join(&name).exists() {
+        Some(format!("{target} exists already"))
+    } else if shared {
+        Some(format!(
+            "Another file outside {DECISION_DIR}/ is named {name} too"
+        ))
+    } else {
+        None
+    };
+    let reason = if let Some(clash) = clash {
         format!(
-            "Outside {DECISION_DIR}/, so no check reads it. {target} exists already, so move it \
+            "Outside {DECISION_DIR}/, so no check reads it. {clash}, so move it \
              there under another name, for example with `git mv {} {DECISION_DIR}/<new name>`, \
              then run `actual adr normalize {DECISION_DIR}/<new name>`.",
             quoted(&rel)
@@ -992,6 +1014,42 @@ mod tests {
                 .contains("docs/adr/0001-use-postgres.md exists already"),
             "{}",
             found[1].reason
+        );
+    }
+
+    #[test]
+    fn elsewhere_asks_for_another_name_when_two_files_outside_share_one() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("doc/adr/0001-use-postgres.md"), NYGARD_ADR);
+        write(
+            &root.join("docs/decisions/0001-use-postgres.md"),
+            NYGARD_ADR,
+        );
+        write(&root.join("docs/decisions/0002-use-kafka.md"), NYGARD_ADR);
+        let found = elsewhere(root);
+        assert_eq!(found.len(), 3);
+        for shared in &found[..2] {
+            assert!(
+                shared.reason.contains(
+                    "Another file outside docs/adr/ is named 0001-use-postgres.md too, so move it \
+                     there under another name"
+                ),
+                "{}",
+                shared.reason
+            );
+            assert!(
+                !shared.reason.contains("docs/adr/0001-use-postgres.md"),
+                "{}",
+                shared.reason
+            );
+        }
+        assert!(
+            found[2]
+                .reason
+                .contains("`git mv docs/decisions/0002-use-kafka.md docs/adr/0002-use-kafka.md`"),
+            "{}",
+            found[2].reason
         );
     }
 
