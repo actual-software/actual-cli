@@ -138,12 +138,12 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     let mut diff = match resolve_direct_diff(args, &root) {
         Ok(diff) => diff,
         Err(e @ ActualError::ConfigError(_)) if !args.selection_only => {
-            return diff_unreadable(args.json, &e)
+            return diff_unreadable(args, &e)
         }
         Err(e) => return Err(e),
     };
     if diff.text.trim().is_empty() {
-        print_nothing_to_check(args.json, &diff);
+        print_nothing_to_check(args, &diff);
         // A change made only of left-out files is one nobody judged; an empty
         // one has nothing to judge, which fails only under `--strict`.
         // `--selection-only` never judges, so it keeps exit 0.
@@ -190,18 +190,24 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     )?;
 
     let width = term_size::terminal_width();
-    if args.json {
-        let report = ImplJson {
+    let report = (args.json || args.report.is_some()).then(|| {
+        serde_json::to_value(ImplJson {
             check: check_json(&outcome, ArtifactKind::Diff).locate(
                 &rules_dir,
                 &root,
                 Some(&diff_text),
             ),
             skipped_files: diff.left_out(),
-        };
+        })
+        .expect("impl check report is serializable — this is a programmer error")
+    });
+    if let Some(report) = &report {
+        write_report(args, report);
+    }
+    if let (true, Some(report)) = (args.json, &report) {
         println!(
             "{}",
-            serde_json::to_string_pretty(&report)
+            serde_json::to_string_pretty(report)
                 .expect("impl check report is serializable — this is a programmer error")
         );
     } else {
@@ -280,9 +286,11 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
 /// A diff that couldn't be read is a check that couldn't run: `--json` says
 /// so as `not_checked`, a panel run shows the error, and both exit
 /// [`check_engine::NOT_CHECKED_EXIT`] rather than a conflict's 1.
-fn diff_unreadable(json: bool, error: &ActualError) -> Result<(), ActualError> {
-    if json {
-        println!("{}", diff_unreadable_report(error));
+fn diff_unreadable(args: &ImplCheckArgs, error: &ActualError) -> Result<(), ActualError> {
+    let report = diff_unreadable_report(error);
+    write_report(args, &report);
+    if args.json {
+        println!("{report}");
     } else {
         eprintln!(
             "{}",
@@ -331,9 +339,11 @@ fn not_checked_report(diff: &Diff) -> serde_json::Value {
 /// the module doc), just a clean, exit-0 report distinct from
 /// `Outcome::NothingApplies` (which means "rules exist, but none apply to
 /// this material" — a different fact than "there is no material at all").
-fn print_nothing_to_check(json: bool, diff: &Diff) {
-    if json {
-        println!("{}", not_checked_report(diff));
+fn print_nothing_to_check(args: &ImplCheckArgs, diff: &Diff) {
+    let report = not_checked_report(diff);
+    write_report(args, &report);
+    if args.json {
+        println!("{report}");
         return;
     }
     let width = term_size::terminal_width();
@@ -343,6 +353,20 @@ fn print_nothing_to_check(json: bool, diff: &Diff) {
         None => panel.line("Nothing to check: the diff is empty."),
     };
     println!("{}", panel.render(width));
+}
+
+/// Write `--report`'s Markdown for `report`, the value `--json` prints, when
+/// the run asked for one. A report that can't be written is said on stderr
+/// and leaves the exit code the check's own: the check ran, and a job that
+/// publishes the file finds it missing.
+fn write_report(args: &ImplCheckArgs, report: &serde_json::Value) {
+    let Some(path) = &args.report else { return };
+    if let Err(error) = std::fs::write(path, super::check_report::markdown(report)) {
+        eprintln!(
+            "warning: couldn't write the report to {}: {error}",
+            path.display()
+        );
+    }
 }
 
 /// Direct mode's `--json`: the check, and beside it the files left out of the
@@ -1667,6 +1691,7 @@ mod tests {
             runner: None,
             model: None,
             json: false,
+            report: None,
             strict: false,
             rebuild: false,
             max_rounds: DEFAULT_MAX_ROUNDS,

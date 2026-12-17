@@ -18,6 +18,7 @@ pub(crate) mod brief_memory;
 mod brief_telemetry;
 pub mod cache;
 pub(crate) mod check_engine;
+mod check_report;
 #[cfg(feature = "telemetry")]
 mod check_telemetry;
 mod codex_paths;
