@@ -21,6 +21,10 @@ pub(crate) enum Ended<T> {
 }
 
 const POLL: Duration = Duration::from_millis(50);
+/// How long a command asked to stop at its limit has to exit on its own
+/// before it's killed, so `brew upgrade` or `claude plugin update` can finish
+/// the file it's writing.
+const GRACE: Duration = Duration::from_secs(5);
 
 /// Run `command` as [`Command::status`] does, stopping it at `limit`.
 pub(crate) fn status_within(
@@ -68,14 +72,33 @@ pub(crate) fn output_within(
 /// Wait for `child` until `limit`; at the limit, stop it, reap it, and
 /// return `None`.
 fn wait_within(child: &mut Child, limit: Duration) -> std::io::Result<Option<ExitStatus>> {
-    let deadline = Instant::now() + limit;
+    if let Some(status) = poll_until(child, Instant::now() + limit)? {
+        return Ok(Some(status));
+    }
+    // Ask it to stop first, and kill it only when it's still running after
+    // the grace period.
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: kill(2) only sends a signal. The child isn't reaped yet, so
+        // its pid still names it.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        if poll_until(child, Instant::now() + GRACE)?.is_some() {
+            return Ok(None);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(None)
+}
+
+/// The status of `child` once it exits, or `None` when it's still running
+/// at `deadline`.
+fn poll_until(child: &mut Child, deadline: Instant) -> std::io::Result<Option<ExitStatus>> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             return Ok(None);
         }
         std::thread::sleep(POLL);
@@ -143,6 +166,32 @@ mod tests {
         .unwrap();
         assert!(matches!(ended, Ended::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_past_its_limit_is_asked_to_stop_before_it_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cleaned = dir.path().join("cleaned");
+        let script = format!(
+            "trap 'echo done > \"{}\"; exit 0' TERM; while :; do sleep 0.1; done",
+            cleaned.display()
+        );
+        let ended = status_within(&mut sh(&script), Duration::from_millis(300)).unwrap();
+        assert!(matches!(ended, Ended::TimedOut));
+        assert_eq!(std::fs::read_to_string(&cleaned).unwrap(), "done\n");
+
+        // One that ignores the request is killed once the grace period ends.
+        let started = Instant::now();
+        let ended = status_within(
+            &mut sh("trap '' TERM; while :; do sleep 0.1; done"),
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        assert!(matches!(ended, Ended::TimedOut));
+        let waited = started.elapsed();
+        assert!(waited >= GRACE, "{waited:?}");
+        assert!(waited < GRACE + Duration::from_secs(10), "{waited:?}");
     }
 
     #[test]
