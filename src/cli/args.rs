@@ -2243,6 +2243,17 @@ pub struct ImplCheckArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Also write the result as a Markdown report to this file, for a person
+    /// reviewing the change: a pull request artifact, a CI job summary or a
+    /// comment. It says what `--json` says. The panel or `--json` still
+    /// prints, and the exit code is the check's. Direct mode only.
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["claude_hook", "codex_hook", "selection_only"]
+    )]
+    pub report: Option<std::path::PathBuf>,
+
     /// Also exit 6 when no rule applies, there's nothing to check, or only
     /// some of the rules that apply were judged. Files left out of a check
     /// that judged the rest don't change the exit code. Direct mode only.
