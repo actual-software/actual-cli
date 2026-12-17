@@ -618,9 +618,13 @@ pub(crate) fn fresh_latest(
     if let Some(path) = cache_path {
         let _lock = lock_cache(path)?;
         let mut cache = load_cache(path);
+        // A `checked_at` in the future, as after the system clock moves back,
+        // holds nothing off.
         let unanswered = cache.checked_at.filter(|checked| {
+            let age = now.signed_duration_since(*checked);
             cache.fetched_at.is_none_or(|fetched| fetched < *checked)
-                && now.signed_duration_since(*checked) < chrono::TimeDelta::hours(1)
+                && age >= chrono::TimeDelta::zero()
+                && age < chrono::TimeDelta::hours(1)
         });
         if unanswered.is_some() {
             return None;
@@ -878,6 +882,42 @@ mod tests {
             fresh_latest(None, "", Some(&unlockable.join("cache")), now),
             None
         );
+    }
+
+    #[test]
+    fn fresh_latest_is_not_held_off_by_an_attempt_dated_in_the_future() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _opt_out = EnvGuard::remove(OPT_OUT_ENV);
+        let config = Config::default();
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/tags")
+            .with_body(r#"{"latest":"9.1.0"}"#)
+            .expect(2)
+            .create();
+        let url = format!("{}/tags", server.url());
+        let now = Utc::now();
+        for ahead in [chrono::Duration::minutes(1), chrono::Duration::minutes(30)] {
+            let dir = tempdir().unwrap();
+            let cache = dir.path().join(CACHE_FILENAME);
+            // An unanswered attempt recorded `ahead` of now, as when the
+            // clock has since moved back.
+            assert_eq!(
+                fresh_latest(
+                    Some(&config),
+                    "http://127.0.0.1:9/",
+                    Some(&cache),
+                    now + ahead
+                ),
+                None
+            );
+            assert_eq!(
+                fresh_latest(Some(&config), &url, Some(&cache), now).as_deref(),
+                Some("9.1.0"),
+                "an attempt dated {ahead} ahead held the lookup off"
+            );
+        }
+        mock.assert();
     }
 
     #[test]
