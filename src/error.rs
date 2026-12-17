@@ -437,6 +437,31 @@ impl ActualError {
             _ => false,
         }
     }
+
+    /// Returns `true` if the runner's provider refused the call for too many
+    /// requests. Reads the message only: a subprocess runner's stderr can
+    /// echo the prompt, whose diff or rules may name a `RateLimiter` or a 429.
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::RunnerFailed { message, .. } if names_rate_limit(message))
+    }
+}
+
+/// Whether a runner's failure message says the provider rate-limited the
+/// call: "Too Many Requests" (HTTP 429, as `codex exec` prints it), "rate
+/// limit(ed)" (as the API runners word it after their retries) or "hit your
+/// limit" (Claude Code at its plan's cap). A bare "429" isn't enough, since a
+/// path or an id can hold it.
+pub(crate) fn names_rate_limit(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "too many requests",
+        "rate limit",
+        "rate-limit",
+        "ratelimit",
+        "hit your limit",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 /// [`ActualError::AdrInvalid`]'s message: one reason inline, several as a
