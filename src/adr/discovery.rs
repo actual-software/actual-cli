@@ -37,7 +37,7 @@ use serde::Serialize;
 
 use crate::adr::context_file::{self, h1_title, ContextFile};
 use crate::adr::files::{self, DecisionFile, DECISION_DIR, RULES_DIR};
-use crate::adr::normalize::title_without_number;
+use crate::adr::normalize::{preamble_label, title_without_number};
 use crate::adr::overlap::{find_overlaps, ExistingDecision};
 use crate::adr::provenance::digest;
 use crate::adr::refresh::in_drafts;
@@ -695,9 +695,14 @@ fn reads_as_adr(path: &Path, text: &str, in_adr_folder: bool) -> bool {
 
 /// Whether `text` has a Status, a Context and a Decision heading, matched
 /// by their first word, as Nygard's template and MADR's ("Context and
-/// Problem Statement", "Decision Outcome") spell them. Headings inside code
-/// fences don't count.
+/// Problem Statement", "Decision Outcome") spell them. A `Status:` line before
+/// the first `##` heading, as MADR 2 writes it (`* Status: accepted`), stands
+/// in for the Status heading: the line `normalize` reads the status from.
+/// Front matter and lines inside code fences don't count.
 fn has_adr_headings(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = files::split_header(text).map_or(text, |(_, body)| body);
+    let mut preamble = true;
     let mut fenced = false;
     let mut found = [false; 3];
     for line in text.lines() {
@@ -709,6 +714,8 @@ fn has_adr_headings(text: &str) -> bool {
         if fenced {
             continue;
         }
+        preamble &= !line.starts_with("##");
+        found[0] |= preamble && preamble_label(line, "Status:").is_some();
         let Some(heading) = line.strip_prefix('#') else {
             continue;
         };
@@ -1214,6 +1221,38 @@ mod tests {
             Path::new("notes.md"),
             "# X\n\n## Status\n\n## Context\n",
             true
+        ));
+        // MADR 2 writes its status as a list item, not a heading.
+        let madr2 = "# Use Postgres\n\n* Status: accepted\n* Deciders: a\n\n## Context and Problem Statement\n\nOne store.\n\n## Decision Outcome\n\nPostgres.\n";
+        assert!(reads_as_adr(Path::new("use-postgres.md"), madr2, false));
+        // Each status line discover counts is one normalize reads.
+        for line in [
+            "* Status: accepted",
+            "- Status: accepted",
+            "Status: accepted",
+        ] {
+            let text = madr2.replace("* Status: accepted", line);
+            assert!(
+                reads_as_adr(Path::new("use-postgres.md"), &text, false),
+                "{line}"
+            );
+            let read = crate::adr::normalize::read(&text);
+            assert_eq!(read.found.status.as_deref(), Some("accepted"), "{line}");
+        }
+        // Only before the first `##` heading, outside front matter: an API
+        // page, status page or changelog with Context and Decision headings
+        // isn't an ADR for a Status line elsewhere.
+        for text in [
+            "# API\n\n## Context\n\n## Decision codes\n\nStatus: 200\n",
+            "# Log\n\n## Context menu\n\n- Status: fixed crash\n\n## Decision log\n",
+            "---\nstatus: published\n---\n# Page\n\n## Context\n\n## Decision\n",
+        ] {
+            assert!(!reads_as_adr(Path::new("page.md"), text, false), "{text}");
+        }
+        assert!(!reads_as_adr(
+            Path::new("howto.md"),
+            "# How\n\n```\n* Status: accepted\n```\n\n## Context\n\n## Decision\n",
+            false
         ));
         assert!(reads_as_adr(
             Path::new("notes.md"),
