@@ -33,6 +33,7 @@ pub mod impl_check;
 mod impl_check_hook;
 pub mod login;
 pub mod logout;
+pub mod mcp;
 pub mod mint_token;
 #[deny(clippy::print_stdout)]
 pub mod models;
