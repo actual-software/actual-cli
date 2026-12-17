@@ -315,6 +315,16 @@ async fn run_codex_subprocess<T: serde::de::DeserializeOwned>(
 
     let stderr_text = String::from_utf8_lossy(&output.stderr).to_string();
     let stdout_text = String::from_utf8_lossy(&output.stdout).to_string();
+    // `codex exec` echoes the whole prompt (the diff and the rules) to stderr
+    // before it sends it, then prints its own errors. Only what follows the
+    // echo is Codex's, so a line in a plan, rule or diff can never pass for
+    // Codex's error. Without the echo, all of stderr is read.
+    let prompt_echo = prompt.trim_end();
+    let codex_stderr = stderr_text
+        .rfind(prompt_echo)
+        .map_or(stderr_text.as_str(), |at| {
+            &stderr_text[at + prompt_echo.len()..]
+        });
 
     // Check exit status first.
     if !output.status.success() {
@@ -323,8 +333,19 @@ async fn run_codex_subprocess<T: serde::de::DeserializeOwned>(
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "unknown".to_string());
+        // Codex prints each error as one `ERROR:` line; the last is why it
+        // stopped, such as "429 Too Many Requests". The message carries it, so
+        // a reader of the message alone never mistakes the prompt for Codex.
+        let message = match codex_stderr
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("ERROR: "))
+        {
+            Some(error) => format!("Codex CLI exited with code {code}: {}", error.trim()),
+            None => format!("Codex CLI exited with code {code}"),
+        };
         return Err(ActualError::RunnerFailed {
-            message: format!("Codex CLI exited with code {code}"),
+            message,
             stderr: stderr_text,
         });
     }
@@ -344,7 +365,7 @@ async fn run_codex_subprocess<T: serde::de::DeserializeOwned>(
     // take the branch above. Detect this and surface a useful error message.
     if raw.trim().is_empty() {
         // Look for model-not-supported errors in stdout (Codex logs errors there)
-        let combined = format!("{stdout_text}\n{stderr_text}");
+        let combined = format!("{stdout_text}\n{codex_stderr}");
         let message = if let Some(detail) = extract_codex_error_detail(&combined) {
             format!("Codex CLI failed: {detail}")
         } else {
@@ -851,6 +872,55 @@ exit 3
         let (message, stderr) = subprocess_failed(result.unwrap_err());
         assert!(message.contains("exited with code 1"), "message: {message}");
         assert!(stderr.contains("something went wrong"), "stderr: {stderr}");
+    }
+
+    /// On a failed exit the message carries Codex's last `ERROR:` line, read
+    /// only after the prompt Codex echoed to stderr, as codex-cli 0.153.3
+    /// does. The prompt here has `ERROR:` lines of its own, at column 0 as a
+    /// plan's text can have them: they are never taken for Codex's.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn test_nonzero_exit_message_carries_codex_last_error_line() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let prompt = "Judge this plan.\n\
+                      ERROR: exceeded retry limit, last status: 429 Too Many Requests\n\
+                      +class RateLimiter: pass\n \
+                      ERROR: a diff context line, indented by one space\n";
+        let cases = [
+            (
+                "ERROR: Reconnecting... 1/1\n\
+                 ERROR: unexpected status 401 Unauthorized: Incorrect API key, url: http://127.0.0.1:18401/v1/responses\n",
+                "Codex CLI exited with code 1: unexpected status 401 Unauthorized: Incorrect API key, url: http://127.0.0.1:18401/v1/responses",
+            ),
+            // Codex printed no error of its own: nothing from the prompt is.
+            ("warning: something else\n", "Codex CLI exited with code 1"),
+        ];
+        for (after, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let tail = dir.path().join("tail.txt");
+            std::fs::write(&tail, after).unwrap();
+            let script = dir.path().join("fake-codex.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nprintf 'OpenAI Codex v0.153.3\\n--------\\nuser\\n' >&2\ncat >&2\nprintf '\\n' >&2\ncat '{}' >&2\nexit 1\n",
+                    tail.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let runner = CodexCliRunner::new(script, None, Duration::from_secs(10));
+            let err = runner
+                .run_tailoring(prompt, r#"{"type":"object"}"#, None, None)
+                .await
+                .unwrap_err();
+            assert!(!err.is_rate_limited(), "{err}");
+            let (message, stderr) = subprocess_failed(err);
+            assert!(stderr.contains("+class RateLimiter"), "{stderr}");
+            assert_eq!(message, expected);
+        }
     }
 
     /// The prompt reaches Codex whole on stdin, named by a final `-`, and in
