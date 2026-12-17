@@ -599,7 +599,11 @@ pub fn elsewhere(root: &Path) -> Vec<Entry> {
         .filter_map(|path| {
             let text = files::read_text(&path).ok()?;
             let file = files::decision_file_from_text(&path, &text);
-            (!ignored(&file) && reads_as_adr(&path, &text)).then(|| elsewhere_entry(root, &file))
+            let in_adr_folder = OTHER_ADR_DIRS
+                .iter()
+                .any(|dir| path.starts_with(root.join(dir)));
+            (!ignored(&file) && reads_as_adr(&path, &text, in_adr_folder))
+                .then(|| elsewhere_entry(root, &file))
         })
         .collect()
 }
@@ -635,16 +639,18 @@ fn walk(dir: &Path, depth: usize, skip: &Path, out: &mut std::collections::BTree
     }
 }
 
-/// Whether a Markdown file outside `docs/adr/` reads as an ADR: numbered as
-/// ADR tools name them, with Status, Context and Decision headings, or with
-/// MADR's front matter.
-pub(crate) fn reads_as_adr(path: &Path, text: &str) -> bool {
+/// Whether a Markdown file outside `docs/adr/` reads as an ADR: with Status,
+/// Context and Decision headings, with MADR's front matter, or, in another ADR
+/// tool's folder (`in_adr_folder`), numbered as ADR tools name them. Elsewhere
+/// under `docs/` a number alone doesn't count: tutorials and release notes are
+/// numbered too.
+pub(crate) fn reads_as_adr(path: &Path, text: &str, in_adr_folder: bool) -> bool {
     let stem = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let numbered = NUMBERED_NAME.is_match(&stem) && !DATED_NAME.is_match(&stem);
-    numbered || has_adr_headings(text) || has_madr_front_matter(text)
+    (in_adr_folder && numbered) || has_adr_headings(text) || has_madr_front_matter(text)
 }
 
 /// Whether `text` has a Status, a Context and a Decision heading, matched
@@ -910,6 +916,12 @@ mod tests {
             "# API\n\n## Status codes\n\n200.\n\n## Context object\n\nFields.\n",
         );
         write(&docs.join("blog/2024-01-15-launch.md"), "# Launch\n");
+        // Numbered, but outside any ADR tool's folder and with no ADR headings.
+        write(
+            &docs.join("tutorial/001-getting-started.md"),
+            "# Getting started\n\nInstall it.\n",
+        );
+        write(&docs.join("changelog/100-release.md"), "# v100\n");
         write(
             &docs.join("contributing.md"),
             "# Writing an ADR\n\n```md\n## Status\n## Context\n## Decision\n```\n",
@@ -980,23 +992,42 @@ mod tests {
     #[test]
     fn a_file_reads_as_an_adr_by_its_number_its_headings_or_madr_front_matter() {
         let plain = "# Notes\n\nText.\n";
-        assert!(reads_as_adr(Path::new("0001-use-postgres.md"), plain));
-        assert!(reads_as_adr(Path::new("ADR-012-cache.md"), plain));
-        assert!(!reads_as_adr(Path::new("2024-01-15-launch.md"), plain));
-        assert!(!reads_as_adr(Path::new("12-tips.md"), plain));
-        assert!(!reads_as_adr(Path::new("notes.md"), plain));
-        assert!(reads_as_adr(Path::new("notes.md"), NYGARD_ADR));
+        // A number counts in another ADR tool's folder.
+        assert!(reads_as_adr(Path::new("0001-use-postgres.md"), plain, true));
+        assert!(reads_as_adr(Path::new("ADR-012-cache.md"), plain, true));
+        assert!(!reads_as_adr(
+            Path::new("2024-01-15-launch.md"),
+            plain,
+            true
+        ));
+        assert!(!reads_as_adr(Path::new("12-tips.md"), plain, true));
+        assert!(!reads_as_adr(Path::new("notes.md"), plain, true));
+        // Elsewhere under docs/ it doesn't, but headings still do.
+        assert!(!reads_as_adr(
+            Path::new("0001-use-postgres.md"),
+            plain,
+            false
+        ));
+        assert!(reads_as_adr(
+            Path::new("0001-use-postgres.md"),
+            NYGARD_ADR,
+            false
+        ));
+        assert!(reads_as_adr(Path::new("notes.md"), NYGARD_ADR, false));
         assert!(!reads_as_adr(
             Path::new("notes.md"),
-            "# X\n\n## Status\n\n## Context\n"
+            "# X\n\n## Status\n\n## Context\n",
+            true
         ));
         assert!(reads_as_adr(
             Path::new("notes.md"),
-            "---\r\nstatus: proposed\r\ndecision-makers: [a]\r\n---\r\n# X\r\n"
+            "---\r\nstatus: proposed\r\ndecision-makers: [a]\r\n---\r\n# X\r\n",
+            false
         ));
         assert!(!reads_as_adr(
             Path::new("notes.md"),
-            "# X\n---\nstatus: proposed\ndate: 2026-01-01\n---\n"
+            "# X\n---\nstatus: proposed\ndate: 2026-01-01\n---\n",
+            true
         ));
     }
 
