@@ -28,6 +28,11 @@
 //! The path is resolved first, all but the rules folder's own name (see
 //! `context_dir`), so `.actual/rules` typed in a terminal, the absolute path a
 //! hook passes and a path through a symlinked checkout name one context.
+//! The turn counter and the commit the turn started from are the exception:
+//! a prompt belongs to the conversation, not to a rules folder, so they are
+//! kept once per session (`SessionTurn`) and read into every folder's state.
+//! A `Stop` after the agent moves into a subproject with its own rules then
+//! still diffs from where the turn started.
 //! Direct-mode (e.g. `actual plan-check` with no `--claude-hook`) has no
 //! `session_id` and so never engages this module at all — the caller passes
 //! an empty, default session and skips loading/storing one, the same
@@ -65,8 +70,9 @@
 //! diff edits until the human revokes it (there is no revoke command yet —
 //! out of scope for this pass).
 //!
-//! **Two stores, two lifetimes.** The session file (`overrides` plus per-kind
-//! `cleared`/`deny_counts`/`rounds`) is mutable, per-conversation, and pruned
+//! **Two stores, two lifetimes.** The session files (each folder's
+//! `overrides` plus per-kind `cleared`/`deny_counts`/`rounds`, and the
+//! session's turn record) are mutable, per-conversation, and pruned
 //! after [`SESSION_MAX_AGE`] — it is a cache of "what has this loop already
 //! settled or been told to skip," not a record of anything happening. The
 //! audit log (`plan-check-overrides.log`) is append-only and never pruned: it
@@ -521,15 +527,16 @@ pub struct GovernanceSession {
     pub diff: LoopState,
     /// The commit the current turn started from, which `impl-check
     /// --claude-hook` overwrites on a `UserPromptSubmit` event, at the start
-    /// of every turn.
-    /// Optional so a file written before turns were recorded still loads at
-    /// this format version.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// of every turn. Per session, not per rules folder: kept in the
+    /// session's [`SessionTurn`] record, so a `Stop` that passes another
+    /// rules folder than the prompt did still finds where the turn started.
+    #[serde(skip)]
     pub turn_start: Option<TurnStart>,
     /// How many turns have started in this session, counted on the same
-    /// `UserPromptSubmit` event that records [`Self::turn_start`]. The ADR
-    /// question is asked at most once per value.
-    #[serde(skip_serializing_if = "is_zero")]
+    /// `UserPromptSubmit` event that records [`Self::turn_start`], and kept
+    /// with it. The ADR question is asked at most once per value in each
+    /// rules folder.
+    #[serde(skip)]
     pub turn: u64,
     /// The latest turn's ADR question and, once given, the agent's answer.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -550,12 +557,34 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// The part of a session that belongs to the conversation, not to a rules
+/// folder: a prompt starts a turn whichever folder's rules the hooks pass.
+/// Stored once per session id (see [`turn_path`]), and read into and written
+/// from every [`GovernanceSession`] of that session by [`load`] and [`update`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct SessionTurn {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_start: Option<TurnStart>,
+    #[serde(skip_serializing_if = "is_zero")]
+    turn: u64,
+}
+
+impl SessionTurn {
+    fn of(session: &GovernanceSession) -> Self {
+        Self {
+            turn_start: session.turn_start.clone(),
+            turn: session.turn,
+        }
+    }
+}
+
 /// Where and from which commit a Claude Code turn started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnStart {
     /// The canonical top level of the checkout `head` was read in. A turn recorded in one
-    /// checkout never sets the diff base for another that shares this
-    /// session's rules directory.
+    /// checkout never sets the diff base for another checkout in this
+    /// session.
     pub root: PathBuf,
     /// `HEAD`'s full commit id when the turn started, or the empty tree's id
     /// when the repository had no commit yet.
@@ -937,6 +966,10 @@ pub fn update(
         if session != before {
             store_unlocked(session_id, rules_dir, &session);
         }
+        let turn = SessionTurn::of(&session);
+        if turn != SessionTurn::of(&before) {
+            store_turn(session_id, &turn);
+        }
         session
     })
 }
@@ -1014,7 +1047,53 @@ fn absolute(path: &std::path::Path) -> PathBuf {
 /// into the plan loop rather than discarded — see [`FORMAT_VERSION`]. Every
 /// other failure mode degrades to "start fresh" — the same tolerance
 /// `rules::scope::cache::load` gives a stale or corrupt entry.
+///
+/// The turn and its start come from the session's [`SessionTurn`] record.
 pub fn load(session_id: &str, rules_dir: &std::path::Path) -> GovernanceSession {
+    let mut session = load_folder(session_id, rules_dir);
+    let turn = turn_path(session_id)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<SessionTurn>(&text).ok())
+        .unwrap_or_default();
+    session.turn_start = turn.turn_start;
+    session.turn = turn.turn;
+    session
+}
+
+/// Write the session's [`SessionTurn`] record, best-effort like the rest.
+/// Callers hold [`with_lock`].
+fn store_turn(session_id: &str, turn: &SessionTurn) {
+    let Some(path) = turn_path(session_id) else {
+        return;
+    };
+    let Ok(json) = serde_json::to_string(turn) else {
+        return;
+    };
+    if path
+        .parent()
+        .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+    {
+        let _ = crate::config::paths::write_secure(&path, json.as_bytes());
+    }
+}
+
+/// A file for `session_id` alone, beside the per-folder ones, with
+/// extension `ext`. Named by a digest of the session id with nothing else
+/// hashed in; a per-folder key always hashes a NUL and a path too, so the
+/// names never meet.
+pub(super) fn session_file(session_id: &str, ext: &str) -> Option<PathBuf> {
+    let digest = Sha256::digest(session_id.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    sessions_dir().map(|dir| dir.join(format!("{hex}.{ext}")))
+}
+
+/// Where the session's [`SessionTurn`] lives. Ends in `.json`, so the
+/// 7-day prune removes it with the rest.
+fn turn_path(session_id: &str) -> Option<PathBuf> {
+    session_file(session_id, "turn.json")
+}
+
+fn load_folder(session_id: &str, rules_dir: &std::path::Path) -> GovernanceSession {
     let Some(path) = session_path(session_id, rules_dir) else {
         return GovernanceSession::default();
     };
@@ -1077,7 +1156,10 @@ fn migrate_v2(v2: V2Session) -> GovernanceSession {
 /// many sessions are actually on disk rather than growing unbounded.
 #[cfg(test)]
 pub fn store(session_id: &str, rules_dir: &std::path::Path, session: &GovernanceSession) {
-    with_lock(|| store_unlocked(session_id, rules_dir, session));
+    with_lock(|| {
+        store_unlocked(session_id, rules_dir, session);
+        store_turn(session_id, &SessionTurn::of(session));
+    });
 }
 
 fn store_unlocked(session_id: &str, rules_dir: &std::path::Path, session: &GovernanceSession) {
@@ -1639,6 +1721,45 @@ mod tests {
             .plan
             .cleared
             .contains_key(&cleared));
+    }
+
+    /// A prompt starts a turn for the whole session: the turn and its start,
+    /// recorded under one rules folder, are what every other folder of the
+    /// session reads, while each folder keeps its own clearances. The turn
+    /// record never shares a file with a folder's state, even one named like
+    /// it.
+    #[test]
+    fn test_the_turn_is_kept_once_per_session() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = with_config_dir();
+        let root = std::path::Path::new("/repo/.actual/rules");
+        let svc = std::path::Path::new("/repo/svc/.actual/rules");
+        let start = TurnStart {
+            root: PathBuf::from("/repo"),
+            head: "a".repeat(40),
+            diff_digest: None,
+            file_digests: Default::default(),
+            started: None,
+        };
+        update("s", root, |s| s.turn += 1);
+        update("s", root, |s| {
+            s.turn += 1;
+            s.turn_start = Some(start.clone());
+            s.plan.cleared.insert(key("doc", "R-1"), "d".to_string());
+        });
+
+        let other = load("s", svc);
+        assert_eq!(other.turn, 2);
+        assert_eq!(other.turn_start, Some(start.clone()));
+        assert!(other.plan.cleared.is_empty());
+        assert_eq!(load("other-session", root).turn, 0);
+
+        let named_like_it = std::path::Path::new("turn");
+        update("s", named_like_it, |s| {
+            s.plan.cleared.insert(key("doc", "R-2"), "d".to_string());
+        });
+        assert_eq!(load("s", svc).turn_start, Some(start));
+        assert_eq!(load("s", named_like_it).plan.cleared.len(), 1);
     }
 
     #[test]

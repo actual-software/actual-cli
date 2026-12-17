@@ -5952,6 +5952,13 @@ mod tests {
         let rules = repo.path().join(".actual/rules");
         std::fs::create_dir_all(&rules).unwrap();
         std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        let svc_rules = repo.path().join("svc/.actual/rules");
+        std::fs::create_dir_all(&svc_rules).unwrap();
+        std::fs::write(
+            svc_rules.join("cross-cutting-token-signing-1c57.md"),
+            OAUTH_DOC,
+        )
+        .unwrap();
         run_git(repo.path(), &["add", "."]);
         run_git(repo.path(), &["commit", "-q", "-m", "rules"]);
 
@@ -6002,6 +6009,37 @@ mod tests {
                 .rounds,
             0,
             "against HEAD, the committed work is invisible"
+        );
+
+        // The turn starts under the root's rules, and the agent moves into a
+        // subproject with rules of its own: its commit is still the turn's
+        // work (actual-plugin#170).
+        exec_hook_with(
+            &turn_start_args(repo.path()),
+            HookHost::Claude,
+            &prompt("sess-turn-subproject"),
+        );
+        std::fs::write(
+            repo.path().join("svc/oauth.rs"),
+            "fn sign() { sign_with_rs256(); }\n",
+        )
+        .unwrap();
+        run_git(repo.path(), &["add", "."]);
+        run_git(
+            repo.path(),
+            &["commit", "-q", "-m", "the turn's work in svc"],
+        );
+        let mut svc_args = base_args();
+        svc_args.repo = Some(repo.path().to_path_buf());
+        svc_args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+        svc_args.rules_dir = Some(svc_rules.clone());
+        exec_hook_with(&svc_args, HookHost::Claude, &stop("sess-turn-subproject"));
+        assert_eq!(
+            governance_session::load("sess-turn-subproject", &svc_rules)
+                .diff
+                .rounds,
+            1,
+            "a commit judged under another folder's rules than the prompt's"
         );
 
         // Amended into the commit the turn started from, the work is judged

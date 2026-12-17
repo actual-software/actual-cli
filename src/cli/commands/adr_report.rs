@@ -527,10 +527,7 @@ pub(super) fn keep_plan(session_id: &str, rules_dir: &Path, plan: &str) {
 /// Where this session's saved diff lives: a `.diff` file beside the session's
 /// state, named by a digest of the session id.
 pub(super) fn saved_diff_path(session_id: &str) -> Option<PathBuf> {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(session_id.as_bytes());
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    governance_session::sessions_dir().map(|dir| dir.join(format!("{hex}.diff")))
+    governance_session::session_file(session_id, "diff")
 }
 
 /// Keep `diff`, the diff a round judged only part of the rules for, so the
@@ -1760,6 +1757,18 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
         let recorded = governance_session::load("s1", &rules).adr_ask.unwrap();
         assert_eq!(recorded.token, "0-abcdef01");
         assert!(!recorded.action_id.is_empty());
+
+        // Another rules folder of the session asks once per turn too, also
+        // when every prompt was recorded under the first folder.
+        let svc = fx.repo.path().join("svc/.actual/rules");
+        assert!(mark("s1", &svc, &ask, false));
+        assert!(!mark("s1", &svc, &ask, false), "already asked this turn");
+        governance_session::update("s1", &rules, |s| s.turn += 1);
+        let next = PreparedAsk {
+            turn: 1,
+            ..ask.clone()
+        };
+        assert!(mark("s1", &svc, &next, false), "a new turn asks again");
     }
 
     /// Each claim is checked against what the question listed and against the
