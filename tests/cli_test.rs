@@ -900,6 +900,53 @@ fn test_plan_check_direct_mode_errors_when_stdin_exceeds_the_size_limit() {
         .stderr(predicate::str::contains("exceeds"));
 }
 
+/// `--json` carries the context estimate for the files the plan names, and
+/// `--context-window` adds `over_window` there and a split line to the panel,
+/// without changing the exit code. No rules and no runner: the estimate needs
+/// neither.
+#[test]
+fn test_plan_check_reports_the_context_estimate_and_flags_a_small_window() {
+    let repo = tempfile::tempdir().unwrap();
+    let billing = repo.path().join("services/billing");
+    std::fs::create_dir_all(&billing).unwrap();
+    std::fs::write(billing.join("invoice.rs"), "x".repeat(2620)).unwrap();
+    let plan = "Change services/billing/invoice.rs and services/billing/missing.rs.";
+    let config = tempfile::tempdir().unwrap();
+    let run = |extra: &[&str]| {
+        let mut command = cmd();
+        command
+            .args(["plan-check", "--repo", repo.path().to_str().unwrap()])
+            .args(extra)
+            .arg(plan)
+            .env("ACTUAL_CONFIG_DIR", config.path())
+            .env_remove("ACTUAL_CONFIG");
+        command.assert().success()
+    };
+
+    let output = run(&["--json"]).get_output().stdout.clone();
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let estimate = &report["context_estimate"];
+    assert_eq!(estimate["files"], 1);
+    assert_eq!(estimate["missing_files"], 1);
+    assert_eq!(estimate["file_chars"], 2620);
+    assert_eq!(estimate["estimated_tokens"], 1000);
+    assert_eq!(estimate["by_folder"][0]["folder"], "services/billing");
+    assert!(estimate.get("over_window").is_none());
+
+    let output = run(&["--json", "--context-window", "1000"])
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["context_estimate"]["over_window"], true);
+
+    run(&["--context-window", "1000"]).stdout(predicate::str::contains(
+        "Consider splitting it at services/billing (about 1k).",
+    ));
+    run(&["--context-window", "200000"]).stdout(predicate::str::contains("Context:").not());
+    run(&[]).stdout(predicate::str::contains("Context:").not());
+}
+
 // ── plan-check: the real telemetry dispatcher, driven to a verdict ────────
 //
 // `dispatch_governance_events` (in `cli::commands::check_engine`) is `cfg(all(feature = "telemetry",
