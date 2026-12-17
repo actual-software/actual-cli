@@ -447,14 +447,21 @@ impl ActualError {
 }
 
 /// Whether a runner's failure message says the provider rate-limited the
-/// call: "Too Many Requests" (HTTP 429, as `codex exec` prints it) or "rate
-/// limit(ed)" (as the API runners word it after their retries). A bare "429"
-/// isn't enough, since a path or an id can hold it.
+/// call: "Too Many Requests" (HTTP 429, as `codex exec` prints it), "rate
+/// limit(ed)" (as the API runners word it after their retries) or "hit your
+/// limit" (Claude Code at its plan's cap). A bare "429" isn't enough, since a
+/// path or an id can hold it.
 pub(crate) fn names_rate_limit(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
-    ["too many requests", "rate limit", "rate-limit", "ratelimit"]
-        .iter()
-        .any(|needle| message.contains(needle))
+    [
+        "too many requests",
+        "rate limit",
+        "rate-limit",
+        "ratelimit",
+        "hit your limit",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 /// [`ActualError::AdrInvalid`]'s message: one reason inline, several as a
