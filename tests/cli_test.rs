@@ -2525,6 +2525,56 @@ fn test_session_summary_direct_mode_prints_the_current_counts() {
     );
 }
 
+/// A rules folder that can't be read still shows the round the plan check
+/// counted as not checked, exits 0, and names the read error on stderr in
+/// plain direct mode and in `rules_error` under `--json`, never both (#1140).
+#[test]
+fn test_session_summary_direct_mode_names_an_unreadable_rule_set() {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join(".actual")).unwrap();
+    std::fs::write(repo.path().join(".actual").join("rules"), "not a folder").unwrap();
+    let config_dir = tempfile::tempdir().unwrap();
+    actual_in(
+        repo.path(),
+        config_dir.path(),
+        &["plan-check", "--claude-hook"],
+    )
+    .write_stdin(r#"{"session_id":"s1","tool_input":{"plan":"Add a cache"}}"#)
+    .assert()
+    .success();
+
+    actual_in(
+        repo.path(),
+        config_dir.path(),
+        &["session", "summary", "--session", "s1"],
+    )
+    .assert()
+    .success()
+    .stdout("Actual AI: couldn't read the rules · checks: 1 not checked\n")
+    .stderr(
+        predicate::str::starts_with("warning: ")
+            .and(predicate::str::contains("Failed to read rules directory")),
+    );
+
+    let output = actual_in(
+        repo.path(),
+        config_dir.path(),
+        &["session", "summary", "--session", "s1", "--json"],
+    )
+    .assert()
+    .success()
+    .stderr("")
+    .get_output()
+    .stdout
+    .clone();
+    let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(value["checks"]["not_checked"], 1);
+    assert!(value["rules_error"]
+        .as_str()
+        .unwrap()
+        .contains("Failed to read rules directory"));
+}
+
 /// A read of a file no decision governs leaves its folder a gap, which the
 /// summary hook reports with no decision added, then beside the count once
 /// one is. `--json` names the folder.

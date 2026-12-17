@@ -742,8 +742,6 @@ pub(super) mod tests {
         assert!(briefed(dir.path(), &key("s2")).is_empty());
     }
 
-    /// What the user was last shown survives later decisions, which the
-    /// summary needs in order to tell a changed count from a repeated one.
     /// `rules_unreadable` is left out of a record when false, so a record is
     /// written as before, and one written without it reads as false.
     #[test]
@@ -761,6 +759,8 @@ pub(super) mod tests {
         assert_eq!(serde_json::from_str::<Reported>(&text).unwrap(), unreadable);
     }
 
+    /// What the user was last shown survives later decisions, which the
+    /// summary needs in order to tell a changed count from a repeated one.
     #[test]
     fn test_last_reported_survives_a_later_decision() {
         let dir = tempdir().unwrap();
