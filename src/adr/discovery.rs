@@ -756,6 +756,23 @@ fn elsewhere_entry(root: &Path, file: &DecisionFile, shared: bool) -> Entry {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let target = format!("{DECISION_DIR}/{name}");
+    // A name a terminal or Markdown would act on gets no command to copy.
+    if rel.chars().any(|c| c.is_control() || c == '`') {
+        let reason = format!(
+            "Outside {DECISION_DIR}/, so no check reads it. Its name holds a control character \
+             or a backtick: give it a plain name, move it into {DECISION_DIR}/, then run \
+             `actual adr normalize` on it there."
+        );
+        let mut entry = Entry::new(file.path.clone(), State::Elsewhere, reason);
+        entry.title = h1_title(&file.body).map(title_without_number);
+        return entry;
+    }
+    // `git mv` doesn't create the folder it moves into.
+    let mkdir = if root.join(DECISION_DIR).is_dir() {
+        String::new()
+    } else {
+        format!("mkdir -p {DECISION_DIR} && ")
+    };
     let clash = if root.join(DECISION_DIR).join(&name).exists() {
         Some(format!("{target} exists already"))
     } else if shared {
@@ -768,14 +785,14 @@ fn elsewhere_entry(root: &Path, file: &DecisionFile, shared: bool) -> Entry {
     let reason = if let Some(clash) = clash {
         format!(
             "Outside {DECISION_DIR}/, so no check reads it. {clash}, so move it \
-             there under another name, for example with `git mv {} {DECISION_DIR}/<new name>`, \
+             there under another name, for example with `{mkdir}git mv {} {DECISION_DIR}/<new name>`, \
              then run `actual adr normalize {DECISION_DIR}/<new name>`.",
             quoted(&rel)
         )
     } else {
         format!(
             "Outside {DECISION_DIR}/, so no check reads it. Move it there, for example with \
-             `git mv {} {target}`, then run `actual adr normalize {target}`.",
+             `{mkdir}git mv {} {target}`, then run `actual adr normalize {target}`.",
             quoted(&rel),
             target = quoted(&target)
         )
@@ -937,7 +954,7 @@ mod tests {
         assert_eq!(postgres.title.as_deref(), Some("Use Postgres"));
         assert!(
             postgres.reason.contains(
-                "`git mv docs/decision-records/0001-use-postgres.md docs/adr/0001-use-postgres.md`"
+                "`mkdir -p docs/adr && git mv docs/decision-records/0001-use-postgres.md docs/adr/0001-use-postgres.md`"
             ),
             "{}",
             postgres.reason
@@ -1089,6 +1106,33 @@ mod tests {
     }
 
     #[test]
+    fn elsewhere_gives_no_command_for_a_name_a_terminal_would_act_on() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for name in [
+            "0001-a\u{1b}]0;x\u{7}.md",
+            "0002-a\nb.md",
+            "0003-a` touch x #.md",
+        ] {
+            write(&root.join("decisions").join(name), NYGARD_ADR);
+        }
+        let found = elsewhere(root);
+        assert_eq!(found.len(), 3);
+        for entry in &found {
+            assert!(
+                !entry.reason.contains("git mv") && !entry.reason.chars().any(char::is_control),
+                "{:?}",
+                entry.reason
+            );
+            assert!(
+                entry.reason.contains("give it a plain name"),
+                "{}",
+                entry.reason
+            );
+        }
+    }
+
+    #[test]
     fn elsewhere_asks_for_another_name_when_two_files_outside_share_one() {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -1118,7 +1162,7 @@ mod tests {
         assert!(
             found[2]
                 .reason
-                .contains("`git mv docs/decisions/0002-use-kafka.md docs/adr/0002-use-kafka.md`"),
+                .contains("`mkdir -p docs/adr && git mv docs/decisions/0002-use-kafka.md docs/adr/0002-use-kafka.md`"),
             "{}",
             found[2].reason
         );
