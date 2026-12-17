@@ -196,7 +196,8 @@ pub fn decision_file_from_text(path: &Path, text: &str) -> DecisionFile {
     }
 }
 
-fn read_text(path: &Path) -> Result<String, ActualError> {
+/// A file's text, refusing one over [`MAX_FILE_SIZE`].
+pub(crate) fn read_text(path: &Path) -> Result<String, ActualError> {
     let named =
         |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()));
     let size = std::fs::metadata(path).map_err(named)?.len();

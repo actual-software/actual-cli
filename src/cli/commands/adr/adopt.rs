@@ -80,8 +80,13 @@ fn discover_and_print(
 
 /// The files `report` lists, by what `normalize` would do with each.
 fn survey_counts(report: &DiscoverReport) -> SurveyCounts {
+    // Files outside docs/adr/ aren't on a pathway until they are moved.
     let mut counts = SurveyCounts {
-        files: report.entries.len(),
+        files: report
+            .entries
+            .iter()
+            .filter(|entry| entry.state != State::Elsewhere)
+            .count(),
         compared: report.cloud.compared,
         ..SurveyCounts::default()
     };
@@ -91,7 +96,7 @@ fn survey_counts(report: &DiscoverReport) -> SurveyCounts {
             Action::Reindex => counts.to_reindex += 1,
             Action::Review => counts.to_review += 1,
             Action::Push => counts.to_push += 1,
-            Action::None => {}
+            Action::Move | Action::None => {}
         }
     }
     counts
@@ -120,6 +125,9 @@ async fn run_discover(
     if cloud.compared {
         compare_with_cloud(&mut entries, &decisions);
     }
+    // Listed only: `normalize` reads docs/adr/ alone, so these wait to be
+    // moved there.
+    entries.extend(discovery::elsewhere(root));
     let mut counts = BTreeMap::new();
     for (state, count) in discovery::counts(&entries) {
         counts.insert(state.as_str(), count);
@@ -284,22 +292,74 @@ fn compare_with_cloud(entries: &mut [Entry], decisions: &[ExistingDecision]) {
 
 fn render_discover(report: &DiscoverReport) -> String {
     let mut out = String::new();
-    if report.entries.is_empty() {
+    let (outside, inside): (Vec<&Entry>, Vec<&Entry>) = report
+        .entries
+        .iter()
+        .partition(|entry| entry.state == State::Elsewhere);
+    if inside.is_empty() {
         out.push_str(&format!("No ADRs under {DECISION_DIR}/.\n"));
+    } else {
+        out.push_str(&format!(
+            "{} {}\n",
+            theme::heading("ADRs under"),
+            theme::heading(format!("{DECISION_DIR}/"))
+        ));
+        render_entries(&mut out, &inside);
+    }
+    if !outside.is_empty() {
+        out.push_str(&format!(
+            "\n{}\n",
+            theme::heading(format!(
+                "ADRs outside {DECISION_DIR}/, which no check reads until they are moved there"
+            ))
+        ));
+        render_entries(&mut out, &outside);
+    }
+    if inside.is_empty() {
+        if !outside.is_empty() {
+            out.push_str(&format!(
+                "\nMove {} into {DECISION_DIR}/, then run `actual adr normalize --all`.\n",
+                if outside.len() == 1 { "it" } else { "them" }
+            ));
+        }
         return out;
     }
-    out.push_str(&format!(
-        "{} {}\n",
-        theme::heading("ADRs under"),
-        theme::heading(format!("{DECISION_DIR}/"))
-    ));
-    let width = report
-        .entries
+    let todo = inside
+        .iter()
+        .filter(|entry| entry.action.normalizes())
+        .count();
+    if todo > 0 {
+        out.push_str(&format!(
+            "\n{todo} {} to normalize or re-index: `actual adr normalize --all` (add --dry-run \
+             to preview).\n",
+            if todo == 1 { "file" } else { "files" }
+        ));
+    } else {
+        out.push_str("\nNothing to normalize.\n");
+    }
+    if !outside.is_empty() {
+        out.push_str(&format!(
+            "{} outside {DECISION_DIR}/ to move there first.\n",
+            match outside.len() {
+                1 => "1 file".to_string(),
+                n => format!("{n} files"),
+            }
+        ));
+    }
+    if let Some(note) = &report.cloud.note {
+        out.push_str(&format!("{note}\n"));
+    }
+    out
+}
+
+/// Each entry's state, path and title, then its reason.
+fn render_entries(out: &mut String, entries: &[&Entry]) {
+    let width = entries
         .iter()
         .map(|entry| entry.state.as_str().len())
         .max()
         .unwrap_or(0);
-    for entry in &report.entries {
+    for entry in entries {
         let title = entry
             .title
             .as_deref()
@@ -315,24 +375,6 @@ fn render_discover(report: &DiscoverReport) -> String {
             out.push_str(&format!("      beside it: {}\n", path.display()));
         }
     }
-    let todo = report
-        .entries
-        .iter()
-        .filter(|entry| entry.action.normalizes())
-        .count();
-    if todo > 0 {
-        out.push_str(&format!(
-            "\n{todo} {} to normalize or re-index: `actual adr normalize --all` (add --dry-run \
-             to preview).\n",
-            if todo == 1 { "file" } else { "files" }
-        ));
-    } else {
-        out.push_str("\nNothing to normalize.\n");
-    }
-    if let Some(note) = &report.cloud.note {
-        out.push_str(&format!("{note}\n"));
-    }
-    out
 }
 
 // ── normalize ──────────────────────────────────────────────────────────────
@@ -1833,6 +1875,62 @@ mod tests {
         });
         two.entries.push(two.entries.last().unwrap().clone());
         assert!(render_discover(&two).contains("2 files to normalize"));
+    }
+
+    #[test]
+    fn discover_lists_adrs_outside_docs_adr_with_a_hint_to_move_them() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            &root.join("docs/decision-records/0007-use-postgres.md"),
+            NYGARD,
+        );
+        write(&root.join("docs/guide.md"), "# Guide\n\n## Install\n");
+        let report = block(run_discover(true, None, &AdrApiOptions::default(), root));
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.counts["elsewhere"], 1);
+        let text = render_discover(&report);
+        assert!(text.contains("No ADRs under docs/adr/."), "{text}");
+        assert!(text.contains("ADRs outside docs/adr/"), "{text}");
+        assert!(
+            text.contains(
+                "git mv docs/decision-records/0007-use-postgres.md docs/adr/0007-use-postgres.md"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("Use Postgres"), "{text}");
+        assert!(
+            text.contains("Move it into docs/adr/, then run `actual adr normalize --all`."),
+            "{text}"
+        );
+        assert!(!text.contains("guide.md"), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&json_text(&report)).unwrap();
+        assert_eq!(json["entries"][0]["state"], "elsewhere");
+        assert_eq!(json["entries"][0]["action"], "move");
+        assert_eq!(
+            json["entries"][0]["path"],
+            "docs/decision-records/0007-use-postgres.md"
+        );
+        // Not on a pathway until moved.
+        assert_eq!(survey_counts(&report).files, 0);
+        assert_eq!(survey_counts(&report).to_normalize, 0);
+
+        // Beside ADRs under docs/adr/, the listing there is unchanged and the
+        // ones outside follow it.
+        adr(root, "0001-use-kafka.md", PROSE);
+        let report = block(run_discover(true, None, &AdrApiOptions::default(), root));
+        let text = render_discover(&report);
+        assert!(text.contains("1 file to normalize"), "{text}");
+        assert!(
+            text.contains("1 file outside docs/adr/ to move there first."),
+            "{text}"
+        );
+        assert!(
+            text.find("docs/adr/0001-use-kafka.md").unwrap()
+                < text.find("ADRs outside docs/adr/").unwrap(),
+            "{text}"
+        );
+        assert_eq!(survey_counts(&report).files, 1);
     }
 
     #[test]

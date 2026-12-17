@@ -944,7 +944,9 @@ pub enum AdrAction {
 
     /// Sort every ADR under docs/adr/, except work in progress under
     /// docs/adr/drafts/, by state: synced by Actual AI, managed by this CLI,
-    /// stale, or written elsewhere and not yet normalized
+    /// stale, or written elsewhere and not yet normalized. Also lists files
+    /// that read as ADRs outside docs/adr/, in other ADR tools' folders and
+    /// the rest of docs/, to move into docs/adr/
     Discover(AdrDiscoverArgs),
 
     /// Convert ADRs written elsewhere to Actual's format and write their
