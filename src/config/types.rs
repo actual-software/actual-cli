@@ -320,10 +320,11 @@ pub struct CachedTailoring {
 }
 
 impl CachedTailoring {
-    /// Returns `true` if the cached entry has exceeded the 7-day TTL.
+    /// Returns `true` if the cached entry has exceeded the 7-day TTL, or is
+    /// dated in the future, as after the system clock moves back.
     pub fn is_expired(&self) -> bool {
         let age = chrono::Utc::now() - self.tailored_at;
-        age.num_days() >= CACHE_TTL_DAYS
+        age < chrono::Duration::zero() || age >= chrono::Duration::days(CACHE_TTL_DAYS)
     }
 }
 
@@ -352,10 +353,11 @@ pub struct CachedAnalysis {
 }
 
 impl CachedAnalysis {
-    /// Returns `true` if the cached entry has exceeded the 7-day TTL.
+    /// Returns `true` if the cached entry has exceeded the 7-day TTL, or is
+    /// dated in the future, as after the system clock moves back.
     pub fn is_expired(&self) -> bool {
         let age = chrono::Utc::now() - self.analyzed_at;
-        age.num_days() >= CACHE_TTL_DAYS
+        age < chrono::Duration::zero() || age >= chrono::Duration::days(CACHE_TTL_DAYS)
     }
 }
 
@@ -545,9 +547,9 @@ mod tests {
     }
 
     #[test]
-    fn test_cached_tailoring_is_expired_false_for_recent() {
+    fn test_cached_tailoring_and_analysis_expire_when_dated_ahead_or_7_days_old() {
         use crate::tailoring::types::{TailoringOutput, TailoringSummary};
-        let cached = CachedTailoring {
+        let tailoring = |offset: chrono::Duration| CachedTailoring {
             cache_key: "key".to_string(),
             repo_path: "/repo".to_string(),
             tailoring: TailoringOutput {
@@ -555,33 +557,9 @@ mod tests {
                 skipped_adrs: vec![],
                 summary: TailoringSummary::default(),
             },
-            tailored_at: chrono::Utc::now(),
+            tailored_at: chrono::Utc::now() + offset,
         };
-        assert!(
-            !cached.is_expired(),
-            "freshly created cache should not be expired"
-        );
-    }
-
-    #[test]
-    fn test_cached_tailoring_is_expired_true_for_old() {
-        use crate::tailoring::types::{TailoringOutput, TailoringSummary};
-        let cached = CachedTailoring {
-            cache_key: "key".to_string(),
-            repo_path: "/repo".to_string(),
-            tailoring: TailoringOutput {
-                files: vec![],
-                skipped_adrs: vec![],
-                summary: TailoringSummary::default(),
-            },
-            tailored_at: chrono::Utc::now() - chrono::Duration::days(8),
-        };
-        assert!(cached.is_expired(), "8-day-old cache should be expired");
-    }
-
-    #[test]
-    fn test_cached_analysis_is_expired_false_for_recent() {
-        let cached = CachedAnalysis {
+        let analysis = |offset: chrono::Duration| CachedAnalysis {
             repo_path: "/repo".to_string(),
             head_commit: Some("abc123".to_string()),
             config_hash: Some("hash".to_string()),
@@ -590,25 +568,28 @@ mod tests {
                 workspace_type: None,
                 projects: vec![],
             },
-            analyzed_at: chrono::Utc::now(),
+            analyzed_at: chrono::Utc::now() + offset,
         };
-        assert!(!cached.is_expired());
-    }
-
-    #[test]
-    fn test_cached_analysis_is_expired_true_for_old() {
-        let cached = CachedAnalysis {
-            repo_path: "/repo".to_string(),
-            head_commit: Some("abc123".to_string()),
-            config_hash: Some("hash".to_string()),
-            analysis: RepoAnalysis {
-                is_monorepo: false,
-                workspace_type: None,
-                projects: vec![],
-            },
-            analyzed_at: chrono::Utc::now() - chrono::Duration::days(8),
-        };
-        assert!(cached.is_expired());
+        let cases = [
+            (chrono::Duration::zero(), false),
+            (chrono::Duration::seconds(1), true),
+            (chrono::Duration::days(1), true),
+            (chrono::Duration::days(30), true),
+            (-chrono::Duration::days(6), false),
+            (-chrono::Duration::days(7), true),
+        ];
+        for (offset, expired) in cases {
+            assert_eq!(
+                tailoring(offset).is_expired(),
+                expired,
+                "tailoring at {offset}"
+            );
+            assert_eq!(
+                analysis(offset).is_expired(),
+                expired,
+                "analysis at {offset}"
+            );
+        }
     }
 
     /// Round-trip test: config with max_tokens set serializes and deserializes correctly.
