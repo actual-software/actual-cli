@@ -602,14 +602,11 @@ impl NotChecked {
 }
 
 /// Whether a failed check's error text says the provider rate-limited the
-/// call: "Too Many Requests" (HTTP 429, as `codex exec` prints it) or "rate
-/// limit(ed)" (as the `anthropic-api` runner words it after its retries). A
-/// bare "429" isn't enough, since a path or an id can hold it.
+/// call. It reads the runner's message: the text before the "\nstderr:" that
+/// `RunnerFailed`'s text appends, where `codex exec` echoes the prompt.
 fn is_rate_limit(reason: &str) -> bool {
-    let reason = reason.to_ascii_lowercase();
-    ["too many requests", "rate limit", "rate-limit", "ratelimit"]
-        .iter()
-        .any(|needle| reason.contains(needle))
+    let message = reason.split("\nstderr:").next().unwrap_or(reason);
+    crate::error::names_rate_limit(message)
 }
 
 /// What the user reads when a check couldn't run: that nothing was checked or
@@ -643,9 +640,9 @@ pub(super) fn not_checked(kind: ArtifactKind, host: HookHost, cause: &NotChecked
             "Send another message to check again.".to_string(),
         ),
         NotChecked::RateLimited => (
-            "the runner's provider is rate-limiting requests".to_string(),
+            "your runner has hit its usage limit for now".to_string(),
             format!(
-                "Wait a few minutes before your next message, or choose another runner with {choose}."
+                "Checks work again once the limit resets, usually within minutes. To check sooner, choose another runner with {choose}."
             ),
         ),
         NotChecked::Failed => (
@@ -1051,6 +1048,33 @@ mod tests {
                 "{reason}"
             );
         }
+        // codex-cli 0.153.3 echoes the prompt to stderr before its own
+        // ERROR: lines. Only the message decides: a 401 after a prompt that
+        // names a RateLimiter and a 429 is not a rate limit; the real 429 is.
+        let codex = |error: &str| {
+            crate::error::ActualError::RunnerFailed {
+                message: format!("Codex CLI exited with code 1: {error}"),
+                stderr: format!(
+                    "OpenAI Codex v0.153.3\n--------\nuser\nJudge this diff.\n\
+                     +class RateLimiter: pass\n\
+                     +    return Response(status=429)  # 429 Too Many Requests\n\n\
+                     ERROR: {error}\n"
+                ),
+            }
+            .to_string()
+        };
+        assert_eq!(
+            NotChecked::of_failure(&codex(
+                "unexpected status 401 Unauthorized: Incorrect API key, url: http://127.0.0.1:18401/v1/responses"
+            )),
+            NotChecked::Failed
+        );
+        assert_eq!(
+            NotChecked::of_failure(&codex(
+                "exceeded retry limit, last status: 429 Too Many Requests"
+            )),
+            NotChecked::RateLimited
+        );
         // A bare 429 elsewhere in the text is not a rate limit.
         assert_eq!(
             NotChecked::of_failure("Runner failed: exit 1 in /tmp/run-429/judge"),
@@ -1066,7 +1090,7 @@ mod tests {
         );
         let limited = text(HookHost::Codex, NotChecked::RateLimited);
         assert!(limited.ends_with(
-            "the runner's provider is rate-limiting requests. Nothing was blocked. Wait a few minutes before your next message, or choose another runner with `actual config set runner <name>` (`actual runners` lists them)."
+            "your runner has hit its usage limit for now. Nothing was blocked. Checks work again once the limit resets, usually within minutes. To check sooner, choose another runner with `actual config set runner <name>` (`actual runners` lists them)."
         ), "{limited}");
         assert!(!limited.contains("Send another message"));
         assert!(
