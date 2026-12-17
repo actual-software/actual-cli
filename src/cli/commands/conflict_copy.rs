@@ -426,7 +426,7 @@ fn headline(kind: ArtifactKind, groups: &[Vec<&Conflict>]) -> String {
         (format!("{}, from an earlier turn,", files.join(", ")), verb)
     } else {
         match kind {
-            ArtifactKind::Diff => ("Your changes".to_string(), "break"),
+            ArtifactKind::Diff => ("The changes in this working tree".to_string(), "break"),
             ArtifactKind::Plan => ("This plan".to_string(), "breaks"),
         }
     };
@@ -838,7 +838,8 @@ mod tests {
             })
             .collect();
         let question = dialog_question(ArtifactKind::Diff, &many);
-        assert!(question.starts_with("Your changes break 4 architecture decisions:"));
+        assert!(question
+            .starts_with("The changes in this working tree break 4 architecture decisions:"));
         assert_eq!(question.matches("✗").count(), 6, "{question}");
         assert!(!question.contains("\"D3\""), "{question}");
         assert!(

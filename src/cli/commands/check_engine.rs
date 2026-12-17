@@ -997,6 +997,19 @@ pub(super) fn capped_read<R: Read>(reader: R, source: &str) -> Result<String, Ac
         .map_err(|_| ActualError::ConfigError(format!("{source} is not valid UTF-8")))
 }
 
+/// What the agent is told about quoted lines in a blocked diff: the check
+/// judges the whole working tree, which can hold another writer's uncommitted
+/// lines, so the agent leaves lines it didn't change and still fixes its own.
+/// A macro so the copy tables below can `concat!` it.
+macro_rules! shared_checkout {
+    () => {
+        "Other people or agents may have uncommitted work in this checkout. If a quoted line \
+         is not one you changed in this task, don't edit or revert it: tell the user which lines \
+         may be someone else's work and ask what to do. Lines you changed in this task you \
+         still fix."
+    };
+}
+
 /// User-facing nouns for one artifact kind. Shared renderers take `kind`
 /// rather than a pile of string parameters so plan-check and impl-check
 /// cannot drift on a single label.
@@ -1021,7 +1034,10 @@ fn artifact_copy(kind: check::ArtifactKind) -> ArtifactCopy {
             panel_title: "Implementation check",
             artifact_label: "Diff",
             noun: "diff",
-            revised: "A revised working tree is re-checked automatically.",
+            revised: concat!(
+                shared_checkout!(),
+                " A revised working tree is re-checked automatically."
+            ),
             governance: "Actual implementation governance",
         },
     }
@@ -2352,9 +2368,12 @@ fn picker_copy(kind: check::ArtifactKind) -> PickerCopy {
                           again.",
             override_note: "Keep your changes as they are. These rules won't block them again \
                             this session.",
-            revised: "The user chose to revise the changes so they conform to these rules. \
-                      Change the code to satisfy every rule below; the check runs again when \
-                      this turn ends. Don't suggest an override.",
+            revised: concat!(
+                shared_checkout!(),
+                " The user chose to revise the changes so they conform to these rules. \
+                 Change the lines you changed in this task to satisfy every rule below; the check runs again when \
+                 this turn ends. Don't suggest an override."
+            ),
         },
     }
 }
@@ -2569,9 +2588,13 @@ pub(super) fn codex_answer_reply(
         }
         PickerStage::Choice => {
             set_pending(None);
+            let guard = match kind {
+                check::ArtifactKind::Plan => "",
+                check::ArtifactKind::Diff => concat!(" ", shared_checkout!()),
+            };
             format!(
                 "The user answered the picker: \"{answer}\". No rule was overridden. Act on their \
-                 answer; don't suggest an override.\n\n{}",
+                 answer; don't suggest an override.{guard}\n\n{}",
                 pending.text
             )
         }
@@ -2668,9 +2691,12 @@ fn codex_pending_context(kind: check::ArtifactKind, conflicts: &str) -> String {
              it again; the check runs again when this turn ends.",
         ),
         check::ArtifactKind::Diff => (
-            "your changes conflict",
-            "If they want the changes revised, make them conform to every rule below; the \
-             check runs again when this turn ends.",
+            "the changes in this working tree conflict",
+            concat!(
+                "If they want the changes revised, make them conform to every rule below; the \
+                 check runs again when this turn ends. ",
+                shared_checkout!()
+            ),
         ),
     };
     format!(
@@ -4947,6 +4973,19 @@ pub(crate) mod tests {
         assert!(codex.contains("Session: sess-1"), "{codex}");
         let first = |text: &str| text.lines().next().unwrap().to_string();
         assert_eq!(first(&claude), first(&codex));
+        // Codex's agent gets the shared-checkout line on a diff too.
+        let codex_diff = hook_deny_reason_for(
+            HookHost::Codex,
+            &conflicts_of(&[&a]),
+            Some("sess-1"),
+            None,
+            check::ArtifactKind::Diff,
+            None,
+        );
+        assert!(
+            codex_diff.contains(&format!("For the agent: {}", shared_checkout!())),
+            "{codex_diff}"
+        );
     }
 
     /// Inside Codex the OpenAI backends come first; Claude Code keeps its
@@ -5024,6 +5063,7 @@ pub(crate) mod tests {
             "{reason}"
         );
         assert!(!reason.contains("/actual-cli:override"), "{reason}");
+        assert!(!reason.contains("uncommitted work"), "{reason}");
     }
 
     /// On an implementation gate the deny text is the agent's tool result.
@@ -5035,7 +5075,20 @@ pub(crate) mod tests {
         let reason = hook_deny_reason(&[&a], Some("sess-123"), None, check::ArtifactKind::Diff);
         assert!(reason.contains("A revised working tree is re-checked automatically"));
         assert!(reason.contains("diff:"));
-        assert!(reason.starts_with("Your changes break"), "{reason}");
+        assert!(
+            reason.starts_with("The changes in this working tree break"),
+            "{reason}"
+        );
+        // The whole working tree is judged, so another writer's lines can be
+        // quoted: the agent leaves those, still fixes its own, and the
+        // plugin's override sentence follows unchanged.
+        let guard = reason
+            .find(&format!("For the agent: {}", shared_checkout!()))
+            .expect(&reason);
+        assert!(
+            guard < reason.find("Tell the user they can type").unwrap(),
+            "{reason}"
+        );
         assert!(!reason.contains("revised plan"));
         assert!(!reason.contains("plan:"));
         assert!(!reason.contains("This plan"));
@@ -8497,7 +8550,7 @@ pub(crate) mod tests {
                     "reason": "Logging the key exposes signing authority.",
                 }],
                 "question": format!(
-                    "Your changes break an architecture decision: \"{title}\".\n  \
+                    "The changes in this working tree break an architecture decision: \"{title}\".\n  \
                      ✗ MUST NOT: log the raw signing key. (R-A-002)  src/keys.ts:7\n    Why: Logging the key exposes signing authority.\n\
                      What should happen?"
                 ),
@@ -8509,7 +8562,7 @@ pub(crate) mod tests {
         // Without --gate, the question is worded for the changes when either
         // gate's block is on them, and for the plan otherwise.
         let question = |id| list_in(None, id)["question"].as_str().unwrap().to_string();
-        assert!(question("sess-l1").starts_with("Your changes break"));
+        assert!(question("sess-l1").starts_with("The changes in this working tree break"));
         let mut plan_only_session = governance_session::load("sess-l2", &rules_dir);
         plan_only_session.plan.record_denial(&plan_only);
         governance_session::store("sess-l2", &rules_dir, &plan_only_session);
@@ -10605,7 +10658,7 @@ pub(crate) mod tests {
         );
         assert!(
             diff.starts_with(
-                "Actual AI stopped this turn.\nYour changes break an architecture decision"
+                "Actual AI stopped this turn.\nThe changes in this working tree break an architecture decision"
             ),
             "{diff}"
         );
@@ -10622,6 +10675,8 @@ pub(crate) mod tests {
             "{diff}"
         );
         assert!(!diff.contains("Session:"), "{diff}");
+        // The stop reason is the user's; the agent's line isn't in it.
+        assert!(!diff.contains("uncommitted work"), "{diff}");
         // The runner sits after the conflicts, before the ways to answer.
         let at = diff.find("Checked with codex-cli (gpt-x).").expect(&diff);
         assert!(at > diff.find("(R-A-002)").unwrap(), "{diff}");
@@ -10670,7 +10725,11 @@ pub(crate) mod tests {
         let context = v["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .unwrap();
-        assert!(context.contains("your changes conflict"), "{context}");
+        assert!(
+            context.contains("the changes in this working tree conflict"),
+            "{context}"
+        );
+        assert!(context.contains(shared_checkout!()), "{context}");
         assert!(context.contains("message is their answer"), "{context}");
         assert!(
             context.ends_with("CONFLICT R-A-002 (MUST): logs it"),
@@ -10929,7 +10988,7 @@ pub(crate) mod tests {
             Some("Checked with codex-cli (gpt-x)."),
         );
         assert!(
-            reason.starts_with("Your changes break an architecture decision"),
+            reason.starts_with("The changes in this working tree break an architecture decision"),
             "{reason}"
         );
         assert!(
@@ -10942,7 +11001,7 @@ pub(crate) mod tests {
         assert_eq!(q["header"], "ADR conflict");
         assert_eq!(
             q["question"],
-            "Your changes break an architecture decision: (R-A-001).\n  \
+            "The changes in this working tree break an architecture decision: (R-A-001).\n  \
              ✗ MUST: sign with RS256. (R-A-001)\n    Why: signs with HS256\n  ✗ MUST: sign with RS256. (R-A-002)\n    Why: logs it\n\
              What should happen?"
         );
@@ -10980,9 +11039,13 @@ pub(crate) mod tests {
         .expect("a reply");
         let text = context(&reply);
         assert!(
-            text.starts_with("The user chose to revise the changes"),
+            text.starts_with(concat!(
+                shared_checkout!(),
+                " The user chose to revise the changes"
+            )),
             "{text}"
         );
+        assert!(!text.contains("Change the code to satisfy"), "{text}");
         assert!(text.ends_with("CONFLICT R-A-002"), "{text}");
         assert_eq!(
             governance_session::load("s-r", &rules_dir).diff.pending,
@@ -11075,6 +11138,7 @@ pub(crate) mod tests {
             text.contains("\"use the existing helper instead\". No rule was overridden"),
             "{text}"
         );
+        assert!(text.contains(shared_checkout!()), "{text}");
         assert!(governance_session::load("s-ot", &rules_dir)
             .overrides
             .is_empty());
