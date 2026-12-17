@@ -581,8 +581,12 @@ pub(super) enum NotChecked {
     NoRunner(Option<String>),
     TimedOut,
     /// The runner's provider refused the call for too many requests, such as
-    /// `codex exec`'s "429 Too Many Requests" on a ChatGPT sign-in.
-    RateLimited,
+    /// `codex exec`'s "429 Too Many Requests" on a ChatGPT sign-in or Claude
+    /// Code's "You've hit your limit · resets 7pm". Holds when the limit
+    /// resets, when the error says so.
+    RateLimited {
+        resets: Option<String>,
+    },
     Failed,
 }
 
@@ -593,20 +597,30 @@ impl NotChecked {
         let prefix = timed_out.split(" after").next().unwrap_or(&timed_out);
         if reason.starts_with(prefix) {
             NotChecked::TimedOut
-        } else if is_rate_limit(reason) {
-            NotChecked::RateLimited
+        } else if let Some(message) = rate_limit_message(reason) {
+            NotChecked::RateLimited {
+                resets: resets_at(message),
+            }
         } else {
             NotChecked::Failed
         }
     }
 }
 
-/// Whether a failed check's error text says the provider rate-limited the
-/// call. It reads the runner's message: the text before the "\nstderr:" that
+/// The runner's message, when a failed check's error text says the provider
+/// rate-limited the call. It reads only the text before the "\nstderr:" that
 /// `RunnerFailed`'s text appends, where `codex exec` echoes the prompt.
-fn is_rate_limit(reason: &str) -> bool {
+fn rate_limit_message(reason: &str) -> Option<&str> {
     let message = reason.split("\nstderr:").next().unwrap_or(reason);
-    crate::error::names_rate_limit(message)
+    crate::error::names_rate_limit(message).then_some(message)
+}
+
+/// When the limit resets, as Claude Code words it after "resets": "7pm
+/// (Europe/London)" from "You've hit your limit · resets 7pm (Europe/London)".
+fn resets_at(message: &str) -> Option<String> {
+    let at = message.to_ascii_lowercase().find("resets ")? + "resets ".len();
+    let when = message[at..].lines().next()?.trim();
+    (!when.is_empty()).then(|| when.to_string())
 }
 
 /// What the user reads when a check couldn't run: that nothing was checked or
@@ -639,11 +653,17 @@ pub(super) fn not_checked(kind: ArtifactKind, host: HookHost, cause: &NotChecked
             "the check took too long".to_string(),
             "Send another message to check again.".to_string(),
         ),
-        NotChecked::RateLimited => (
+        NotChecked::RateLimited { resets } => (
             "your runner has hit its usage limit for now".to_string(),
-            format!(
-                "Checks work again once the limit resets, usually within minutes. To check sooner, choose another runner with {choose}."
-            ),
+            match resets {
+                Some(when) => format!(
+                    "Checks work again when the limit resets: {}. To check sooner, choose another runner with {choose}.",
+                    display(when, 40)
+                ),
+                None => format!(
+                    "Checks work again once the limit resets. To check sooner, choose another runner with {choose}."
+                ),
+            },
         ),
         NotChecked::Failed => (
             "the check didn't finish".to_string(),
@@ -1045,10 +1065,29 @@ mod tests {
         ] {
             assert_eq!(
                 NotChecked::of_failure(reason),
-                NotChecked::RateLimited,
+                NotChecked::RateLimited { resets: None },
                 "{reason}"
             );
         }
+        // Claude Code at its plan's cap, the default runner, as the check
+        // gets it: the reset time is passed on, never a guess at how long.
+        let capped = crate::error::ActualError::RunnerFailed {
+            message:
+                "Claude Code returned an error: You've hit your limit · resets 7pm (Europe/London)"
+                    .to_string(),
+            stderr: String::new(),
+        };
+        assert!(capped.is_rate_limited());
+        let cause = NotChecked::of_failure(&capped.to_string());
+        assert_eq!(
+            cause,
+            NotChecked::RateLimited {
+                resets: Some("7pm (Europe/London)".into())
+            }
+        );
+        assert!(text(HookHost::Claude, cause).ends_with(
+            "your runner has hit its usage limit for now. Nothing was blocked. Checks work again when the limit resets: 7pm (Europe/London). To check sooner, choose another runner with `actual config set runner <name>` (`actual runners` lists them)."
+        ));
         // codex-cli 0.153.3 echoes the prompt to stderr before its own
         // ERROR: lines. Only the message decides: a 401 after a prompt that
         // names a RateLimiter and a 429 is not a rate limit; the real 429 is.
@@ -1074,7 +1113,7 @@ mod tests {
             NotChecked::of_failure(&codex(
                 "exceeded retry limit, last status: 429 Too Many Requests"
             )),
-            NotChecked::RateLimited
+            NotChecked::RateLimited { resets: None }
         );
         // A bare 429 elsewhere in the text is not a rate limit.
         assert_eq!(
@@ -1089,9 +1128,9 @@ mod tests {
             )),
             NotChecked::TimedOut
         );
-        let limited = text(HookHost::Codex, NotChecked::RateLimited);
+        let limited = text(HookHost::Codex, NotChecked::RateLimited { resets: None });
         assert!(limited.ends_with(
-            "your runner has hit its usage limit for now. Nothing was blocked. Checks work again once the limit resets, usually within minutes. To check sooner, choose another runner with `actual config set runner <name>` (`actual runners` lists them)."
+            "your runner has hit its usage limit for now. Nothing was blocked. Checks work again once the limit resets. To check sooner, choose another runner with `actual config set runner <name>` (`actual runners` lists them)."
         ), "{limited}");
         assert!(!limited.contains("Send another message"));
         assert!(
