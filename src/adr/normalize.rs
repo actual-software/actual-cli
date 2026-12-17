@@ -48,6 +48,11 @@ use crate::adr::pair::rule_spelling;
 use crate::adr::save_check::check_document;
 use crate::rules::types::{retired_status, RuleLevel};
 
+/// The note [`plan`] gives a decision it drafts because a model or an agent
+/// wrote its policies. `normalize` gives no second note saying the same.
+pub const MODEL_POLICIES_DRAFTED: &str =
+    "The policies were extracted by a model, so it is a draft.";
+
 /// The fields a conversion settles. Every one is optional: [`read`] fills
 /// what the file says, a model or an agent fills the rest, and a person's
 /// answers override both. The same shape is what `--extracted` and
@@ -91,6 +96,11 @@ pub struct Extraction {
     /// person's, so [`plan`] checks it. Never read from or written to JSON.
     #[serde(skip)]
     pub scope_inferred: bool,
+    /// The policies are a model's or an agent's reading of the prose, not the
+    /// file's or a person's, so [`plan`] never lets them govern unconfirmed,
+    /// however sure the model says it is. Never read from or written to JSON.
+    #[serde(skip)]
+    pub policies_inferred: bool,
 }
 
 impl Extraction {
@@ -133,6 +143,11 @@ impl Extraction {
                 top.scope_inferred
             } else {
                 self.scope_inferred
+            },
+            policies_inferred: if top.policies.is_some() {
+                top.policies_inferred
+            } else {
+                self.policies_inferred
             },
         }
     }
@@ -1128,14 +1143,13 @@ pub fn plan(read: &Read, merged: &Extraction, settings: &Settings) -> Plan {
                 .to_string(),
             merged.policies.clone().unwrap_or_default(),
         ));
-    } else if merged.is_uncertain("policies") {
+    } else if merged.is_uncertain("policies") || merged.policies_inferred {
         if settings.yes {
             draft = true;
             // A retired one's note would only repeat `normalize`'s "review
             // them in the doc".
             if retired.is_none() {
-                defaulted
-                    .push("The policies were extracted by a model, so it is a draft.".to_string());
+                defaulted.push(MODEL_POLICIES_DRAFTED.to_string());
             }
         } else {
             questions.push(ask_policies(
@@ -2272,6 +2286,56 @@ It should be modular.
         let mut yes = settings(&any);
         yes.yes = true;
         assert!(skip(plan(&read, &merged, &yes)).contains("is_adr"));
+    }
+
+    #[test]
+    fn model_policies_never_govern_unconfirmed_however_sure_the_model_is() {
+        // The doc says accepted and its prose holds no levelled policy, so a
+        // model writes them, and says it is sure of every field.
+        let text = "# Use Postgres\n\nStatus: accepted\n\n## Context\n\nWe need a store.\n\n\
+                    ## Decision\n\nWe will keep all state in Postgres.\n";
+        let read = read(text);
+        let merged = read.found.overlay(&Extraction {
+            policies: Some(vec!["MUST: Keep all state in Postgres.".to_string()]),
+            policies_inferred: true,
+            ..Extraction::default()
+        });
+        assert!(!merged.is_uncertain("policies"));
+        assert!(merged.policies_inferred);
+
+        // Asked, a person confirms the wording.
+        assert!(questions(plan(&read, &merged, &settings(&any))).contains(&"policies"));
+        // With --yes nobody confirmed it, so it waits as a draft.
+        let mut yes = settings(&any);
+        yes.yes = true;
+        let drafted = ready(plan(&read, &merged, &yes));
+        assert_eq!(drafted.status, "draft");
+        assert!(drafted
+            .defaulted
+            .iter()
+            .any(|note| note == MODEL_POLICIES_DRAFTED));
+
+        // A person's answer replaces the model's reading, and the doc's own
+        // status stands.
+        let answered = merged.overlay(&Extraction {
+            policies: Some(vec!["MUST: Keep all state in Postgres.".to_string()]),
+            ..Extraction::default()
+        });
+        assert!(!answered.policies_inferred);
+        assert_eq!(ready(plan(&read, &answered, &yes)).status, "accepted");
+
+        // Policies the doc itself states, in its own words, still govern.
+        let stated = read_text_with_policy();
+        assert_eq!(ready(plan(&stated.0, &stated.1, &yes)).status, "accepted");
+    }
+
+    fn read_text_with_policy() -> (Read, Extraction) {
+        let read = read(
+            "# Use Postgres\n\nStatus: accepted\n\n## Context\n\nWe need a store.\n\n\
+             ## Decision\n\n1. MUST: Keep all state in Postgres.\n",
+        );
+        let merged = read.found.clone();
+        (read, merged)
     }
 
     #[test]
