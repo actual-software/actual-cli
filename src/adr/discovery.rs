@@ -553,7 +553,7 @@ fn mark_duplicates(root: &Path, entries: &mut [Entry]) {
 
 /// Other ADR tools' usual folders outside `docs/adr/`, relative to the
 /// repository root. The rest of `docs/` is searched as well.
-pub const OTHER_ADR_DIRS: &[&str] = &[
+const OTHER_ADR_DIRS: &[&str] = &[
     "doc/adr",
     "doc/decisions",
     "docs/adrs",
@@ -686,12 +686,12 @@ fn walk(
 /// tool's folder (`in_adr_folder`), numbered as ADR tools name them. Elsewhere
 /// under `docs/` a number alone doesn't count: tutorials and release notes are
 /// numbered too.
-pub(crate) fn reads_as_adr(path: &Path, text: &str, in_adr_folder: bool) -> bool {
-    let stem = path
+fn reads_as_adr(path: &Path, text: &str, in_adr_folder: bool) -> bool {
+    let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let numbered = NUMBERED_NAME.is_match(&stem) && !DATED_NAME.is_match(&stem);
+    let numbered = NUMBERED_NAME.is_match(&name) && !DATED_NAME.is_match(&name);
     (in_adr_folder && numbered) || has_adr_headings(text) || has_madr_front_matter(text)
 }
 
@@ -730,19 +730,13 @@ fn has_adr_headings(text: &str) -> bool {
 /// `date`, `deciders` or `decision-makers` key.
 fn has_madr_front_matter(text: &str) -> bool {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let Some(rest) = text
-        .strip_prefix("---\n")
-        .or_else(|| text.strip_prefix("---\r\n"))
-    else {
+    let Some((header, _)) = files::split_header(text) else {
         return false;
     };
-    let keys: Vec<String> = rest
-        .lines()
-        .take_while(|line| line.trim_end() != "---")
-        .filter_map(|line| line.split_once(':'))
-        .map(|(key, _)| key.trim().to_ascii_lowercase())
-        .collect();
-    let has = |key: &str| keys.iter().any(|k| k == key);
+    let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Mapping>(&files::header_yaml(header)) else {
+        return false;
+    };
+    let has = |key: &str| yaml.contains_key(key);
     has("status") && (has("date") || has("deciders") || has("decision-makers"))
 }
 
@@ -1207,6 +1201,12 @@ mod tests {
             Path::new("notes.md"),
             "# X\n---\nstatus: proposed\ndate: 2026-01-01\n---\n",
             true
+        ));
+        // Only top-level keys count, as normalize reads them.
+        assert!(!reads_as_adr(
+            Path::new("notes.md"),
+            "---\npage:\n  status: draft\n  date: 2026-01-01\n---\n# X\n",
+            false
         ));
     }
 
