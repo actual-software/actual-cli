@@ -711,15 +711,15 @@ fn elsewhere_entry(root: &Path, file: &DecisionFile) -> Entry {
         format!(
             "Outside {DECISION_DIR}/, so no check reads it. {target} exists already, so move it \
              there under another name, for example with `git mv {} {DECISION_DIR}/<new name>`, \
-             then run `actual adr normalize`.",
+             then run `actual adr normalize {DECISION_DIR}/<new name>`.",
             quoted(&rel)
         )
     } else {
         format!(
             "Outside {DECISION_DIR}/, so no check reads it. Move it there, for example with \
-             `git mv {} {}`, then run `actual adr normalize`.",
+             `git mv {} {target}`, then run `actual adr normalize {target}`.",
             quoted(&rel),
-            quoted(&target)
+            target = quoted(&target)
         )
     };
     let mut entry = Entry::new(file.path.clone(), State::Elsewhere, reason);
@@ -884,7 +884,14 @@ mod tests {
             "{}",
             postgres.reason
         );
-        assert!(postgres.reason.contains("`actual adr normalize`"));
+        // A bare `actual adr normalize` exits 2: the hint names the moved file.
+        assert!(
+            postgres
+                .reason
+                .contains("then run `actual adr normalize docs/adr/0001-use-postgres.md`"),
+            "{}",
+            postgres.reason
+        );
         assert!(!postgres.action.normalizes());
         // Nothing reads them in place: discover and normalize see docs/adr/ only.
         assert!(discover(root).is_empty());
