@@ -3,6 +3,7 @@ pub mod analysis;
 pub mod api;
 pub mod auth;
 pub mod branding;
+pub(crate) mod child_limit;
 pub mod cli;
 pub mod config;
 pub mod error;
