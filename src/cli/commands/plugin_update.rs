@@ -54,10 +54,9 @@ pub fn exec(args: &PluginArgs) -> Result<(), ActualError> {
         Duration::from_secs(args.wait),
         &mut std::io::stderr(),
     )?;
-    // Holding it, say what this run is doing, for another one that waits.
-    let _doing = _lock
-        .as_ref()
-        .map(|_| auto_update::Doing::start(&setup.dir, "updating the Actual plugin"));
+    // Say what this run is doing, for another one that waits, and remove it
+    // when this run ends, with or without the lock.
+    let _doing = auto_update::Doing::start(&setup.dir, "updating the Actual plugin");
     update(
         &setup,
         args,
@@ -289,6 +288,10 @@ impl Installed {
 
 /// Ask the agent's plugin list whether it has the plugin.
 pub(crate) fn installed(setup: &Setup, agent: PluginAgent, bin: &Path) -> Installed {
+    auto_update::doing(
+        &setup.dir,
+        &format!("checking the Actual plugin in {}", agent_label(agent)),
+    );
     let mut command = std::process::Command::new(bin);
     command
         .args(["plugin", "list", "--json"])
@@ -658,6 +661,12 @@ exit 0
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "it waited for the list"
+        );
+        // A command waiting for the lock is told the list is the step, not
+        // whichever step ran before it.
+        assert_eq!(
+            std::fs::read_to_string(fake.home.path().join("auto-update.status")).unwrap(),
+            "checking the Actual plugin in Codex"
         );
     }
 
