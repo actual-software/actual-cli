@@ -1044,18 +1044,20 @@ async fn judge_retrying<R: StructuredRunner>(
 /// Whether a failed judge call might succeed if made again: a model that
 /// answered badly, a call that failed or timed out, a backend that errored.
 /// A missing or signed-out runner, a missing key or an empty credit balance
-/// fails the same way every time, so it is reported at once.
+/// fails the same way every time, so it is reported at once. So is a rate
+/// limit: a second call at once runs into the same limit and adds to it.
 fn worth_retrying(e: &ActualError) -> bool {
-    matches!(
-        e,
-        ActualError::RuleCheckInvalid(_)
-            | ActualError::RunnerFailed { .. }
-            | ActualError::RunnerTimeout { .. }
-            | ActualError::RunnerOutputParse(_)
-            | ActualError::ApiError(_)
-            | ActualError::ApiResponseError { .. }
-            | ActualError::ServiceUnavailable
-    )
+    !e.is_rate_limited()
+        && matches!(
+            e,
+            ActualError::RuleCheckInvalid(_)
+                | ActualError::RunnerFailed { .. }
+                | ActualError::RunnerTimeout { .. }
+                | ActualError::RunnerOutputParse(_)
+                | ActualError::ApiError(_)
+                | ActualError::ApiResponseError { .. }
+                | ActualError::ServiceUnavailable
+        )
 }
 
 /// One judge call over `rules`, validated.
@@ -1728,8 +1730,8 @@ mod tests {
         fail_times: Option<usize>,
         /// Stall past the whole budget, once, for the chunk holding this id.
         stall_on: Option<&'static str>,
-        /// Fail as an unusable runner would, every time.
-        signed_out: bool,
+        /// Fail every call with this error.
+        fail_with: Option<fn() -> ActualError>,
         failed: std::sync::atomic::AtomicUsize,
         stalled: std::sync::atomic::AtomicBool,
     }
@@ -1749,8 +1751,8 @@ mod tests {
                 .unwrap()
                 .clone();
             self.calls.lock().unwrap().push(numbers.len());
-            if self.signed_out {
-                return Err(ActualError::ClaudeNotAuthenticated);
+            if let Some(error) = self.fail_with {
+                return Err(error());
             }
             if self.stall_on.is_some_and(|id| prompt.contains(id))
                 && !self.stalled.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -2391,28 +2393,55 @@ mod tests {
         );
     }
 
-    /// A runner that cannot work is reported at once, not asked twice.
+    /// A runner that cannot work, or whose provider is rate-limiting, is
+    /// reported at once, not asked twice; any other failure is asked again.
+    /// The 401 failed after `codex exec` echoed a prompt naming a 429, so
+    /// only the message tells the two apart.
     #[tokio::test(start_paused = true)]
     async fn test_check_does_not_retry_a_runner_that_cannot_work() {
-        let runner = ChunkRunner {
-            signed_out: true,
-            ..ChunkRunner::default()
-        };
-        let err = check(
-            &runner,
-            ArtifactKind::Diff,
-            "diff",
-            &many_rules(10),
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, ActualError::ClaudeNotAuthenticated),
-            "{err:?}"
-        );
-        assert_eq!(runner.calls.lock().unwrap().len(), 1);
+        fn codex(message: &str) -> ActualError {
+            ActualError::RunnerFailed {
+                message: format!("Codex CLI exited with code 1: {message}"),
+                stderr: "user\n+    return Response(status=429)  # 429 Too Many Requests\n"
+                    .to_string(),
+            }
+        }
+        let cases: [(fn() -> ActualError, usize); 4] = [
+            (|| ActualError::ClaudeNotAuthenticated, 1),
+            (
+                || codex("exceeded retry limit, last status: 429 Too Many Requests"),
+                1,
+            ),
+            (
+                || codex("unexpected status 401 Unauthorized: Incorrect API key"),
+                2,
+            ),
+            (
+                || ActualError::RunnerFailed {
+                    message: "boom".to_string(),
+                    stderr: String::new(),
+                },
+                2,
+            ),
+        ];
+        for (error, calls) in cases {
+            let runner = ChunkRunner {
+                fail_with: Some(error),
+                ..ChunkRunner::default()
+            };
+            let err = check(
+                &runner,
+                ArtifactKind::Diff,
+                "diff",
+                &many_rules(10),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.to_string(), error().to_string());
+            assert_eq!(runner.calls.lock().unwrap().len(), calls, "{err}");
+        }
     }
 
     #[test]
