@@ -157,6 +157,7 @@ use crate::cli::commands::check_engine::{
     CheckJson, HookRun, Outcome,
 };
 use crate::cli::commands::codex_rollout;
+use crate::cli::commands::context_estimate::{self, ContextEstimate};
 use crate::cli::commands::governance_session::{self, GovernanceSession};
 use crate::cli::commands::hook_host::HookHost;
 use crate::cli::commands::plan_check_hook::{self, HookEnvelope};
@@ -212,6 +213,14 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
         .json
         .then(|| folder_pass(&plan_text, &root, &rules_dir, FOLDER_BOUND))
         .flatten();
+    // The context the plan's work would need, by character counts: always in
+    // `--json`, and in the panel only as a split suggestion past
+    // `--context-window`. Never a verdict.
+    let estimate = (args.json || args.context_window.is_some()).then(|| {
+        let mut estimate = context_estimate::estimate(&plan_text, &root, &rules_dir);
+        estimate.over_window = args.context_window.map(|window| estimate.exceeds(window));
+        estimate
+    });
 
     #[cfg(feature = "telemetry")]
     let started = super::check_telemetry::Started::now();
@@ -229,7 +238,7 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
     let width = term_size::terminal_width();
     if args.json {
         let check = check_json(&outcome, ArtifactKind::Plan).locate(&rules_dir, &root, None);
-        println!("{}", plan_json(check, folders.as_ref()));
+        println!("{}", plan_json(check, folders.as_ref(), estimate.as_ref()));
     } else {
         println!(
             "{}",
@@ -241,6 +250,13 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
                 crate::rules::check::ArtifactKind::Plan,
             )
         );
+        if let Some(advice) = estimate
+            .as_ref()
+            .zip(args.context_window)
+            .and_then(|(estimate, window)| estimate.split_advice(window))
+        {
+            println!("{advice}");
+        }
     }
 
     let result = if let Outcome::Verdicts { verdicts, .. } = &outcome {
@@ -523,17 +539,27 @@ fn codex_plan(envelope: &HookEnvelope) -> Option<(String, bool)> {
 }
 
 /// Direct mode's `--json`: the check, and beside it the folder pass when the
-/// plan names a folder it could judge.
+/// plan names a folder it could judge, and the context estimate.
 #[derive(Serialize)]
 struct PlanJson<'a> {
     #[serde(flatten)]
     check: CheckJson,
     #[serde(skip_serializing_if = "Option::is_none")]
     folders: Option<&'a FolderPass>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_estimate: Option<&'a ContextEstimate>,
 }
 
-fn plan_json(check: CheckJson, folders: Option<&FolderPass>) -> String {
-    let report = PlanJson { check, folders };
+fn plan_json(
+    check: CheckJson,
+    folders: Option<&FolderPass>,
+    context_estimate: Option<&ContextEstimate>,
+) -> String {
+    let report = PlanJson {
+        check,
+        folders,
+        context_estimate,
+    };
     serde_json::to_string_pretty(&report)
         .expect("plan check report is serializable — this is a programmer error")
 }
@@ -812,6 +838,7 @@ mod tests {
             strict: false,
             rebuild: false,
             max_rounds: DEFAULT_MAX_ROUNDS,
+            context_window: None,
         }
     }
 
@@ -3213,10 +3240,12 @@ mod tests {
         let report: serde_json::Value = serde_json::from_str(&plan_json(
             check_json(&Outcome::NothingApplies, ArtifactKind::Plan),
             Some(&pass),
+            None,
         ))
         .unwrap();
         let without: serde_json::Value = serde_json::from_str(&plan_json(
             check_json(&Outcome::NothingApplies, ArtifactKind::Plan),
+            None,
             None,
         ))
         .unwrap();
@@ -3237,6 +3266,38 @@ mod tests {
         );
         assert_eq!(without["status"], "not_checked");
         assert!(without.get("folders").is_none());
+    }
+
+    #[test]
+    fn test_plan_json_carries_the_context_estimate_beside_the_check() {
+        let estimate = ContextEstimate {
+            files: 2,
+            missing_files: 1,
+            file_chars: 2620,
+            estimated_tokens: 1000,
+            over_window: Some(true),
+            ..ContextEstimate::default()
+        };
+        let report: serde_json::Value = serde_json::from_str(&plan_json(
+            check_json(&Outcome::NothingApplies, ArtifactKind::Plan),
+            None,
+            Some(&estimate),
+        ))
+        .unwrap();
+        assert_eq!(report["status"], "not_checked");
+        assert_eq!(
+            report["context_estimate"],
+            serde_json::json!({
+                "files": 2,
+                "missing_files": 1,
+                "file_chars": 2620,
+                "rules": 0,
+                "rule_chars": 0,
+                "estimated_tokens": 1000,
+                "by_folder": [],
+                "over_window": true,
+            })
+        );
     }
 
     // ── --codex-hook: the plan comes from the rollout ──────────────────────
