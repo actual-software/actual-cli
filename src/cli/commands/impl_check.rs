@@ -47,6 +47,14 @@
 //! empty and the diff is against the empty tree. `--diff-file` and piped
 //! stdin are unchanged.
 //!
+//! **What isn't judged is named.** A file too large to check, or not UTF-8,
+//! is left out of the text the judge sees rather than failing the check, and
+//! so is a nested repository or submodule, whose section of the diff carries
+//! only a `Subproject commit` line and none of the files inside it. Each is
+//! named in a note, and `--json` lists each with its reason (`left_out`) and
+//! counts what was judged against what changed (`coverage`). A change made
+//! only of such paths judged nothing, and is reported as not checked.
+//!
 //! **An empty diff is not a user error.** `plan-check`'s direct mode refuses
 //! an empty plan outright (`resolve_direct_plan` returns
 //! `ActualError::ConfigError`): a plan is something a human or agent is
@@ -154,6 +162,7 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
         };
     }
     let note = skipped_note(&diff);
+    let coverage = diff.coverage();
     let diff_text = std::mem::take(&mut diff.text);
     let rules_dir = args
         .rules_dir
@@ -198,6 +207,8 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
                 Some(&diff_text),
             ),
             skipped_files: diff.left_out(),
+            left_out: diff.left_out_with_reasons(),
+            coverage,
         };
         println!(
             "{}",
@@ -306,7 +317,8 @@ fn diff_unreadable_report(error: &ActualError) -> serde_json::Value {
     })
 }
 
-/// The `--json` result when there is nothing to judge.
+/// The `--json` result when there is nothing to judge. When everything was
+/// left out, `skipped_files` names each path and `left_out` gives its reason.
 fn not_checked_report(diff: &Diff) -> serde_json::Value {
     let skipped = diff.left_out();
     let mut report = serde_json::json!({
@@ -314,7 +326,7 @@ fn not_checked_report(diff: &Diff) -> serde_json::Value {
         "reason": if skipped.is_empty() { "empty_diff" } else { "files_skipped" },
         "detail": if skipped.is_empty() {
             "the diff is empty -- nothing to check"
-        } else if diff.not_utf8.is_empty() {
+        } else if diff.not_utf8.is_empty() && diff.gitlinks.is_empty() {
             "every changed file is too large to check"
         } else {
             "every changed file was left out of the check"
@@ -323,6 +335,7 @@ fn not_checked_report(diff: &Diff) -> serde_json::Value {
     });
     if !skipped.is_empty() {
         report["skipped_files"] = serde_json::json!(skipped);
+        report["left_out"] = serde_json::json!(diff.left_out_with_reasons());
     }
     report
 }
@@ -345,14 +358,22 @@ fn print_nothing_to_check(json: bool, diff: &Diff) {
     println!("{}", panel.render(width));
 }
 
-/// Direct mode's `--json`: the check, and beside it the files left out of the
-/// diff because their changes were too large to check or not UTF-8.
+/// Direct mode's `--json`: the check, and beside it what the diff left out
+/// and how much of the change was judged.
+///
+/// `skipped_files` lists the paths left out, as it always has; `left_out`
+/// lists the same paths in the same order, each with its
+/// [`LeftOutReason`]. Both are absent when nothing was left out.
+/// `coverage` is always present: see [`Coverage`].
 #[derive(serde::Serialize)]
 struct ImplJson<'a> {
     #[serde(flatten)]
     check: check_engine::CheckJson,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skipped_files: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    left_out: Vec<LeftOut<'a>>,
+    coverage: Coverage,
 }
 
 /// The diff text for direct-mode use: `--diff-file`, then an explicit stdin
@@ -439,8 +460,9 @@ fn working_tree_diff(root: &Path) -> Result<Diff, ActualError> {
     working_tree_diff_from(root, "HEAD")
 }
 
-/// A diff to judge, and the files left out of it: those whose changes were
-/// too large to check, and those whose text is not UTF-8.
+/// A diff to judge, and what was left out of it: files whose changes were too
+/// large to check or are not UTF-8, and repositories inside the working tree
+/// that the diff records only by their commit.
 #[derive(Debug)]
 pub(super) struct Diff {
     pub text: String,
@@ -448,16 +470,84 @@ pub(super) struct Diff {
     pub too_large_files: Vec<String>,
     /// Paths of files whose changes are not valid UTF-8, in diff order.
     pub not_utf8: Vec<String>,
+    /// Paths of nested repositories and submodules, in diff order. Git
+    /// records each as a gitlink (mode `160000`): its section carries only a
+    /// `Subproject commit` line, never the files inside it, so there is
+    /// nothing in it to judge. See [`is_gitlink`].
+    pub gitlinks: Vec<String>,
     /// Whether a file was left out for the size of the whole diff, rather
     /// than only for its own.
     pub too_large: bool,
 }
 
+/// Why a path was left out of the check, as `--json`'s `left_out` names it.
+/// Each reason is one list on [`Diff`], and [`Diff::left_out_with_reasons`]
+/// chains them in this order, so a new reason is a variant here and one more
+/// list there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LeftOutReason {
+    /// The file's changes, or the whole diff, were too large to check.
+    TooLarge,
+    /// The file's changes are not valid UTF-8 text.
+    NotUtf8,
+    /// A nested repository or submodule: the diff carries only its commit.
+    NestedRepository,
+}
+
+/// One path left out of the check, and why, in `--json`'s `left_out`.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+struct LeftOut<'a> {
+    path: &'a str,
+    reason: LeftOutReason,
+}
+
+/// How much of a change was handed to the judge, in `--json`'s `coverage`.
+///
+/// Both counts are of `diff --git` sections, the way [`read_diff`] and
+/// [`Diff::fit_parts`] split a diff, so a path changed in two sections (a
+/// file replaced by a submodule) counts twice. `judged_files` is the
+/// sections left in the text the rules were checked against;
+/// `changed_files` is those plus every path left out (see
+/// [`Diff::left_out`]). Whether the rules were then judged at all, and all
+/// of them, is `status` and `partial`, not this. Line counts are not given:
+/// a file too large to check is dropped as it is read, before its lines can
+/// be counted.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+struct Coverage {
+    changed_files: usize,
+    judged_files: usize,
+}
+
 impl Diff {
-    /// Every file left out, whatever the reason.
+    /// Every path left out, whatever the reason.
     fn left_out(&self) -> Vec<&str> {
-        let paths = self.too_large_files.iter().chain(&self.not_utf8);
-        paths.map(String::as_str).collect()
+        let entries = self.left_out_with_reasons();
+        entries.into_iter().map(|entry| entry.path).collect()
+    }
+
+    /// Every path left out, each with its reason, in the order of
+    /// [`LeftOutReason`].
+    fn left_out_with_reasons(&self) -> Vec<LeftOut<'_>> {
+        fn with(paths: &[String], reason: LeftOutReason) -> impl Iterator<Item = LeftOut<'_>> {
+            paths.iter().map(move |path| LeftOut { path, reason })
+        }
+        with(&self.too_large_files, LeftOutReason::TooLarge)
+            .chain(with(&self.not_utf8, LeftOutReason::NotUtf8))
+            .chain(with(&self.gitlinks, LeftOutReason::NestedRepository))
+            .collect()
+    }
+
+    /// How much of the change [`Self::text`] still holds: see [`Coverage`].
+    fn coverage(&self) -> Coverage {
+        let judged_files = crate::rules::scope::diff_sections(&self.text)
+            .iter()
+            .filter(|(section, _)| section.starts_with("diff --git "))
+            .count();
+        Coverage {
+            changed_files: judged_files + self.left_out().len(),
+            judged_files,
+        }
     }
 
     /// Leave out the largest files until the diff is judged in at most
@@ -489,7 +579,9 @@ const MAX_DIFF_BYTES: usize = 1024 * 1024;
 /// Read a diff, keeping it within [`MAX_DIFF_BYTES`] by leaving out whole
 /// files instead of refusing it: one lockfile or generated file must not stop
 /// the rest of the change from being checked. A file whose text is not UTF-8
-/// is left out the same way, and so named. A file over [`DIFF_PART_BYTES`]
+/// is left out the same way, and so named, as is a nested repository or
+/// submodule ([`is_gitlink`]), whose section holds nothing to judge. Neither
+/// counts against the budget. A file over [`DIFF_PART_BYTES`]
 /// by itself, too large for one judge call, goes as soon as it is; otherwise,
 /// as each file ends, the largest files go until the rest fits. Streamed, so
 /// no more than about twice the limit is held at once. Text before the first
@@ -522,14 +614,18 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
                   kept: &mut usize,
                   too_large: &mut bool|
      -> Result<(), ActualError> {
-        // A section that isn't UTF-8 is left out before it counts against the
-        // budget, so it can't push a valid file out.
+        // A section that isn't UTF-8, or is a gitlink, is left out before it
+        // counts against the budget, so it can't push a valid file out.
         let last = files.len().wrapping_sub(1);
         if let Some((_, section @ Section::Reading(_))) = files.last_mut() {
             let Section::Reading(bytes) = std::mem::replace(section, Section::NotUtf8) else {
                 unreachable!()
             };
             if let Ok(text) = String::from_utf8(bytes) {
+                if is_gitlink(&text) {
+                    *section = Section::Gitlink;
+                    return Ok(());
+                }
                 finished.push((text.len(), last));
                 *kept += text.len();
                 *section = Section::Text(text);
@@ -584,10 +680,12 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
         .map_err(|_| ActualError::ConfigError(format!("{source} is not valid UTF-8")))?;
     let mut skipped = Vec::new();
     let mut not_utf8 = Vec::new();
+    let mut gitlinks = Vec::new();
     for (path, section) in files {
         match section {
             Section::Text(section) => text.push_str(&section),
             Section::NotUtf8 => not_utf8.push(path),
+            Section::Gitlink => gitlinks.push(path),
             Section::TooLarge | Section::Reading(_) => skipped.push(path),
         }
     }
@@ -595,6 +693,7 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
         text,
         too_large_files: skipped,
         not_utf8,
+        gitlinks,
         too_large,
     })
 }
@@ -605,6 +704,27 @@ enum Section {
     Text(String),
     TooLarge,
     NotUtf8,
+    Gitlink,
+}
+
+/// Whether a file's section of a diff is a gitlink: a nested repository with
+/// a commit, or a submodule, added, removed or moved to another commit. Git
+/// says so in the header, before the first `---` or `@@` line, with mode
+/// `160000` (`new file mode 160000`, `deleted file mode 160000`, or the mode
+/// at the end of the `index` line), and the section's only change is its
+/// `Subproject commit` line. A header without modes, as from a hand-made
+/// diff, is never one.
+fn is_gitlink(section: &str) -> bool {
+    section
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.starts_with("--- ") && !line.starts_with("@@"))
+        .any(|line| {
+            matches!(
+                line,
+                "new file mode 160000" | "deleted file mode 160000" | "new mode 160000"
+            ) || (line.starts_with("index ") && line.ends_with(" 160000"))
+        })
 }
 
 /// The file a `diff --git` line names: the one name both sides share, read
@@ -646,7 +766,12 @@ fn skipped_note(diff: &Diff) -> Option<String> {
         "This file is not valid UTF-8 text, so it was left out.",
         "These files are not valid UTF-8 text, so they were left out.",
     );
-    let sentences: Vec<String> = size.into_iter().chain(text).collect();
+    let repositories = left_out_note(
+        &diff.gitlinks,
+        "This folder is a repository of its own, so the changes inside it weren't checked.",
+        "These folders are repositories of their own, so the changes inside them weren't checked.",
+    );
+    let sentences: Vec<String> = [size, text, repositories].into_iter().flatten().collect();
     (!sentences.is_empty()).then(|| sentences.join("\n"))
 }
 
@@ -1951,6 +2076,7 @@ mod tests {
             text: String::new(),
             too_large_files: skipped,
             not_utf8: Vec::new(),
+            gitlinks: Vec::new(),
             too_large,
         };
         let skipped: Vec<String> = (1..=12).map(|i| format!("gen{i:02}.txt")).collect();
@@ -2257,6 +2383,7 @@ mod tests {
                 "detail": "every changed file was left out of the check",
                 "documents_selected": 0,
                 "skipped_files": ["notes.txt"],
+                "left_out": [{"path": "notes.txt", "reason": "not_utf8"}],
             })
         );
     }
@@ -2284,6 +2411,146 @@ mod tests {
         let (digest, files) = turn_start_digests(repo.path(), "HEAD");
         assert!(digest.is_some());
         assert_eq!(files.keys().collect::<Vec<_>>(), vec!["service.rs"]);
+    }
+
+    /// A repository inside `parent` at `name`, with one commit.
+    fn repository_with_a_commit(parent: &StdPath, name: &str) -> PathBuf {
+        let dir = parent.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("lib.rs"), "fn nested() {}\n").unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "inner"]);
+        dir
+    }
+
+    /// A submodule's section from `git diff`: the pointer moved, and the
+    /// only change is the `Subproject commit` line.
+    const GITLINK_MOVED: &str = "diff --git a/vendor/lib b/vendor/lib\nindex 0bcbea2..fa1f64d 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit 0bcbea2a61752d56aee16b44a434fca40361ce4f\n+Subproject commit fa1f64d876f1ac62d7cd11b7fa5d83146a5c43fe\n";
+
+    /// A gitlink's section holds nothing to judge: it is left out of the
+    /// text, named, and given its reason; the files around it are kept.
+    #[test]
+    fn test_read_diff_leaves_out_a_gitlink_and_names_it() {
+        let input = format!("{GOOD_A}{GITLINK_MOVED}{GOOD_Z}");
+        let diff = read_diff(input.as_bytes(), "test").unwrap();
+        assert_eq!(diff.text, format!("{GOOD_A}{GOOD_Z}"));
+        assert_eq!(diff.gitlinks, vec!["vendor/lib"]);
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "This folder is a repository of its own, so the changes inside it weren't checked. Review it yourself: vendor/lib"
+        );
+        assert_eq!(
+            diff.left_out_with_reasons(),
+            vec![LeftOut {
+                path: "vendor/lib",
+                reason: LeftOutReason::NestedRepository
+            }]
+        );
+        assert_eq!(
+            diff.coverage(),
+            Coverage {
+                changed_files: 3,
+                judged_files: 2
+            }
+        );
+    }
+
+    /// Only the header's mode makes a gitlink: a file whose text says
+    /// `Subproject commit`, or a hand-made diff with no modes, is judged.
+    #[test]
+    fn test_is_gitlink_reads_the_mode_in_the_header_only() {
+        assert!(is_gitlink(GITLINK_MOVED));
+        assert!(is_gitlink(
+            "diff --git a/n b/n\nnew file mode 160000\nindex 0000000..0bcbea2\n--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+Subproject commit 0bcbea2\n"
+        ));
+        assert!(is_gitlink(
+            "diff --git a/n b/n\ndeleted file mode 160000\nindex 0bcbea2..0000000\n--- a/n\n+++ /dev/null\n@@ -1 +0,0 @@\n-Subproject commit 0bcbea2\n"
+        ));
+        assert!(!is_gitlink(
+            "diff --git a/n b/n\n--- a/n\n+++ b/n\n@@ -1 +1 @@\n-Subproject commit 0bcbea2\n+Subproject commit fa1f64d\n"
+        ));
+        assert!(!is_gitlink(
+            "diff --git a/notes.md b/notes.md\nindex 1111111..2222222 100644\n--- a/notes.md\n+++ b/notes.md\n@@ -1 +1 @@\n+index 0bcbea2..fa1f64d 160000\n"
+        ));
+    }
+
+    /// A nested repository with a commit reaches the diff only as its
+    /// commit. It is left out and named, and the rest is judged: one of the
+    /// two changed paths.
+    #[test]
+    fn test_working_tree_diff_leaves_out_a_nested_repository_with_a_commit() {
+        let repo = git_repo_with_baseline();
+        repository_with_a_commit(repo.path(), "vendor/lib");
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 1 }\n").unwrap();
+        let diff = working_tree_diff(repo.path()).unwrap();
+        assert!(diff.text.contains("service.rs"), "{}", diff.text);
+        assert!(!diff.text.contains("Subproject commit"), "{}", diff.text);
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "This folder is a repository of its own, so the changes inside it weren't checked. Review it yourself: vendor/lib"
+        );
+        assert_eq!(
+            diff.coverage(),
+            Coverage {
+                changed_files: 2,
+                judged_files: 1
+            }
+        );
+    }
+
+    /// A committed submodule whose commit moved is left out and named the
+    /// same way.
+    #[test]
+    fn test_working_tree_diff_leaves_out_a_submodule_whose_commit_moved() {
+        let repo = git_repo_with_baseline();
+        let inner = repository_with_a_commit(repo.path(), "vendor/lib");
+        run_git(repo.path(), &["add", "vendor/lib"]);
+        run_git(repo.path(), &["commit", "-q", "-m", "add vendor/lib"]);
+        std::fs::write(inner.join("lib.rs"), "fn nested() { 2 }\n").unwrap();
+        run_git(&inner, &["commit", "-q", "-am", "move"]);
+        let diff = working_tree_diff(repo.path()).unwrap();
+        assert_eq!(diff.text, "");
+        assert_eq!(diff.gitlinks, vec!["vendor/lib"]);
+        assert_eq!(diff.left_out(), vec!["vendor/lib"]);
+    }
+
+    /// When every change is a nested repository, nothing was judged: the
+    /// report says so and gives the reason, and direct mode exits 6.
+    #[test]
+    fn test_exec_direct_of_only_a_nested_repository_is_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let _no_claude = EnvGuard::set("CLAUDE_BINARY", "/nonexistent/path/to/claude");
+        let repo = git_repo_with_baseline();
+        repository_with_a_commit(repo.path(), "vendor/lib");
+
+        let diff = working_tree_diff(repo.path()).unwrap();
+        assert_eq!(diff.text, "");
+        assert_eq!(
+            not_checked_report(&diff),
+            serde_json::json!({
+                "status": "not_checked",
+                "reason": "files_skipped",
+                "detail": "every changed file was left out of the check",
+                "documents_selected": 0,
+                "skipped_files": ["vendor/lib"],
+                "left_out": [{"path": "vendor/lib", "reason": "nested_repository"}],
+            })
+        );
+
+        let diff_dir = tempdir().unwrap();
+        let only_gitlink = diff_dir.path().join("only-gitlink.diff");
+        std::fs::write(&only_gitlink, GITLINK_MOVED).unwrap();
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.diff_file = Some(only_gitlink);
+        args.no_rank = true;
+        for json in [false, true] {
+            args.json = json;
+            assert_eq!(exit_code_of(exec(&args)), 6, "json={json}");
+        }
     }
 
     /// A file that fits stays even when a larger one follows it: the
@@ -3750,6 +4017,65 @@ mod tests {
             notice.contains("not valid UTF-8") && notice.contains("notes.txt"),
             "{out:?}"
         );
+    }
+
+    /// A nested repository no more turns the check off than a file too
+    /// large: the rest is judged and denied, and the repository is named.
+    #[cfg(all(unix, feature = "telemetry"))]
+    #[test]
+    fn test_exec_hook_with_judges_the_rest_and_names_a_nested_repository() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); log_signing_key(); }\n",
+        )
+        .unwrap();
+        repository_with_a_commit(repo.path(), "vendor/lib");
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "followed", "span": "Sign every access token with RS256.", "reason": "uses RS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "conflicting", "span": "logs the key", "reason": "forbidden"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+
+        let out = stop(&args, "sess-impl-gitlink");
+
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(deny_reason(&out[0]).contains("R-A-002"), "{out:?}");
+        let notice = out[0]["systemMessage"].as_str().unwrap_or_default();
+        assert!(
+            notice.contains("repository of its own") && notice.contains("vendor/lib"),
+            "{out:?}"
+        );
+    }
+
+    /// Only a nested repository changed: nothing was judged, and the turn is
+    /// counted as not checked.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_counts_only_a_nested_repository_as_not_checked() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        repository_with_a_commit(repo.path(), "vendor/lib");
+
+        let (notice, count) = stop_and_count_not_checked(&mut base_args(), repo.path());
+
+        assert!(notice.ends_with("vendor/lib"), "{notice}");
+        assert_eq!(count, 1);
     }
 
     /// The implementation gate ranks before it judges, and `--no-rank` leaves

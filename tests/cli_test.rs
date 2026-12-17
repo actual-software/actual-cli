@@ -1743,6 +1743,39 @@ fn test_impl_check_direct_mode_reads_the_diff_from_diff_file() {
         .stdout(predicate::str::contains("Plan check").not());
 }
 
+/// `--json` names a submodule the diff carries only as its commit in
+/// `left_out`, with its reason, keeps it in `skipped_files`, and counts what
+/// was judged against what changed in `coverage`. The rest is still judged.
+#[cfg(unix)]
+#[test]
+fn test_impl_check_json_reports_left_out_and_coverage() {
+    let fixture = GovernedImplCheck::new("http://127.0.0.1:1");
+    let diff_dir = tempfile::tempdir().unwrap();
+    let diff_file = diff_dir.path().join("the.diff");
+    let gitlink = "diff --git a/vendor/lib b/vendor/lib\nindex 0bcbea2..fa1f64d 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit 0bcbea2a61752d56aee16b44a434fca40361ce4f\n+Subproject commit fa1f64d876f1ac62d7cd11b7fa5d83146a5c43fe\n";
+    std::fs::write(&diff_file, format!("{}{gitlink}", GovernedImplCheck::DIFF)).unwrap();
+
+    let output = fixture
+        .cmd()
+        .args(["--json", "--diff-file", diff_file.to_str().unwrap()])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(value["status"], "conforming", "{value}");
+    assert_eq!(value["skipped_files"], serde_json::json!(["vendor/lib"]));
+    assert_eq!(
+        value["left_out"],
+        serde_json::json!([{"path": "vendor/lib", "reason": "nested_repository"}])
+    );
+    assert_eq!(
+        value["coverage"],
+        serde_json::json!({"changed_files": 2, "judged_files": 1})
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn test_impl_check_direct_mode_reads_the_diff_from_stdin() {
