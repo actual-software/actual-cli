@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `actual impl-check` names a nested repository or submodule in a change, as "This folder is a repository of its own, so the changes inside it weren't checked. Review it yourself: vendor/lib", in direct mode and in the notice `--claude-hook` and `--codex-hook` print. Git records one as a single `Subproject commit` line and none of the files inside it, so there was nothing in it to judge; that line is no longer sent to the judge. With `--json`, a checked change adds `left_out`, which lists each path left out with its reason (`too_large`, `not_utf8` or `nested_repository`), beside `skipped_files`, which is unchanged, and `coverage`, as `{"changed_files": 2, "judged_files": 1}`, which counts the changed paths whose changes were judged. Before, a changed nested repository or submodule was left out without a word. See [actual impl-check](https://docs.actual.ai/cli/impl-check)
+
+### Changed
+- A change to `actual impl-check` made only of nested repositories or submodules is reported as not checked: direct mode exits 6, `--json` prints `"status": "not_checked"` with `"reason": "files_skipped"`, and `--claude-hook` and `--codex-hook` count the turn as not checked. Before, the judge was given only their `Subproject commit` lines, so such a change could pass without anything in it being checked. See [actual impl-check](https://docs.actual.ai/cli/impl-check)
+
 ## [0.24.0] - 2026-12-18
 
 ### Added
