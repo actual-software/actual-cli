@@ -145,12 +145,12 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     let mut diff = match resolve_direct_diff(args, &root) {
         Ok(diff) => diff,
         Err(e @ ActualError::ConfigError(_)) if !args.selection_only => {
-            return diff_unreadable(args.json, &e)
+            return diff_unreadable(args, &e)
         }
         Err(e) => return Err(e),
     };
     if diff.text.trim().is_empty() {
-        let write_res = print_nothing_to_check(args.json, &diff);
+        let write_res = print_nothing_to_check(args, &diff);
         // A change made only of left-out files is one nobody judged; an empty
         // one has nothing to judge, which fails only under `--strict`.
         // `--selection-only` never judges, so it keeps exit 0.
@@ -198,8 +198,8 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     )?;
 
     let width = term_size::terminal_width();
-    let write_res = if args.json {
-        let report = ImplJson {
+    let report = (args.json || args.report.is_some()).then(|| {
+        serde_json::to_value(ImplJson {
             check: check_json(&outcome, ArtifactKind::Diff).locate(
                 &rules_dir,
                 &root,
@@ -211,10 +211,16 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
             // against, so a run that judged nothing gives none.
             coverage: matches!(outcome, Outcome::Verdicts { .. })
                 .then(|| diff.coverage(&diff_text)),
-        };
+        })
+        .expect("impl check report is serializable — this is a programmer error")
+    });
+    if let Some(report) = &report {
+        write_report(args, report);
+    }
+    let write_res = if let (true, Some(report)) = (args.json, &report) {
         super::write_stdout(format_args!(
             "{}\n",
-            serde_json::to_string_pretty(&report)
+            serde_json::to_string_pretty(report)
                 .expect("impl check report is serializable — this is a programmer error")
         ))
     } else {
@@ -300,9 +306,11 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
 /// A diff that couldn't be read is a check that couldn't run: `--json` says
 /// so as `not_checked`, a panel run shows the error, and both exit
 /// [`check_engine::NOT_CHECKED_EXIT`] rather than a conflict's 1.
-fn diff_unreadable(json: bool, error: &ActualError) -> Result<(), ActualError> {
-    let written = if json {
-        super::write_stdout(format_args!("{}\n", diff_unreadable_report(error)))
+fn diff_unreadable(args: &ImplCheckArgs, error: &ActualError) -> Result<(), ActualError> {
+    let report = diff_unreadable_report(error);
+    write_report(args, &report);
+    let written = if args.json {
+        super::write_stdout(format_args!("{report}\n"))
     } else {
         eprintln!(
             "{}",
@@ -359,9 +367,11 @@ fn not_checked_report(diff: &Diff) -> serde_json::Value {
 /// the module doc), just a clean, exit-0 report distinct from
 /// `Outcome::NothingApplies` (which means "rules exist, but none apply to
 /// this material" — a different fact than "there is no material at all").
-fn print_nothing_to_check(json: bool, diff: &Diff) -> Result<(), ActualError> {
-    if json {
-        return super::write_stdout(format_args!("{}\n", not_checked_report(diff)));
+fn print_nothing_to_check(args: &ImplCheckArgs, diff: &Diff) -> Result<(), ActualError> {
+    let report = not_checked_report(diff);
+    write_report(args, &report);
+    if args.json {
+        return super::write_stdout(format_args!("{report}\n"));
     }
     let width = term_size::terminal_width();
     let panel = crate::cli::ui::panel::Panel::titled("Implementation check").separator();
@@ -370,6 +380,20 @@ fn print_nothing_to_check(json: bool, diff: &Diff) -> Result<(), ActualError> {
         None => panel.line("Nothing to check: the diff is empty."),
     };
     super::write_stdout(format_args!("{}\n", panel.render(width)))
+}
+
+/// Write `--report`'s Markdown for `report`, the value `--json` prints, when
+/// the run asked for one. A report that can't be written is said on stderr
+/// and leaves the exit code the check's own: the check ran, and a job that
+/// publishes the file finds it missing.
+fn write_report(args: &ImplCheckArgs, report: &serde_json::Value) {
+    let Some(path) = &args.report else { return };
+    if let Err(error) = std::fs::write(path, super::check_report::markdown(report)) {
+        eprintln!(
+            "warning: couldn't write the report to {}: {error}",
+            path.display()
+        );
+    }
 }
 
 /// Direct mode's `--json`: the check, and beside it what the diff left out
@@ -1999,6 +2023,7 @@ mod tests {
             runner: None,
             model: None,
             json: false,
+            report: None,
             strict: false,
             rebuild: false,
             max_rounds: DEFAULT_MAX_ROUNDS,
