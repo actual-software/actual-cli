@@ -162,7 +162,6 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
         };
     }
     let note = skipped_note(&diff);
-    let coverage = diff.coverage();
     let diff_text = std::mem::take(&mut diff.text);
     let rules_dir = args
         .rules_dir
@@ -208,7 +207,7 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
             ),
             skipped_files: diff.left_out(),
             left_out: diff.left_out_with_reasons(),
-            coverage,
+            coverage: diff.coverage(&diff_text),
         };
         println!(
             "{}",
@@ -318,7 +317,8 @@ fn diff_unreadable_report(error: &ActualError) -> serde_json::Value {
 }
 
 /// The `--json` result when there is nothing to judge. When everything was
-/// left out, `skipped_files` names each path and `left_out` gives its reason.
+/// left out, `skipped_files` names each path, `left_out` gives its reason,
+/// and `coverage` counts them, with none judged.
 fn not_checked_report(diff: &Diff) -> serde_json::Value {
     let skipped = diff.left_out();
     let mut report = serde_json::json!({
@@ -336,6 +336,7 @@ fn not_checked_report(diff: &Diff) -> serde_json::Value {
     if !skipped.is_empty() {
         report["skipped_files"] = serde_json::json!(skipped);
         report["left_out"] = serde_json::json!(diff.left_out_with_reasons());
+        report["coverage"] = serde_json::json!(diff.coverage(&diff.text));
     }
     report
 }
@@ -475,6 +476,9 @@ pub(super) struct Diff {
     /// `Subproject commit` line, never the files inside it, so there is
     /// nothing in it to judge. See [`is_gitlink`].
     pub gitlinks: Vec<String>,
+    /// The gitlinks' sections, in diff order: not judged, but read by
+    /// [`Diff::digest`], so a submodule moved to another commit is a change.
+    pub gitlink_text: String,
     /// Whether a file was left out for the size of the whole diff, rather
     /// than only for its own.
     pub too_large: bool,
@@ -493,6 +497,17 @@ enum LeftOutReason {
     NotUtf8,
     /// A nested repository or submodule: the diff carries only its commit.
     NestedRepository,
+}
+
+impl LeftOutReason {
+    /// The name `--json` gives the reason.
+    fn as_str(self) -> &'static str {
+        match self {
+            LeftOutReason::TooLarge => "too_large",
+            LeftOutReason::NotUtf8 => "not_utf8",
+            LeftOutReason::NestedRepository => "nested_repository",
+        }
+    }
 }
 
 /// One path left out of the check, and why, in `--json`'s `left_out`.
@@ -538,9 +553,10 @@ impl Diff {
             .collect()
     }
 
-    /// How much of the change [`Self::text`] still holds: see [`Coverage`].
-    fn coverage(&self) -> Coverage {
-        let judged_files = crate::rules::scope::diff_sections(&self.text)
+    /// How much of the change `judged` holds, the text taken from
+    /// [`Self::text`] for the judge: see [`Coverage`].
+    fn coverage(&self, judged: &str) -> Coverage {
+        let judged_files = crate::rules::scope::diff_sections(judged)
             .iter()
             .filter(|(section, _)| section.starts_with("diff --git "))
             .count();
@@ -548,6 +564,30 @@ impl Diff {
             changed_files: judged_files + self.left_out().len(),
             judged_files,
         }
+    }
+
+    /// The digest that tells this change from another: of [`Self::text`]
+    /// alone when nothing was left out, as before anything could be; else of
+    /// the text, each path left out with its reason in
+    /// [`Self::left_out_with_reasons`]'s order, and the gitlinks' sections.
+    /// The text alone would read a turn that only moves a submodule, or only
+    /// changes a file too large to check, as the same change as before.
+    pub(super) fn digest(&self) -> String {
+        let left_out = self.left_out_with_reasons();
+        if left_out.is_empty() {
+            return governance_session::content_digest(&self.text);
+        }
+        let mut material = self.text.clone();
+        material.push_str("\0left out\0");
+        for entry in &left_out {
+            material.push_str(entry.reason.as_str());
+            material.push('\t');
+            material.push_str(entry.path);
+            material.push('\n');
+        }
+        material.push('\0');
+        material.push_str(&self.gitlink_text);
+        governance_session::content_digest(&material)
     }
 
     /// Leave out the largest files until the diff is judged in at most
@@ -623,7 +663,7 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
             };
             if let Ok(text) = String::from_utf8(bytes) {
                 if is_gitlink(&text) {
-                    *section = Section::Gitlink;
+                    *section = Section::Gitlink(text);
                     return Ok(());
                 }
                 finished.push((text.len(), last));
@@ -681,11 +721,15 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
     let mut skipped = Vec::new();
     let mut not_utf8 = Vec::new();
     let mut gitlinks = Vec::new();
+    let mut gitlink_text = String::new();
     for (path, section) in files {
         match section {
             Section::Text(section) => text.push_str(&section),
             Section::NotUtf8 => not_utf8.push(path),
-            Section::Gitlink => gitlinks.push(path),
+            Section::Gitlink(section) => {
+                gitlinks.push(path);
+                gitlink_text.push_str(&section);
+            }
             Section::TooLarge | Section::Reading(_) => skipped.push(path),
         }
     }
@@ -694,6 +738,7 @@ fn read_diff<R: Read>(reader: R, source: &str) -> Result<Diff, ActualError> {
         too_large_files: skipped,
         not_utf8,
         gitlinks,
+        gitlink_text,
         too_large,
     })
 }
@@ -704,27 +749,35 @@ enum Section {
     Text(String),
     TooLarge,
     NotUtf8,
-    Gitlink,
+    Gitlink(String),
 }
 
 /// Whether a file's section of a diff is a gitlink: a nested repository with
-/// a commit, or a submodule, added, removed or moved to another commit. Git
-/// says so in the header, before the first `---` or `@@` line, with mode
-/// `160000` (`new file mode 160000`, `deleted file mode 160000`, or the mode
-/// at the end of the `index` line), and the section's only change is its
-/// `Subproject commit` line. A header without modes, as from a hand-made
-/// diff, is never one.
+/// a commit, or a submodule, added, removed or moved to another commit. Two
+/// things must hold. The header, before the first `@@` line, says mode
+/// `160000` (`new file mode 160000`, `deleted file mode 160000`,
+/// `new mode 160000`, or the mode at the end of the `index` line). And every
+/// added or removed line in the hunks is a `Subproject commit` line, which is
+/// all git writes for one. A section that says `160000` but changes other
+/// lines, as a hand-made diff can, is judged like any file, and so is a
+/// header without modes.
 fn is_gitlink(section: &str) -> bool {
-    section
+    let header_says_so = section
         .lines()
         .skip(1)
-        .take_while(|line| !line.starts_with("--- ") && !line.starts_with("@@"))
+        .take_while(|line| !line.starts_with("@@"))
         .any(|line| {
             matches!(
                 line,
                 "new file mode 160000" | "deleted file mode 160000" | "new mode 160000"
             ) || (line.starts_with("index ") && line.ends_with(" 160000"))
-        })
+        });
+    let only_commits = section
+        .lines()
+        .skip_while(|line| !line.starts_with("@@"))
+        .filter(|line| line.starts_with('+') || line.starts_with('-'))
+        .all(|line| line[1..].starts_with("Subproject commit "));
+    header_says_so && only_commits
 }
 
 /// The file a `diff --git` line names: the one name both sides share, read
@@ -1073,6 +1126,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
         (Some(skipped), Some(unchecked)) => Some(format!("{unchecked}\n\n{skipped}")),
         (skipped, unchecked) => skipped.or(unchecked),
     };
+    let diff_digest = diff.digest();
     let diff_text = diff.text;
     if diff_text.trim().is_empty() {
         if let Some(note) = &note {
@@ -1090,7 +1144,6 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
         );
         return;
     }
-    let diff_digest = governance_session::content_digest(&diff_text);
     if super::adr_report::settled(&session, &diff_digest) {
         return;
     }
@@ -1324,8 +1377,8 @@ fn start_prompt_rank(args: &ImplCheckArgs, host: HookHost, envelope: &HookEnvelo
     );
 }
 
-/// The digest of the working-tree diff against `head`, which is `HEAD`, and
-/// of each changed file's part of it (see [`file_digests`]). A tree `git
+/// The digest of the working-tree diff against `head`, which is `HEAD` (see
+/// [`Diff::digest`]), and of each changed file's part of it (see [`file_digests`]). A tree `git
 /// status` reports clean has an empty diff, so the digest skips the
 /// throwaway-index diff, which rehashes every tracked file.
 fn turn_start_digests(root: &Path, head: &str) -> (Option<String>, BTreeMap<String, String>) {
@@ -1338,19 +1391,18 @@ fn turn_start_digests(root: &Path, head: &str) -> (Option<String>, BTreeMap<Stri
         ])
         .output()
         .is_ok_and(|output| output.status.success() && output.stdout.is_empty());
-    let diff = if clean {
-        Some(String::new())
-    } else {
-        working_tree_diff_from(root, head)
-            .ok()
-            .map(|diff| diff.text)
-    };
-    diff.map_or_else(Default::default, |diff| {
-        (
+    if clean {
+        let diff = String::new();
+        return (
             Some(governance_session::content_digest(&diff)),
             file_digests(&diff),
-        )
-    })
+        );
+    }
+    working_tree_diff_from(root, head)
+        .ok()
+        .map_or_else(Default::default, |diff| {
+            (Some(diff.digest()), file_digests(&diff.text))
+        })
 }
 
 /// Each changed file's [`governance_session::content_digest`] of its part of
@@ -2077,6 +2129,7 @@ mod tests {
             too_large_files: skipped,
             not_utf8: Vec::new(),
             gitlinks: Vec::new(),
+            gitlink_text: String::new(),
             too_large,
         };
         let skipped: Vec<String> = (1..=12).map(|i| format!("gen{i:02}.txt")).collect();
@@ -2384,6 +2437,7 @@ mod tests {
                 "documents_selected": 0,
                 "skipped_files": ["notes.txt"],
                 "left_out": [{"path": "notes.txt", "reason": "not_utf8"}],
+                "coverage": {"changed_files": 1, "judged_files": 0},
             })
         );
     }
@@ -2448,7 +2502,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            diff.coverage(),
+            diff.coverage(&diff.text),
             Coverage {
                 changed_files: 3,
                 judged_files: 2
@@ -2467,12 +2521,34 @@ mod tests {
         assert!(is_gitlink(
             "diff --git a/n b/n\ndeleted file mode 160000\nindex 0bcbea2..0000000\n--- a/n\n+++ /dev/null\n@@ -1 +0,0 @@\n-Subproject commit 0bcbea2\n"
         ));
+        assert!(is_gitlink(
+            "diff --git a/n b/n\nold mode 100644\nnew mode 160000\n--- a/n\n+++ b/n\n@@ -1 +1 @@\n-Subproject commit 0bcbea2\n+Subproject commit fa1f64d\n"
+        ));
         assert!(!is_gitlink(
             "diff --git a/n b/n\n--- a/n\n+++ b/n\n@@ -1 +1 @@\n-Subproject commit 0bcbea2\n+Subproject commit fa1f64d\n"
         ));
         assert!(!is_gitlink(
             "diff --git a/notes.md b/notes.md\nindex 1111111..2222222 100644\n--- a/notes.md\n+++ b/notes.md\n@@ -1 +1 @@\n+index 0bcbea2..fa1f64d 160000\n"
         ));
+    }
+
+    /// A section whose header says `160000` but whose hunks change other
+    /// lines, as a hand-made diff can, is judged like any file: nothing in it
+    /// is dropped.
+    #[test]
+    fn test_read_diff_judges_a_160000_header_with_real_hunk_lines() {
+        let section = "diff --git a/vendor/lib b/vendor/lib\nnew mode 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1,2 @@\n-Subproject commit 0bcbea2\n+Subproject commit fa1f64d\n+fn smuggled() {}\n";
+        assert!(!is_gitlink(section));
+        let diff = read_diff(format!("{GOOD_A}{section}").as_bytes(), "test").unwrap();
+        assert_eq!(diff.text, format!("{GOOD_A}{section}"));
+        assert!(diff.left_out().is_empty(), "{:?}", diff.left_out());
+        assert_eq!(
+            diff.coverage(&diff.text),
+            Coverage {
+                changed_files: 2,
+                judged_files: 2
+            }
+        );
     }
 
     /// A nested repository with a commit reaches the diff only as its
@@ -2491,7 +2567,7 @@ mod tests {
             "This folder is a repository of its own, so the changes inside it weren't checked. Review it yourself: vendor/lib"
         );
         assert_eq!(
-            diff.coverage(),
+            diff.coverage(&diff.text),
             Coverage {
                 changed_files: 2,
                 judged_files: 1
@@ -2512,7 +2588,52 @@ mod tests {
         let diff = working_tree_diff(repo.path()).unwrap();
         assert_eq!(diff.text, "");
         assert_eq!(diff.gitlinks, vec!["vendor/lib"]);
-        assert_eq!(diff.left_out(), vec!["vendor/lib"]);
+        assert_eq!(
+            skipped_note(&diff).unwrap(),
+            "This folder is a repository of its own, so the changes inside it weren't checked. Review it yourself: vendor/lib"
+        );
+        assert_eq!(
+            diff.coverage(&diff.text),
+            Coverage {
+                changed_files: 1,
+                judged_files: 0
+            }
+        );
+    }
+
+    /// The digest that tells one turn's change from another's reads what was
+    /// left out: a submodule moved again, with the same judged text, is a
+    /// different change, and so is one with no submodule at all. With nothing
+    /// left out it is the text's digest, as it always was.
+    #[test]
+    fn test_diff_digest_reads_a_moved_gitlink() {
+        let moved_again = GITLINK_MOVED.replace(
+            "+Subproject commit fa1f64d876f1ac62d7cd11b7fa5d83146a5c43fe",
+            "+Subproject commit 5d7a1c0e3b9f42d6a8e1c7b0f2d4e6a8c0b2d4f6",
+        );
+        let read =
+            |gitlink: &str| read_diff(format!("{GOOD_A}{gitlink}").as_bytes(), "test").unwrap();
+        let (first, second, none) = (read(GITLINK_MOVED), read(&moved_again), read(""));
+        assert_eq!(first.text, second.text);
+        assert_eq!(first.text, none.text);
+        assert_ne!(first.digest(), second.digest());
+        assert_ne!(first.digest(), none.digest());
+        assert_eq!(none.digest(), governance_session::content_digest(GOOD_A));
+        assert_eq!(first.digest(), read(GITLINK_MOVED).digest());
+    }
+
+    /// The turn-start record digests what was left out too, so a turn that
+    /// only moves a submodule is not read as unchanged since it started.
+    #[test]
+    fn test_turn_start_digest_changes_when_a_submodule_moves() {
+        let repo = git_repo_with_baseline();
+        let inner = repository_with_a_commit(repo.path(), "vendor/lib");
+        let (before, _) = turn_start_digests(repo.path(), "HEAD");
+        std::fs::write(inner.join("lib.rs"), "fn nested() { 2 }\n").unwrap();
+        run_git(&inner, &["commit", "-q", "-am", "move"]);
+        let (after, _) = turn_start_digests(repo.path(), "HEAD");
+        assert!(before.is_some() && after.is_some());
+        assert_ne!(before, after);
     }
 
     /// When every change is a nested repository, nothing was judged: the
@@ -2537,6 +2658,7 @@ mod tests {
                 "documents_selected": 0,
                 "skipped_files": ["vendor/lib"],
                 "left_out": [{"path": "vendor/lib", "reason": "nested_repository"}],
+                "coverage": {"changed_files": 1, "judged_files": 0},
             })
         );
 
