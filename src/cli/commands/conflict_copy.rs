@@ -580,6 +580,9 @@ pub(super) enum NotChecked {
     /// No runner was available; the name is the one the config pins, if any.
     NoRunner(Option<String>),
     TimedOut,
+    /// The runner's provider refused the call for too many requests, such as
+    /// `codex exec`'s "429 Too Many Requests" on a ChatGPT sign-in.
+    RateLimited,
     Failed,
 }
 
@@ -590,10 +593,23 @@ impl NotChecked {
         let prefix = timed_out.split(" after").next().unwrap_or(&timed_out);
         if reason.starts_with(prefix) {
             NotChecked::TimedOut
+        } else if is_rate_limit(reason) {
+            NotChecked::RateLimited
         } else {
             NotChecked::Failed
         }
     }
+}
+
+/// Whether a failed check's error text says the provider rate-limited the
+/// call: "Too Many Requests" (HTTP 429, as `codex exec` prints it) or "rate
+/// limit(ed)" (as the `anthropic-api` runner words it after its retries). A
+/// bare "429" isn't enough, since a path or an id can hold it.
+fn is_rate_limit(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    ["too many requests", "rate limit", "rate-limit", "ratelimit"]
+        .iter()
+        .any(|needle| reason.contains(needle))
 }
 
 /// What the user reads when a check couldn't run: that nothing was checked or
@@ -625,6 +641,12 @@ pub(super) fn not_checked(kind: ArtifactKind, host: HookHost, cause: &NotChecked
         NotChecked::TimedOut => (
             "the check took too long".to_string(),
             "Send another message to check again.".to_string(),
+        ),
+        NotChecked::RateLimited => (
+            "the runner's provider is rate-limiting requests".to_string(),
+            format!(
+                "Wait a few minutes before your next message, or choose another runner with {choose}."
+            ),
         ),
         NotChecked::Failed => (
             "the check didn't finish".to_string(),
@@ -1017,6 +1039,37 @@ mod tests {
             NotChecked::of_failure("Runner failed: boom"),
             NotChecked::Failed
         );
+        // A rate limit, as codex exec and the anthropic-api runner word it,
+        // names the limit and doesn't send the user straight back into it.
+        for reason in [
+            "Runner failed: ERROR: exceeded retry limit, last status: 429 Too Many Requests",
+            "Anthropic API rate limited after 3 retries",
+            "openai-api: Rate-Limit reached for requests",
+        ] {
+            assert_eq!(
+                NotChecked::of_failure(reason),
+                NotChecked::RateLimited,
+                "{reason}"
+            );
+        }
+        // A bare 429 elsewhere in the text is not a rate limit.
+        assert_eq!(
+            NotChecked::of_failure("Runner failed: exit 1 in /tmp/run-429/judge"),
+            NotChecked::Failed
+        );
+        // A timeout stays a timeout, even if its text also mentions a limit.
+        assert_eq!(
+            NotChecked::of_failure(&format!(
+                "{} (rate limit)",
+                crate::error::ActualError::RunnerTimeout { seconds: 90 }
+            )),
+            NotChecked::TimedOut
+        );
+        let limited = text(HookHost::Codex, NotChecked::RateLimited);
+        assert!(limited.ends_with(
+            "the runner's provider is rate-limiting requests. Nothing was blocked. Wait a few minutes before your next message, or choose another runner with `actual config set runner <name>` (`actual runners` lists them)."
+        ), "{limited}");
+        assert!(!limited.contains("Send another message"));
         assert!(
             not_checked(ArtifactKind::Plan, HookHost::Claude, &NotChecked::Failed).starts_with(
                 "Actual couldn't check this plan against your ADRs: the check didn't finish."
