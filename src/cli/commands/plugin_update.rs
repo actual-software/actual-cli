@@ -9,7 +9,9 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
+use crate::child_limit::{self, Ended};
 use crate::cli::args::{PluginAction, PluginAgent, PluginArgs, PluginUpdateArgs};
 use crate::cli::commands::auto_update;
 use crate::error::ActualError;
@@ -18,6 +20,12 @@ use crate::error::ActualError;
 pub(crate) const PLUGIN_ID: &str = "actual@actual-ai";
 const MARKETPLACE: &str = "actual-ai";
 
+/// How long one of an agent's plugin commands may run, such as
+/// `claude plugin update`, before it's stopped as timed out.
+pub(crate) const AGENT_STEP_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// How long an agent may take to list its plugins or marketplaces.
+pub(crate) const QUERY_LIMIT: Duration = Duration::from_secs(60);
+
 /// What `actual plugin update` reads from the machine it runs on.
 pub(crate) struct Setup {
     /// The `PATH` the agents' commands are found on.
@@ -25,16 +33,31 @@ pub(crate) struct Setup {
     /// Where they run: the config directory, never the repository a hook
     /// started in.
     pub(crate) dir: PathBuf,
+    /// How long each update command may run: [`AGENT_STEP_LIMIT`].
+    pub(crate) step_limit: Duration,
+    /// How long a plugin or marketplace list may take: [`QUERY_LIMIT`].
+    pub(crate) query_limit: Duration,
 }
 
 pub fn exec(args: &PluginArgs) -> Result<(), ActualError> {
     let setup = Setup {
         path: std::env::var_os("PATH").unwrap_or_default(),
         dir: crate::config::paths::config_dir()?,
+        step_limit: AGENT_STEP_LIMIT,
+        query_limit: QUERY_LIMIT,
     };
     let PluginAction::Update(args) = &args.action;
-    // Wait for any `actual update --auto` running, which edits the same files.
-    let _lock = auto_update::lock(&setup.dir, &mut std::io::stderr());
+    // Wait for any `actual update --auto` running, which edits the same files,
+    // for at most `--wait` seconds.
+    let _lock = auto_update::lock(
+        &setup.dir,
+        Duration::from_secs(args.wait),
+        &mut std::io::stderr(),
+    )?;
+    // Holding it, say what this run is doing, for another one that waits.
+    let _doing = _lock
+        .as_ref()
+        .map(|_| auto_update::Doing::start(&setup.dir, "updating the Actual plugin"));
     update(
         &setup,
         args,
@@ -74,13 +97,14 @@ const CODEX_ADD: [&str; 3] = ["plugin", "add", PLUGIN_ID];
 /// Whether Codex's marketplace for the plugin was added from a local
 /// directory rather than a Git repository.
 fn local_marketplace(setup: &Setup, bin: &Path) -> bool {
-    let Ok(output) = std::process::Command::new(bin)
+    let mut command = std::process::Command::new(bin);
+    command
         .args(["plugin", "marketplace", "list", "--json"])
         .current_dir(&setup.dir)
         .env("PATH", &setup.path)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+        .stderr(Stdio::null());
+    let Ok(Ended::Done(output)) = child_limit::output_within(&mut command, setup.query_limit)
     else {
         return false;
     };
@@ -178,18 +202,20 @@ pub(crate) fn update_agent(
     // The agent's own output goes to stderr, so stdout carries only actual's
     // line below, and `update --auto` prints nothing there.
     let run = |step: &[&str]| {
-        std::process::Command::new(bin)
+        let mut command = std::process::Command::new(bin);
+        command
             .args(step)
             .current_dir(&setup.dir)
             .env("PATH", &setup.path)
             .stdin(Stdio::null())
-            .stdout(std::io::stderr())
-            .status()
-            .map_err(|e| ActualError::PluginUpdate {
+            .stdout(std::io::stderr());
+        child_limit::status_within(&mut command, setup.step_limit).map_err(|e| {
+            ActualError::PluginUpdate {
                 message: format!("Couldn't run {}: {e}", bin.display()),
                 hint: None,
                 code: 1,
-            })
+            }
+        })
     };
     // A Codex marketplace added from a local directory has no Git snapshot
     // to upgrade; adding the plugin again installs its new version.
@@ -199,14 +225,29 @@ pub(crate) fn update_agent(
         steps(agent)
     };
     for step in steps {
-        let status = run(&step)?;
+        let shown = format!("{} {}", agent_name(agent), step.join(" "));
+        auto_update::doing(
+            &setup.dir,
+            &format!("running {shown} to update the Actual plugin in {label}"),
+        );
+        let status = match run(&step)? {
+            Ended::Done(status) => status,
+            Ended::TimedOut => {
+                return Err(ActualError::PluginUpdate {
+                    message: format!(
+                        "{shown} took longer than {} and was stopped, so the Actual plugin in {label} wasn't updated.",
+                        child_limit::shown_limit(setup.step_limit)
+                    ),
+                    hint: Some(
+                        "Check your network connection, then try again.".to_string(),
+                    ),
+                    code: 1,
+                });
+            }
+        };
         if !status.success() {
             return Err(ActualError::PluginUpdate {
-                message: format!(
-                    "{} {} failed, so the Actual plugin in {label} wasn't updated.",
-                    agent_name(agent),
-                    step.join(" ")
-                ),
+                message: format!("{shown} failed, so the Actual plugin in {label} wasn't updated."),
                 hint: Some("Fix the problem it reported above, then try again.".to_string()),
                 code: status.code().unwrap_or(1),
             });
@@ -248,15 +289,15 @@ impl Installed {
 
 /// Ask the agent's plugin list whether it has the plugin.
 pub(crate) fn installed(setup: &Setup, agent: PluginAgent, bin: &Path) -> Installed {
-    let output = std::process::Command::new(bin)
+    let mut command = std::process::Command::new(bin);
+    command
         .args(["plugin", "list", "--json"])
         .current_dir(&setup.dir)
         .env("PATH", &setup.path)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    match output {
-        Ok(output) if output.status.success() => parse_list(agent, &output.stdout),
+        .stderr(Stdio::null());
+    match child_limit::output_within(&mut command, setup.query_limit) {
+        Ok(Ended::Done(output)) if output.status.success() => parse_list(agent, &output.stdout),
         _ => Installed::Unknown,
     }
 }
@@ -336,6 +377,12 @@ mod tests {
         /// `updated` instead, when given. `fail` makes every update step exit
         /// with that status.
         fn tool(&self, tool: &str, list: &str, updated: Option<&str>, fail: Option<i32>) {
+            let fail = fail.map_or(String::new(), |code| format!("exit {code}"));
+            self.tool_with(tool, list, updated, &fail);
+        }
+
+        /// As [`Fake::tool`], with `step` run first in each update step.
+        fn tool_with(&self, tool: &str, list: &str, updated: Option<&str>, step: &str) {
             let dir = self.bin.path();
             std::fs::write(dir.join(format!("{tool}.list")), list).unwrap();
             if let Some(updated) = updated {
@@ -347,12 +394,11 @@ mod tests {
 d="{dir}"
 echo "$PWD $*" >> "$d/{tool}.log"
 if [ "$*" = "plugin list --json" ]; then /bin/cat "$d/{tool}.list"; exit 0; fi
-{fail}
+{step}
 [ -f "$d/{tool}.updated" ] && /bin/cp "$d/{tool}.updated" "$d/{tool}.list"
 exit 0
 "#,
                 dir = dir.display(),
-                fail = fail.map_or(String::new(), |code| format!("exit {code}")),
             );
             write_executable_script(&dir.join(tool), script.as_bytes());
             wait_until_runnable(&dir.join(tool));
@@ -370,12 +416,14 @@ exit 0
             Setup {
                 path: self.bin.path().as_os_str().to_owned(),
                 dir: self.home.path().to_path_buf(),
+                step_limit: AGENT_STEP_LIMIT,
+                query_limit: QUERY_LIMIT,
             }
         }
 
         fn run(&self, agent: Option<PluginAgent>) -> (Result<(), ActualError>, String) {
             let mut out = Vec::new();
-            let args = PluginUpdateArgs { agent };
+            let args = PluginUpdateArgs { agent, wait: 300 };
             let result = update(&self.setup(), &args, None, &mut out);
             (result, String::from_utf8(out).unwrap())
         }
@@ -551,6 +599,69 @@ exit 0
     }
 
     #[test]
+    fn stops_a_step_that_passes_its_limit_and_names_it() {
+        let fake = Fake::new();
+        fake.tool_with("claude", &claude_list("1.13.2"), None, "/bin/sleep 30");
+        let mut setup = fake.setup();
+        setup.step_limit = Duration::from_secs(1);
+        let args = PluginUpdateArgs {
+            agent: Some(PluginAgent::Claude),
+            wait: 300,
+        };
+
+        let started = std::time::Instant::now();
+        let err = update(&setup, &args, None, &mut Vec::new()).unwrap_err();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "it waited for the step"
+        );
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(
+            err.to_string(),
+            "claude plugin marketplace update actual-ai took longer than 1 second and was stopped, so the Actual plugin in Claude Code wasn't updated."
+        );
+        assert!(err.hint().is_some());
+        // The list, then the step that was stopped; the next step never ran.
+        assert_eq!(fake.log("claude").len(), 2);
+        // A command waiting for the lock is told which step this run is on.
+        assert_eq!(
+            std::fs::read_to_string(fake.home.path().join("auto-update.status")).unwrap(),
+            "running claude plugin marketplace update actual-ai to update the Actual plugin in Claude Code"
+        );
+    }
+
+    #[test]
+    fn an_agent_whose_plugin_list_hangs_is_asked_anyway() {
+        let fake = Fake::new();
+        fake.tool(
+            "codex",
+            &codex_list("1.13.2"),
+            Some(&codex_list("1.14.0")),
+            None,
+        );
+        let codex = fake.bin.path().join("codex");
+        let script = std::fs::read_to_string(&codex).unwrap().replace(
+            r#"if [ "$*" = "plugin list --json" ]; then"#,
+            r#"if [ "$*" = "plugin list --json" ]; then /bin/sleep 30;"#,
+        );
+        write_executable_script(&codex, script.as_bytes());
+        wait_until_runnable(&codex);
+        let mut setup = fake.setup();
+        setup.query_limit = Duration::from_secs(1);
+
+        let started = std::time::Instant::now();
+        assert_eq!(
+            installed(&setup, PluginAgent::Codex, &codex),
+            Installed::Unknown
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "it waited for the list"
+        );
+    }
+
+    #[test]
     fn reports_a_command_that_cannot_start() {
         let fake = Fake::new();
         let broken = fake.bin.path().join("codex");
@@ -711,7 +822,10 @@ esac
         let _config = EnvGuard::set("ACTUAL_CONFIG_DIR", fake.home.path().to_str().unwrap());
         let _path = EnvGuard::set("PATH", "");
         let update = PluginArgs {
-            action: PluginAction::Update(PluginUpdateArgs { agent: None }),
+            action: PluginAction::Update(PluginUpdateArgs {
+                agent: None,
+                wait: 300,
+            }),
         };
         assert_eq!(exec(&update).unwrap_err().exit_code(), 2);
     }

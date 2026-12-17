@@ -42,6 +42,11 @@ const SMALL_FILE_TIMEOUT: Duration = Duration::from_secs(30);
 const SMALL_FILE_LIMIT: u64 = 64 * 1024;
 const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(600);
 const ARCHIVE_LIMIT: u64 = 256 * 1024 * 1024;
+/// How long one package manager command may run for `actual update --auto`,
+/// such as `brew update`, before it's stopped as timed out.
+const TOOL_STEP_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// How long the upgraded binary may take to report its version.
+const VERSION_LIMIT: Duration = Duration::from_secs(30);
 
 const REPORT_HINT: &str = "Report it at https://github.com/actual-software/actual-cli/security";
 
@@ -79,6 +84,10 @@ struct Setup<'a> {
     /// The latest release, when `actual update --auto` just looked it up, so
     /// it isn't asked for twice.
     latest: Option<&'a str>,
+    /// How long each package manager command may run: [`TOOL_STEP_LIMIT`]
+    /// for `actual update --auto`, which runs with no one watching. `None`
+    /// for a person running `actual self-update`, who can stop it.
+    step_limit: Option<Duration>,
 }
 
 pub fn exec(args: &SelfUpdateArgs) -> Result<(), ActualError> {
@@ -123,6 +132,7 @@ fn exec_with(yes: bool, auto: Option<&str>, out: &mut dyn Write) -> Result<(), A
         yes,
         below_minimum: minimum.is_some_and(|m| update_check::is_newer(&m, CURRENT_VERSION)),
         latest: auto,
+        step_limit: auto.map(|_| TOOL_STEP_LIMIT),
     };
     run(&setup, out, &mut std::io::stderr())
 }
@@ -518,20 +528,25 @@ fn pnpm_installed(root: &Path, exe: &Path) -> bool {
         .any(|binary| binary == exe)
 }
 
-/// Runs `tool` with `args` in `dir`, with no input, for its output.
+/// Runs `tool` with `args` in `dir`, with no input, for its output; `None`
+/// when it can't run or is still running after [`TOOL_STEP_LIMIT`].
 fn tool_output(
     tool: &str,
     args: &[&str],
     dir: &Path,
     path: &OsStr,
 ) -> Option<std::process::Output> {
-    std::process::Command::new(tool)
+    let mut command = std::process::Command::new(tool);
+    command
         .args(args)
         .current_dir(dir)
         .env("PATH", path)
         .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
+        .stderr(std::process::Stdio::null());
+    match crate::child_limit::output_within(&mut command, TOOL_STEP_LIMIT).ok()? {
+        crate::child_limit::Ended::Done(output) => Some(output),
+        crate::child_limit::Ended::TimedOut => None,
+    }
 }
 
 /// bun doesn't run a package's install script until it's trusted, and the
@@ -645,12 +660,37 @@ fn delegate(
         if !setup.interactive {
             command.stdout(std::io::stderr());
         }
-        let status = command.status().map_err(|e| {
+        let couldnt_run = |e: std::io::Error| {
             failed(
                 format!("Couldn't run {}: {e}", shown(&step[..1])),
                 Some(manager.command().to_string()),
             )
-        })?;
+        };
+        let status = match setup.step_limit {
+            None => command.status().map_err(couldnt_run)?,
+            Some(limit) => {
+                // A command waiting for `update --auto` shows this step.
+                if let Some(dir) = setup.lock_path.as_deref().and_then(Path::parent) {
+                    crate::cli::commands::auto_update::doing(
+                        dir,
+                        &format!("running {} to upgrade actual to {latest}", shown(step)),
+                    );
+                }
+                match crate::child_limit::status_within(&mut command, limit).map_err(couldnt_run)? {
+                    crate::child_limit::Ended::Done(status) => status,
+                    crate::child_limit::Ended::TimedOut => {
+                        return Err(ActualError::SelfUpdateToolFailed {
+                            message: format!(
+                                "{} took longer than {} and was stopped, so actual wasn't upgraded.",
+                                shown(step),
+                                crate::child_limit::shown_limit(limit)
+                            ),
+                            code: 1,
+                        });
+                    }
+                }
+            }
+        };
         if !status.success() {
             let how = if status.code().is_some() {
                 "failed"
@@ -709,13 +749,18 @@ fn shown(step: &[OsString]) -> String {
 /// The version `actual --version` at `path` reports, or `None` when it
 /// doesn't run or report one.
 fn installed_version(path: &Path, search_path: &OsStr) -> Option<String> {
-    let output = std::process::Command::new(path)
+    let mut command = std::process::Command::new(path);
+    command
         .arg("--version")
         .env("PATH", search_path)
         .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
+        .stderr(std::process::Stdio::null());
+    let crate::child_limit::Ended::Done(output) =
+        crate::child_limit::output_within(&mut command, VERSION_LIMIT).ok()?
+    else {
+        return None;
+    };
+    let output = Some(output).filter(|output| output.status.success())?;
     let text = String::from_utf8_lossy(&output.stdout);
     let version = text.split_whitespace().last()?;
     semver::Version::parse(version).ok().map(|v| v.to_string())
@@ -1108,6 +1153,7 @@ mod tests {
                 yes: false,
                 below_minimum: false,
                 latest: None,
+                step_limit: None,
             }
         }
 
@@ -1982,6 +2028,39 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!("{} was stopped, so actual wasn't upgraded.", g.npm_run())
+        );
+    }
+
+    #[test]
+    fn stops_a_step_that_passes_its_limit_and_names_it_for_update_auto() {
+        let _env = quiet_env();
+        let mut f = Fixture::new();
+        f.latest(FUTURE, 1);
+        let g = Global::new(Channel::Homebrew);
+        g.brew("[ \"$1\" = update ] && /bin/sleep 30; exit 0");
+        let answer = MockTerminal::new(vec!["y"]);
+        let mut setup = g.setup(&f, &answer);
+        setup.step_limit = Some(Duration::from_secs(1));
+
+        let started = std::time::Instant::now();
+        let err = update(&setup).0.unwrap_err();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "it waited for brew"
+        );
+        let [update_run, _] = g.brew_runs();
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(
+            err.to_string(),
+            format!("{update_run} took longer than 1 second and was stopped, so actual wasn't upgraded.")
+        );
+        // brew upgrade never ran.
+        assert_eq!(g.runs(), std::slice::from_ref(&update_run));
+        // `actual plugin update`, waiting on `update --auto`, is told this step.
+        assert_eq!(
+            std::fs::read_to_string(f.home.path().join("auto-update.status")).unwrap(),
+            format!("running {update_run} to upgrade actual to {FUTURE}")
         );
     }
 
