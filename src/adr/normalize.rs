@@ -434,7 +434,7 @@ fn unread_front_matter(value: &serde_yaml::Value) -> Option<(String, String)> {
 }
 
 /// The preamble's `Label:` field, with an optional list marker before it.
-fn preamble_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
+pub(crate) fn preamble_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
     let (text, _) = unmarked(line);
     let head = text.get(..label.len())?;
     head.eq_ignore_ascii_case(label)
