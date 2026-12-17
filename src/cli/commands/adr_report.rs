@@ -466,6 +466,10 @@ fn question(
         shell_word(&root.to_string_lossy()),
     );
     if rules_dir != crate::rules::rules_dir(root) {
+        // The folder as this session's state names it: absolute, so the
+        // agent's answer reaches that state from whatever folder it runs the
+        // command in, and without `..`, which the plugin won't approve.
+        let rules_dir = governance_session::context_dir(rules_dir);
         command.push_str(" --rules-dir ");
         command.push_str(&shell_word(&rules_dir.to_string_lossy()));
     }
@@ -1462,11 +1466,28 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
             .unwrap();
         assert_eq!((legacy.adr_ref.clone(), legacy.adr_ids.len()), (None, 0));
 
+        // The repository's folder resolved, as macOS's /var is /private/var.
         let other_rules = fx.repo.path().join("other-rules");
         let text = question("s1", "0-x", fx.repo.path(), &other_rules, &[], ANSWER);
+        let resolved_other = fx.repo.path().canonicalize().unwrap().join("other-rules");
         assert!(text.contains(&format!(
             " --rules-dir {} --claim",
-            shell_word(&other_rules.to_string_lossy())
+            shell_word(&resolved_other.to_string_lossy())
+        )));
+        // A relative rules folder is printed absolute, so the agent's answer
+        // reaches it from whatever folder the agent is in.
+        let relative = Path::new("svc/.actual/rules");
+        let text = question("s1", "0-x", fx.repo.path(), relative, &[], ANSWER);
+        let absolute = std::env::current_dir().unwrap().join(relative);
+        assert!(text.contains(&format!(
+            " --rules-dir {} --claim",
+            shell_word(&absolute.to_string_lossy())
+        )));
+        let roundabout = Path::new("svc/../svc/.actual/rules");
+        let text = question("s1", "0-x", fx.repo.path(), roundabout, &[], ANSWER);
+        assert!(text.contains(&format!(
+            " --rules-dir {} --claim",
+            shell_word(&absolute.to_string_lossy())
         )));
     }
 

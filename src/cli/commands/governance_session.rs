@@ -25,6 +25,9 @@
 //! rather than its content: two repos with byte-identical rule text must
 //! still get independent state, because a clearance is a fact about "this
 //! artifact, in this governed context," never about the rule's wording.
+//! The path is resolved first, all but the rules folder's own name (see
+//! `context_dir`), so `.actual/rules` typed in a terminal, the absolute path a
+//! hook passes and a path through a symlinked checkout name one context.
 //! Direct-mode (e.g. `actual plan-check` with no `--claude-hook`) has no
 //! `session_id` and so never engages this module at all — the caller passes
 //! an empty, default session and skips loading/storing one, the same
@@ -967,14 +970,42 @@ pub fn store_loop(
 /// resolve to independent state. A NUL separator between the two inputs
 /// avoids a session/path split ambiguity (`"ab"` + `"/c"` must not collide
 /// with `"a"` + `"b/c"`).
+///
+/// The path is [`context_dir`]'s, so a relative spelling, an absolute one and
+/// one through a symlinked checkout name the same state.
 fn session_path(session_id: &str, rules_dir: &std::path::Path) -> Option<PathBuf> {
     let mut hasher = Sha256::new();
     hasher.update(session_id.as_bytes());
     hasher.update(b"\0");
-    hasher.update(rules_dir.as_os_str().as_encoded_bytes());
+    hasher.update(context_dir(rules_dir).as_os_str().as_encoded_bytes());
     let digest = hasher.finalize();
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     sessions_dir().map(|dir| dir.join(format!("{hex}.json")))
+}
+
+/// `rules_dir` as one governed context: the folder holding it resolved (a
+/// relative path from the current directory, symlinks, `.` and `..`), joined
+/// with the rules folder's own name as given. The name stays unresolved so two
+/// subprojects whose rules folders are symlinks to one shared bank keep their
+/// own overrides, as two copies of the same rules would.
+pub(super) fn context_dir(rules_dir: &std::path::Path) -> PathBuf {
+    match (rules_dir.parent(), rules_dir.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            super::rules_brief::resolve(&absolute(parent)).join(name)
+        }
+        _ => super::rules_brief::resolve(&absolute(rules_dir)),
+    }
+}
+
+/// `path` from the current directory when relative, so resolving it finds an
+/// existing ancestor even when none of `path` exists yet.
+fn absolute(path: &std::path::Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Load the session for `(session_id, rules_dir)`, or a fresh empty one when
@@ -1563,6 +1594,51 @@ mod tests {
             .plan
             .cleared
             .contains_key(&key("cross-cutting-shared-abcd", "R-001")));
+    }
+
+    /// A rules folder spelled through a symlinked checkout, with `..` or a
+    /// trailing slash is one context, also before the folder exists, as it
+    /// doesn't in a repository with no rules yet. Two rules folders that are
+    /// symlinks to one shared bank stay two contexts.
+    #[cfg(unix)]
+    #[test]
+    fn test_spellings_of_one_rules_folder_share_a_session() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = with_config_dir();
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&repo, tmp.path().join("link")).unwrap();
+        let rules = repo.join(".actual/rules");
+        let cleared = key("doc", "R-001");
+        update("s", &tmp.path().join("link/.actual/rules"), |s| {
+            s.plan.cleared.insert(cleared.clone(), "d".to_string());
+        });
+        for spelling in [
+            rules.clone(),
+            repo.join("sub/../.actual/rules"),
+            repo.join(".actual/rules/"),
+        ] {
+            assert!(
+                load("s", &spelling).plan.cleared.contains_key(&cleared),
+                "{spelling:?}"
+            );
+        }
+
+        let bank = tmp.path().join("bank");
+        std::fs::create_dir_all(&bank).unwrap();
+        for project in ["a", "b"] {
+            std::fs::create_dir_all(tmp.path().join(project).join(".actual")).unwrap();
+            std::os::unix::fs::symlink(&bank, tmp.path().join(project).join(".actual/rules"))
+                .unwrap();
+        }
+        update("s", &tmp.path().join("a/.actual/rules"), |s| {
+            s.plan.cleared.insert(cleared.clone(), "d".to_string());
+        });
+        assert!(!load("s", &tmp.path().join("b/.actual/rules"))
+            .plan
+            .cleared
+            .contains_key(&cleared));
     }
 
     #[test]
