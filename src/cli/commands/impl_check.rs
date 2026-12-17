@@ -987,7 +987,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
         &session,
         &diff_digest,
     ) {
-        emit(reply);
+        check_engine::emit_to_agent(reply, session_id, &rules_dir, ArtifactKind::Diff);
         return;
     }
 
@@ -1090,13 +1090,15 @@ fn codex_answer(args: &ImplCheckArgs, envelope: &HookEnvelope) -> Option<String>
         .rules_dir
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
-    check_engine::codex_answer_reply(
+    let reply = check_engine::codex_answer_reply(
         session_id,
         envelope.tool_input.as_ref(),
         envelope.tool_response.as_ref(),
         &root,
         &rules_dir,
-    )
+    )?;
+    check_engine::record_for_agent(&reply, Some(session_id), &rules_dir, ArtifactKind::Diff);
+    Some(reply)
 }
 
 /// What a Codex `UserPromptSubmit` answers once the turn start is recorded:
@@ -1111,7 +1113,14 @@ fn codex_turn_start_reply(args: &ImplCheckArgs, envelope: &HookEnvelope) -> Opti
         .rules_dir
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
-    check_engine::codex_prompt_reply(session_id, envelope.prompt.as_deref(), &root, &rules_dir)
+    let reply = check_engine::codex_prompt_reply(
+        session_id,
+        envelope.prompt.as_deref(),
+        &root,
+        &rules_dir,
+    )?;
+    check_engine::record_for_agent(&reply, Some(session_id), &rules_dir, ArtifactKind::Diff);
+    Some(reply)
 }
 
 /// A `UserPromptSubmit` envelope: record `HEAD` as the commit this turn

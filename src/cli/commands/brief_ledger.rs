@@ -8,7 +8,7 @@
 //! is briefed again. This record belongs to the whole session, so a reset
 //! leaves it in place: `rules brief --claude-session-start` clears the memory
 //! and, for the main agent, only the budget fields (`briefed_chars`,
-//! `budget_spent`), and a decision briefed again after a compaction is already
+//! `check_chars`, `budget_spent`), and a decision briefed again after a compaction is already
 //! here and adds nothing.
 //!
 //! **Identity is `(session_id, rules_dir)`, with no `agent_id`.** The main
@@ -43,6 +43,15 @@
 //! breached events per stage. A used ADR keeps the strongest verdict it was
 //! reported with, so a later round reports it again only with a stronger one.
 //!
+//! **What Actual added to context.** `context_chars` counts, by source, every
+//! character of text the CLI put where an agent reads it: briefs and the note
+//! that briefing stopped, and the plan and diff gates' replies (a deny's
+//! reason, a block's continuation, `additionalContext`). A line shown only to
+//! the user, a `systemMessage` or a Codex `stopReason`, is not counted. It is
+//! never reset, so it is the session's whole footprint. `check_chars` is the
+//! gates' share since the main agent's context last emptied, reset with
+//! `briefed_chars`, for `rules brief --max-context-chars`.
+//!
 //! **Pruning.** As with the memory, records untouched for
 //! [`LEDGER_MAX_AGE`] are removed whenever one is written.
 
@@ -54,7 +63,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::rules::check::Verdict;
+use crate::rules::check::{ArtifactKind, Verdict};
 
 /// Bumped whenever [`BriefLedger`]'s on-disk shape changes incompatibly. A
 /// mismatch reads as an empty session.
@@ -118,6 +127,35 @@ pub struct BriefLedger {
     pub briefed_chars: usize,
     /// Whether the session was told briefing hit its cap, so it is told once.
     pub budget_spent: bool,
+    /// Characters of gate replies the agents read since the main agent's
+    /// context last emptied, for `rules brief --max-context-chars`. Reset with
+    /// `briefed_chars`.
+    pub check_chars: usize,
+    /// Characters Actual put in the agents' context this session, by source.
+    /// Never reset: a compaction empties the context, not what was spent.
+    pub context_chars: ContextChars,
+}
+
+/// Characters of text an agent read from Actual, by the command that sent it.
+/// Defaulted, so a record written before it existed loads with zeros.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextChars {
+    /// `rules brief`: the briefs, and the note that briefing stopped.
+    pub brief: usize,
+    /// `plan-check`'s hook replies.
+    pub plan_check: usize,
+    /// `impl-check`'s hook replies.
+    pub impl_check: usize,
+}
+
+impl ContextChars {
+    /// Every source together.
+    pub fn total(&self) -> usize {
+        self.brief
+            .saturating_add(self.plan_check)
+            .saturating_add(self.impl_check)
+    }
 }
 
 impl BriefLedger {
@@ -179,6 +217,11 @@ pub struct Reported {
     /// false so such a record is written as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rules_unreadable: bool,
+    /// Characters Actual added to the agents' context, for the line's token
+    /// estimate. Never stored: the estimate rides along with a line shown for
+    /// another reason, and never causes one on its own.
+    #[serde(skip)]
+    pub context_chars: usize,
 }
 
 /// The directory the records live in, under the user's config directory.
@@ -225,6 +268,24 @@ pub fn record_brief<'k>(
             .briefed
             .extend(decision_keys.into_iter().map(str::to_string));
         ledger.briefed_chars = ledger.briefed_chars.saturating_add(chars);
+        ledger.context_chars.brief = ledger.context_chars.brief.saturating_add(chars);
+    });
+}
+
+/// Count `chars` of a `kind` gate's reply that the agent reads, toward the
+/// session's footprint and toward the room left since the last reset, best
+/// effort.
+pub fn record_check_message(dir: &Path, key: &LedgerKey<'_>, kind: ArtifactKind, chars: usize) {
+    if chars == 0 {
+        return;
+    }
+    update(dir, key, |ledger| {
+        let source = match kind {
+            ArtifactKind::Plan => &mut ledger.context_chars.plan_check,
+            ArtifactKind::Diff => &mut ledger.context_chars.impl_check,
+        };
+        *source = source.saturating_add(chars);
+        ledger.check_chars = ledger.check_chars.saturating_add(chars);
     });
 }
 
@@ -773,6 +834,7 @@ pub(super) mod tests {
             exceptions: 0,
             from_terminal: 0,
             rules_unreadable: false,
+            context_chars: 0,
         };
         record(dir.path(), &key("s1"), ["Adopt RS256"]);
         update(dir.path(), &key("s1"), |ledger| {
@@ -995,6 +1057,7 @@ pub(super) mod tests {
                 exceptions: 0,
                 from_terminal: 0,
                 rules_unreadable: false,
+                context_chars: 0,
             })
         );
         assert_eq!(folders(dir.path(), &key("s1")).1, ["infra/terraform"]);
@@ -1247,6 +1310,54 @@ pub(super) mod tests {
         let ledger = load(dir.path(), &key("s1"));
         assert_eq!(briefed(dir.path(), &key("s1")), ["Adopt RS256"]);
         assert!(ledger.reported_adrs.is_empty());
+    }
+
+    // ── what Actual added to context ─────────────────────────────────────
+
+    /// A record written before the context counts existed still loads whole,
+    /// with every count at zero.
+    #[test]
+    fn test_a_record_without_context_counts_still_loads() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            ledger_path(dir.path(), &key("s1")),
+            format!(
+                r#"{{"format_version":{FORMAT_VERSION},"briefed":["Adopt RS256"],"briefed_chars":120}}"#
+            ),
+        )
+        .unwrap();
+
+        let ledger = load(dir.path(), &key("s1"));
+        assert_eq!(briefed(dir.path(), &key("s1")), ["Adopt RS256"]);
+        assert_eq!(ledger.briefed_chars, 120);
+        assert_eq!(ledger.check_chars, 0);
+        assert_eq!(ledger.context_chars, ContextChars::default());
+    }
+
+    /// Each source keeps its own count: a brief under `brief`, a plan gate's
+    /// reply under `plan_check`, a diff gate's under `impl_check`. Only the
+    /// gates' replies count toward `check_chars`, and only a brief toward
+    /// `briefed_chars`.
+    #[test]
+    fn test_context_is_counted_by_source() {
+        let dir = tempdir().unwrap();
+        record_brief(dir.path(), &key("s1"), ["Adopt RS256"], 100);
+        record_check_message(dir.path(), &key("s1"), ArtifactKind::Plan, 30);
+        record_check_message(dir.path(), &key("s1"), ArtifactKind::Diff, 7);
+        record_check_message(dir.path(), &key("s1"), ArtifactKind::Diff, 0);
+
+        let ledger = load(dir.path(), &key("s1"));
+        assert_eq!(
+            ledger.context_chars,
+            ContextChars {
+                brief: 100,
+                plan_check: 30,
+                impl_check: 7,
+            }
+        );
+        assert_eq!(ledger.context_chars.total(), 137);
+        assert_eq!(ledger.briefed_chars, 100);
+        assert_eq!(ledger.check_chars, 37);
     }
 
     // ── checked and breached ADRs ────────────────────────────────────────

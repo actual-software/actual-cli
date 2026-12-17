@@ -1607,6 +1607,17 @@ pub struct RulesBriefArgs {
     #[arg(long, value_name = "CHARS")]
     pub max_session_chars: Option<usize>,
 
+    /// Stop briefing once this many characters of everything Actual put in
+    /// the agents' context since the main agent's context last emptied would
+    /// be passed: briefs, and the plan and diff checks' replies the agents
+    /// read. Briefs stop as `--max-session-chars` stops them, with the same
+    /// note; a check's reply is always delivered and only leaves less room.
+    /// 0 turns briefing off. Hook modes only, and only with a `session_id`;
+    /// unset means no cap. Can be given with `--max-session-chars`, and
+    /// briefing stops at whichever runs out first.
+    #[arg(long, value_name = "CHARS")]
+    pub max_context_chars: Option<usize>,
+
     /// Under `--codex-hook`, leave out the one-line `systemMessage` that tells
     /// the user which files were briefed and how many ADRs and rules the
     /// brief carried. The brief itself is unchanged.

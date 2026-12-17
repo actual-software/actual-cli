@@ -57,6 +57,12 @@
 //! budget over, as it does the memory: the context it guarded is gone. On
 //! Claude Code the actual-cli mod keeps this budget itself; the Codex hook,
 //! which has no mod, passes the flag.
+//!
+//! **One budget for everything.** `--max-context-chars` caps briefs by the same
+//! rule, but counts the plan and diff gates' replies the agents read since the
+//! same reset as well (`check_chars` in the record). A gate's reply is never
+//! held back for it: a deny the agent cannot see would be worse than no gate.
+//! It only leaves less room, so briefing stops sooner. Unset, nothing changes.
 
 use std::io::{IsTerminal, Read};
 use std::path::{Component, Path, PathBuf};
@@ -229,6 +235,7 @@ fn session_start(raw: &str, args: &RulesBriefArgs) {
             };
             brief_ledger::update(&dir, &key, |ledger| {
                 ledger.briefed_chars = 0;
+                ledger.check_chars = 0;
                 ledger.budget_spent = false;
             });
         }
@@ -270,7 +277,8 @@ pub(crate) enum NoBrief {
     /// Claimed, and nothing renderable fit: no rule lines, none that
     /// `--max-chars` left room for, or a `--limit` of 0.
     NothingToShow,
-    /// A brief was ready, and `--max-session-chars` had no room left for it.
+    /// A brief was ready, and `--max-session-chars` or
+    /// `--max-context-chars` had no room left for it.
     BudgetSpent,
 }
 
@@ -579,7 +587,7 @@ fn budget_notice(
     session: Option<SessionIdentity<'_>>,
 ) -> Option<String> {
     let who = session?;
-    if args.max_session_chars == Some(0) {
+    if args.max_session_chars == Some(0) || args.max_context_chars == Some(0) {
         return None;
     }
     let dir = brief_ledger::ledger_dir()?;
@@ -596,8 +604,29 @@ fn budget_notice(
     if brief_ledger::load(&dir, &key).budget_spent {
         return None;
     }
-    brief_ledger::update(&dir, &key, |ledger| ledger.budget_spent = true);
+    // The note is context too, so it counts toward the session's footprint.
+    brief_ledger::update(&dir, &key, |ledger| {
+        ledger.budget_spent = true;
+        ledger.context_chars.brief = ledger
+            .context_chars
+            .brief
+            .saturating_add(EXHAUSTED_NOTICE.chars().count());
+    });
     Some(EXHAUSTED_NOTICE.to_string())
+}
+
+/// Whether a brief of `chars` fits the caps `args` sets, against what
+/// `ledger` has counted since the main agent's context last emptied.
+/// `--max-session-chars` counts briefs alone; `--max-context-chars` counts the
+/// gates' replies as well, which are always delivered and only leave less room.
+/// Once the session was told briefing has stopped, a smaller brief that would
+/// still fit stays out too: the notice says briefing is quiet from here.
+fn within_budget(ledger: &brief_ledger::BriefLedger, args: &RulesBriefArgs, chars: usize) -> bool {
+    let briefs = ledger.briefed_chars.saturating_add(chars);
+    let everything = briefs.saturating_add(ledger.check_chars);
+    !ledger.budget_spent
+        && args.max_session_chars.is_none_or(|cap| briefs <= cap)
+        && args.max_context_chars.is_none_or(|cap| everything <= cap)
 }
 
 /// Who is being briefed, for the once-per-session memory.
@@ -787,19 +816,15 @@ fn brief_for(
     // The budget is checked before anything is recorded, so a brief turned
     // away here stays eligible: the memory does not count it as delivered,
     // and neither does the session summary.
-    if let (Some(cap), Some(who), Some(dir)) =
-        (args.max_session_chars, session, brief_ledger::ledger_dir())
-    {
-        let key = LedgerKey {
-            session_id: who.session_id,
-            rules_dir: &key_dir,
-        };
-        // Once the session was told briefing has stopped, a smaller brief
-        // that would still fit stays out too: the notice says briefing is
-        // quiet from here.
-        let ledger = brief_ledger::load(&dir, &key);
-        if ledger.budget_spent || ledger.briefed_chars.saturating_add(chars) > cap {
-            return Err(NoBrief::BudgetSpent);
+    if let (Some(who), Some(dir)) = (session, brief_ledger::ledger_dir()) {
+        if args.max_session_chars.is_some() || args.max_context_chars.is_some() {
+            let key = LedgerKey {
+                session_id: who.session_id,
+                rules_dir: &key_dir,
+            };
+            if !within_budget(&brief_ledger::load(&dir, &key), args, chars) {
+                return Err(NoBrief::BudgetSpent);
+            }
         }
     }
 
@@ -1212,6 +1237,7 @@ mod tests {
             // Explicit, so these tests never read the machine's own config.
             min_score: Some(0.0),
             max_session_chars: None,
+            max_context_chars: None,
             no_brief_notice: false,
         }
     }
@@ -4039,6 +4065,123 @@ mod tests {
                 "cat services/auth/oauth/token.ts",
             );
             assert!(codex_hook_reply(&no_session, &a).is_some());
+        });
+    }
+
+    // ── --max-context-chars ───────────────────────────────────────────────
+
+    fn record_check(root: &Path, session: &str, chars: usize) {
+        brief_ledger::record_check_message(
+            &brief_ledger::ledger_dir().unwrap(),
+            &LedgerKey {
+                session_id: session,
+                rules_dir: &resolve(&crate::rules::rules_dir(root)),
+            },
+            crate::rules::check::ArtifactKind::Diff,
+            chars,
+        );
+    }
+
+    /// The context cap counts the gates' replies as well as briefs: room for
+    /// exactly one brief is enough with no check message, and one character
+    /// short once a check message has used one. `--max-session-chars` keeps
+    /// counting briefs alone, so the same check message leaves it room.
+    #[test]
+    fn test_a_check_message_counts_against_the_context_cap() {
+        with_scratch_config(|| {
+            let root = codex_repo();
+            let read = |session: &str| {
+                codex_envelope(
+                    root.path(),
+                    session,
+                    "PostToolUse",
+                    "Bash",
+                    "cat services/auth/oauth/token.ts",
+                )
+            };
+            let mut a = codex_args(root.path());
+            a.max_context_chars = Some(1_000_000);
+            let size = context_of(&codex_hook_reply(&read("probe"), &a).unwrap())
+                .2
+                .chars()
+                .count();
+
+            a.max_context_chars = Some(size);
+            let fits = codex_hook_reply(&read("s1"), &a).expect("a brief");
+            assert_ne!(context_of(&fits).2, EXHAUSTED_NOTICE);
+
+            record_check(root.path(), "s2", 1);
+            let reply = codex_hook_reply(&read("s2"), &a).expect("the notice");
+            assert_eq!(context_of(&reply).2, EXHAUSTED_NOTICE);
+            let recorded = session_ledger(root.path(), "s2");
+            assert!(recorded.budget_spent);
+            assert_eq!(recorded.briefed_chars, 0);
+            assert!(recorded.briefed.is_empty());
+            // The note is context too.
+            assert_eq!(
+                recorded.context_chars.brief,
+                EXHAUSTED_NOTICE.chars().count()
+            );
+
+            let mut session_cap = codex_args(root.path());
+            session_cap.max_session_chars = Some(size);
+            record_check(root.path(), "s3", 1);
+            let briefed = codex_hook_reply(&read("s3"), &session_cap).expect("a brief");
+            assert_ne!(context_of(&briefed).2, EXHAUSTED_NOTICE);
+        });
+    }
+
+    /// A compaction of the main agent's context starts the check messages'
+    /// share of the budget over with the briefs', and leaves the session's
+    /// record of what Actual added to context as it was.
+    #[test]
+    fn test_a_compaction_resets_the_budget_but_never_the_context_record() {
+        with_scratch_config(|| {
+            let root = codex_repo();
+            let mut a = codex_args(root.path());
+            a.max_context_chars = Some(1_000_000);
+            let read = codex_envelope(
+                root.path(),
+                "s1",
+                "PostToolUse",
+                "Bash",
+                "cat services/auth/oauth/token.ts",
+            );
+            let size = context_of(&codex_hook_reply(&read, &a).unwrap())
+                .2
+                .chars()
+                .count();
+            record_check(root.path(), "s1", 40);
+            let before = session_ledger(root.path(), "s1").context_chars;
+            assert_eq!(before.brief, size);
+            assert_eq!(before.impl_check, 40);
+
+            session_start(&session_start_envelope(root.path(), "s1", "compact"), &a);
+            session_start(&session_start_envelope(root.path(), "s1", "clear"), &a);
+            let recorded = session_ledger(root.path(), "s1");
+            assert_eq!(recorded.briefed_chars, 0);
+            assert_eq!(recorded.check_chars, 0);
+            assert_eq!(recorded.context_chars, before);
+        });
+    }
+
+    /// A context cap of 0 is briefing switched off, as a session cap of 0 is:
+    /// silence, and no note.
+    #[test]
+    fn test_a_zero_context_budget_is_silence() {
+        with_scratch_config(|| {
+            let root = codex_repo();
+            let mut a = codex_args(root.path());
+            a.max_context_chars = Some(0);
+            let read = codex_envelope(
+                root.path(),
+                "s1",
+                "PostToolUse",
+                "Bash",
+                "cat services/auth/oauth/token.ts",
+            );
+            assert_eq!(codex_hook_reply(&read, &a), None);
+            assert!(!session_ledger(root.path(), "s1").budget_spent);
         });
     }
 
