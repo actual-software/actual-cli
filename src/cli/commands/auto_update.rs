@@ -33,6 +33,14 @@ use crate::error::ActualError;
 use crate::update_check::{self, CURRENT_VERSION};
 
 const LOCK_FILENAME: &str = "auto-update.lock";
+/// What the run holding the lock is doing, in a few words, for a command
+/// waiting on it (`actual plugin update`) to show. Beside the lock, and gone
+/// once the run ends.
+const STATUS_FILENAME: &str = "auto-update.status";
+/// What a waiting command shows when the run holding the lock didn't say.
+const UNKNOWN_STEP: &str = "running an actual update";
+/// How often a waiting command says it is still waiting.
+const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 /// The copies of the Codex plugin, under the config directory.
 const COPIES: &str = "codex-plugin";
 const CURRENT: &str = "current";
@@ -255,6 +263,7 @@ fn run(context: &Context, agent: Option<PluginAgent>, err: &mut dyn Write) {
         let _ = writeln!(err, "Another actual update is already running.");
         return;
     };
+    let _doing = Doing::start(&context.dir, "checking for a newer actual");
     // One try for each release, so a channel that doesn't have it yet isn't
     // asked again at every session start: the next is a day later, or an hour
     // after a try that failed, since npm's registry can take minutes to offer
@@ -284,6 +293,8 @@ fn run(context: &Context, agent: Option<PluginAgent>, err: &mut dyn Write) {
     let setup = plugin_update::Setup {
         path: context.path.clone(),
         dir: context.dir.clone(),
+        step_limit: plugin_update::AGENT_STEP_LIMIT,
+        query_limit: plugin_update::QUERY_LIMIT,
     };
     let agents = agent.map_or(vec![PluginAgent::Claude, PluginAgent::Codex], |a| vec![a]);
     for agent in agents {
@@ -314,6 +325,7 @@ fn run(context: &Context, agent: Option<PluginAgent>, err: &mut dyn Write) {
                 },
             };
         if agent == PluginAgent::Codex {
+            doing(&context.dir, "declaring the Actual hooks in Codex");
             codex_step(
                 &context.dir,
                 context.codex_home.as_deref(),
@@ -384,14 +396,109 @@ fn try_lock(lock_path: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
-/// The lock `update --auto` holds, for `actual plugin update`, which waits
-/// for it after saying so.
-pub(crate) fn lock(dir: &Path, err: &mut dyn Write) -> Option<std::fs::File> {
+/// The lock `update --auto` holds, for `actual plugin update`. When another
+/// run holds it, wait for it, saying what that run is doing and how long this
+/// one has waited, for at most `bound`; then give up with an error that says
+/// how to go on. `Ok(None)` when the lock can't be opened at all, as before:
+/// the command goes on without it.
+pub(crate) fn lock(
+    dir: &Path,
+    bound: Duration,
+    err: &mut dyn Write,
+) -> Result<Option<std::fs::File>, ActualError> {
+    wait_for_lock(dir, bound, PROGRESS_EVERY, err)
+}
+
+fn wait_for_lock(
+    dir: &Path,
+    bound: Duration,
+    every: Duration,
+    err: &mut dyn Write,
+) -> Result<Option<std::fs::File>, ActualError> {
     let path = dir.join(LOCK_FILENAME);
-    try_lock(&path).or_else(|| {
-        let _ = writeln!(err, "Waiting for a background actual update to finish…");
-        update_check::lock_file(&path)
-    })
+    if let Some(file) = try_lock(&path) {
+        return Ok(Some(file));
+    }
+    if std::fs::create_dir_all(dir).is_err()
+        || std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .is_err()
+    {
+        return Ok(None);
+    }
+    let _ = writeln!(
+        err,
+        "Waiting for a background actual update to finish: it is {}.",
+        current_step(dir)
+    );
+    let started = std::time::Instant::now();
+    let mut next_report = every;
+    loop {
+        std::thread::sleep(Duration::from_millis(100).min(bound));
+        if let Some(file) = try_lock(&path) {
+            return Ok(Some(file));
+        }
+        let waited = started.elapsed();
+        if waited >= bound {
+            return Err(ActualError::PluginUpdate {
+                message: format!(
+                    "Gave up after waiting {} for a background actual update, which is still {}.",
+                    crate::child_limit::shown_elapsed(waited),
+                    current_step(dir)
+                ),
+                hint: Some(format!(
+                    "Run actual plugin update again once it finishes, or wait longer with --wait <SECONDS>. To stop background updates from starting, set {}=1 where your coding agent starts.",
+                    update_check::OPT_OUT_ENV
+                )),
+                code: 1,
+            });
+        }
+        if waited >= next_report {
+            let _ = writeln!(
+                err,
+                "Still waiting after {}: the background update is {}.",
+                crate::child_limit::shown_elapsed(waited),
+                current_step(dir)
+            );
+            next_report += every;
+        }
+    }
+}
+
+/// Record what the run holding the lock is doing now, for a waiting command
+/// to show. Best effort: a status that can't be written leaves the waiting
+/// command saying less.
+pub(crate) fn doing(dir: &Path, step: &str) {
+    let _ = crate::config::paths::write_secure(&dir.join(STATUS_FILENAME), step.as_bytes());
+}
+
+/// What the run holding the lock last said it is doing.
+fn current_step(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join(STATUS_FILENAME))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| UNKNOWN_STEP.to_string())
+}
+
+/// The status of a run that holds the lock: written when it starts, removed
+/// when it ends, so a later wait never shows a finished run's step.
+pub(crate) struct Doing(PathBuf);
+
+impl Doing {
+    pub(crate) fn start(dir: &Path, step: &str) -> Self {
+        doing(dir, step);
+        Self(dir.to_path_buf())
+    }
+}
+
+impl Drop for Doing {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join(STATUS_FILENAME));
+    }
 }
 
 /// True once this run has recorded `stamp` at `now`. False when it was
@@ -751,6 +858,84 @@ mod tests {
     use crate::testutil::{write_executable_script, EnvGuard, ENV_MUTEX};
     use serde_json::json;
     use tempfile::{tempdir, TempDir};
+
+    #[test]
+    fn a_free_lock_is_taken_at_once_and_says_nothing() {
+        let dir = tempdir().unwrap();
+        let mut err = Vec::new();
+        let lock = wait_for_lock(dir.path(), Duration::from_secs(5), PROGRESS_EVERY, &mut err);
+        assert!(lock.unwrap().is_some());
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn a_wait_for_the_lock_gives_up_at_its_bound_and_says_what_holds_it() {
+        let dir = tempdir().unwrap();
+        let _held = try_lock(&dir.path().join(LOCK_FILENAME)).unwrap();
+        let _doing = Doing::start(dir.path(), "running brew update to upgrade actual to 9.9.9");
+        let mut err = Vec::new();
+
+        let started = std::time::Instant::now();
+        let e = wait_for_lock(
+            dir.path(),
+            Duration::from_millis(1500),
+            Duration::from_millis(500),
+            &mut err,
+        )
+        .unwrap_err();
+
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(1500), "{waited:?}");
+        assert!(waited < Duration::from_secs(10), "{waited:?}");
+        assert_eq!(e.exit_code(), 1);
+        assert_eq!(
+            e.to_string(),
+            "Gave up after waiting 1s for a background actual update, which is still running brew update to upgrade actual to 9.9.9."
+        );
+        let hint = e.hint().unwrap();
+        assert!(hint.contains("--wait <SECONDS>"), "{hint}");
+        assert!(hint.contains("ACTUAL_NO_UPDATE_CHECK=1"), "{hint}");
+        let err = String::from_utf8(err).unwrap();
+        let mut lines = err.lines();
+        assert_eq!(
+            lines.next(),
+            Some("Waiting for a background actual update to finish: it is running brew update to upgrade actual to 9.9.9.")
+        );
+        let progress: Vec<&str> = lines.collect();
+        assert!(progress.len() >= 2, "{err}");
+        assert!(progress.iter().all(|line| line.starts_with("Still waiting after ")
+            && line.ends_with(": the background update is running brew update to upgrade actual to 9.9.9.")), "{err}");
+    }
+
+    #[test]
+    fn a_wait_ends_when_the_holder_finishes_and_its_status_goes_with_it() {
+        let dir = tempdir().unwrap();
+        let held = try_lock(&dir.path().join(LOCK_FILENAME)).unwrap();
+        let doing = Doing::start(dir.path(), "declaring the Actual hooks in Codex");
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(doing);
+            drop(held);
+        });
+        let mut err = Vec::new();
+
+        let lock = wait_for_lock(
+            dir.path(),
+            Duration::from_secs(20),
+            PROGRESS_EVERY,
+            &mut err,
+        );
+
+        holder.join().unwrap();
+        assert!(lock.unwrap().is_some());
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "Waiting for a background actual update to finish: it is declaring the Actual hooks in Codex.\n"
+        );
+        assert!(!dir.path().join(STATUS_FILENAME).exists());
+        // A holder that never said what it does is still named.
+        assert_eq!(current_step(dir.path()), UNKNOWN_STEP);
+    }
 
     /// A home directory with the config directory, `CODEX_HOME`, a bin
     /// directory for fake agents, and Codex's cache of plugin versions.
@@ -1473,14 +1658,18 @@ exit 0
                 std::thread::sleep(Duration::from_millis(200));
                 drop(held);
             });
-            assert!(lock(&m.dir(), &mut err).is_some());
+            assert!(lock(&m.dir(), Duration::from_secs(20), &mut err)
+                .unwrap()
+                .is_some());
         });
         assert_eq!(
             String::from_utf8(err).unwrap(),
-            "Waiting for a background actual update to finish…\n"
+            "Waiting for a background actual update to finish: it is running an actual update.\n"
         );
         let mut quiet = Vec::new();
-        assert!(lock(&m.dir(), &mut quiet).is_some());
+        assert!(lock(&m.dir(), Duration::from_secs(20), &mut quiet)
+            .unwrap()
+            .is_some());
         assert!(quiet.is_empty());
     }
 

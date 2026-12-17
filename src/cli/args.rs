@@ -2471,6 +2471,11 @@ pub struct PluginUpdateArgs {
     /// Update the plugin only in this coding agent.
     #[arg(long, value_enum)]
     pub agent: Option<PluginAgent>,
+
+    /// While a background actual update holds the lock, wait at most this many
+    /// seconds for it, then give up.
+    #[arg(long, value_name = "SECONDS", default_value_t = 300)]
+    pub wait: u64,
 }
 
 /// Arguments for `actual update`

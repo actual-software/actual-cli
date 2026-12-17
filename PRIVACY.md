@@ -1024,7 +1024,10 @@ terminal. When a newer CLI release is out, it upgrades actual as `actual
 self-update --yes` does (once a day for each release, an hour after a try that
 failed, and at the next session after one that was refused), then updates the
 plugin at most once a day. It doesn't run under CI, inside a command `actual`
-started, or as root.
+started, or as root. While it runs, and while `actual plugin update` runs, it
+keeps the step it's on (such as `running brew update to upgrade actual to
+<version>`) in `~/.actualai/actual/auto-update.status`, so a waiting `actual
+plugin update` can show it; the file is removed when the run ends.
 
 None of these commands sends a telemetry event: they change only the CLI's own
 files, the coding agents' plugin files, Codex's hooks file and, on a Mac, bun's
