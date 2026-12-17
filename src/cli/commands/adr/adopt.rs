@@ -391,6 +391,8 @@ enum Outcome {
     NeedsInput,
     Skipped,
     Unchanged,
+    /// A file it couldn't read or write; `write_problem` names the path.
+    Failed,
 }
 
 /// One file's result.
@@ -425,6 +427,10 @@ struct FileOutcome {
     pushed: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     push_problem: Option<String>,
+    /// For a `failed` file, the path that couldn't be read or written (the
+    /// doc or its rule file) and the OS error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    write_problem: Option<String>,
 }
 
 impl FileOutcome {
@@ -444,6 +450,7 @@ impl FileOutcome {
             diff: None,
             pushed: None,
             push_problem: None,
+            write_problem: None,
         }
     }
 
@@ -453,6 +460,23 @@ impl FileOutcome {
             ..FileOutcome::new(path, state, Outcome::Skipped)
         }
     }
+
+    /// This file's result once a read or write failed.
+    fn failed(self, problem: String, reason: impl Into<String>) -> Self {
+        FileOutcome {
+            outcome: Outcome::Failed,
+            write_problem: Some(problem),
+            reason: Some(reason.into()),
+            ..self
+        }
+    }
+}
+
+const NOTHING_CHANGED: &str =
+    "Nothing was changed for it. Fix the problem, then run `actual adr normalize` again.";
+
+fn io_problem(root: &Path, verb: &str, path: &Path, error: &std::io::Error) -> String {
+    format!("couldn't {verb} {}: {error}", relative(root, path))
 }
 
 /// What `normalize` prints.
@@ -515,7 +539,32 @@ fn normalize_and_print(
     } else {
         print!("{}", render_normalize(&report));
     }
-    unsaved_error(&report).map_or(Ok(()), Err)
+    write_error(&report)
+        .or_else(|| unsaved_error(&report))
+        .map_or(Ok(()), Err)
+}
+
+/// Exit 5 when a file couldn't be read or written. It wins over an unsaved
+/// `--push` (exit 3), since the local files need fixing first.
+fn write_error(report: &NormalizeReport) -> Option<ActualError> {
+    let count = |keep: fn(&FileOutcome) -> bool| report.files.iter().filter(|f| keep(f)).count();
+    let failed = count(|file| file.write_problem.is_some());
+    let unsaved = count(|file| file.push_problem.is_some());
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    (failed > 0).then(|| {
+        let mut message = format!(
+            "{failed} file{} couldn't be read or written; the report names each path.",
+            plural(failed)
+        );
+        if unsaved > 0 {
+            message.push_str(&format!(
+                " {unsaved} file{} written here {} not saved to Actual AI.",
+                plural(unsaved),
+                if unsaved == 1 { "was" } else { "were" }
+            ));
+        }
+        ActualError::IoError(std::io::Error::other(message))
+    })
 }
 
 /// What `report` says the run did with each file, on top of the flags in
@@ -532,6 +581,8 @@ fn normalize_counts(asked: &NormalizeCounts, report: &NormalizeReport) -> Normal
             Outcome::NeedsInput => counts.needs_input += 1,
             Outcome::Skipped => counts.skipped += 1,
             Outcome::Unchanged => counts.unchanged += 1,
+            // The event's exit code (5) shows the failure.
+            Outcome::Failed => {}
         }
         counts.pushed += usize::from(file.pushed.is_some());
         counts.push_failed += usize::from(file.push_problem.is_some());
@@ -955,7 +1006,7 @@ async fn run_normalize<R: StructuredRunner>(
         let rel = relative(root, &entry.path);
         match (entry.state, entry.doc.clone()) {
             (State::Stale | State::MissingRule, Some(doc)) => {
-                files.push(reindex(args, root, &entry, doc, today)?);
+                files.push(reindex(args, root, &entry, doc, today));
                 continue;
             }
             (State::Managed, _) => {
@@ -989,7 +1040,16 @@ async fn run_normalize<R: StructuredRunner>(
             }
             _ => {}
         }
-        let text = std::fs::read_to_string(&entry.path)?;
+        let text = match std::fs::read_to_string(&entry.path) {
+            Ok(text) => text,
+            Err(e) => {
+                files.push(
+                    FileOutcome::new(rel, entry.state, Outcome::Failed)
+                        .failed(io_problem(root, "read", &entry.path, &e), NOTHING_CHANGED),
+                );
+                continue;
+            }
+        };
         let mut read = normalize::read(&text);
         keep_declared_scope(&entry, &mut read.found);
         let mut merged = read.found.clone();
@@ -1165,9 +1225,17 @@ fn reindex(
     entry: &Entry,
     doc: ContextFile,
     today: &str,
-) -> Result<FileOutcome, ActualError> {
+) -> FileOutcome {
     let rel = relative(root, &entry.path);
-    let file = files::read_decision_file(&entry.path)?;
+    let file = match files::read_decision_file(&entry.path) {
+        Ok(file) => file,
+        Err(e) => {
+            return FileOutcome::new(rel, entry.state, Outcome::Failed).failed(
+                format!("couldn't read {}: {e}", relative(root, &entry.path)),
+                NOTHING_CHANGED,
+            )
+        }
+    };
     let meta = file.meta.clone().unwrap_or_default();
     let status = meta
         .status
@@ -1176,7 +1244,7 @@ fn reindex(
     // A doc that parsed passes this unless it is over the size cap.
     let doc = match check_document(&doc, !status.eq_ignore_ascii_case("accepted"), today) {
         Ok(doc) => doc,
-        Err(reasons) => return Ok(FileOutcome::skipped(rel, entry.state, reasons.join(" "))),
+        Err(reasons) => return FileOutcome::skipped(rel, entry.state, reasons.join(" ")),
     };
     let adr_id = entry.adr_id.clone().unwrap_or_default();
     let decision = Decision {
@@ -1195,25 +1263,36 @@ fn reindex(
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
     let text = decision.rule_text(&rule_name, &rel);
-    let outcome = if args.dry_run {
-        Outcome::WouldReindex
-    } else {
-        write_file(&rule_path, &text)?;
-        Outcome::Reindexed
-    };
-    Ok(FileOutcome {
+    let done = FileOutcome {
         adr_id: Some(adr_id),
         status: Some(status),
         decision_file: Some(rel.clone()),
         rule_file: Some(relative(root, &rule_path)),
-        ..FileOutcome::new(rel, entry.state, outcome)
-    })
+        ..FileOutcome::new(rel, entry.state, Outcome::Reindexed)
+    };
+    if args.dry_run {
+        return FileOutcome {
+            outcome: Outcome::WouldReindex,
+            ..done
+        };
+    }
+    match write_file(&rule_path, &text) {
+        Ok(()) => done,
+        Err(e) => FileOutcome {
+            rule_file: None,
+            ..done
+        }
+        .failed(
+            io_problem(root, "write", &rule_path, &e),
+            "Its rule file wasn't written, so no check reads this decision yet. Fix the \
+             problem, then run `actual adr normalize` again to finish it.",
+        ),
+    }
 }
 
-fn write_file(path: &Path, text: &str) -> Result<(), ActualError> {
+fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
     path.parent().map(std::fs::create_dir_all).transpose()?;
-    std::fs::write(path, text)?;
-    Ok(())
+    std::fs::write(path, text)
 }
 
 /// A person to ask at the terminal, and whether they've been told about
@@ -1399,17 +1478,59 @@ async fn convert(
             ),
         ));
     }
-    write_file(&doc_path, &doc_text)?;
-    if governs {
-        write_file(&rule_path, &rule_text)?;
+    if let Err(e) = write_file(&doc_path, &doc_text) {
+        return Ok(FileOutcome {
+            adr_id: entry.adr_id.clone(),
+            decision_file: None,
+            rule_file: None,
+            defaulted: Vec::new(),
+            follow_ups: Vec::new(),
+            ..outcome
+        }
+        .failed(io_problem(root, "write", &doc_path, &e), NOTHING_CHANGED));
     }
+    // The doc is written, so try each later step even if one fails.
+    let mut problems = Vec::new();
+    let mut left = Vec::new();
+    let rule_written = !governs
+        || match write_file(&rule_path, &rule_text) {
+            Ok(()) => true,
+            Err(e) => {
+                problems.push(io_problem(root, "write", &rule_path, &e));
+                outcome.rule_file = None;
+                left.push(
+                    "Its doc was written but not its rule file, so no check reads this decision \
+                     yet. Fix the problem, then run `actual adr normalize` again to finish it."
+                        .to_string(),
+                );
+                false
+            }
+        };
     if doc_path != entry.path {
-        std::fs::remove_file(&entry.path)?;
+        if let Err(e) = std::fs::remove_file(&entry.path) {
+            problems.push(io_problem(root, "remove", &entry.path, &e));
+            left.push(format!(
+                "It was renamed to {}, but the old file is still there; delete it so the \
+                 decision isn't read twice.",
+                relative(root, &doc_path)
+            ));
+        }
     }
     if args.push {
-        push(args, &doc_path, &ready.status, push_as, &mut outcome).await;
+        if rule_written {
+            push(args, &doc_path, &ready.status, push_as, &mut outcome).await;
+        } else {
+            left.push(format!(
+                "It wasn't saved to Actual AI. Once the rerun finishes it, `actual adr create \
+                 --file {}` saves it.",
+                relative(root, &doc_path)
+            ));
+        }
     }
-    Ok(outcome)
+    if problems.is_empty() {
+        return Ok(outcome);
+    }
+    Ok(outcome.failed(problems.join("; "), left.join(" ")))
 }
 
 /// Save a written doc to Actual AI as `actual adr create --file` does. An
@@ -1544,6 +1665,7 @@ fn render_normalize(report: &NormalizeReport) -> String {
             Outcome::WouldWrite | Outcome::WouldReindex => theme::hint("~").to_string(),
             Outcome::NeedsInput => theme::warning("?").to_string(),
             Outcome::Skipped => theme::muted("-").to_string(),
+            Outcome::Failed => theme::error("x").to_string(),
         };
         let what = match file.outcome {
             Outcome::Written => "normalized",
@@ -1553,6 +1675,7 @@ fn render_normalize(report: &NormalizeReport) -> String {
             Outcome::NeedsInput => "needs answers",
             Outcome::Skipped => "skipped",
             Outcome::Unchanged => "up to date",
+            Outcome::Failed => "failed",
         };
         out.push_str(&format!("  {mark} {}  {what}", file.path));
         if let Some(status) = &file.status {
@@ -1564,6 +1687,9 @@ fn render_normalize(report: &NormalizeReport) -> String {
                 out.push_str(&format!("      -> {doc}\n"));
             }
             out.push_str(&format!("      rule file: {rule}\n"));
+        }
+        if let Some(problem) = &file.write_problem {
+            out.push_str(&format!("      {} {problem}\n", theme::error("error:")));
         }
         if let Some(reason) = &file.reason {
             out.push_str(&format!("      {reason}\n"));
@@ -1605,6 +1731,16 @@ fn render_normalize(report: &NormalizeReport) -> String {
         out.push_str(
             "\nSome files need answers: run again at a terminal, pass --answers <file.json> \
              (keyed by path, fields as in --json), or --yes to write them as drafts.\n",
+        );
+    }
+    if report
+        .files
+        .iter()
+        .any(|file| file.outcome == Outcome::Failed)
+    {
+        out.push_str(
+            "\nSome files couldn't be read or written: fix the problem each one names, then run \
+             `actual adr normalize` again. Files already done are left as they are.\n",
         );
     }
     out
