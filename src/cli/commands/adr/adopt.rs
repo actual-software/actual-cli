@@ -368,7 +368,8 @@ fn render_entries(out: &mut String, entries: &[&Entry]) {
         out.push_str(&format!(
             "  {:width$}  {}{title}\n      {}\n",
             entry.state.as_str(),
-            entry.path.display(),
+            // A file name can hold bytes a terminal acts on.
+            sanitize_server_text(&entry.path.display().to_string()),
             theme::muted(&entry.reason),
         ));
         for path in &entry.legacy_files {
