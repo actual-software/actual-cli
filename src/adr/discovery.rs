@@ -22,6 +22,11 @@
 //!
 //! Classification reads files only. Comparing a synced doc with Actual AI and
 //! asking git about uncommitted edits happen in the command, on top of this.
+//!
+//! [`elsewhere`] looks past `docs/adr/`, in other ADR tools' folders and the
+//! rest of `docs/`, for files that read as ADRs, so `actual adr discover` can
+//! say where they are. Only `discover` calls it: nothing else reads those
+//! files until they are moved into `docs/adr/`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -100,6 +105,8 @@ pub enum State {
     Ignored,
     /// A file that couldn't be read.
     Unreadable,
+    /// A file that reads as an ADR, outside `docs/adr/`: move it there.
+    Elsewhere,
 }
 
 impl State {
@@ -111,6 +118,7 @@ impl State {
             State::Unmanaged => Action::Normalize,
             State::PossibleDuplicate => Action::Review,
             State::SyncedEdited => Action::Push,
+            State::Elsewhere => Action::Move,
             State::Synced
             | State::Managed
             | State::Legacy
@@ -135,6 +143,7 @@ impl State {
             State::OrphanRule => "orphan-rule",
             State::Ignored => "ignored",
             State::Unreadable => "unreadable",
+            State::Elsewhere => "elsewhere",
         }
     }
 }
@@ -154,6 +163,8 @@ pub enum Action {
     Review,
     /// Save the edit to Actual AI (`actual adr update`) or revert it.
     Push,
+    /// Move the file into `docs/adr/`, then normalize it.
+    Move,
 }
 
 impl Action {
@@ -540,6 +551,195 @@ fn mark_duplicates(root: &Path, entries: &mut [Entry]) {
     }
 }
 
+/// Other ADR tools' usual folders outside `docs/adr/`, relative to the
+/// repository root. The rest of `docs/` is searched as well.
+pub const OTHER_ADR_DIRS: &[&str] = &[
+    "doc/adr",
+    "doc/decisions",
+    "docs/adrs",
+    "docs/decisions",
+    "docs/decision-records",
+    "docs/architecture/decisions",
+    "architecture/decisions",
+    "adr",
+    "adrs",
+    "decisions",
+    "decision-records",
+];
+
+/// How deep under `docs/` [`elsewhere`] looks.
+const DOCS_DEPTH: usize = 5;
+
+/// A file name numbered as ADR tools number them, such as
+/// `0001-use-postgres.md` or `adr-012-cache.md`.
+static NUMBERED_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:adr[-_]?)?\d{3,}[-_]\S").expect("valid regex"));
+
+/// A name that starts with a date, as blog posts and meeting notes are
+/// named: not an ADR number.
+static DATED_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}").expect("valid regex"));
+
+/// Every file outside `docs/adr/` that reads as an ADR, by path: in
+/// [`OTHER_ADR_DIRS`] and under `docs/`, skipping hidden folders and
+/// `node_modules`. Each is [`State::Elsewhere`], with a hint to move it into
+/// `docs/adr/`. Nothing is moved or written.
+pub fn elsewhere(root: &Path) -> Vec<Entry> {
+    let decision_dir = root.join(DECISION_DIR);
+    let mut paths = std::collections::BTreeSet::new();
+    walk(&root.join("docs"), DOCS_DEPTH, &decision_dir, &mut paths);
+    for dir in OTHER_ADR_DIRS
+        .iter()
+        .filter(|dir| !dir.starts_with("docs/"))
+    {
+        walk(&root.join(dir), files::MAX_DEPTH, &decision_dir, &mut paths);
+    }
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let text = files::read_text(&path).ok()?;
+            let file = files::decision_file_from_text(&path, &text);
+            (!ignored(&file) && reads_as_adr(&path, &text)).then(|| elsewhere_entry(root, &file))
+        })
+        .collect()
+}
+
+/// Push every `.md` file under `dir`, `depth` levels down, except under
+/// `skip` (`docs/adr/`, which [`discover`] reads), hidden folders and
+/// `node_modules`. Symlinks are not followed.
+fn walk(dir: &Path, depth: usize, skip: &Path, out: &mut std::collections::BTreeSet<PathBuf>) {
+    if dir == skip {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if kind.is_dir() {
+            if depth > 1 && !name.starts_with('.') && name != "node_modules" {
+                walk(&path, depth - 1, skip, out);
+            }
+        } else if kind.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
+            out.insert(path);
+        }
+    }
+}
+
+/// Whether a Markdown file outside `docs/adr/` reads as an ADR: numbered as
+/// ADR tools name them, with Status, Context and Decision headings, or with
+/// MADR's front matter.
+pub(crate) fn reads_as_adr(path: &Path, text: &str) -> bool {
+    let stem = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let numbered = NUMBERED_NAME.is_match(&stem) && !DATED_NAME.is_match(&stem);
+    numbered || has_adr_headings(text) || has_madr_front_matter(text)
+}
+
+/// Whether `text` has a Status, a Context and a Decision heading, matched
+/// by their first word, as Nygard's template and MADR's ("Context and
+/// Problem Statement", "Decision Outcome") spell them. Headings inside code
+/// fences don't count.
+fn has_adr_headings(text: &str) -> bool {
+    let mut fenced = false;
+    let mut found = [false; 3];
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        let Some(heading) = line.strip_prefix('#') else {
+            continue;
+        };
+        let heading = heading.trim_start_matches('#').trim().to_ascii_lowercase();
+        let first = heading
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or_default();
+        for (i, word) in ["status", "context", "decision"].iter().enumerate() {
+            found[i] |= first == *word;
+        }
+    }
+    found.iter().all(|&found| found)
+}
+
+/// Whether `text` opens with MADR's YAML front matter: a `status` key and a
+/// `date`, `deciders` or `decision-makers` key.
+fn has_madr_front_matter(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    else {
+        return false;
+    };
+    let keys: Vec<String> = rest
+        .lines()
+        .take_while(|line| line.trim_end() != "---")
+        .filter_map(|line| line.split_once(':'))
+        .map(|(key, _)| key.trim().to_ascii_lowercase())
+        .collect();
+    let has = |key: &str| keys.iter().any(|k| k == key);
+    has("status") && (has("date") || has("deciders") || has("decision-makers"))
+}
+
+fn elsewhere_entry(root: &Path, file: &DecisionFile) -> Entry {
+    let rel = relative(root, &file.path);
+    let name = file
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let target = format!("{DECISION_DIR}/{name}");
+    let taken = root.join(DECISION_DIR).join(&name).exists();
+    let reason = if taken {
+        format!(
+            "Outside {DECISION_DIR}/, so no check reads it. {target} exists already, so move it \
+             there under another name, for example with `git mv {} {DECISION_DIR}/<new name>`, \
+             then run `actual adr normalize`.",
+            quoted(&rel)
+        )
+    } else {
+        format!(
+            "Outside {DECISION_DIR}/, so no check reads it. Move it there, for example with \
+             `git mv {} {}`, then run `actual adr normalize`.",
+            quoted(&rel),
+            quoted(&target)
+        )
+    };
+    let mut entry = Entry::new(file.path.clone(), State::Elsewhere, reason);
+    entry.title = h1_title(&file.body).map(title_without_number);
+    entry
+}
+
+/// A path as a shell reads it: in single quotes when it holds anything but
+/// plain characters.
+fn quoted(path: &str) -> String {
+    if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "@/._=:+-".contains(c))
+    {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
 /// How many entries are in each state, in the order [`State`] lists them.
 pub fn counts(entries: &[Entry]) -> Vec<(State, usize)> {
     let mut counts: HashMap<State, usize> = HashMap::new();
@@ -643,6 +843,154 @@ mod tests {
             .iter()
             .find(|entry| entry.path.ends_with(name))
             .unwrap_or_else(|| panic!("no entry for {name}: {entries:#?}"))
+    }
+
+    const NYGARD_ADR: &str = "# 1. Use Postgres\n\n## Status\n\nAccepted\n\n## Context\n\nOne store.\n\n## Decision\n\nServices MUST store relational data in Postgres.\n";
+
+    fn names(entries: &[Entry], root: &Path) -> Vec<String> {
+        entries.iter().map(|e| relative(root, &e.path)).collect()
+    }
+
+    #[test]
+    fn elsewhere_lists_adrs_kept_only_in_docs_decision_records() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let records = root.join("docs/decision-records");
+        write(&records.join("0001-use-postgres.md"), NYGARD_ADR);
+        // MADR: named by topic, with its front matter and headings.
+        write(
+            &records.join("use-kafka.md"),
+            "---\nstatus: accepted\ndate: 2026-01-02\n---\n# Use Kafka\n\n## Context and Problem Statement\n\nEvents.\n\n## Decision Outcome\n\nKafka.\n",
+        );
+        write(&records.join("README.md"), "# Decision records\n");
+        write(&records.join("template.md"), NYGARD_ADR);
+
+        let found = elsewhere(root);
+        assert_eq!(
+            names(&found, root),
+            [
+                "docs/decision-records/0001-use-postgres.md",
+                "docs/decision-records/use-kafka.md"
+            ]
+        );
+        let postgres = &found[0];
+        assert_eq!(postgres.state, State::Elsewhere);
+        assert_eq!(postgres.action, Action::Move);
+        assert_eq!(postgres.title.as_deref(), Some("Use Postgres"));
+        assert!(
+            postgres.reason.contains(
+                "`git mv docs/decision-records/0001-use-postgres.md docs/adr/0001-use-postgres.md`"
+            ),
+            "{}",
+            postgres.reason
+        );
+        assert!(postgres.reason.contains("`actual adr normalize`"));
+        assert!(!postgres.action.normalizes());
+        // Nothing reads them in place: discover and normalize see docs/adr/ only.
+        assert!(discover(root).is_empty());
+        assert!(records.join("0001-use-postgres.md").exists());
+        assert!(!root.join(DECISION_DIR).exists());
+    }
+
+    #[test]
+    fn elsewhere_leaves_out_markdown_in_docs_that_isnt_an_adr() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let docs = root.join("docs");
+        write(&docs.join("guide.md"), "# Guide\n\n## Install\n\nRun it.\n");
+        write(
+            &docs.join("api/reference.md"),
+            "# API\n\n## Status codes\n\n200.\n\n## Context object\n\nFields.\n",
+        );
+        write(&docs.join("blog/2024-01-15-launch.md"), "# Launch\n");
+        write(
+            &docs.join("contributing.md"),
+            "# Writing an ADR\n\n```md\n## Status\n## Context\n## Decision\n```\n",
+        );
+        write(
+            &docs.join("site.md"),
+            "---\ntitle: Home\nstatus: published\n---\n# Home\n",
+        );
+        write(&docs.join("node_modules/pkg/0001-x.md"), NYGARD_ADR);
+        write(&docs.join(".cache/0001-x.md"), NYGARD_ADR);
+        write(
+            &docs.join("0002-ignored.md"),
+            &format!("{NYGARD_ADR}\n{IGNORE_MARKER}\n"),
+        );
+        write(&docs.join("notes.txt"), NYGARD_ADR);
+        assert!(
+            elsewhere(root).is_empty(),
+            "{:?}",
+            names(&elsewhere(root), root)
+        );
+    }
+
+    #[test]
+    fn elsewhere_leaves_docs_adr_to_discover_and_looks_in_other_tools_folders() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            &root.join(DECISION_DIR).join("0001-use-postgres.md"),
+            NYGARD_ADR,
+        );
+        write(&root.join("docs/adr/drafts/0002-x.md"), NYGARD_ADR);
+        assert!(elsewhere(root).is_empty());
+
+        write(&root.join("adr/0003-use-redis.md"), "# 3. Use Redis\n");
+        write(&root.join("doc/adr/0001-use-postgres.md"), NYGARD_ADR);
+        write(
+            &root.join("docs/architecture/decisions/my decision.md"),
+            NYGARD_ADR,
+        );
+        write(&root.join("src/0004-not-a-docs-folder.md"), NYGARD_ADR);
+        let found = elsewhere(root);
+        assert_eq!(
+            names(&found, root),
+            [
+                "adr/0003-use-redis.md",
+                "doc/adr/0001-use-postgres.md",
+                "docs/architecture/decisions/my decision.md",
+            ]
+        );
+        // A path a shell would split is quoted.
+        assert!(
+            found[2].reason.contains(
+                "`git mv 'docs/architecture/decisions/my decision.md' 'docs/adr/my decision.md'`"
+            ),
+            "{}",
+            found[2].reason
+        );
+        // docs/adr/ has that name already, so the hint asks for another.
+        assert!(
+            found[1]
+                .reason
+                .contains("docs/adr/0001-use-postgres.md exists already"),
+            "{}",
+            found[1].reason
+        );
+    }
+
+    #[test]
+    fn a_file_reads_as_an_adr_by_its_number_its_headings_or_madr_front_matter() {
+        let plain = "# Notes\n\nText.\n";
+        assert!(reads_as_adr(Path::new("0001-use-postgres.md"), plain));
+        assert!(reads_as_adr(Path::new("ADR-012-cache.md"), plain));
+        assert!(!reads_as_adr(Path::new("2024-01-15-launch.md"), plain));
+        assert!(!reads_as_adr(Path::new("12-tips.md"), plain));
+        assert!(!reads_as_adr(Path::new("notes.md"), plain));
+        assert!(reads_as_adr(Path::new("notes.md"), NYGARD_ADR));
+        assert!(!reads_as_adr(
+            Path::new("notes.md"),
+            "# X\n\n## Status\n\n## Context\n"
+        ));
+        assert!(reads_as_adr(
+            Path::new("notes.md"),
+            "---\r\nstatus: proposed\r\ndecision-makers: [a]\r\n---\r\n# X\r\n"
+        ));
+        assert!(!reads_as_adr(
+            Path::new("notes.md"),
+            "# X\n---\nstatus: proposed\ndate: 2026-01-01\n---\n"
+        ));
     }
 
     #[test]
