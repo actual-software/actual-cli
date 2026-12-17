@@ -761,27 +761,20 @@ pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<Diff, Ac
     Ok(Diff { no_commit, ..diff })
 }
 
-/// `git add --intent-to-add` for the working tree. Git refuses the whole add
-/// over a repository inside the working tree that has no commit, so those are
-/// left out, once, and returned to be named.
+/// `git add --intent-to-add` for the working tree, leaving out the
+/// repositories inside it that have no commit, which are returned to be named.
+/// Git 2.52 and older refuse the add over such a repository, and 2.53 and
+/// newer accept it and then fail the diff, so they are found first rather than
+/// from a refusal.
 fn add_intent_to_add(root: &Path, index: &Path) -> Result<Vec<String>, ActualError> {
-    let add = |excluded: &[String]| {
-        let mut args = vec!["add", "--intent-to-add", "--", "."];
-        args.extend(excluded.iter().map(String::as_str));
-        git_ok(root, Some(index), &args, "git add --intent-to-add")
-    };
-    let Err(refused) = add(&[]) else {
-        return Ok(Vec::new());
-    };
     let no_commit = repositories_without_commit(root, index);
-    if no_commit.is_empty() {
-        return Err(refused);
-    }
+    let mut args = vec!["add", "--intent-to-add", "--", "."];
     let excluded: Vec<String> = no_commit
         .iter()
         .map(|path| format!(":(exclude,literal){path}"))
         .collect();
-    add(&excluded)?;
+    args.extend(excluded.iter().map(String::as_str));
+    git_ok(root, Some(index), &args, "git add --intent-to-add")?;
     // One among the rules is out of the diff anyway, so it isn't named.
     let rules = format!("{}/", crate::rules::RULES_DIR_NAME);
     let outside_rules = |path: &String| !format!("{path}/").starts_with(&rules);
@@ -789,9 +782,8 @@ fn add_intent_to_add(root: &Path, index: &Path) -> Result<Vec<String>, ActualErr
 }
 
 /// The repositories inside the working tree that have no commit. Git lists
-/// each as one untracked entry ending in `/`; it names only the first when it
-/// refuses the add, so the rest are found here. One whose `HEAD` git can't
-/// read for another reason is listed too, so the note says git found no commit.
+/// each as one untracked entry ending in `/`. One whose `HEAD` git can't read
+/// for another reason is listed too, so the note says git found no commit.
 fn repositories_without_commit(root: &Path, index: &Path) -> Vec<String> {
     let Ok(listing) = git_command(root, Some(index))
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
@@ -2369,8 +2361,9 @@ mod tests {
         }
     }
 
-    /// Git refuses to add a repository that has no commit yet, which used to
-    /// fail the whole diff. It is left out and named; the rest is kept.
+    /// Git 2.52 and older refuse to add a repository that has no commit yet and
+    /// 2.53 and newer fail the diff over it, either of which used to fail the
+    /// whole diff. It is left out and named; the rest is kept.
     #[test]
     fn test_working_tree_diff_leaves_out_a_nested_repository_with_no_commit() {
         let repo = git_repo_with_baseline();
@@ -2385,8 +2378,8 @@ mod tests {
         );
     }
 
-    /// Git names only the first such repository when it refuses, so the rest
-    /// are found by listing, including one with a space and one in a folder.
+    /// Every such repository is left out, not only the first one git would
+    /// name, including one with a space and one in a folder.
     #[test]
     fn test_working_tree_diff_leaves_out_every_nested_repository_with_no_commit() {
         let repo = git_repo_with_baseline();
@@ -2475,14 +2468,14 @@ mod tests {
         assert!(skipped_note(&diff).unwrap().ends_with(": fresh*"));
     }
 
-    /// When git refuses the add and the retry fails too, the retry's message
-    /// is what is reported, and git is not asked a third time.
+    /// When git refuses the add, its message is reported and the add is not
+    /// tried a second time.
     #[cfg(unix)]
     #[test]
-    fn test_working_tree_diff_reports_the_failure_of_the_retry_without_a_nested_repository() {
+    fn test_working_tree_diff_reports_the_refusal_of_the_add_beside_a_nested_repository() {
         let Some(bin) = std::env::var_os(FAKE_GIT_DIR).map(PathBuf::from) else {
             run_with_fake_git(
-                "test_working_tree_diff_reports_the_failure_of_the_retry_without_a_nested_repository",
+                "test_working_tree_diff_reports_the_refusal_of_the_add_beside_a_nested_repository",
                 "--intent-to-add",
                 |bin| {
                     format!(
@@ -2496,9 +2489,9 @@ mod tests {
         let repo = git_repo_with_baseline();
         nested_repo(repo.path(), "nested", false);
         let err = working_tree_diff(repo.path()).unwrap_err().to_string();
-        assert!(err.contains("refused 2"), "{err}");
+        assert!(err.contains("refused 1"), "{err}");
         let calls = std::fs::read_to_string(bin.join("calls")).unwrap();
-        assert_eq!(calls.lines().count(), 2);
+        assert_eq!(calls.lines().count(), 1);
     }
 
     /// A file that fits stays even when a larger one follows it: the
@@ -2655,9 +2648,9 @@ mod tests {
         }
     }
 
-    /// The two fixes together: git refuses the add over a repository with no
-    /// commit, and the retry must not hand git the rules exclude, which fails
-    /// when `.gitignore` hides `.actual`.
+    /// The two fixes together: the add leaves out a repository with no commit,
+    /// and must not hand git the rules exclude, which fails when `.gitignore`
+    /// hides `.actual`.
     #[test]
     fn test_working_tree_diff_reads_a_gitignored_rules_dir_beside_a_nested_repository_with_no_commit(
     ) {
