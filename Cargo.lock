@@ -24,6 +24,7 @@ dependencies = [
  "ignore",
  "indicatif",
  "jsonwebtoken",
+ "libc",
  "minisign-verify",
  "mockito",
  "open",
