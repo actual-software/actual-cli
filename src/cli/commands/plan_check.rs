@@ -215,7 +215,12 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
     // `--json`, and in the panel only as a split suggestion past
     // `--context-window`. Never a verdict.
     let estimate = (args.json || args.context_window.is_some()).then(|| {
-        let mut estimate = context_estimate::estimate(&plan_text, &root, &rules_dir);
+        let mut estimate = context_estimate::estimate(
+            &plan_text,
+            &root,
+            &rules_dir,
+            context_estimate::ESTIMATE_BOUND,
+        );
         estimate.over_window = args.context_window.map(|window| estimate.exceeds(window));
         estimate
     });
@@ -3320,6 +3325,7 @@ mod tests {
                 "rule_chars": 0,
                 "estimated_tokens": 1000,
                 "by_folder": [],
+                "partial": false,
                 "over_window": true,
             })
         );

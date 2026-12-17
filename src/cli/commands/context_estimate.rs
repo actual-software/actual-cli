@@ -27,11 +27,14 @@
 //! one is read up to that cap and its characters counted. So a plan naming a
 //! generated bundle or a database dump costs a `stat`, not a read.
 //!
-//! **Rules from the scope index plan-check already uses.** A rule document
-//! counts when [`rules_brief::governing`] says it governs one of the files,
-//! the matcher the folder pass and `rules brief` share, so this cannot
-//! disagree with them about which rules apply where. A document counts once
-//! however many of the files it governs, since an agent reads it once.
+//! **Rules from the scope index plan-check already uses, at brief size.** A
+//! rule document counts when [`rules_brief::governing`] says it governs one
+//! of the files, the matcher the folder pass and `rules brief` share, so this
+//! cannot disagree with them about which rules apply where. A document counts
+//! once however many of the files it governs, and at most
+//! [`DEFAULT_MAX_CHARS`]: what reaches the agent is the brief, which carries
+//! the document's rules and is held to that many characters, not the whole
+//! file.
 //!
 //! **Folders.** Each file counts toward the directory it sits in, `.` at the
 //! root, as [`brief_ledger::folder_of`] names them. That function itself is
@@ -41,6 +44,15 @@
 //! the folders can add up to more than the whole. The largest
 //! [`MAX_FOLDERS_SHOWN`] are kept: they are where a plan would split.
 //!
+//! **Bounded work.** `--json` runs this on every check, so it stops, like the
+//! folder pass beside it, at [`ESTIMATE_BOUND`]: a cap on the paths it
+//! measures and a deadline. A stopped estimate says so with `partial`, and
+//! its figures cover only the paths measured.
+//!
+//! **Integer arithmetic.** Tokens are characters times 100, divided by
+//! [`CHARS_PER_TOKEN_HUNDREDTHS`] and rounded up, so the same counts give the
+//! same figure on every platform.
+//!
 //! **Advice, never a verdict.** The estimate is reported beside the check and
 //! never changes its verdict or exit code.
 //!
@@ -49,11 +61,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 use crate::cli::commands::{rules_brief, rules_scope};
-use crate::rules::brief::CHARS_PER_TOKEN;
+use crate::rules::brief::DEFAULT_MAX_CHARS;
 use crate::rules::scope::{self, Query};
 
 /// Largest file read to count its characters. One mebibyte is the cap a
@@ -72,6 +85,26 @@ pub(crate) const OVER_WINDOW_SHARE: f64 = 0.5;
 /// Most folders the estimate lists, largest first.
 const MAX_FOLDERS_SHOWN: usize = 5;
 
+/// [`CHARS_PER_TOKEN`](crate::rules::brief::CHARS_PER_TOKEN) in hundredths,
+/// so tokens are worked out in integers.
+const CHARS_PER_TOKEN_HUNDREDTHS: u64 = 262;
+
+/// How far the estimate may go: at most `path_cap` paths measured, and none
+/// once `deadline` has passed since it began.
+#[derive(Clone, Copy)]
+pub(crate) struct EstimateBound {
+    pub path_cap: usize,
+    pub deadline: Duration,
+}
+
+/// The folder pass's own bound, for the same reasons: 500 files is more than
+/// a plan names outside generated or fixture output, and three seconds is
+/// about a tenth of what the hook's timeout leaves around the judge.
+pub(crate) const ESTIMATE_BOUND: EstimateBound = EstimateBound {
+    path_cap: 500,
+    deadline: Duration::from_secs(3),
+};
+
 /// What the files a plan names, and the rules governing them, come to.
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub(crate) struct ContextEstimate {
@@ -83,10 +116,15 @@ pub(crate) struct ContextEstimate {
     pub file_chars: u64,
     /// Rule documents governing any of the files, each counted once.
     pub rules: usize,
+    /// The brief's size for those documents: each one's characters, up to
+    /// [`DEFAULT_MAX_CHARS`], the most a brief carries.
     pub rule_chars: u64,
     pub estimated_tokens: u64,
     /// The largest folders, largest first.
     pub by_folder: Vec<FolderEstimate>,
+    /// Whether [`ESTIMATE_BOUND`] stopped the estimate before every path the
+    /// plan names was measured, so the figures cover only those that were.
+    pub partial: bool,
     /// Whether the estimate passes [`OVER_WINDOW_SHARE`] of
     /// `--context-window`. Absent without the flag.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,7 +142,13 @@ pub(crate) struct FolderEstimate {
 /// Estimate the context the plan's work will need in the repository at
 /// `root`, governed by the rules in `rules_dir`. When the rules can't be
 /// read, only the files are counted.
-pub(crate) fn estimate(plan: &str, root: &Path, rules_dir: &Path) -> ContextEstimate {
+pub(crate) fn estimate(
+    plan: &str,
+    root: &Path,
+    rules_dir: &Path,
+    bound: EstimateBound,
+) -> ContextEstimate {
+    let started = Instant::now();
     let paths = Query::new(plan).all_paths();
     if paths.is_empty() {
         return ContextEstimate::default();
@@ -114,7 +158,7 @@ pub(crate) fn estimate(plan: &str, root: &Path, rules_dir: &Path) -> ContextEsti
         .map(|resolved| resolved.index)
         .filter(|index| !index.is_empty());
     let floor = rules_scope::effective_min_score(None, root).unwrap_or(0.0);
-    estimate_paths(root, &paths, |relative| {
+    estimate_paths(root, &paths, bound, started, |relative| {
         index.as_ref().map_or_else(Vec::new, |index| {
             rules_brief::governing(index, relative, floor)
                 .into_iter()
@@ -130,6 +174,8 @@ pub(crate) fn estimate(plan: &str, root: &Path, rules_dir: &Path) -> ContextEsti
 fn estimate_paths(
     root: &Path,
     paths: &[String],
+    bound: EstimateBound,
+    started: Instant,
     governing: impl Fn(&str) -> Vec<String>,
 ) -> ContextEstimate {
     let mut estimate = ContextEstimate::default();
@@ -137,7 +183,11 @@ fn estimate_paths(
     let mut folders: BTreeMap<String, (usize, u64, BTreeSet<String>)> = BTreeMap::new();
     let mut rules: BTreeMap<String, u64> = BTreeMap::new();
 
-    for path in paths {
+    for (examined, path) in paths.iter().enumerate() {
+        if examined == bound.path_cap || started.elapsed() >= bound.deadline {
+            estimate.partial = true;
+            break;
+        }
         let names_a_file = Path::new(path).extension().is_some();
         let Some(relative) = rules_brief::relative_to_root(root, path) else {
             estimate.missing_files += usize::from(names_a_file);
@@ -167,7 +217,9 @@ fn estimate_paths(
         entry.1 += chars;
         for document in governing(&relative) {
             if !rules.contains_key(&document) {
-                let chars = char_count(&root.join(&document)).unwrap_or(0);
+                let chars = char_count(&root.join(&document))
+                    .unwrap_or(0)
+                    .min(DEFAULT_MAX_CHARS as u64);
                 rules.insert(document.clone(), chars);
             }
             entry.2.insert(document);
@@ -263,16 +315,23 @@ fn char_count(path: &Path) -> Option<u64> {
 
 /// `chars` as estimated tokens, rounded up.
 fn tokens(chars: u64) -> u64 {
-    (chars as f64 / CHARS_PER_TOKEN).ceil() as u64
+    chars
+        .saturating_mul(100)
+        .div_ceil(CHARS_PER_TOKEN_HUNDREDTHS)
 }
 
-/// A token count for a sentence: exact under a thousand, else in thousands.
+/// A token count for a sentence, rounded half up: exact under a thousand,
+/// to a tenth of a thousand under ten thousand (`1.5k`), else in whole
+/// thousands (`16k`).
 fn short(tokens: u64) -> String {
     if tokens < 1000 {
-        tokens.to_string()
-    } else {
-        format!("{}k", (tokens as f64 / 1000.0).round() as u64)
+        return tokens.to_string();
     }
+    let tenths = (tokens + 50) / 100;
+    if tenths < 100 {
+        return format!("{}.{}k", tenths / 10, tenths % 10);
+    }
+    format!("{}k", (tokens + 500) / 1000)
 }
 
 #[cfg(test)]
@@ -311,13 +370,22 @@ mod tests {
         Vec::new()
     }
 
+    /// [`estimate_paths`] within [`ESTIMATE_BOUND`], starting now.
+    fn measure(
+        root: &Path,
+        paths: &[String],
+        governing: impl Fn(&str) -> Vec<String>,
+    ) -> ContextEstimate {
+        estimate_paths(root, paths, ESTIMATE_BOUND, Instant::now(), governing)
+    }
+
     #[test]
     fn test_estimate_counts_files_present_and_missing() {
         let root = checkout(&[
             ("services/billing/invoice.rs", "fn invoice() {}\n"),
             ("README.md", "# Billing\n"),
         ]);
-        let estimate = estimate_paths(
+        let estimate = measure(
             root.path(),
             &paths(&[
                 "services/billing/invoice.rs",
@@ -339,7 +407,7 @@ mod tests {
     fn test_estimate_counts_a_file_named_twice_once() {
         let root = checkout(&[("src/lib.rs", "pub fn a() {}\n")]);
         let absolute = root.path().join("src/lib.rs");
-        let estimate = estimate_paths(
+        let estimate = measure(
             root.path(),
             &[
                 "src/lib.rs".to_string(),
@@ -354,7 +422,7 @@ mod tests {
     #[test]
     fn test_estimate_leaves_out_a_named_folder() {
         let root = checkout(&[("services/billing/invoice.rs", "fn invoice() {}\n")]);
-        let estimate = estimate_paths(root.path(), &paths(&["services/billing"]), no_rules);
+        let estimate = measure(root.path(), &paths(&["services/billing"]), no_rules);
         assert_eq!(estimate, ContextEstimate::default());
     }
 
@@ -367,7 +435,7 @@ mod tests {
             (".actual/rules/billing.md", "0123456789"),
             (".actual/rules/everywhere.md", "01234"),
         ]);
-        let estimate = estimate_paths(
+        let estimate = measure(
             root.path(),
             &paths(&[
                 "services/billing/invoice.rs",
@@ -402,7 +470,7 @@ mod tests {
         let root = checkout(&borrowed);
         let named: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
 
-        let estimate = estimate_paths(root.path(), &named, no_rules);
+        let estimate = measure(root.path(), &named, no_rules);
 
         let folders: Vec<&str> = estimate
             .by_folder
@@ -418,7 +486,7 @@ mod tests {
     #[test]
     fn test_estimate_names_a_root_file_folder_dot() {
         let root = checkout(&[("build.rs", "fn main() {}\n")]);
-        let estimate = estimate_paths(root.path(), &paths(&["build.rs"]), no_rules);
+        let estimate = measure(root.path(), &paths(&["build.rs"]), no_rules);
         assert_eq!(estimate.by_folder[0].folder, ".");
     }
 
@@ -430,7 +498,7 @@ mod tests {
         let root = parent.as_path();
         let absolute = outside.path().join("secret.env");
 
-        let estimate = estimate_paths(
+        let estimate = measure(
             root,
             &[
                 "../secret.env".to_string(),
@@ -457,7 +525,7 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(outside.path(), root.path().join("vendor")).unwrap();
 
-        let estimate = estimate_paths(
+        let estimate = measure(
             root.path(),
             &paths(&["linked.env", "vendor/secret.env"]),
             no_rules,
@@ -475,7 +543,7 @@ mod tests {
         // Sparse: no disk is written, and a read would see only zeros.
         file.set_len(MAX_FILE_READ_BYTES * 4).unwrap();
 
-        let estimate = estimate_paths(root.path(), &paths(&["dump.sql"]), no_rules);
+        let estimate = measure(root.path(), &paths(&["dump.sql"]), no_rules);
 
         assert_eq!(estimate.files, 1);
         assert_eq!(estimate.file_chars, MAX_FILE_READ_BYTES * 4);
@@ -503,6 +571,7 @@ mod tests {
             "Change services/auth/oauth/token.ts to sign with RS256.",
             root.path(),
             &rules_dir,
+            ESTIMATE_BOUND,
         );
 
         assert_eq!(estimate.files, 1);
@@ -521,6 +590,7 @@ mod tests {
             "Add a caching layer.",
             root.path(),
             &root.path().join(".actual/rules"),
+            ESTIMATE_BOUND,
         );
         assert_eq!(estimate, ContextEstimate::default());
     }
@@ -550,5 +620,98 @@ mod tests {
             estimate.split_advice(200_000).unwrap(),
             "Context: the files this plan names and the rules that govern them come to about 120k tokens, over 50% of the 200k-token window. Consider splitting it at services/billing (about 80k) or services/auth (about 30k)."
         );
+    }
+
+    #[test]
+    fn test_estimate_counts_a_rule_document_at_most_at_the_brief_cap() {
+        let large = "r".repeat(DEFAULT_MAX_CHARS * 3);
+        let root = checkout(&[
+            ("services/billing/invoice.rs", "aaaa"),
+            (".actual/rules/billing.md", large.as_str()),
+            (".actual/rules/small.md", "0123456789"),
+        ]);
+        let estimate = measure(
+            root.path(),
+            &paths(&["services/billing/invoice.rs"]),
+            |_| {
+                vec![
+                    ".actual/rules/billing.md".to_string(),
+                    ".actual/rules/small.md".to_string(),
+                ]
+            },
+        );
+        assert_eq!(estimate.rules, 2);
+        assert_eq!(estimate.rule_chars, DEFAULT_MAX_CHARS as u64 + 10);
+        assert_eq!(
+            estimate.by_folder[0].estimated_tokens,
+            tokens(4 + DEFAULT_MAX_CHARS as u64 + 10)
+        );
+    }
+
+    #[test]
+    fn test_estimate_stops_at_the_path_cap_and_says_it_is_partial() {
+        let root = checkout(&[("a.rs", "aa"), ("b.rs", "bb"), ("c.rs", "cc")]);
+        let bound = EstimateBound {
+            path_cap: 2,
+            deadline: Duration::from_secs(60),
+        };
+        let estimate = estimate_paths(
+            root.path(),
+            &paths(&["a.rs", "b.rs", "c.rs"]),
+            bound,
+            Instant::now(),
+            no_rules,
+        );
+        assert!(estimate.partial);
+        assert_eq!(estimate.files, 2);
+        assert_eq!(estimate.file_chars, 4);
+
+        let whole = measure(root.path(), &paths(&["a.rs", "b.rs", "c.rs"]), no_rules);
+        assert!(!whole.partial);
+        assert_eq!(whole.files, 3);
+    }
+
+    #[test]
+    fn test_estimate_stops_at_the_deadline_and_says_it_is_partial() {
+        let root = checkout(&[("a.rs", "aa")]);
+        let bound = EstimateBound {
+            path_cap: 500,
+            deadline: Duration::ZERO,
+        };
+        let estimate = estimate_paths(
+            root.path(),
+            &paths(&["a.rs"]),
+            bound,
+            Instant::now(),
+            |_| panic!("nothing is matched past the deadline"),
+        );
+        assert!(estimate.partial);
+        assert_eq!(estimate.files, 0);
+    }
+
+    #[test]
+    fn test_tokens_round_up_in_integers_at_the_measured_ratio() {
+        assert_eq!(
+            CHARS_PER_TOKEN_HUNDREDTHS as f64,
+            crate::rules::brief::CHARS_PER_TOKEN * 100.0
+        );
+        assert_eq!(tokens(0), 0);
+        assert_eq!(tokens(262), 100);
+        assert_eq!(tokens(263), 101);
+        assert_eq!(tokens(1), 1);
+    }
+
+    #[test]
+    fn test_short_rounds_half_up_to_a_tenth_under_ten_thousand() {
+        assert_eq!(short(999), "999");
+        assert_eq!(short(1000), "1.0k");
+        assert_eq!(short(1449), "1.4k");
+        assert_eq!(short(1450), "1.5k");
+        assert_eq!(short(1500), "1.5k");
+        assert_eq!(short(9949), "9.9k");
+        assert_eq!(short(9950), "10k");
+        assert_eq!(short(15_499), "15k");
+        assert_eq!(short(15_500), "16k");
+        assert_eq!(short(120_000), "120k");
     }
 }
