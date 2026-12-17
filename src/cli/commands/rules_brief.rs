@@ -601,18 +601,15 @@ fn budget_notice(
         session_id: who.session_id,
         rules_dir: &rules_dir,
     };
+    // Most calls after the first find the note already given, and stop
+    // without the lock. The rest decide under it: only the call that marks
+    // the budget spent gives the note, so two briefs turned away at once
+    // send it, and count it, once.
     if brief_ledger::load(&dir, &key).budget_spent {
         return None;
     }
-    // The note is context too, so it counts toward the session's footprint.
-    brief_ledger::update(&dir, &key, |ledger| {
-        ledger.budget_spent = true;
-        ledger.context_chars.brief = ledger
-            .context_chars
-            .brief
-            .saturating_add(EXHAUSTED_NOTICE.chars().count());
-    });
-    Some(EXHAUSTED_NOTICE.to_string())
+    brief_ledger::mark_budget_spent(&dir, &key, EXHAUSTED_NOTICE.chars().count())
+        .then(|| EXHAUSTED_NOTICE.to_string())
 }
 
 /// Whether a brief of `chars` fits the caps `args` sets, against what
@@ -4128,6 +4125,89 @@ mod tests {
             record_check(root.path(), "s3", 1);
             let briefed = codex_hook_reply(&read("s3"), &session_cap).expect("a brief");
             assert_ne!(context_of(&briefed).2, EXHAUSTED_NOTICE);
+        });
+    }
+
+    /// Given together, the two caps stop briefing at whichever runs out
+    /// first: the session cap on briefs alone, the context cap once check
+    /// replies are added.
+    #[test]
+    fn test_both_caps_stop_at_whichever_runs_out_first() {
+        with_scratch_config(|| {
+            let root = codex_repo();
+            let read = |session: &str| {
+                codex_envelope(
+                    root.path(),
+                    session,
+                    "PostToolUse",
+                    "Bash",
+                    "cat services/auth/oauth/token.ts",
+                )
+            };
+            let mut a = codex_args(root.path());
+            a.max_context_chars = Some(1_000_000);
+            let size = context_of(&codex_hook_reply(&read("probe"), &a).unwrap())
+                .2
+                .chars()
+                .count();
+            let brief = |session: &str, session_cap: usize, context_cap: usize| {
+                record_check(root.path(), session, 1);
+                let mut a = codex_args(root.path());
+                a.max_session_chars = Some(session_cap);
+                a.max_context_chars = Some(context_cap);
+                context_of(&codex_hook_reply(&read(session), &a).unwrap()).2 != EXHAUSTED_NOTICE
+            };
+            // Both have room.
+            assert!(brief("s1", size, size + 1));
+            // The session cap runs out first.
+            assert!(!brief("s2", size - 1, 1_000_000));
+            // The context cap runs out first, on the check reply's character.
+            assert!(!brief("s3", 1_000_000, size));
+        });
+    }
+
+    /// Two briefs turned away at once send the note once: a caller that finds
+    /// the budget not yet spent, and then waits on the record while another
+    /// caller marks it, gives no note and counts nothing.
+    #[test]
+    fn test_the_exhaustion_note_is_sent_once_under_contention() {
+        with_scratch_config(|| {
+            let root = codex_repo();
+            let mut a = codex_args(root.path());
+            a.max_context_chars = Some(10);
+            let dir = brief_ledger::ledger_dir().unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let rules_dir = resolve(&crate::rules::rules_dir(root.path()));
+            let session = Some(SessionIdentity {
+                session_id: "s1",
+                agent_id: None,
+            });
+
+            let held = brief_ledger::lock(&dir, std::time::Duration::ZERO).unwrap();
+            let (other_dir, other_rules) = (dir.clone(), rules_dir.clone());
+            let mut note = Some(String::new());
+            brief_ledger::tests::release_on_retry(
+                move || {
+                    // The other caller marks the budget and counts its note.
+                    let mut spent = brief_ledger::BriefLedger::default();
+                    spent.budget_spent = true;
+                    spent.context_chars.brief = 7;
+                    brief_ledger::tests::write_unlocked(
+                        &other_dir,
+                        &LedgerKey {
+                            session_id: "s1",
+                            rules_dir: &other_rules,
+                        },
+                        spent,
+                    );
+                    held.unlock().unwrap();
+                },
+                || note = budget_notice(root.path(), &a, session),
+            );
+            assert_eq!(note, None);
+            let recorded = session_ledger(root.path(), "s1");
+            assert!(recorded.budget_spent);
+            assert_eq!(recorded.context_chars.brief, 7);
         });
     }
 

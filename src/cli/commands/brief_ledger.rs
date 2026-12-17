@@ -272,6 +272,25 @@ pub fn record_brief<'k>(
     });
 }
 
+/// Mark the session's budget spent, counting the `note_chars` of the note
+/// that says so, and say whether this call is the one that marked it: true
+/// only when the record was not yet marked and the change was written. The
+/// check and the mark happen under one lock, so of two callers at once only
+/// one is told to send the note. A call that cannot take the lock, or whose
+/// write fails, is told not to, so the note can be lost but never doubled.
+pub fn mark_budget_spent(dir: &Path, key: &LedgerKey<'_>, note_chars: usize) -> bool {
+    let mut marked = false;
+    let written = update_within(dir, key, LOCK_WAIT, |ledger| {
+        if !ledger.budget_spent {
+            ledger.budget_spent = true;
+            // The note is context too, so it counts toward the footprint.
+            ledger.context_chars.brief = ledger.context_chars.brief.saturating_add(note_chars);
+            marked = true;
+        }
+    });
+    marked && written
+}
+
 /// Count `chars` of a `kind` gate's reply that the agent reads, toward the
 /// session's footprint and toward the room left since the last reset, best
 /// effort.
@@ -654,6 +673,21 @@ pub(super) mod tests {
         static ON_RETRY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
             std::cell::RefCell::new(None)
         };
+    }
+
+    /// Write `ledger` for `key` as another writer would, without the lock,
+    /// for a test that changes the record while a caller waits for it.
+    pub(in crate::cli::commands) fn write_unlocked(
+        dir: &Path,
+        key: &LedgerKey<'_>,
+        mut ledger: BriefLedger,
+    ) {
+        ledger.format_version = FORMAT_VERSION;
+        crate::config::paths::write_secure(
+            &ledger_path(dir, key),
+            serde_json::to_string(&ledger).unwrap().as_bytes(),
+        )
+        .unwrap();
     }
 
     pub(super) fn run_retry_hook() {
@@ -1358,6 +1392,18 @@ pub(super) mod tests {
         assert_eq!(ledger.context_chars.total(), 137);
         assert_eq!(ledger.briefed_chars, 100);
         assert_eq!(ledger.check_chars, 37);
+    }
+
+    /// Only the first mark is told to send the note, and the note is counted
+    /// once.
+    #[test]
+    fn test_only_the_first_mark_sends_the_note() {
+        let dir = tempdir().unwrap();
+        assert!(mark_budget_spent(dir.path(), &key("s1"), 50));
+        assert!(!mark_budget_spent(dir.path(), &key("s1"), 50));
+        let ledger = load(dir.path(), &key("s1"));
+        assert!(ledger.budget_spent);
+        assert_eq!(ledger.context_chars.brief, 50);
     }
 
     // ── checked and breached ADRs ────────────────────────────────────────
