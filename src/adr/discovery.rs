@@ -567,6 +567,10 @@ pub const OTHER_ADR_DIRS: &[&str] = &[
     "decision-records",
 ];
 
+/// Where the plugin's adr-bootstrap skill moves ADRs it has converted, so
+/// that nothing reads them again. [`elsewhere`] leaves it out.
+const ARCHIVE_DIR: &str = "docs/adr-archive";
+
 /// How deep under `docs/` [`elsewhere`] looks.
 const DOCS_DEPTH: usize = 5;
 
@@ -581,18 +585,18 @@ static DATED_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}").expect("valid regex"));
 
 /// Every file outside `docs/adr/` that reads as an ADR, by path: in
-/// [`OTHER_ADR_DIRS`] and under `docs/`, skipping hidden folders and
-/// `node_modules`. Each is [`State::Elsewhere`], with a hint to move it into
+/// [`OTHER_ADR_DIRS`] and under `docs/`, skipping `docs/adr-archive/`, hidden
+/// folders and `node_modules`. Each is [`State::Elsewhere`], with a hint to move it into
 /// `docs/adr/`. Nothing is moved or written.
 pub fn elsewhere(root: &Path) -> Vec<Entry> {
-    let decision_dir = root.join(DECISION_DIR);
+    let skip = [root.join(DECISION_DIR), root.join(ARCHIVE_DIR)];
     let mut paths = std::collections::BTreeSet::new();
-    walk(&root.join("docs"), DOCS_DEPTH, &decision_dir, &mut paths);
+    walk(&root.join("docs"), DOCS_DEPTH, &skip, &mut paths);
     for dir in OTHER_ADR_DIRS
         .iter()
         .filter(|dir| !dir.starts_with("docs/"))
     {
-        walk(&root.join(dir), files::MAX_DEPTH, &decision_dir, &mut paths);
+        walk(&root.join(dir), files::MAX_DEPTH, &skip, &mut paths);
     }
     paths
         .into_iter()
@@ -609,10 +613,10 @@ pub fn elsewhere(root: &Path) -> Vec<Entry> {
 }
 
 /// Push every `.md` file under `dir`, `depth` levels down, except under
-/// `skip` (`docs/adr/`, which [`discover`] reads), hidden folders and
-/// `node_modules`. Symlinks are not followed.
-fn walk(dir: &Path, depth: usize, skip: &Path, out: &mut std::collections::BTreeSet<PathBuf>) {
-    if dir == skip {
+/// `skip` (`docs/adr/`, which [`discover`] reads, and the archive), hidden
+/// folders and `node_modules`. Symlinks are not followed.
+fn walk(dir: &Path, depth: usize, skip: &[PathBuf], out: &mut std::collections::BTreeSet<PathBuf>) {
+    if skip.iter().any(|skip| dir == skip) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -932,6 +936,8 @@ mod tests {
         );
         write(&docs.join("node_modules/pkg/0001-x.md"), NYGARD_ADR);
         write(&docs.join(".cache/0001-x.md"), NYGARD_ADR);
+        // adr-bootstrap moves converted originals here so nothing reads them.
+        write(&docs.join("adr-archive/0001-use-postgres.md"), NYGARD_ADR);
         write(
             &docs.join("0002-ignored.md"),
             &format!("{NYGARD_ADR}\n{IGNORE_MARKER}\n"),
