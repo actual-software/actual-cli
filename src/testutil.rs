@@ -77,6 +77,22 @@ impl Drop for EnvGuard {
     }
 }
 
+/// Remove every variable a coding agent sets (as `hook_host::agent_host`
+/// reads them), so code under test sees an ordinary terminal or script
+/// whatever shell started cargo. Requires `ENV_MUTEX` to be held by the
+/// caller for as long as the guards live.
+pub fn without_coding_agent() -> Vec<EnvGuard> {
+    use crate::cli::commands::hook_host::{
+        CLAUDE_CODE_MARKERS, CODEX_SHELL_MARKERS, HOOK_HOST_ENV,
+    };
+    CLAUDE_CODE_MARKERS
+        .iter()
+        .chain(&CODEX_SHELL_MARKERS)
+        .chain(&["CURSOR_AGENT", HOOK_HOST_ENV])
+        .map(|name| EnvGuard::remove(name))
+        .collect()
+}
+
 /// A config file holding `telemetry.enabled: false` beside an invalid value.
 /// The whole file fails to load, the opt-out with it, so a telemetry sender
 /// must treat it as opted out.
