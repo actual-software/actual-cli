@@ -3637,4 +3637,508 @@ mod tests {
         assert_eq!(counts(&own), [1, 1, 0, 0, 0, 0, 1, 0]);
         assert_eq!(own["actual.adr.command.outcome"], "succeeded");
     }
+
+    /// Make `path` read-only. `false` under root, which ignores permission
+    /// bits, so the caller skips.
+    #[cfg(unix)]
+    fn read_only(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let writable = std::fs::OpenOptions::new().append(true).open(path).is_ok();
+        if writable {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        !writable
+    }
+
+    #[cfg(unix)]
+    fn writable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    const THREE: [&str; 3] = ["0001-postgres.md", "0002-kafka.md", "0003-redis.md"];
+
+    /// Distinct enough that none reads as a duplicate of another.
+    fn three_docs(root: &Path) -> Vec<PathBuf> {
+        let decisions = [
+            (
+                "1. Use Postgres",
+                "One relational store.",
+                "Services MUST store relational data in Postgres.",
+            ),
+            (
+                "2. Use Kafka",
+                "Teams integrate through events.",
+                "Services MUST publish domain events to Kafka.",
+            ),
+            (
+                "3. Use Redis",
+                "Logins are slow.",
+                "Web sessions MUST be cached in Redis.",
+            ),
+        ];
+        THREE
+            .iter()
+            .zip(decisions)
+            .map(|(name, (title, context, policy))| {
+                let text = format!(
+                    "# {title}\n\n## Status\n\nAccepted\n\n## Context\n\n{context}\n\n\
+                     ## Decision\n\n- {policy}\n"
+                );
+                adr(root, name, &text)
+            })
+            .collect()
+    }
+
+    fn yes() -> AdrNormalizeArgs {
+        AdrNormalizeArgs {
+            yes: true,
+            no_model: true,
+            ..args(&[])
+        }
+    }
+
+    /// A terminal adds colour codes to the report.
+    fn plain(report: &NormalizeReport) -> String {
+        console::strip_ansi_codes(&render_normalize(report)).into_owned()
+    }
+
+    fn json(report: &NormalizeReport) -> serde_json::Value {
+        serde_json::from_str(&json_text(report)).expect("the report is valid JSON")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_doc_that_cant_be_written_is_named_and_the_others_are_written() {
+        for failing in 0..THREE.len() {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            let docs = three_docs(root);
+            let before = std::fs::read_to_string(&docs[failing]).unwrap();
+            if !read_only(&docs[failing]) {
+                return;
+            }
+
+            let report = run(&yes(), root, None, None).unwrap();
+            assert_eq!(report.files.len(), 3, "{report:#?}");
+            for (i, name) in THREE.iter().enumerate() {
+                let result = file(&report, name);
+                if i == failing {
+                    assert_eq!(result.outcome, Outcome::Failed);
+                    let problem = result.write_problem.as_deref().unwrap();
+                    assert!(
+                        problem.starts_with(&format!("couldn't write docs/adr/{name}: ")),
+                        "{problem}"
+                    );
+                    assert!(problem.contains("os error"), "{problem}");
+                    assert!(result
+                        .reason
+                        .as_deref()
+                        .unwrap()
+                        .contains("Nothing was changed"));
+                    assert!(result.decision_file.is_none() && result.rule_file.is_none());
+                } else {
+                    assert_eq!(result.outcome, Outcome::Written, "{result:#?}");
+                    assert!(result.write_problem.is_none());
+                }
+            }
+            assert_eq!(std::fs::read_to_string(&docs[failing]).unwrap(), before);
+            let managed = discovery::discover(root)
+                .iter()
+                .filter(|e| e.state == State::Managed)
+                .count();
+            assert_eq!(managed, 2);
+
+            let err = write_error(&report).expect("a failed write fails the run");
+            assert_eq!(err.exit_code(), 5);
+            assert!(err
+                .to_string()
+                .contains("1 file couldn't be read or written"));
+            let value = json(&report);
+            assert_eq!(value["files"].as_array().unwrap().len(), 3);
+            assert_eq!(value["files"][failing]["outcome"], "failed");
+            assert!(value["files"][failing]["write_problem"]
+                .as_str()
+                .unwrap()
+                .contains(THREE[failing]));
+            let text = plain(&report);
+            assert!(
+                text.contains(&format!("{}  failed", THREE[failing])),
+                "{text}"
+            );
+            assert!(text.contains("error: couldn't write"), "{text}");
+            assert!(
+                text.contains("Some files couldn't be read or written"),
+                "{text}"
+            );
+            assert_eq!(text.matches("normalized (accepted)").count(), 2, "{text}");
+            writable(&docs[failing]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn several_and_then_every_doc_failing_are_each_reported() {
+        for failing in [vec![0, 2], vec![0, 1, 2]] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            let docs = three_docs(root);
+            if !failing.iter().all(|&i| read_only(&docs[i])) {
+                return;
+            }
+            let report = run(&yes(), root, None, None).unwrap();
+            assert_eq!(report.files.len(), 3);
+            for (i, name) in THREE.iter().enumerate() {
+                let want = if failing.contains(&i) {
+                    Outcome::Failed
+                } else {
+                    Outcome::Written
+                };
+                assert_eq!(file(&report, name).outcome, want);
+            }
+            let err = write_error(&report).unwrap();
+            assert_eq!(err.exit_code(), 5);
+            assert!(
+                err.to_string()
+                    .contains(&format!("{} files couldn't be read", failing.len())),
+                "{err}"
+            );
+            assert_eq!(json(&report)["files"].as_array().unwrap().len(), 3);
+            for i in failing {
+                writable(&docs[i]);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_single_named_doc_that_cant_be_written_is_named() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let docs = three_docs(root);
+        if !read_only(&docs[1]) {
+            return;
+        }
+        let a = AdrNormalizeArgs {
+            yes: true,
+            no_model: true,
+            ..args(&["docs/adr/0002-kafka.md"])
+        };
+        let report = run(&a, root, None, None).unwrap();
+        assert_eq!(report.files.len(), 1);
+        let result = file(&report, "0002-kafka.md");
+        assert_eq!(result.outcome, Outcome::Failed);
+        assert!(result
+            .write_problem
+            .as_deref()
+            .unwrap()
+            .contains("docs/adr/0002-kafka.md"));
+        assert_eq!(write_error(&report).unwrap().exit_code(), 5);
+        writable(&docs[1]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_doc_written_once_its_permissions_are_fixed_and_a_rerun_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let docs = three_docs(root);
+        if !read_only(&docs[1]) {
+            return;
+        }
+        run(&yes(), root, None, None).unwrap();
+        let done: Vec<String> = [&docs[0], &docs[2]]
+            .iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+
+        writable(&docs[1]);
+        let report = run(&yes(), root, None, None).unwrap();
+        assert_eq!(report.files.len(), 1, "{report:#?}");
+        assert_eq!(
+            file(&report, "0002-kafka.md").outcome,
+            Outcome::Written,
+            "{report:#?}"
+        );
+        assert!(write_error(&report).is_none());
+        assert_eq!(std::fs::read_to_string(&docs[0]).unwrap(), done[0]);
+        assert_eq!(std::fs::read_to_string(&docs[2]).unwrap(), done[1]);
+        assert!(discovery::discover(root)
+            .iter()
+            .all(|e| e.state == State::Managed));
+
+        let again = run(&yes(), root, None, None).unwrap();
+        assert!(again.files.is_empty(), "{again:#?}");
+    }
+
+    /// A file where `.actual/rules` goes fails even for root.
+    #[test]
+    fn a_rule_file_that_cant_be_written_leaves_the_doc_half_converted() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let docs = three_docs(root);
+        write(&root.join(RULES_DIR), "not a folder");
+
+        let report = run(&yes(), root, None, None).unwrap();
+        assert_eq!(report.files.len(), 3);
+        for name in THREE {
+            let result = file(&report, name);
+            assert_eq!(result.outcome, Outcome::Failed);
+            let problem = result.write_problem.as_deref().unwrap();
+            assert!(
+                problem.starts_with("couldn't write .actual/rules/"),
+                "{problem}"
+            );
+            assert_eq!(
+                result.decision_file.as_deref(),
+                Some(format!("docs/adr/{name}").as_str())
+            );
+            assert!(result.rule_file.is_none());
+            let reason = result.reason.as_deref().unwrap();
+            assert!(
+                reason.contains("doc was written but not its rule file"),
+                "{reason}"
+            );
+            assert!(
+                reason.contains("run `actual adr normalize` again"),
+                "{reason}"
+            );
+        }
+        assert_eq!(write_error(&report).unwrap().exit_code(), 5);
+        assert!(discovery::discover(root)
+            .iter()
+            .all(|e| e.state == State::MissingRule));
+
+        std::fs::remove_file(root.join(RULES_DIR)).unwrap();
+        let written: Vec<String> = docs
+            .iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        let report = run(&yes(), root, None, None).unwrap();
+        assert!(report.files.iter().all(|f| f.outcome == Outcome::Reindexed));
+        assert!(write_error(&report).is_none());
+        for (path, text) in docs.iter().zip(&written) {
+            assert_eq!(&std::fs::read_to_string(path).unwrap(), text);
+        }
+        assert!(discovery::discover(root)
+            .iter()
+            .all(|e| e.state == State::Managed));
+        assert!(run(&yes(), root, None, None).unwrap().files.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_rules_folder_leaves_each_doc_half_converted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        three_docs(root);
+        let rules = root.join(RULES_DIR);
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::set_permissions(&rules, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let open = |mode| std::fs::set_permissions(&rules, std::fs::Permissions::from_mode(mode));
+        if std::fs::write(rules.join("probe"), "").is_ok() {
+            // Root ignores permission bits: nothing to report.
+            return;
+        }
+
+        let report = run(&yes(), root, None, None).unwrap();
+        assert_eq!(report.files.len(), 3);
+        for name in THREE {
+            let result = file(&report, name);
+            assert_eq!(result.outcome, Outcome::Failed);
+            let problem = result.write_problem.as_deref().unwrap();
+            assert!(
+                problem.starts_with("couldn't write .actual/rules/"),
+                "{problem}"
+            );
+            assert!(problem.contains("os error"), "{problem}");
+            assert!(result.decision_file.is_some() && result.rule_file.is_none());
+        }
+        assert_eq!(write_error(&report).unwrap().exit_code(), 5);
+        assert!(discovery::discover(root)
+            .iter()
+            .all(|e| e.state == State::MissingRule));
+
+        open(0o755).unwrap();
+        let report = run(&yes(), root, None, None).unwrap();
+        assert!(report.files.iter().all(|f| f.outcome == Outcome::Reindexed));
+        assert!(discovery::discover(root)
+            .iter()
+            .all(|e| e.state == State::Managed));
+    }
+
+    #[test]
+    fn a_reindex_that_cant_write_the_rule_file_is_named() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let stale = local_pair(root, "a.md", ID, &doc("Logging", "Log JSON."));
+        let text = std::fs::read_to_string(&stale).unwrap();
+        write(&stale, &text.replace("Log JSON.", "Log JSON lines."));
+        // Its rule file is gone, and a folder stands where the new one goes,
+        // which fails even for root.
+        std::fs::remove_file(root.join(RULES_DIR).join("rule-a.md")).unwrap();
+        let rule = format!("{RULES_DIR}/{}", rule_file_name(ID, "Logging"));
+        std::fs::create_dir(root.join(&rule)).unwrap();
+
+        let report = run(&yes(), root, None, None).unwrap();
+        let result = file(&report, "a.md");
+        assert_eq!(result.outcome, Outcome::Failed);
+        assert!(result
+            .write_problem
+            .as_deref()
+            .unwrap()
+            .starts_with(&format!("couldn't write {rule}: ")));
+        assert!(result.rule_file.is_none());
+        assert!(result
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("run `actual adr normalize` again"));
+        assert_eq!(write_error(&report).unwrap().exit_code(), 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dry_run_writes_nothing_so_a_read_only_doc_doesnt_fail() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let docs = three_docs(root);
+        if !read_only(&docs[1]) {
+            return;
+        }
+        let a = AdrNormalizeArgs {
+            dry_run: true,
+            ..yes()
+        };
+        let report = run(&a, root, None, None).unwrap();
+        assert!(report
+            .files
+            .iter()
+            .all(|f| f.outcome == Outcome::WouldWrite));
+        assert!(write_error(&report).is_none());
+        writable(&docs[1]);
+    }
+
+    #[test]
+    fn runs_with_no_failure_exit_as_before() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let empty = run(&yes(), root, None, None).unwrap();
+        assert!(write_error(&empty).is_none());
+        assert!(plain(&empty).contains("Nothing to normalize."));
+        three_docs(root);
+        let report = run(&yes(), root, None, None).unwrap();
+        assert!(report.files.iter().all(|f| f.outcome == Outcome::Written));
+        assert!(write_error(&report).is_none());
+        assert!(unsaved_error(&report).is_none());
+        let value = json(&report);
+        assert!(value["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f.get("write_problem").is_none()));
+        assert!(!plain(&report).contains("couldn't be read or written"));
+    }
+
+    #[test]
+    fn a_failed_write_exits_5_even_with_an_unsaved_push() {
+        let mut report = NormalizeReport {
+            dry_run: false,
+            files: vec![
+                FileOutcome::new("docs/adr/a.md".into(), State::Unmanaged, Outcome::Failed).failed(
+                    "couldn't write docs/adr/a.md: denied".into(),
+                    NOTHING_CHANGED,
+                ),
+                FileOutcome {
+                    push_problem: Some("signed out".into()),
+                    ..FileOutcome::new("docs/adr/b.md".into(), State::Unmanaged, Outcome::Written)
+                },
+            ],
+            model: None,
+        };
+        let err = write_error(&report).unwrap();
+        assert_eq!(err.exit_code(), 5);
+        let message = err.to_string();
+        assert!(
+            message.contains("1 file couldn't be read or written"),
+            "{message}"
+        );
+        assert!(
+            message.contains("1 file written here was not saved"),
+            "{message}"
+        );
+        assert!(plain(&report).contains("push: signed out"));
+        report.files.remove(0);
+        assert!(write_error(&report).is_none());
+        assert_eq!(unsaved_error(&report).unwrap().exit_code(), 3);
+    }
+
+    #[test]
+    fn a_half_converted_doc_is_not_pushed() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _out = EnvGuard::set(
+            "ACTUAL_CONFIG_DIR",
+            tempdir().unwrap().path().to_str().unwrap(),
+        );
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        adr(root, "0001-postgres.md", NYGARD);
+        write(&root.join(RULES_DIR), "not a folder");
+        let a = AdrNormalizeArgs {
+            push: true,
+            ..yes()
+        };
+        let report = run(&a, root, None, None).unwrap();
+        let result = file(&report, "0001-postgres.md");
+        assert_eq!(result.outcome, Outcome::Failed);
+        assert!(result.pushed.is_none() && result.push_problem.is_none());
+        assert!(result
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("`actual adr create --file docs/adr/0001-postgres.md` saves it"));
+        assert_eq!(write_error(&report).unwrap().exit_code(), 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_and_an_unsaved_push_are_both_reported() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _out = EnvGuard::set(
+            "ACTUAL_CONFIG_DIR",
+            tempdir().unwrap().path().to_str().unwrap(),
+        );
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let docs = three_docs(root);
+        if !read_only(&docs[1]) {
+            return;
+        }
+        let a = AdrNormalizeArgs {
+            push: true,
+            allow_duplicate: true,
+            ..yes()
+        };
+        // Signed out, each push that runs is a problem.
+        let report = run(&a, root, None, None).unwrap();
+        assert_eq!(file(&report, "0002-kafka.md").outcome, Outcome::Failed);
+        assert!(file(&report, "0001-postgres.md").push_problem.is_some());
+        assert!(file(&report, "0003-redis.md").push_problem.is_some());
+        let err = write_error(&report).unwrap();
+        assert_eq!(err.exit_code(), 5);
+        assert!(
+            err.to_string()
+                .contains("2 files written here were not saved"),
+            "{err}"
+        );
+        let text = plain(&report);
+        assert!(
+            text.contains("error: couldn't write docs/adr/0002-kafka.md"),
+            "{text}"
+        );
+        assert_eq!(text.matches("push:").count(), 2, "{text}");
+        writable(&docs[1]);
+    }
 }

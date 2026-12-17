@@ -3990,6 +3990,119 @@ fn tree(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf
     files
 }
 
+fn three_adrs(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let dir = root.join("docs/adr");
+    std::fs::create_dir_all(&dir).unwrap();
+    [
+        ("0001-use-postgres.md", "1. Use Postgres", "Services MUST store relational data in Postgres."),
+        ("0002-use-kafka.md", "2. Use Kafka", "Services MUST publish domain events to Kafka."),
+        ("0003-use-redis.md", "3. Use Redis", "Services MUST cache sessions in Redis."),
+    ]
+    .iter()
+    .map(|(name, title, policy)| {
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!("# {title}\n\n## Status\n\nAccepted\n\n## Context\n\nWhy.\n\n## Decision\n\n- {policy}\n"),
+        )
+        .unwrap();
+        path
+    })
+    .collect()
+}
+
+fn normalize_json(home: &std::path::Path, root: &std::path::Path) -> (i32, serde_json::Value) {
+    let output = home_cmd(home)
+        .args([
+            "adr",
+            "normalize",
+            "--all",
+            "--yes",
+            "--no-model",
+            "--json",
+            "--root",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    let report = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("no JSON report ({e}): {output:?}"));
+    (output.status.code().unwrap(), report)
+}
+
+/// #1158: before, the first write that failed stopped the run with no report.
+#[test]
+fn test_adr_normalize_reports_a_rule_file_it_cant_write() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    three_adrs(dir.path());
+    // A file where the rules folder goes fails even for root.
+    std::fs::create_dir_all(dir.path().join(".actual")).unwrap();
+    std::fs::write(dir.path().join(".actual/rules"), "").unwrap();
+
+    let (code, report) = normalize_json(home.path(), dir.path());
+    assert_eq!(code, 5, "{report}");
+    let files = report["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3, "{report}");
+    for file in files {
+        assert_eq!(file["outcome"], "failed", "{file}");
+        assert!(file["write_problem"]
+            .as_str()
+            .unwrap()
+            .starts_with("couldn't write .actual/rules/"));
+        assert!(file["reason"]
+            .as_str()
+            .unwrap()
+            .contains("run `actual adr normalize` again"));
+    }
+
+    home_cmd(home.path())
+        .args(["adr", "normalize", "--all", "--yes", "--no-model", "--root"])
+        .arg(dir.path())
+        .assert()
+        .code(5)
+        .stdout(predicate::str::contains(
+            "docs/adr/0002-use-kafka.md  failed",
+        ))
+        .stdout(predicate::str::contains(
+            "error: couldn't write .actual/rules/",
+        ))
+        .stderr(predicate::str::contains("couldn't be read or written"));
+}
+
+/// #1158's repro.
+#[test]
+#[cfg(unix)]
+fn test_adr_normalize_keeps_going_past_a_doc_it_cant_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let docs = three_adrs(dir.path());
+    std::fs::set_permissions(&docs[1], std::fs::Permissions::from_mode(0o444)).unwrap();
+    // Root ignores permission bits, so there is no failure to report.
+    if std::fs::OpenOptions::new()
+        .append(true)
+        .open(&docs[1])
+        .is_ok()
+    {
+        return;
+    }
+
+    let (code, report) = normalize_json(home.path(), dir.path());
+    assert_eq!(code, 5, "{report}");
+    let files = report["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3, "{report}");
+    assert_eq!(files[0]["outcome"], "written");
+    assert_eq!(files[1]["outcome"], "failed");
+    assert_eq!(files[2]["outcome"], "written");
+    let problem = files[1]["write_problem"].as_str().unwrap();
+    assert!(
+        problem.starts_with("couldn't write docs/adr/0002-use-kafka.md: "),
+        "{problem}"
+    );
+    std::fs::set_permissions(&docs[1], std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
 /// The refresh the plugin's hooks run: signed out it follows docs/adr, says
 /// nothing once the rule files match, and exits 0 even for a file it can't
 /// read as a decision.
