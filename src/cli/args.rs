@@ -1694,7 +1694,8 @@ pub struct SessionSummaryArgs {
     /// The session to summarize, in direct mode, which prints the current
     /// line and never records it as shown. A rule set holding no decision
     /// has no line. A rules folder that can't be read gives "couldn't read
-    /// the rules" beside the checks, and still exits 0.
+    /// the rules" beside the checks, prints the read error on stderr, and
+    /// still exits 0.
     #[arg(
         long,
         value_name = "ID",

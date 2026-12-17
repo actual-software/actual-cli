@@ -15,8 +15,8 @@
 //! **A rule set that can't be read.** The checks still count their rounds
 //! then, as not checked, so the summary still shows them: the line is
 //! "couldn't read the rules", with the checks clause when there is one, and
-//! `--json` adds the read error as `rules_error`. X and Y are 0, since there is
-//! no rule set to count them against.
+//! `--json` adds the read error as `rules_error`; plain direct mode prints it
+//! on stderr. X and Y are 0, since there is no rule set to count them against.
 //!
 //! **X and Y.** X is the decisions [`super::brief_ledger`] recorded as added to
 //! the context of this session's agents. Y is the decisions the rule set can
@@ -60,6 +60,7 @@ use crate::cli::args::{SessionAction, SessionArgs, SessionSummaryArgs};
 use crate::cli::commands::brief_ledger::{self, BriefLedger, LedgerKey, Reported};
 use crate::cli::commands::governance_session::{self, CheckCounts, GovernanceSession, LastCheck};
 use crate::cli::commands::rules_brief;
+use crate::cli::ui::theme;
 use crate::error::ActualError;
 use crate::rules::scope;
 
@@ -227,6 +228,9 @@ fn direct_output(
         })
         .expect("session summary is serializable — this is a programmer error");
         return Ok(Some(json));
+    }
+    if let Some(error) = rules_error {
+        eprintln!("{} {error}", theme::warning("warning:"));
     }
     Ok(line(now))
 }
