@@ -916,6 +916,10 @@ pub(super) fn working_tree_diff_from(root: &Path, base: &str) -> Result<Diff, Ac
             "--inter-hunk-context=0",
             "--src-prefix=a/",
             "--dst-prefix=b/",
+            // Pinned so a user's diff.submodule can't turn a nested
+            // repository into a line `is_gitlink` doesn't know, or inline
+            // its files as if they were this repository's.
+            "--submodule=short",
             base,
             "--",
             not_rules.as_str(),
@@ -2787,7 +2791,7 @@ mod tests {
     }
 
     /// A committed submodule whose commit moved is left out and named the
-    /// same way.
+    /// same way, whatever `diff.submodule` the user set.
     #[test]
     fn test_working_tree_diff_leaves_out_a_submodule_whose_commit_moved() {
         let repo = git_repo_with_baseline();
@@ -2796,6 +2800,8 @@ mod tests {
         run_git(repo.path(), &["commit", "-q", "-m", "add vendor/lib"]);
         std::fs::write(inner.join("lib.rs"), "fn nested() { 2 }\n").unwrap();
         run_git(&inner, &["commit", "-q", "-am", "move"]);
+        // A user's own submodule format doesn't change what is left out.
+        run_git(repo.path(), &["config", "diff.submodule", "log"]);
         let diff = working_tree_diff(repo.path()).unwrap();
         assert_eq!(diff.text, "");
         assert_eq!(diff.gitlinks, vec!["vendor/lib"]);
