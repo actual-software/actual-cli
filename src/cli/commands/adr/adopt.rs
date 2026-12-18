@@ -296,7 +296,10 @@ fn render_discover(report: &DiscoverReport) -> String {
         .entries
         .iter()
         .partition(|entry| entry.state == State::Elsewhere);
-    if inside.is_empty() {
+    let (orphans, docs): (Vec<&Entry>, Vec<&Entry>) = inside
+        .iter()
+        .partition(|entry| entry.state == State::OrphanRule);
+    if docs.is_empty() {
         out.push_str(&format!("No ADRs under {DECISION_DIR}/.\n"));
     } else {
         out.push_str(&format!(
@@ -304,7 +307,16 @@ fn render_discover(report: &DiscoverReport) -> String {
             theme::heading("ADRs under"),
             theme::heading(format!("{DECISION_DIR}/"))
         ));
-        render_entries(&mut out, &inside);
+        render_entries(&mut out, &docs);
+    }
+    if !orphans.is_empty() {
+        out.push_str(&format!(
+            "\n{}\n",
+            theme::heading(format!(
+                "Rule files under {RULES_DIR}/ that no decision under {DECISION_DIR}/ names"
+            ))
+        ));
+        render_entries(&mut out, &orphans);
     }
     if !outside.is_empty() {
         out.push_str(&format!(
@@ -1944,6 +1956,28 @@ mod tests {
     }
 
     // ── discover ──
+
+    #[test]
+    fn discover_heads_rule_files_no_decision_names_apart_from_docs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            &root.join(RULES_DIR).join("retry.md"),
+            "# Retry calls\n\n### Rules\n\n- **R-0A0B0C0D-001** MUST: Retry with backoff.\n",
+        );
+        let text = render_discover(&block(run_discover(
+            true,
+            None,
+            &AdrApiOptions::default(),
+            root,
+        )));
+        assert!(text.contains("No ADRs under docs/adr/."), "{text}");
+        assert!(
+            text.contains("Rule files under .actual/rules/ that no decision under docs/adr/ names"),
+            "{text}"
+        );
+        assert!(text.contains(".actual/rules/retry.md"), "{text}");
+    }
 
     #[test]
     fn discover_lists_states_with_relative_paths() {
