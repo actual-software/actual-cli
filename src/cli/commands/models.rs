@@ -244,7 +244,7 @@ fn run_models(live: Option<&(LiveModels, LiveModels)>) -> Result<(), ActualError
         } else {
             None
         };
-        let provenance = provenance_line(family, live.is_none(), live_for_family, timestamp);
+        let provenance = provenance_line(family, live_for_family, timestamp);
         write_stdout(format_args!("  {provenance}\n\n"))?;
     }
     Ok(())
@@ -255,17 +255,20 @@ fn run_models(live: Option<&(LiveModels, LiveModels)>) -> Result<(), ActualError
 /// provider sent.
 fn provenance_line(
     family: &RunnerFamily,
-    no_fetch: bool,
     live: Option<&LiveModels>,
     timestamp: Option<chrono::DateTime<chrono::Utc>>,
 ) -> String {
-    if no_fetch {
-        return "(hardcoded — pass no --no-fetch to fetch live list)".to_string();
+    // Cursor / Codex CLI have no live API, so --no-fetch changes nothing for them
+    if !family.runners.contains(&"openai-api")
+        && !family.runners.contains(&"anthropic-api")
+        && !family.runners.contains(&"claude-cli")
+    {
+        return "(hardcoded)".to_string();
     }
 
-    // Cursor / Codex CLI have no live API
+    // A family with a live API has no lookup only under --no-fetch.
     let Some(live) = live else {
-        return "(hardcoded)".to_string();
+        return "(hardcoded — run without --no-fetch to fetch live list)".to_string();
     };
 
     let (env_var, config_key) = if family.runners.contains(&"openai-api") {
@@ -719,27 +722,36 @@ mod tests {
 
     #[test]
     fn test_provenance_line_no_fetch() {
-        let result = provenance_line(openai_family(), true, None, None);
-        assert!(result.contains("no --no-fetch"));
+        for family in [openai_family(), claude_family()] {
+            let result = provenance_line(family, None, None);
+            assert_eq!(
+                result,
+                "(hardcoded — run without --no-fetch to fetch live list)"
+            );
+        }
+        // Families with no live list don't suggest fetching one.
+        for family in [cursor_family(), codex_family()] {
+            assert_eq!(provenance_line(family, None, None), "(hardcoded)");
+        }
     }
 
     #[test]
     fn test_provenance_line_cursor_family() {
-        let result = provenance_line(cursor_family(), false, None, None);
+        let result = provenance_line(cursor_family(), None, None);
         assert_eq!(result, "(hardcoded)");
     }
 
     #[test]
     fn test_provenance_line_codex_family() {
         // Codex CLI family has no live API either
-        let result = provenance_line(codex_family(), false, None, None);
+        let result = provenance_line(codex_family(), None, None);
         assert_eq!(result, "(hardcoded)");
     }
 
     #[test]
     fn test_provenance_line_with_live_openai_no_timestamp() {
         let live = LiveModels::Listed(vec!["gpt-99".to_string()]);
-        let result = provenance_line(openai_family(), false, Some(&live), None);
+        let result = provenance_line(openai_family(), Some(&live), None);
         assert_eq!(result, "(live)");
     }
 
@@ -748,7 +760,7 @@ mod tests {
         // Timestamp less than 1 hour ago → "just now"
         let ts = chrono::Utc::now() - chrono::Duration::minutes(30);
         let live = LiveModels::Listed(vec!["claude-new".to_string()]);
-        let result = provenance_line(claude_family(), false, Some(&live), Some(ts));
+        let result = provenance_line(claude_family(), Some(&live), Some(ts));
         assert!(result.contains("just now"), "got: {result}");
     }
 
@@ -757,7 +769,7 @@ mod tests {
         // Timestamp exactly 1 hour ago → "1h ago"
         let ts = chrono::Utc::now() - chrono::Duration::hours(1);
         let live = LiveModels::Listed(vec!["gpt-99".to_string()]);
-        let result = provenance_line(openai_family(), false, Some(&live), Some(ts));
+        let result = provenance_line(openai_family(), Some(&live), Some(ts));
         assert!(result.contains("1h ago"), "got: {result}");
     }
 
@@ -766,7 +778,7 @@ mod tests {
         // Timestamp 2 hours ago → "2h ago"
         let ts = chrono::Utc::now() - chrono::Duration::hours(2);
         let live = LiveModels::Listed(vec!["gpt-99".to_string()]);
-        let result = provenance_line(openai_family(), false, Some(&live), Some(ts));
+        let result = provenance_line(openai_family(), Some(&live), Some(ts));
         assert!(result.contains("2h ago"), "got: {result}");
     }
 
@@ -875,7 +887,7 @@ mod tests {
             }
         });
         mock.assert();
-        let line = provenance_line(family, false, Some(&live), timestamp);
+        let line = provenance_line(family, Some(&live), timestamp);
         let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         (line, logs)
     }
@@ -1110,7 +1122,6 @@ mod tests {
         assert_eq!(live, LiveModels::Listed(Vec::new()));
         let line = provenance_line(
             openai_family(),
-            false,
             Some(&live),
             crate::model_cache::read_openai_cache_timestamp(),
         );
