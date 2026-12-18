@@ -18,11 +18,25 @@ const COMMITTED_KEYS: [(&str, &str); 2] = [
     ("spare", include_str!("../release-keys/spare.pub")),
 ];
 
+/// The Actual plugin's own release keys. A plugin release never verifies
+/// against [`COMMITTED_KEYS`], nor an actual release against these.
+const PLUGIN_KEYS: [(&str, &str); 2] = [
+    (
+        "plugin/primary",
+        include_str!("../release-keys/plugin/primary.pub"),
+    ),
+    (
+        "plugin/spare",
+        include_str!("../release-keys/plugin/spare.pub"),
+    ),
+];
+
 /// A public key a release signature may come from, named after its file in
 /// `release-keys/`.
 pub struct ReleaseKey {
     name: String,
     key: minisign_verify::PublicKey,
+    id: [u8; 8],
 }
 
 impl ReleaseKey {
@@ -30,9 +44,11 @@ impl ReleaseKey {
     pub fn parse(name: &str, text: &str) -> Result<Self, String> {
         let key = minisign_verify::PublicKey::decode(text)
             .map_err(|e| format!("release-keys/{name}.pub isn't a minisign public key: {e}"))?;
+        let id = key_id(text).ok_or_else(|| format!("release-keys/{name}.pub has no key id"))?;
         Ok(Self {
             name: name.to_string(),
             key,
+            id,
         })
     }
 
@@ -41,11 +57,41 @@ impl ReleaseKey {
     }
 }
 
+/// Whether `signature`, the text of a `.minisig` file, names the key id of
+/// one of `keys`. It says nothing about whether the signature verifies; it
+/// tells a release signed with a key this build doesn't know apart from one
+/// whose signature is wrong.
+pub fn signed_by_known_key(signature: &str, keys: &[ReleaseKey]) -> bool {
+    key_id(signature).is_some_and(|id| keys.iter().any(|key| key.id == id))
+}
+
+/// The key id in a minisign public key or signature file: bytes 2 to 10 of
+/// its first line that isn't a comment.
+fn key_id(text: &str) -> Option<[u8; 8]> {
+    use base64::Engine as _;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.contains("comment:"))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(line)
+        .ok()?;
+    bytes.get(2..10)?.try_into().ok()
+}
+
 /// The keys committed in `release-keys/`: the primary, which signs releases,
 /// and the spare that takes over if the primary is ever retired.
 pub fn committed_keys() -> Result<Vec<ReleaseKey>, String> {
-    COMMITTED_KEYS
-        .iter()
+    parse_all(&COMMITTED_KEYS)
+}
+
+/// The keys in `release-keys/plugin/` that sign the Actual plugin's releases.
+pub fn plugin_keys() -> Result<Vec<ReleaseKey>, String> {
+    parse_all(&PLUGIN_KEYS)
+}
+
+fn parse_all(keys: &[(&str, &str)]) -> Result<Vec<ReleaseKey>, String> {
+    keys.iter()
         .map(|(name, text)| ReleaseKey::parse(name, text))
         .collect()
 }
@@ -230,6 +276,49 @@ mod tests {
         let keys = committed_keys().unwrap();
         let names: Vec<&str> = keys.iter().map(ReleaseKey::name).collect();
         assert_eq!(names, ["primary", "spare"]);
+    }
+
+    /// Real signatures from a published plugin release and a published actual
+    /// release: each verifies only against its own product's keys.
+    #[test]
+    fn each_product_trusts_only_its_own_keys() {
+        let fixture = |path: &str| {
+            std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/release-signatures")
+                    .join(path),
+            )
+            .unwrap()
+        };
+        let plugin = (
+            fixture("plugin-v3.7.11/SHA256SUMS"),
+            String::from_utf8(fixture("plugin-v3.7.11/SHA256SUMS.minisig")).unwrap(),
+        );
+        let cli = (
+            fixture("cli-v0.23.0/SHA256SUMS"),
+            String::from_utf8(fixture("cli-v0.23.0/SHA256SUMS.minisig")).unwrap(),
+        );
+        let plugin_keys = plugin_keys().unwrap();
+        let cli_keys = committed_keys().unwrap();
+
+        let key = verify_sums(&plugin.0, &plugin.1, "v3.7.11", &plugin_keys).unwrap();
+        assert_eq!(key.name(), "plugin/primary");
+        assert!(verify_sums(&plugin.0, &plugin.1, "v3.7.11", &cli_keys).is_err());
+
+        assert_eq!(
+            verify_sums(&cli.0, &cli.1, "v0.23.0", &cli_keys)
+                .unwrap()
+                .name(),
+            "primary"
+        );
+        assert!(verify_sums(&cli.0, &cli.1, "v0.23.0", &plugin_keys).is_err());
+
+        // Each is signed by a key the other product doesn't know, which tells
+        // an unknown key apart from a signature that is wrong.
+        assert!(signed_by_known_key(&plugin.1, &plugin_keys));
+        assert!(!signed_by_known_key(&plugin.1, &cli_keys));
+        assert!(signed_by_known_key(&cli.1, &cli_keys));
+        assert!(!signed_by_known_key(&cli.1, &plugin_keys));
     }
 
     #[test]
