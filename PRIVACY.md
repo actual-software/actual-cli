@@ -1013,6 +1013,19 @@ after any hooks of your own, which it leaves where they are. Once Codex no
 longer has the plugin, or has it turned off, the next run removes those
 hooks; the copy stays, unused.
 
+Each plugin update is also checked against the release Actual signed. `actual
+plugin update`, and `actual update --auto` when it updates the plugin or
+retries a check that couldn't run, download that release's `SHA256SUMS`, its
+signature and its archive from `github.com`, which redirects each download to
+`release-assets.githubusercontent.com`. The requests carry no account,
+repository or file data; like any web request, they show GitHub your IP
+address. A release before 3.7.11 carries no signature and makes no request.
+The result is kept in `~/.actualai/actual/plugin-verify-claude.json` or
+`plugin-verify-codex.json`. When Codex's copy of the plugin doesn't match the
+release, `actual` turns the plugin off in Codex by adding `enabled = false`
+under `[plugins."actual@actual-ai"]` in `~/.codex/config.toml` (or
+`$CODEX_HOME`), leaving the rest of the file as it was.
+
 On a Homebrew, npm, bun or pnpm install, `actual self-update` runs `brew
 update` and `brew upgrade`, `npm install -g`, `bun add -g` or `pnpm add -g`,
 once you confirm or with `--yes`; to find bun's or pnpm's global install it
@@ -1038,15 +1051,22 @@ keeps the step it's on (such as `running brew update to upgrade actual to
 plugin update` can show it; the file is removed when the run ends.
 
 None of these commands sends a telemetry event: they change only the CLI's own
-files, the coding agents' plugin files, Codex's hooks file and, on a Mac, bun's
-trusted packages as above, never a
+files, the coding agents' plugin files, Codex's hooks file and `config.toml`
+and, on a Mac, bun's trusted packages as above, never a
 repository or its decisions; most of their runs happen where no one is
 watching for them to finish; and an upgrade shows in the CLI version that
 later events already carry.
 
+`actual plugin notice` sends no telemetry event either, signed in or out. The
+plugin runs it at every session start, and it only prints what the
+`plugin-verify-claude.json` and `plugin-verify-codex.json` files above record,
+noting in the same file that the agent was told, so it has nothing of its own
+to report, and an event from it would only count session starts.
+
 `ACTUAL_NO_UPDATE_CHECK=1`, or `update_check.enabled: false` in the config
 file, stops the daily and on-demand requests and `actual update --auto`, but
-not the supported-version check before a command. See [the update notice](https://docs.actual.ai/install-cli#the-update-notice).
+not the supported-version check before a command, nor the plugin check that
+`actual plugin update` makes when you run it. See [the update notice](https://docs.actual.ai/install-cli#the-update-notice).
 
 ## Where data is sent
 
@@ -1057,7 +1077,7 @@ not the supported-version check before a command. See [the update notice](https:
 | `app.actual.ai`, Actual's sign-in server, unless `actual login --api-url`, `actual mint-token --issuer` or `ACTUAL_AUTH_URL` names another address | Sign-in requests, with no repository or project data. `actual login` sends a one-time code and then the access token it gets back, after opening the sign-in page in your browser. `actual logout` sends the token it revokes, and `actual mint-token` sends a signed service-account assertion. Renewing an access token that expires within a minute sends your refresh token, which `actual advisor`, `actual auth create-token` and the telemetry uploader do for you | HTTPS (enforced; plain HTTP only to localhost) |
 | `files.pythonhosted.org`, PyPI's file host | A download of the `semgrep-core` scanner: a fixed file for your OS and CPU, requested by `actual adr-bot` when the CLI has no copy of its own, even if you've installed Semgrep yourself, and kept on your machine afterwards. It carries no account or repository data; like any web request, it shows PyPI your IP address. Turning telemetry off doesn't stop it | HTTPS |
 | `registry.npmjs.org` | A request for the latest and oldest supported CLI versions: at most once a day in the background, each time you run `actual version --check` or `actual self-update`, each time `actual update --auto` runs (when a coding agent's session starts) unless a request within the last hour got no answer, and in a release build before a command when the cached answer is a week old or says this version is unsupported (at most hourly while it fails, also with update checks off); no account or repository data | HTTPS |
-| `github.com` (the actual-releases mirror, which redirects each download to GitHub's file host) | Only when `actual self-update`, or `actual update --auto`, upgrades a hand-downloaded copy to a newer release: downloads of that release's `SHA256SUMS`, its signature and your platform's archive; no account or repository data | HTTPS |
+| `github.com` (the actual-releases mirror and the actual-plugin releases, which redirect each download to `release-assets.githubusercontent.com`) | When `actual self-update`, or `actual update --auto`, upgrades a hand-downloaded copy to a newer release: downloads of that release's `SHA256SUMS`, its signature and your platform's archive. When `actual plugin update` or `actual update --auto` checks a plugin update from 3.7.11 on: the same three files of that plugin release. No account or repository data | HTTPS |
 | Your AI provider (Anthropic, OpenAI or Cursor) | ADR content + repo context for tailoring, plan or diff text + rule text for `plan-check`, `impl-check` and `rules select`, and, for `actual models`, a request for the model list that holds only your API key | HTTPS for the API runners, including tailoring's `codex-cli` retry through `openai-api`, and for `actual models`; the tool's own connection for `claude`, `codex` and `cursor-agent` |
 | The OTLP logs endpoint: `/v1/logs` on `api_url` in release builds, or the one you set | ADR context, use, breach and override events, check events and session-end events, plus your sign-in's access token when the endpoint is at the address `actual advisor` uses and you're signed in | OTLP/HTTP with binary protobuf over HTTPS (enforced; plain HTTP only to localhost) |
 | The local file you configure (none by default) | ADR context, use, breach and override events, check events and session-end events, one OTLP/JSON request per line | Local file, readable only by the owner |

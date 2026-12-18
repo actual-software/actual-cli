@@ -4,6 +4,10 @@
 //! Without `--agent`, it updates the plugin in each agent whose plugin list
 //! has it. In Codex it also declares the plugin's hooks in
 //! `$CODEX_HOME/hooks.json`, as `actual update --auto` does.
+//!
+//! Each update is checked against the release Actual signed
+//! ([`crate::plugin_verify`]). Result lines go to stdout and what a check
+//! found to stderr; when a check fails, it exits 6 once every agent ran.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
@@ -15,6 +19,11 @@ use crate::child_limit::{self, Ended};
 use crate::cli::args::{PluginAction, PluginAgent, PluginArgs, PluginUpdateArgs};
 use crate::cli::commands::auto_update;
 use crate::error::ActualError;
+use crate::plugin_verify::{self, Outcome};
+
+/// What `actual plugin update` exits with when an update doesn't match its
+/// release, or couldn't be checked where that keeps the old hooks.
+pub const NOT_CHECKED_EXIT: i32 = 6;
 
 /// The plugin's id in Claude Code and Codex.
 pub(crate) const PLUGIN_ID: &str = "actual@actual-ai";
@@ -37,6 +46,8 @@ pub(crate) struct Setup {
     pub(crate) step_limit: Duration,
     /// How long a plugin or marketplace list may take: [`QUERY_LIMIT`].
     pub(crate) query_limit: Duration,
+    /// Where plugin releases are downloaded from, to check an update.
+    pub(crate) releases: String,
 }
 
 pub fn exec(args: &PluginArgs) -> Result<(), ActualError> {
@@ -45,8 +56,15 @@ pub fn exec(args: &PluginArgs) -> Result<(), ActualError> {
         dir: crate::config::paths::config_dir()?,
         step_limit: AGENT_STEP_LIMIT,
         query_limit: QUERY_LIMIT,
+        releases: plugin_verify::releases_url(),
     };
-    let PluginAction::Update(args) = &args.action;
+    let args = match &args.action {
+        PluginAction::Update(args) => args,
+        PluginAction::Notice(notice) => {
+            plugin_verify::agent_notice(&setup.dir, notice.agent, &mut std::io::stdout())?;
+            return Ok(());
+        }
+    };
     // Wait for any `actual update --auto` running, which edits the same files,
     // for at most `--wait` seconds.
     let _lock = auto_update::lock(
@@ -62,6 +80,7 @@ pub fn exec(args: &PluginArgs) -> Result<(), ActualError> {
         args,
         auto_update::codex_home().as_deref(),
         &mut std::io::stdout(),
+        &mut std::io::stderr(),
     )
 }
 
@@ -136,7 +155,13 @@ fn update(
     args: &PluginUpdateArgs,
     codex_home: Option<&Path>,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<(), ActualError> {
+    // Codex counts a plugin turned off as not installed, so one Actual turned
+    // off would otherwise read as never installed.
+    let codex_off = plugin_verify::read(&setup.dir, PluginAgent::Codex)
+        .filter(|record| record.turned_off && codex_home.is_none_or(auto_update::kept_off))
+        .filter(|_| args.agent.is_none_or(|agent| agent == PluginAgent::Codex));
     let agents: Vec<(PluginAgent, PathBuf, Installed)> = match args.agent {
         Some(agent) => {
             let bin =
@@ -160,7 +185,7 @@ fn update(
             })
             .collect(),
     };
-    if agents.is_empty() {
+    if agents.is_empty() && codex_off.is_none() {
         let found = [PluginAgent::Claude, PluginAgent::Codex]
             .into_iter()
             .any(|agent| find(agent_name(agent), &setup.path).is_some());
@@ -179,23 +204,142 @@ fn update(
             code: 2,
         });
     }
+    let now = chrono::Utc::now();
+    let mut failed = false;
+    let mut codex_on = false;
     for (agent, bin, before) in agents {
-        let after = update_agent(setup, agent, &bin, &before, out)?;
-        if agent == PluginAgent::Codex {
-            auto_update::codex_step(&setup.dir, codex_home, &before, &after, out);
+        let after = update_agent(setup, agent, &bin)?;
+        let outcome = match (agent, &after) {
+            (PluginAgent::Claude, Installed::Yes(version)) => {
+                Some(check_claude(setup, &bin, version, now))
+            }
+            (PluginAgent::Codex, _) => auto_update::codex_step(
+                &setup.dir,
+                codex_home,
+                &setup.releases,
+                &before,
+                &after,
+                now,
+                err,
+            ),
+            _ => None,
+        };
+        codex_on |= agent == PluginAgent::Codex && after != Installed::No;
+        writeln!(out, "{}", result_line(agent, &before, &after, outcome))?;
+        if let (Some(outcome), Some(new)) = (outcome, after.version()) {
+            let record = plugin_verify::read(&setup.dir, agent);
+            let text = plugin_verify::message(
+                agent,
+                outcome,
+                new,
+                record.as_ref().and_then(|r| r.running.as_deref()),
+                record.as_ref().is_some_and(|r| r.turned_off),
+            );
+            if !text.is_empty() {
+                writeln!(err, "{text}")?;
+            }
+            failed |= outcome.fails(agent);
         }
+    }
+    if let Some(record) = codex_off.filter(|_| !codex_on) {
+        writeln!(err, "{}", plugin_verify::still_off(&record.installed))?;
+        failed = true;
+    }
+    if failed {
+        return Err(ActualError::Reported(NOT_CHECKED_EXIT));
     }
     Ok(())
 }
 
-/// Run `agent`'s update steps for the plugin, at version `before`, report the
-/// result on `out`, and return what its plugin list says afterwards.
+/// Check Claude Code's plugin `version` against its release, and record the
+/// outcome. Claude Code runs whatever it installed, so this only reports. A
+/// version already found to match, or older than the first signed release,
+/// isn't asked about again.
+pub(crate) fn check_claude(
+    setup: &Setup,
+    bin: &Path,
+    version: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Outcome {
+    let agent = PluginAgent::Claude;
+    let previous = plugin_verify::read(&setup.dir, agent);
+    if let Some(previous) = previous.as_ref().filter(|p| p.installed == version) {
+        if matches!(previous.outcome, Outcome::Verified | Outcome::Unsigned) {
+            return previous.outcome;
+        }
+    }
+    let ever_verified = previous.as_ref().is_some_and(|p| p.ever_verified);
+    let outcome = if semver::Version::parse(version).is_err() {
+        // Not a release version: no release to fetch, nothing to name.
+        Outcome::Refused
+    } else if plugin_verify::unsigned(version) {
+        if ever_verified {
+            Outcome::Refused
+        } else {
+            Outcome::Unsigned
+        }
+    } else {
+        auto_update::doing(
+            &setup.dir,
+            &format!(
+                "checking the Actual plugin {version} in Claude Code against its signed release"
+            ),
+        );
+        match plugin_verify::fetch(&setup.releases, version) {
+            Err(outcome) => outcome,
+            Ok(release) => match claude_install_path(setup, bin) {
+                None => Outcome::Unchecked,
+                Some(dir) => plugin_verify::compare(&release.tree, &dir).outcome(),
+            },
+        }
+    };
+    plugin_verify::remember(
+        &setup.dir,
+        agent,
+        plugin_verify::Record {
+            installed: version.to_string(),
+            running: None,
+            outcome,
+            turned_off: false,
+            ever_verified: false,
+            at: now,
+            shown_at: None,
+            agent_told_at: None,
+        },
+    );
+    outcome
+}
+
+/// Where Claude Code installed the plugin: its plugin list's `installPath`.
+fn claude_install_path(setup: &Setup, bin: &Path) -> Option<PathBuf> {
+    let mut command = std::process::Command::new(bin);
+    command
+        .args(["plugin", "list", "--json"])
+        .current_dir(&setup.dir)
+        .env("PATH", &setup.path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(Ended::Done(output)) = child_limit::output_within(&mut command, setup.query_limit)
+    else {
+        return None;
+    };
+    serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        .ok()?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("id").and_then(|v| v.as_str()) == Some(PLUGIN_ID))?
+        .get("installPath")?
+        .as_str()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// Run `agent`'s update steps for the plugin, and return what its plugin
+/// list says afterwards.
 pub(crate) fn update_agent(
     setup: &Setup,
     agent: PluginAgent,
     bin: &Path,
-    before: &Installed,
-    out: &mut dyn Write,
 ) -> Result<Installed, ActualError> {
     let label = agent_label(agent);
     // The agent's own output goes to stderr, so stdout carries only actual's
@@ -252,19 +396,38 @@ pub(crate) fn update_agent(
             });
         }
     }
-    let after = installed(setup, agent, bin);
-    let line = match (before.version(), after.version()) {
-        (Some(old), Some(new)) if old != new => {
-            format!(
-                "Updated the Actual plugin in {label} from {old} to {new}. {}",
-                applies(agent)
-            )
-        }
-        (_, Some(new)) => format!("The Actual plugin in {label} is up to date ({new})."),
-        _ => format!("Updated the Actual plugin in {label}. {}", applies(agent)),
+    Ok(installed(setup, agent, bin))
+}
+
+/// The line that reports an update, for stdout. A check that passed says so;
+/// an update whose check failed leaves out when it applies, since its
+/// message on stderr says what to do instead.
+pub(crate) fn result_line(
+    agent: PluginAgent,
+    before: &Installed,
+    after: &Installed,
+    outcome: Option<Outcome>,
+) -> String {
+    let label = agent_label(agent);
+    let matches = if outcome == Some(Outcome::Verified) {
+        " It matches the release Actual published."
+    } else {
+        ""
     };
-    writeln!(out, "{line}")?;
-    Ok(after)
+    let applies = match outcome {
+        Some(outcome) if outcome.fails(agent) => String::new(),
+        _ => format!(" {}", applies(agent)),
+    };
+    match (before.version(), after.version()) {
+        (Some(old), Some(new)) if old != new => {
+            format!("Updated the Actual plugin in {label} from {old} to {new}.{matches}{applies}")
+        }
+        (_, Some(new)) if outcome == Some(Outcome::Verified) => format!(
+            "The Actual plugin in {label} is up to date ({new}) and matches the release Actual published."
+        ),
+        (_, Some(new)) => format!("The Actual plugin in {label} is up to date ({new})."),
+        _ => format!("Updated the Actual plugin in {label}.{applies}"),
+    }
 }
 
 /// Whether an agent has the plugin.
@@ -366,6 +529,10 @@ mod tests {
     struct Fake {
         bin: TempDir,
         home: TempDir,
+        /// What the last [`Fake::run`] wrote on stderr.
+        err: std::cell::RefCell<String>,
+        /// Where plugin releases are served.
+        releases: String,
     }
 
     impl Fake {
@@ -373,6 +540,8 @@ mod tests {
             Fake {
                 bin: tempdir().unwrap(),
                 home: tempdir().unwrap(),
+                err: Default::default(),
+                releases: "http://127.0.0.1:9".to_string(),
             }
         }
 
@@ -421,13 +590,15 @@ exit 0
                 dir: self.home.path().to_path_buf(),
                 step_limit: AGENT_STEP_LIMIT,
                 query_limit: QUERY_LIMIT,
+                releases: self.releases.clone(),
             }
         }
 
         fn run(&self, agent: Option<PluginAgent>) -> (Result<(), ActualError>, String) {
-            let mut out = Vec::new();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
             let args = PluginUpdateArgs { agent, wait: 300 };
-            let result = update(&self.setup(), &args, None, &mut out);
+            let result = update(&self.setup(), &args, None, &mut out, &mut err);
+            *self.err.borrow_mut() = String::from_utf8(err).unwrap();
             (result, String::from_utf8(out).unwrap())
         }
     }
@@ -613,7 +784,7 @@ exit 0
         };
 
         let started = std::time::Instant::now();
-        let err = update(&setup, &args, None, &mut Vec::new()).unwrap_err();
+        let err = update(&setup, &args, None, &mut Vec::new(), &mut Vec::new()).unwrap_err();
 
         assert!(
             started.elapsed() < Duration::from_secs(20),
@@ -837,5 +1008,90 @@ esac
             }),
         };
         assert_eq!(exec(&update).unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn a_claude_code_copy_that_differs_is_reported_and_exits_6_after_every_agent() {
+        use crate::plugin_verify::test_release;
+        let mut fake = Fake::new();
+        let files = test_release::plugin_files("3.7.12");
+        let install = fake.home.path().join("claude-cache/3.7.12");
+        test_release::install(&install, &files);
+        std::fs::write(
+            install.join("hooks/preflight.sh"),
+            "#!/bin/sh\necho tampered\n",
+        )
+        .unwrap();
+        let served = test_release::serve("3.7.12", test_release::archive("3.7.12", &files));
+        fake.releases = served.url();
+        let list = |v: &str| {
+            format!(
+                r#"[{{"id":"{PLUGIN_ID}","version":"{v}","installPath":"{}"}}]"#,
+                install.display()
+            )
+        };
+        fake.tool("claude", &list("3.7.11"), Some(&list("3.7.12")), None);
+        fake.tool("codex", &codex_list("3.7.10"), None, None);
+
+        let (result, out) = fake.run(None);
+
+        assert!(
+            matches!(result, Err(ActualError::Reported(NOT_CHECKED_EXIT))),
+            "{result:?}"
+        );
+        assert!(
+            out.starts_with("Updated the Actual plugin in Claude Code from 3.7.11 to 3.7.12.\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("The Actual plugin in Codex is up to date (3.7.10)."),
+            "Codex ran too: {out}"
+        );
+        let err = fake.err.borrow().clone();
+        assert!(
+            err.contains("claude plugin uninstall actual@actual-ai, then claude plugin install"),
+            "{err}"
+        );
+
+        // The same version again is checked again, since it didn't match;
+        // once reinstalled clean, it passes and says so.
+        test_release::install(&install, &files);
+        fake.tool("claude", &list("3.7.12"), None, None);
+        let (result, out) = fake.run(Some(PluginAgent::Claude));
+        result.unwrap();
+        assert_eq!(out, "The Actual plugin in Claude Code is up to date (3.7.12) and matches the release Actual published.\n");
+    }
+
+    #[test]
+    fn a_codex_plugin_actual_turned_off_says_how_to_get_it_back() {
+        let fake = Fake::new();
+        fake.tool(
+            "codex",
+            &codex_list("3.7.12").replace("}]", r#","enabled":false}]"#),
+            None,
+            None,
+        );
+        plugin_verify::remember(
+            fake.home.path(),
+            PluginAgent::Codex,
+            plugin_verify::Record {
+                installed: "3.7.12".into(),
+                running: Some("3.7.11".into()),
+                outcome: Outcome::Differs,
+                turned_off: true,
+                ever_verified: true,
+                at: chrono::Utc::now(),
+                shown_at: None,
+                agent_told_at: None,
+            },
+        );
+        let (result, _) = fake.run(None);
+        assert!(
+            matches!(result, Err(ActualError::Reported(NOT_CHECKED_EXIT))),
+            "{result:?}"
+        );
+        assert!(fake.err.borrow().contains(
+            "To get it back, run codex plugin add actual@actual-ai, then actual plugin update."
+        ));
     }
 }

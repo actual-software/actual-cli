@@ -33,7 +33,12 @@ fn main() {
     }
     drop(input);
     let update_notice = update_check::should_run_after(&cli.command);
+    // `actual plugin` prints what a check found itself.
+    let plugin_notice = update_notice && !matches!(cli.command, Command::Plugin(_));
     let exit_code = handle_result(run(cli));
+    if plugin_notice && exit_code == 0 {
+        actual_cli::plugin_verify::after_command();
+    }
     if update_notice && exit_code == 0 {
         update_check::after_command();
     }
