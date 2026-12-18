@@ -58,7 +58,8 @@ pub(super) fn exec_create(args: &AdrCreateArgs) -> Result<(), ActualError> {
 }
 
 /// `create` signed in when the checkout has no connected repository: the
-/// signed-out create, refusing what only a connected repository can take.
+/// signed-out create, `--status draft` included, refusing what only a
+/// connected repository can take.
 pub(super) fn exec_create_unconnected(args: &AdrCreateArgs) -> Result<(), ActualError> {
     refuse_unconnected_flags(args)?;
     create_and_report(args)
@@ -125,10 +126,6 @@ fn refuse_unconnected_flags(args: &AdrCreateArgs) -> Result<(), ActualError> {
          Actual AI, and it has none, so they stay in docs/adr/, where they need no sending: \
          `actual adr check` checks them, and `actual adr refresh` writes the rule file of \
          each accepted one. Run `actual repo add` to add this checkout's repository, or pass `--repo` to send them to another."
-    } else if args.status == Some(SaveStatus::Draft) {
-        "`--status draft` saves a draft in this checkout's repository in Actual AI, and it \
-         has none. In docs/adr/ `create` writes an accepted decision, so leave `--status` \
-         out, or run `actual repo add` first, or pass `--repo` to save a draft in another repository."
     } else {
         return Ok(());
     };
@@ -1271,6 +1268,7 @@ mod tests {
 
     #[test]
     fn unconnected_create_refuses_each_flag_only_a_connected_repository_takes() {
+        let _config = scratch_config();
         let tmp = tempdir().unwrap();
         let root = Some(tmp.path().to_path_buf());
         let file = AdrCreateArgs {
@@ -1283,16 +1281,7 @@ mod tests {
             root: root.clone(),
             ..AdrCreateArgs::default()
         };
-        let draft = AdrCreateArgs {
-            status: Some(SaveStatus::Draft),
-            root: root.clone(),
-            ..new_args("T", &["MUST: x"], &[])
-        };
-        for (args, flag) in [
-            (file, "`--file`"),
-            (all, "`--all`"),
-            (draft, "`--status draft`"),
-        ] {
+        for (args, flag) in [(file, "`--file`"), (all, "`--all`")] {
             let err = exec_create_unconnected(&args).unwrap_err();
             assert!(
                 matches!(&err, ActualError::AdrPathway(m)
@@ -1303,12 +1292,16 @@ mod tests {
         }
         // Nothing was written.
         assert!(!tmp.path().join(DECISION_DIR).exists());
-        // `--status accepted` is what a file under docs/adr/ is anyway.
-        let accepted = AdrCreateArgs {
-            status: Some(SaveStatus::Accepted),
+        // `--status draft` is taken, as signed out: a draft under docs/adr/
+        // with no rule file.
+        let draft = AdrCreateArgs {
+            status: Some(SaveStatus::Draft),
+            root,
             ..new_args("T", &["MUST: x"], &[])
         };
-        refuse_unconnected_flags(&accepted).unwrap();
+        exec_create_unconnected(&draft).unwrap();
+        assert_eq!(files_in(&tmp.path().join(DECISION_DIR)), 1);
+        assert_eq!(files_in(&tmp.path().join(".actual/rules")), 0);
     }
 
     #[test]
