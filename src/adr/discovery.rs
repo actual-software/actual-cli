@@ -99,7 +99,8 @@ pub enum State {
     PossibleDuplicate,
     /// Written by `actual adr-bot` in its older layout: reported only.
     Legacy,
-    /// A rule file whose decision has no doc under `docs/adr/`.
+    /// A rule file under `.actual/rules/` that names no decision, or whose
+    /// decision has no doc under `docs/adr/`.
     OrphanRule,
     /// An index, a template, or a file marked to be ignored.
     Ignored,
@@ -264,7 +265,22 @@ pub fn discover(root: &Path) -> Vec<Entry> {
         .collect();
     mark_duplicates(root, &mut entries);
     for rule in &rules {
-        let Some(id) = rule.adr_id() else { continue };
+        let Some(id) = rule.adr_id() else {
+            // Only a file the checks load as a rule document governs; a
+            // README or notes file beside the rules is none of discover's.
+            let governs = std::fs::read_to_string(&rule.path).is_ok_and(|text| {
+                crate::rules::parse::parse_rule_document(&rule.path, &text).is_ok()
+            });
+            if governs {
+                entries.push(Entry::new(
+                    rule.path.clone(),
+                    State::OrphanRule,
+                    "This rule file names no decision, so no `actual adr refresh` updates or \
+                     removes it, yet plan-check and impl-check enforce its rules.",
+                ));
+            }
+            continue;
+        };
         if paired.contains(id) {
             continue;
         }
@@ -1636,9 +1652,17 @@ mod tests {
         let orphan = find(&entries, "rule-gone.md");
         assert_eq!(orphan.state, State::OrphanRule);
         assert_eq!(orphan.adr_id.as_deref(), Some(OTHER));
-        // Rule files without an id are not decisions at all, and a synced
-        // rule file has no source to pair by.
-        write(&root.join(RULES_DIR).join("v1.md"), "# A v1 rule file\n");
+        // A rule file without an id names no decision at all, and a synced
+        // rule file has no source to pair by: both are orphans.
+        write(
+            &root.join(RULES_DIR).join("v1.md"),
+            "# A v1 rule file\n\n### Rules\n\n- **R-0A0B0C0D-001** MUST: Log in JSON.\n",
+        );
+        // Notes beside the rules, which the checks don't load, aren't listed.
+        write(
+            &root.join(RULES_DIR).join("notes.md"),
+            "# Notes\n\nWhy we keep rules.\n",
+        );
         write(
             &root.join(RULES_DIR).join("sourceless.md"),
             &format!(
@@ -1646,7 +1670,13 @@ mod tests {
                 header("dddddddd-0000-4000-8000-000000000002", "accepted", false)
             ),
         );
-        assert_eq!(discover(root).len(), entries.len() + 1);
+        let more = discover(root);
+        assert_eq!(more.len(), entries.len() + 2);
+        let v1 = find(&more, "v1.md");
+        assert_eq!((v1.state, v1.action), (State::OrphanRule, Action::None));
+        assert_eq!(v1.adr_id, None);
+        assert!(v1.reason.contains("names no decision"), "{}", v1.reason);
+        assert!(!more.iter().any(|e| e.path.ends_with("notes.md")));
     }
 
     #[test]
