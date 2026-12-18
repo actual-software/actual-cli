@@ -771,28 +771,75 @@ enum Section {
 /// a commit, or a submodule, added, removed or moved to another commit. Two
 /// things must hold. The header, before the first `@@` line, says mode
 /// `160000` (`new file mode 160000`, `deleted file mode 160000`,
-/// `new mode 160000`, or the mode at the end of the `index` line). And every
-/// added or removed line in the hunks is a `Subproject commit` line, which is
-/// all git writes for one. A section that says `160000` but changes other
-/// lines, as a hand-made diff can, is judged like any file, and so is a
-/// header without modes.
+/// `new mode 160000`, or the mode at the end of the `index` line), and its
+/// other lines are only the mode, `index`, `---` and `+++` lines git writes.
+/// And it has hunks, every line of which is a bare `@@ -a,b +c,d @@` line or
+/// an added or removed `Subproject commit <hash>` line, which is all git
+/// writes for one. A section that says `160000` but carries anything else,
+/// as a hand-made diff can, is judged like any file, and so is a header
+/// without modes.
 fn is_gitlink(section: &str) -> bool {
-    let header_says_so = section
+    let header: Vec<&str> = section
         .lines()
         .skip(1)
         .take_while(|line| !line.starts_with("@@"))
-        .any(|line| {
-            matches!(
-                line,
-                "new file mode 160000" | "deleted file mode 160000" | "new mode 160000"
-            ) || (line.starts_with("index ") && line.ends_with(" 160000"))
-        });
-    let only_commits = section
+        .collect();
+    let header_says_so = header.iter().any(|line| {
+        matches!(
+            *line,
+            "new file mode 160000" | "deleted file mode 160000" | "new mode 160000"
+        ) || (line.starts_with("index ") && line.ends_with(" 160000"))
+    });
+    let header_is_git_s = header.iter().all(|line| {
+        [
+            "old mode ",
+            "new mode ",
+            "new file mode ",
+            "deleted file mode ",
+            "index ",
+            "--- ",
+            "+++ ",
+        ]
+        .iter()
+        .any(|start| line.starts_with(start))
+    });
+    // `@@ -1 +1 @@`, `@@ -0,0 +1 @@`: ranges only, with no text after them.
+    let hunk_header = |line: &str| {
+        let range = |part: Option<&str>, sign: char| {
+            part.and_then(|part| part.strip_prefix(sign))
+                .is_some_and(|range| {
+                    !range.is_empty()
+                        && range.split(',').count() <= 2
+                        && range
+                            .split(',')
+                            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                })
+        };
+        let mut parts = line.split(' ');
+        parts.next() == Some("@@")
+            && range(parts.next(), '-')
+            && range(parts.next(), '+')
+            && parts.next() == Some("@@")
+            && parts.next().is_none()
+    };
+    let commit_line = |line: &str| {
+        let hash = line
+            .strip_prefix(['+', '-'])
+            .and_then(|rest| rest.strip_prefix("Subproject commit "))
+            .map(|hash| hash.strip_suffix("-dirty").unwrap_or(hash));
+        hash.is_some_and(|hash| {
+            (7..=64).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    };
+    let mut hunks = section
         .lines()
         .skip_while(|line| !line.starts_with("@@"))
-        .filter(|line| line.starts_with('+') || line.starts_with('-'))
-        .all(|line| line[1..].starts_with("Subproject commit "));
-    header_says_so && only_commits
+        .peekable();
+    let has_hunks = hunks.peek().is_some();
+    header_says_so
+        && header_is_git_s
+        && has_hunks
+        && hunks.all(|line| hunk_header(line) || commit_line(line))
 }
 
 /// The file a `diff --git` line names: the one name both sides share, read
@@ -2741,6 +2788,21 @@ mod tests {
         ));
         assert!(!is_gitlink(
             "diff --git a/n b/n\n--- a/n\n+++ b/n\n@@ -1 +1 @@\n-Subproject commit 0bcbea2\n+Subproject commit fa1f64d\n"
+        ));
+        // A 160000 header with code that is not a commit line is judged: no
+        // hunk header, code after the hash, or code on a context line.
+        for hidden in [
+            "diff --git a/v b/v\nnew mode 160000\n--- a/v\n+++ b/v\n+fn smuggled() {}\n",
+            "diff --git a/v b/v\nnew mode 160000\n--- a/v\n+++ b/v\n@@ -1 +1 @@\n-Subproject commit 0bcbea2\n+Subproject commit fa1f64d; fn smuggled() {}\n",
+            "diff --git a/v b/v\nnew mode 160000\n--- a/v\n+++ b/v\n@@ -1 +1,2 @@\n-Subproject commit 0bcbea2\n+Subproject commit fa1f64d\n fn smuggled() {}\n",
+            "diff --git a/v b/v\nnew mode 160000\n+fn smuggled() {}\n--- a/v\n+++ b/v\n@@ -1 +1 @@\n-Subproject commit 0bcbea2\n+Subproject commit fa1f64d\n",
+            "diff --git a/v b/v\nnew mode 160000\n--- a/v\n+++ b/v\n@@ -1 +1 @@ fn smuggled() {}\n-Subproject commit 0bcbea2\n+Subproject commit fa1f64d\n",
+            "diff --git a/v b/v\nnew mode 160000\n--- a/v\n+++ b/v\n@@ -1 +1 @@\n-Subproject commit 0bcbea2\n+Subproject commit fa1f64d\n@@ +fn smuggled() {}\n",
+        ] {
+            assert!(!is_gitlink(hidden), "{hidden}");
+        }
+        assert!(is_gitlink(
+            "diff --git a/n b/n\nindex 0bcbea2..fa1f64d 160000\n--- a/n\n+++ b/n\n@@ -1 +1 @@\n-Subproject commit 0bcbea2\n+Subproject commit fa1f64d-dirty\n"
         ));
         assert!(!is_gitlink(
             "diff --git a/notes.md b/notes.md\nindex 1111111..2222222 100644\n--- a/notes.md\n+++ b/notes.md\n@@ -1 +1 @@\n+index 0bcbea2..fa1f64d 160000\n"
