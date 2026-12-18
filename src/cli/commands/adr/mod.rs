@@ -1013,11 +1013,7 @@ mod tests {
             "succeeded"
         );
         // A flag only a connected repository takes is refused, with no login hint.
-        let err = exec_signed_in_at(
-            &action(&["create", "T", "--policy", "MUST: x", "--status", "draft"]),
-            root,
-        )
-        .unwrap_err();
+        let err = exec_signed_in_at(&action(&["create", "--all"]), root).unwrap_err();
         assert!(
             matches!(&err, ActualError::AdrPathway(m) if !m.contains("actual login")),
             "{err:?}"
