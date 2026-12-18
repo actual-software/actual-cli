@@ -76,28 +76,29 @@ pub fn rule_id_prefix(adr_id: &str) -> String {
     format!("R-{}", digits.to_ascii_uppercase())
 }
 
-/// The rule file body: `# <title>`, a blank line, the scope line, a blank line, `### Rules`, a blank line, then one `- **<prefix>-NNN** <LEVEL>: <statement>` bullet per rule numbered from 001, ending with a newline. `rules` holds each rule's level as a rule file spells it (`MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT`, `MAY`) and its statement.
+/// The id a rule file gives policy `n` (from 1) of decision `adr_id` when
+/// Actual AI stores none, such as `R-0B6F2A1E-001`. A decision file stores
+/// no policy ids, so the signed-out commands name a policy by this one.
+pub fn policy_rule_id(adr_id: &str, n: usize) -> String {
+    format!("{}-{n:03}", rule_id_prefix(adr_id))
+}
+
+/// The rule file body: `# <title>`, a blank line, the scope line, a blank line, `### Rules`, a blank line, then one `- **<id>** <LEVEL>: <statement>` bullet per rule, ending with a newline. `rules` holds each rule's id, its level as a rule file spells it (`MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT`, `MAY`) and its statement.
 ///
 /// The rule-file parser reads every rule of this body when the title and each
 /// statement have text, each level is one of those keywords, and `scope_line`
 /// comes from [`scope_line`]; it drops a rule with an empty statement or an
 /// unknown level.
-pub fn render_rule_body(
-    title: &str,
-    scope_line: &str,
-    rule_id_prefix: &str,
-    rules: &[(&str, &str)],
-) -> String {
+pub fn render_rule_body(title: &str, scope_line: &str, rules: &[(&str, &str, &str)]) -> String {
     let mut body = format!(
         "# {}\n\n{}\n\n### Rules\n\n",
         one_line(title),
         one_line(scope_line)
     );
-    for (number, (level, statement)) in rules.iter().enumerate() {
+    for (id, level, statement) in rules {
         body.push_str(&format!(
-            "- **{}-{:03}** {}: {}\n",
-            one_line(rule_id_prefix),
-            number + 1,
+            "- **{}** {}: {}\n",
+            one_line(id),
             one_line(level),
             one_line(statement)
         ));
@@ -208,8 +209,11 @@ mod tests {
         let body = render_rule_body(
             "Use Postgres for storage",
             &scope_line(".", &[]),
-            &rule_id_prefix(id),
-            &[("MUST", "Store relational data in Postgres.")],
+            &[(
+                &policy_rule_id(id, 1),
+                "MUST",
+                "Store relational data in Postgres.",
+            )],
         );
         assert_eq!(
             format!("{header}\n{body}"),
@@ -223,17 +227,16 @@ mod tests {
     }
 
     #[test]
-    fn numbers_every_rule_and_spells_each_level() {
+    fn prints_each_rules_id_and_level() {
         let body = render_rule_body(
             "Caf\u{e9}: cr\u{e8}me \u{1F389}",
             "Scope: applies to `src/**`.",
-            "R-ABCD",
             &[
-                ("MUST", "Do one."),
-                ("MUST NOT", "Do two: never."),
-                ("SHOULD", "Prefer **this** one."),
-                ("SHOULD NOT", "NOT a level word."),
-                ("MAY", "Na\u{ef}ve r\u{e9}sum\u{e9}."),
+                ("R-ABCD-001", "MUST", "Do one."),
+                ("R-ABCD-002", "MUST NOT", "Do two: never."),
+                ("R-ABCD-003", "SHOULD", "Prefer **this** one."),
+                ("R-ABCD-004", "SHOULD NOT", "NOT a level word."),
+                ("R-LM-001", "MAY", "Na\u{ef}ve r\u{e9}sum\u{e9}."),
             ],
         );
         assert_eq!(
@@ -243,11 +246,10 @@ mod tests {
              - **R-ABCD-002** MUST NOT: Do two: never.\n\
              - **R-ABCD-003** SHOULD: Prefer **this** one.\n\
              - **R-ABCD-004** SHOULD NOT: NOT a level word.\n\
-             - **R-ABCD-005** MAY: Na\u{ef}ve r\u{e9}sum\u{e9}.\n"
+             - **R-LM-001** MAY: Na\u{ef}ve r\u{e9}sum\u{e9}.\n"
         );
-        let many: Vec<(&str, &str)> = (0..1000).map(|_| ("MAY", "x")).collect();
-        let body = render_rule_body("T", "Scope: x.", "R-0000", &many);
-        assert!(body.contains("- **R-0000-999** MAY: x\n- **R-0000-1000** MAY: x\n"));
+        assert_eq!(policy_rule_id("0000", 999), "R-0000-999");
+        assert_eq!(policy_rule_id("0000", 1000), "R-0000-1000");
     }
 
     #[test]
@@ -255,17 +257,17 @@ mod tests {
         let body = render_rule_body(
             "Two\nline title",
             "Scope: a\r\n\r\nb.",
-            "R-1\n",
-            &[("MUST\n", "First line\n```\n## heading\n  indented  ")],
+            &[(
+                "R-1-001\n",
+                "MUST\n",
+                "First line\n```\n## heading\n  indented  ",
+            )],
         );
         assert_eq!(
             body,
             "# Two line title\n\nScope: a b.\n\n### Rules\n\n\
              - **R-1-001** MUST: First line ``` ## heading indented\n"
         );
-        assert_eq!(
-            render_rule_body("T", "S", "R-X", &[]),
-            "# T\n\nS\n\n### Rules\n\n"
-        );
+        assert_eq!(render_rule_body("T", "S", &[]), "# T\n\nS\n\n### Rules\n\n");
     }
 }

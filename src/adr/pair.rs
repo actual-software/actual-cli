@@ -7,7 +7,7 @@
 use crate::adr::context_file::{self, ContextFile};
 use crate::adr::header::{description_for, render_header, AdrHeader};
 use crate::adr::provenance::{digest, Source};
-use crate::adr::rule_body::{render_rule_body, rule_id_prefix, scope_line};
+use crate::adr::rule_body::{policy_rule_id, render_rule_body, scope_line};
 use crate::rules::types::RuleLevel;
 
 /// A level as rule files spell it: `MUST NOT`, not `MUST_NOT`.
@@ -77,18 +77,21 @@ impl Decision<'_> {
     /// The rule file named `file_name`, recording that it was built from the
     /// decision doc at `doc_path` (relative to the repository root).
     pub fn rule_text(&self, file_name: &str, doc_path: &str) -> String {
-        let rules: Vec<(&str, &str)> = self
-            .doc
-            .policies
-            .iter()
-            .map(|policy| (rule_spelling(policy.level), policy.statement.as_str()))
+        let ids: Vec<String> = (1..=self.doc.policies.len())
+            .map(|n| policy_rule_id(self.adr_id, n))
             .collect();
-        let body = render_rule_body(
-            &self.doc.title,
-            &scope_line(self.root, self.scope),
-            &rule_id_prefix(self.adr_id),
-            &rules,
-        );
+        let rules: Vec<(&str, &str, &str)> = ids
+            .iter()
+            .zip(&self.doc.policies)
+            .map(|(id, policy)| {
+                (
+                    id.as_str(),
+                    rule_spelling(policy.level),
+                    policy.statement.as_str(),
+                )
+            })
+            .collect();
+        let body = render_rule_body(&self.doc.title, &scope_line(self.root, self.scope), &rules);
         let source = Source::local(doc_path, self.digest());
         format!("{}\n{body}", self.header(file_name, Some(source)))
     }

@@ -75,6 +75,10 @@ pub struct DecisionPolicy {
     pub id: String,
     pub level: RuleLevel,
     pub statement: String,
+    /// The ID its rule file prints, such as `R-0B6F2A1E-001`, when Actual AI
+    /// stores one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<String>,
 }
 
 /// Where a decision applies: `root` `.` is the whole repository, and empty
@@ -112,6 +116,15 @@ pub struct Decision {
     pub category: Option<DecisionCategory>,
     /// For an `updated` decision, the active decision it would change.
     pub base_adr_id: Option<String>,
+    /// The ID of the change waiting for review, which `accept` and `reject`
+    /// take.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_version_id: Option<String>,
+    /// The IDs of the rows merged into this decision, whose old rule files a
+    /// refresh removes. Set only for a decision whose policies carry their
+    /// stored IDs, so the one rule file keeps every policy's ID.
+    #[serde(skip)]
+    pub merged_ids: Vec<String>,
 }
 
 /// One page of `actual adr list`.
@@ -197,6 +210,14 @@ pub struct WebDecision {
     /// The first of `member_adr_ids`.
     #[serde(default)]
     pub primary_adr_id: Option<String>,
+    /// The rule's own ID, when `id` names its change waiting for review
+    /// instead. An API that stores one row per rule sends it.
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    /// The ID of the rule's change waiting for review, the one accept and
+    /// reject take. An API that stores one row per rule sends it.
+    #[serde(default)]
+    pub open_version_id: Option<String>,
 }
 
 /// One policy of a [`WebDecision`]: `adr_id` is the row that holds it and
@@ -208,6 +229,10 @@ pub struct WebPolicyRule {
     pub adr_id: String,
     pub level: RuleLevel,
     pub statement: String,
+    /// The stored ID the policy's rule file prints. An API that stores one
+    /// row per rule sends it.
+    #[serde(default)]
+    pub policy_id: Option<String>,
 }
 
 /// A decision's scope as the routes read and write it: the repository
@@ -405,6 +430,9 @@ pub struct AdrErrorBody {
     pub query_errors: Option<SchemaErrors>,
     #[serde(default, rename = "pathParameterErrors")]
     pub path_errors: Option<SchemaErrors>,
+    /// With `version_changed`, the change waiting for review now.
+    #[serde(default, alias = "openVersionId")]
+    pub open_version_id: Option<String>,
 }
 
 /// The issues one part of a refused request had.

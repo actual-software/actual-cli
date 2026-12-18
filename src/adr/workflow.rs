@@ -20,6 +20,7 @@ use crate::api::adr_types::{
     GroupPolicyAdd, GroupPolicyEdit, GroupPolicyRef, GroupUpdateRequest, LifecycleAction,
     PolicyRuleEdit, WebDecision, WebPolicyRule, WebScope,
 };
+use crate::error::{sanitize_server_text, ActualError};
 use crate::rules::types::RuleLevel;
 
 /// A decision from the list read, with the web app's list it is in.
@@ -75,6 +76,7 @@ pub fn view(listed: &Listed) -> Decision {
             id: format!("{}:unleveled-{index}", decision.id),
             level: RuleLevel::Must,
             statement: statement.clone(),
+            policy_id: None,
         };
         decision
             .policies
@@ -87,6 +89,7 @@ pub fn view(listed: &Listed) -> Decision {
             id: policy_id(rule),
             level: rule.level,
             statement: rule.statement.clone(),
+            policy_id: rule.policy_id.clone(),
         };
         decision.policy_rules.iter().map(leveled).collect()
     };
@@ -112,7 +115,35 @@ pub fn view(listed: &Listed) -> Decision {
         }),
         category: decision.category.clone(),
         base_adr_id: decision.base_adr_id.clone(),
+        open_version_id: decision.open_version_id.clone(),
+        merged_ids: merged_ids(decision),
     }
+}
+
+/// The ids of the rows merged into `decision` that a rule file may still
+/// name, other than its own: its members and the rows its policies came
+/// from. None unless every policy carries its stored ID, which only an API
+/// that keeps one row per rule sends, so the one rule file keeps every ID.
+fn merged_ids(decision: &WebDecision) -> Vec<String> {
+    let stored = !decision.policy_rules.is_empty()
+        && decision
+            .policy_rules
+            .iter()
+            .all(|rule| rule.policy_id.is_some());
+    if !stored {
+        return Vec::new();
+    }
+    let mut ids: Vec<String> = Vec::new();
+    let rows = decision
+        .member_adr_ids
+        .iter()
+        .chain(decision.policy_rules.iter().map(|rule| &rule.adr_id));
+    for id in rows {
+        if *id != decision.id && !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    ids
 }
 
 /// `limit` decisions from `offset`, with the total and the next page's
@@ -132,16 +163,57 @@ pub fn page(decisions: Vec<Decision>, limit: u32, offset: u64) -> DecisionList {
     }
 }
 
-/// The decision whose id is `id`, else the AI-grouped one holding a row with
-/// that id.
+/// The decision whose id is `id`, else the one holding a row or an earlier
+/// version with that id (an accepted rule keeps the IDs it had while it was
+/// suggested), or whose rule ID it is.
 pub fn find<'a>(rows: &'a [Listed], id: &str) -> Option<&'a Listed> {
     rows.iter().find(|row| row.decision.id == id).or_else(|| {
         rows.iter().find(|row| {
-            row.decision
-                .member_adr_ids
-                .iter()
-                .any(|member| member == id)
+            row.decision.rule_id.as_deref() == Some(id)
+                || row
+                    .decision
+                    .member_adr_ids
+                    .iter()
+                    .any(|member| member == id)
         })
+    })
+}
+
+/// Whether the read came from an API that keeps one row per rule, whose
+/// accept and reject take a change's ID and refuse a change that isn't the
+/// one waiting for review.
+pub fn keeps_versions(rows: &[Listed]) -> bool {
+    rows.iter().any(|row| {
+        let decision = &row.decision;
+        decision.rule_id.is_some()
+            || decision.open_version_id.is_some()
+            || decision
+                .policy_rules
+                .iter()
+                .any(|rule| rule.policy_id.is_some())
+    })
+}
+
+/// Why an accept or reject (`verb`) of `id`, found as `listed`, isn't sent:
+/// the decision has a change waiting for review and `id` isn't that change.
+/// A rule ID is refused because the change may have been updated since it
+/// was read, so the review names the change; an earlier change's ID is
+/// refused as Actual AI refuses it.
+pub fn review_refusal(listed: &Listed, id: &str, verb: &'static str) -> Option<ActualError> {
+    let decision = &listed.decision;
+    let open = decision.open_version_id.as_deref()?;
+    if open == id {
+        return None;
+    }
+    let rule = decision.id == id || decision.rule_id.as_deref() == Some(id);
+    let (id, open) = (sanitize_server_text(id), sanitize_server_text(open));
+    Some(if rule {
+        ActualError::AdrNotAllowed(format!(
+            "{id} is a rule with a change waiting for review, and {verb} takes the change's ID: \
+             review it with `actual adr show {open}`, then run `actual adr {verb} {open}`."
+        ))
+    } else {
+        ActualError::AdrVersionChanged { open, action: verb }
     })
 }
 
@@ -184,9 +256,15 @@ pub fn lifecycle_write(
         route,
         body: json!({ "organization_id": org_id, "adr_id": row_id(decision) }),
     };
+    // The change waiting for review, by the ID Actual AI gave it, so a change
+    // updated since the read is refused rather than accepted.
+    let suggestion_id = decision
+        .open_version_id
+        .as_deref()
+        .unwrap_or(row_id(decision));
     let suggestion = |route| DecisionWrite {
         route,
-        body: json!({ "organization_id": org_id, "suggestion_id": row_id(decision) }),
+        body: json!({ "organization_id": org_id, "suggestion_id": suggestion_id }),
     };
     let group_action = |action: &str| DecisionWrite {
         route: "adr-group-action",
@@ -246,6 +324,24 @@ pub fn lifecycle_write(
         LifecycleAction::Accept => Ok(suggestion("adr-accept")),
         LifecycleAction::Reject if group => Ok(group_action("reject")),
         LifecycleAction::Reject => Ok(suggestion("adr-reject")),
+    }
+}
+
+/// The accept or reject of change `version_id`, a change the read doesn't
+/// hold, sent as it is so Actual AI decides whether it's still the one
+/// waiting for review.
+pub fn version_review_write(
+    version_id: &str,
+    action: LifecycleAction,
+    org_id: &str,
+) -> DecisionWrite {
+    DecisionWrite {
+        route: if action == LifecycleAction::Reject {
+            "adr-reject"
+        } else {
+            "adr-accept"
+        },
+        body: json!({ "organization_id": org_id, "suggestion_id": version_id }),
     }
 }
 
@@ -504,6 +600,7 @@ mod tests {
             adr_id: adr_id.to_string(),
             level,
             statement: statement.to_string(),
+            policy_id: None,
         }
     }
 

@@ -2330,6 +2330,8 @@ mod tests {
             scope: None,
             category: None,
             base_adr_id: None,
+            open_version_id: None,
+            merged_ids: Vec::new(),
         }
     }
 
