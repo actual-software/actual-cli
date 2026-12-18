@@ -6,6 +6,7 @@
 use crate::cli::commands::write_stdout;
 use crate::config::types::DEFAULT_OPENAI_MODEL;
 use crate::error::ActualError;
+use crate::model_cache::LiveModels;
 
 /// A single model entry: its ID and whether it is the default for its family.
 struct ModelEntry {
@@ -170,9 +171,7 @@ pub fn exec(no_fetch: bool) -> Result<(), ActualError> {
     let config = crate::config::paths::load().ok();
     let config_ref = config.as_ref();
 
-    let (live_openai, live_anthropic) = if no_fetch {
-        (Vec::new(), Vec::new())
-    } else {
+    let live = (!no_fetch).then(|| {
         let openai = crate::model_cache::get_openai_models(
             config_ref.and_then(|c: &crate::config::types::Config| c.openai_api_key.as_deref()),
             None,
@@ -182,16 +181,14 @@ pub fn exec(no_fetch: bool) -> Result<(), ActualError> {
             None,
         );
         (openai, anthropic)
-    };
+    });
 
-    run_models(no_fetch, &live_openai, &live_anthropic)
+    run_models(live.as_ref())
 }
 
-fn run_models(
-    no_fetch: bool,
-    live_openai: &[String],
-    live_anthropic: &[String],
-) -> Result<(), ActualError> {
+/// Prints every family's models. `live` holds the OpenAI and Anthropic
+/// lookups, or is `None` under `--no-fetch`.
+fn run_models(live: Option<&(LiveModels, LiveModels)>) -> Result<(), ActualError> {
     write_stdout(format_args!("Known models by runner\n\n"))?;
     write_stdout(format_args!(
         "  (default) marks the model used when none is configured\n"
@@ -204,15 +201,15 @@ fn run_models(
         let runners_str = family.runners.join(", ");
         write_stdout(format_args!("  {} ({})\n", family.name, runners_str))?;
 
-        // Determine which live list applies to this family
-        let live_for_family: &[String] = if family.runners.contains(&"openai-api") {
-            live_openai
+        // The lookup that applies to this family; Cursor and Codex CLI have none.
+        let live_for_family = if family.runners.contains(&"openai-api") {
+            live.map(|(openai, _)| openai)
         } else if family.runners.contains(&"anthropic-api")
             || family.runners.contains(&"claude-cli")
         {
-            live_anthropic
+            live.map(|(_, anthropic)| anthropic)
         } else {
-            &[]
+            None
         };
 
         for model in family.models {
@@ -227,11 +224,13 @@ fn run_models(
         }
 
         // Print new models from live list not already in static list
-        let static_ids: std::collections::HashSet<&str> =
-            family.models.iter().map(|m| m.id).collect();
-        for id in live_for_family {
-            if !static_ids.contains(id.as_str()) {
-                write_stdout(format_args!("    {id}  + (live)\n"))?;
+        if let Some(LiveModels::Listed(ids)) = live_for_family {
+            let static_ids: std::collections::HashSet<&str> =
+                family.models.iter().map(|m| m.id).collect();
+            for id in ids {
+                if !static_ids.contains(id.as_str()) {
+                    write_stdout(format_args!("    {id}  + (live)\n"))?;
+                }
             }
         }
 
@@ -245,16 +244,19 @@ fn run_models(
         } else {
             None
         };
-        let provenance = provenance_line(family, no_fetch, live_for_family, timestamp);
+        let provenance = provenance_line(family, live.is_none(), live_for_family, timestamp);
         write_stdout(format_args!("  {provenance}\n\n"))?;
     }
     Ok(())
 }
 
+/// The line under a family that says where its list came from, and, when it's
+/// only the hardcoded list, why. Never includes the key or anything the
+/// provider sent.
 fn provenance_line(
     family: &RunnerFamily,
     no_fetch: bool,
-    live_list: &[String],
+    live: Option<&LiveModels>,
     timestamp: Option<chrono::DateTime<chrono::Utc>>,
 ) -> String {
     if no_fetch {
@@ -262,36 +264,39 @@ fn provenance_line(
     }
 
     // Cursor / Codex CLI have no live API
-    if !family.runners.contains(&"openai-api")
-        && !family.runners.contains(&"anthropic-api")
-        && !family.runners.contains(&"claude-cli")
-    {
+    let Some(live) = live else {
         return "(hardcoded)".to_string();
-    }
+    };
 
-    if live_list.is_empty() {
-        // No live data — either no API key or fetch failed
-        let key_hint = if family.runners.contains(&"openai-api") {
-            "set OPENAI_API_KEY"
-        } else {
-            "set ANTHROPIC_API_KEY"
-        };
-        return format!("(hardcoded — {key_hint} to fetch live list)");
-    }
+    let (env_var, config_key) = if family.runners.contains(&"openai-api") {
+        ("OPENAI_API_KEY", "openai_api_key")
+    } else {
+        ("ANTHROPIC_API_KEY", "anthropic_api_key")
+    };
+    let hours = timestamp.map(|t| chrono::Utc::now().signed_duration_since(t).num_hours());
 
-    // We got live data — check cache timestamp
-    match timestamp {
-        Some(t) => {
-            let hours = chrono::Utc::now().signed_duration_since(t).num_hours();
-            if hours < 1 {
-                "(live, fetched just now)".to_string()
-            } else if hours == 1 {
-                "(cached, 1h ago)".to_string()
-            } else {
-                format!("(cached, {hours}h ago)")
-            }
+    match live {
+        LiveModels::NoKey => format!("(hardcoded — set {env_var} to fetch live list)"),
+        LiveModels::KeyRejected { from_config: false } => {
+            format!("(hardcoded — {env_var} was rejected; check the key)")
         }
-        None => "(live)".to_string(),
+        LiveModels::KeyRejected { from_config: true } => {
+            format!("(hardcoded — {config_key} in your config was rejected; check the key)")
+        }
+        LiveModels::FetchFailed => {
+            "(hardcoded — couldn't fetch the live list; try again later)".to_string()
+        }
+        LiveModels::Listed(ids) if ids.is_empty() => match hours {
+            Some(h) if h >= 1 => {
+                format!("(hardcoded — the provider listed no usable models, checked {h}h ago)")
+            }
+            _ => "(hardcoded — the provider listed no usable models, checked just now)".to_string(),
+        },
+        LiveModels::Listed(_) => match hours {
+            Some(h) if h < 1 => "(live, fetched just now)".to_string(),
+            Some(h) => format!("(cached, {h}h ago)"),
+            None => "(live)".to_string(),
+        },
     }
 }
 
@@ -660,23 +665,26 @@ mod tests {
 
     #[test]
     fn test_exec_with_fetch_returns_ok() {
-        // no_fetch=false with no API key configured is also fine (returns empty live list)
+        use crate::testutil::{EnvGuard, ENV_MUTEX};
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _openai = EnvGuard::remove("OPENAI_API_KEY");
+        let _anthropic = EnvGuard::remove("ANTHROPIC_API_KEY");
+        let dir = tempfile::tempdir().unwrap();
+        let _no_config = EnvGuard::remove("ACTUAL_CONFIG");
+        let _config_dir = EnvGuard::set("ACTUAL_CONFIG_DIR", dir.path().to_str().unwrap());
+        // No key anywhere, so nothing is fetched.
         assert!(exec(false).is_ok());
     }
 
     // --- run_models() tests ---
 
     #[test]
-    fn test_run_models_no_fetch() {
-        // Should not panic; no live models passed in
-        run_models(true, &[], &[]).unwrap();
-    }
-
-    #[test]
     fn test_run_models_with_live_models() {
-        let openai = vec!["gpt-new-xyz".to_string()];
-        let anthropic = vec!["claude-new-xyz".to_string()];
-        run_models(false, &openai, &anthropic).unwrap();
+        let live = (
+            LiveModels::Listed(vec!["gpt-new-xyz".to_string()]),
+            LiveModels::Listed(vec!["claude-new-xyz".to_string()]),
+        );
+        run_models(Some(&live)).unwrap();
     }
 
     // --- provenance_line() tests ---
@@ -711,39 +719,27 @@ mod tests {
 
     #[test]
     fn test_provenance_line_no_fetch() {
-        let result = provenance_line(openai_family(), true, &[], None);
+        let result = provenance_line(openai_family(), true, None, None);
         assert!(result.contains("no --no-fetch"));
     }
 
     #[test]
     fn test_provenance_line_cursor_family() {
-        let result = provenance_line(cursor_family(), false, &[], None);
+        let result = provenance_line(cursor_family(), false, None, None);
         assert_eq!(result, "(hardcoded)");
     }
 
     #[test]
     fn test_provenance_line_codex_family() {
         // Codex CLI family has no live API either
-        let result = provenance_line(codex_family(), false, &[], None);
+        let result = provenance_line(codex_family(), false, None, None);
         assert_eq!(result, "(hardcoded)");
     }
 
     #[test]
-    fn test_provenance_line_empty_openai_live_list() {
-        let result = provenance_line(openai_family(), false, &[], None);
-        assert!(result.contains("OPENAI_API_KEY"), "got: {result}");
-    }
-
-    #[test]
-    fn test_provenance_line_empty_anthropic_live_list() {
-        let result = provenance_line(claude_family(), false, &[], None);
-        assert!(result.contains("ANTHROPIC_API_KEY"), "got: {result}");
-    }
-
-    #[test]
     fn test_provenance_line_with_live_openai_no_timestamp() {
-        let live = vec!["gpt-99".to_string()];
-        let result = provenance_line(openai_family(), false, &live, None);
+        let live = LiveModels::Listed(vec!["gpt-99".to_string()]);
+        let result = provenance_line(openai_family(), false, Some(&live), None);
         assert_eq!(result, "(live)");
     }
 
@@ -751,8 +747,8 @@ mod tests {
     fn test_provenance_line_with_live_anthropic_recent() {
         // Timestamp less than 1 hour ago → "just now"
         let ts = chrono::Utc::now() - chrono::Duration::minutes(30);
-        let live = vec!["claude-new".to_string()];
-        let result = provenance_line(claude_family(), false, &live, Some(ts));
+        let live = LiveModels::Listed(vec!["claude-new".to_string()]);
+        let result = provenance_line(claude_family(), false, Some(&live), Some(ts));
         assert!(result.contains("just now"), "got: {result}");
     }
 
@@ -760,8 +756,8 @@ mod tests {
     fn test_provenance_line_with_live_openai_one_hour() {
         // Timestamp exactly 1 hour ago → "1h ago"
         let ts = chrono::Utc::now() - chrono::Duration::hours(1);
-        let live = vec!["gpt-99".to_string()];
-        let result = provenance_line(openai_family(), false, &live, Some(ts));
+        let live = LiveModels::Listed(vec!["gpt-99".to_string()]);
+        let result = provenance_line(openai_family(), false, Some(&live), Some(ts));
         assert!(result.contains("1h ago"), "got: {result}");
     }
 
@@ -769,8 +765,358 @@ mod tests {
     fn test_provenance_line_with_live_openai_old() {
         // Timestamp 2 hours ago → "2h ago"
         let ts = chrono::Utc::now() - chrono::Duration::hours(2);
-        let live = vec!["gpt-99".to_string()];
-        let result = provenance_line(openai_family(), false, &live, Some(ts));
+        let live = LiveModels::Listed(vec!["gpt-99".to_string()]);
+        let result = provenance_line(openai_family(), false, Some(&live), Some(ts));
         assert!(result.contains("2h ago"), "got: {result}");
+    }
+
+    // --- live lookup → status line, end to end against a mock provider (#1146) ---
+
+    const KEY_MARKER: &str = "KEYMARKER1146";
+    const BODY_MARKER: &str = "BODYMARKER1146";
+
+    /// Collects tracing output for one call, so each case checks only its own warnings.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    enum Key {
+        None,
+        Env(&'static str),
+        Config(&'static str),
+        /// The env var is set but empty, and the config holds this key.
+        EmptyEnvOverConfig(&'static str),
+    }
+
+    struct Case {
+        name: &'static str,
+        key: Key,
+        /// `None`: nothing answers (connection refused). `Some((status, body))`: the mock's reply.
+        reply: Option<(usize, &'static str)>,
+        line: &'static str,
+        /// Text the warnings must contain; `None` means no warning at all.
+        warning: Option<&'static str>,
+    }
+
+    impl Case {
+        fn no_key(&self) -> bool {
+            matches!(
+                self.key,
+                Key::None | Key::Env("") | Key::Config("") | Key::EmptyEnvOverConfig(_)
+            )
+        }
+    }
+
+    /// Runs one case through the real lookup and returns the status line and the warnings.
+    fn run_case(provider: &str, case: &Case) -> (String, String) {
+        use crate::testutil::{EnvGuard, ENV_MUTEX};
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let (env_var, family) = if provider == "openai" {
+            ("OPENAI_API_KEY", openai_family())
+        } else {
+            ("ANTHROPIC_API_KEY", claude_family())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let _no_config = EnvGuard::remove("ACTUAL_CONFIG");
+        let _config_dir = EnvGuard::set("ACTUAL_CONFIG_DIR", dir.path().to_str().unwrap());
+        let (_env_key, config_key) = match case.key {
+            Key::None => (EnvGuard::remove(env_var), None),
+            Key::Env(k) => (EnvGuard::set(env_var, k), None),
+            Key::Config(k) => (EnvGuard::remove(env_var), Some(k)),
+            Key::EmptyEnvOverConfig(k) => (EnvGuard::set(env_var, ""), Some(k)),
+        };
+
+        // A missing key sends no request, and nothing answers a refused connection.
+        let hits = if case.no_key() || case.reply.is_none() {
+            0
+        } else {
+            1
+        };
+        let (status, body) = case.reply.unwrap_or((200, "{}"));
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .expect(hits)
+            .create();
+        let url = match case.reply {
+            Some(_) => server.url(),
+            None => "http://127.0.0.1:1".to_string(),
+        };
+
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let (live, timestamp) = tracing::subscriber::with_default(subscriber, || {
+            if provider == "openai" {
+                (
+                    crate::model_cache::get_openai_models(config_key, Some(&url)),
+                    crate::model_cache::read_openai_cache_timestamp(),
+                )
+            } else {
+                (
+                    crate::model_cache::get_anthropic_models(config_key, Some(&url)),
+                    crate::model_cache::read_anthropic_cache_timestamp(),
+                )
+            }
+        });
+        mock.assert();
+        let line = provenance_line(family, false, Some(&live), timestamp);
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        (line, logs)
+    }
+
+    fn check(provider: &str, cases: &[Case]) {
+        for case in cases {
+            let (line, logs) = run_case(provider, case);
+            let ctx = format!("{provider} / {}: line {line:?}, logs {logs:?}", case.name);
+            assert_eq!(line, case.line, "{ctx}");
+            match case.warning {
+                Some(w) => assert!(logs.contains(w), "{ctx}"),
+                None => assert!(logs.is_empty(), "{ctx}"),
+            }
+            // Only a missing key gets the key hint, and nothing echoes the key or the body.
+            assert_eq!(line.contains("to fetch live list"), case.no_key(), "{ctx}");
+            for out in [&line, &logs] {
+                assert!(!out.contains(KEY_MARKER), "{ctx}");
+                assert!(!out.contains(BODY_MARKER), "{ctx}");
+                assert!(!out.contains("not set"), "{ctx}");
+            }
+        }
+    }
+
+    const ENV_KEY: &str = "sk-KEYMARKER1146";
+    const ERROR_BODY: &str = r#"{"error":{"message":"BODYMARKER1146 internal"}}"#;
+    const MALFORMED_BODY: &str = r#"{"data":"BODYMARKER1146"}"#;
+
+    #[test]
+    fn test_openai_lookup_outcomes_give_matching_status_lines() {
+        check(
+            "openai",
+            &[
+                Case {
+                    name: "no key",
+                    key: Key::None,
+                    reply: Some((200, "{}")),
+                    line: "(hardcoded — set OPENAI_API_KEY to fetch live list)",
+                    warning: None,
+                },
+                Case {
+                    name: "empty env key",
+                    key: Key::Env(""),
+                    reply: Some((200, "{}")),
+                    line: "(hardcoded — set OPENAI_API_KEY to fetch live list)",
+                    warning: None,
+                },
+                Case {
+                    name: "empty config key",
+                    key: Key::Config(""),
+                    reply: Some((200, "{}")),
+                    line: "(hardcoded — set OPENAI_API_KEY to fetch live list)",
+                    warning: None,
+                },
+                Case {
+                    name: "empty env var hides config key",
+                    key: Key::EmptyEnvOverConfig(ENV_KEY),
+                    reply: Some((200, "{}")),
+                    line: "(hardcoded — set OPENAI_API_KEY to fetch live list)",
+                    warning: None,
+                },
+                Case {
+                    name: "env key rejected",
+                    key: Key::Env(ENV_KEY),
+                    reply: Some((401, ERROR_BODY)),
+                    line: "(hardcoded — OPENAI_API_KEY was rejected; check the key)",
+                    warning: None,
+                },
+                Case {
+                    name: "config key rejected",
+                    key: Key::Config(ENV_KEY),
+                    reply: Some((403, ERROR_BODY)),
+                    line: "(hardcoded — openai_api_key in your config was rejected; check the key)",
+                    warning: None,
+                },
+                Case {
+                    name: "server error",
+                    key: Key::Env(ENV_KEY),
+                    reply: Some((500, ERROR_BODY)),
+                    line: "(hardcoded — couldn't fetch the live list; try again later)",
+                    warning: Some("OpenAI models API returned 500"),
+                },
+                Case {
+                    name: "malformed",
+                    key: Key::Env(ENV_KEY),
+                    reply: Some((200, MALFORMED_BODY)),
+                    line: "(hardcoded — couldn't fetch the live list; try again later)",
+                    warning: Some("Failed to parse OpenAI models response"),
+                },
+                Case {
+                    name: "connection refused",
+                    key: Key::Env(ENV_KEY),
+                    reply: None,
+                    line: "(hardcoded — couldn't fetch the live list; try again later)",
+                    warning: Some("OpenAI models fetch failed"),
+                },
+                Case {
+                    name: "empty list",
+                    key: Key::Env(ENV_KEY),
+                    reply: Some((200, r#"{"data":[]}"#)),
+                    line: "(hardcoded — the provider listed no usable models, checked just now)",
+                    warning: None,
+                },
+                Case {
+                    name: "only unusable models",
+                    key: Key::Env(ENV_KEY),
+                    reply: Some((200, r#"{"data":[{"id":"whisper-1"},{"id":"dall-e-3"}]}"#)),
+                    line: "(hardcoded — the provider listed no usable models, checked just now)",
+                    warning: None,
+                },
+                Case {
+                    name: "listed",
+                    key: Key::Env(ENV_KEY),
+                    reply: Some((200, r#"{"data":[{"id":"gpt-live-1146"}]}"#)),
+                    line: "(live, fetched just now)",
+                    warning: None,
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn test_anthropic_lookup_outcomes_give_matching_status_lines() {
+        check(
+            "anthropic",
+            &[
+                Case {
+                    name: "no key",
+                    key: Key::None,
+                    reply: Some((200, "{}")),
+                    line: "(hardcoded — set ANTHROPIC_API_KEY to fetch live list)",
+                    warning: None,
+                },
+                Case {
+                    name: "empty env key",
+                    key: Key::Env(""),
+                    reply: Some((200, "{}")),
+                    line: "(hardcoded — set ANTHROPIC_API_KEY to fetch live list)",
+                    warning: None,
+                },
+                Case {
+                    name: "empty config key",
+                    key: Key::Config(""),
+                    reply: Some((200, "{}")),
+                    line: "(hardcoded — set ANTHROPIC_API_KEY to fetch live list)",
+                    warning: None,
+                },
+                Case {
+                    name: "empty env var hides config key",
+                    key: Key::EmptyEnvOverConfig(ENV_KEY),
+                    reply: Some((200, "{}")),
+                    line: "(hardcoded — set ANTHROPIC_API_KEY to fetch live list)",
+                    warning: None,
+                },
+                Case {
+                    name: "env key rejected",
+                    key: Key::Env(ENV_KEY),
+                    reply: Some((401, ERROR_BODY)),
+                    line: "(hardcoded — ANTHROPIC_API_KEY was rejected; check the key)",
+                    warning: None,
+                },
+                Case {
+                    name: "config key rejected",
+                    key: Key::Config(ENV_KEY),
+                    reply: Some((403, ERROR_BODY)),
+                    line:
+                        "(hardcoded — anthropic_api_key in your config was rejected; check the key)",
+                    warning: None,
+                },
+                Case {
+                    name: "server error",
+                    key: Key::Env(ENV_KEY),
+                    reply: Some((500, ERROR_BODY)),
+                    line: "(hardcoded — couldn't fetch the live list; try again later)",
+                    warning: Some("Anthropic models API returned 500"),
+                },
+                Case {
+                    name: "malformed",
+                    key: Key::Env(ENV_KEY),
+                    reply: Some((200, MALFORMED_BODY)),
+                    line: "(hardcoded — couldn't fetch the live list; try again later)",
+                    warning: Some("Failed to parse Anthropic models response"),
+                },
+                Case {
+                    name: "connection refused",
+                    key: Key::Env(ENV_KEY),
+                    reply: None,
+                    line: "(hardcoded — couldn't fetch the live list; try again later)",
+                    warning: Some("Anthropic models fetch failed"),
+                },
+                Case {
+                    name: "empty list",
+                    key: Key::Env(ENV_KEY),
+                    reply: Some((200, r#"{"data":[],"has_more":false,"last_id":null}"#)),
+                    line: "(hardcoded — the provider listed no usable models, checked just now)",
+                    warning: None,
+                },
+                Case {
+                    name: "listed",
+                    key: Key::Env(ENV_KEY),
+                    reply: Some((
+                        200,
+                        r#"{"data":[{"id":"claude-live-1146"}],"has_more":false,"last_id":null}"#,
+                    )),
+                    line: "(live, fetched just now)",
+                    warning: None,
+                },
+            ],
+        );
+    }
+
+    /// An empty list from a fresh cache is served without a request and says how old it is.
+    #[test]
+    fn test_cached_empty_list_says_when_it_was_checked() {
+        use crate::testutil::{EnvGuard, ENV_MUTEX};
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let fetched_at = chrono::Utc::now() - chrono::Duration::hours(3);
+        std::fs::write(
+            dir.path().join("model-cache.yaml"),
+            format!(
+                "openai:\n  fetched_at: {}\n  models: []\n",
+                fetched_at.to_rfc3339()
+            ),
+        )
+        .unwrap();
+        let _no_config = EnvGuard::remove("ACTUAL_CONFIG");
+        let _config_dir = EnvGuard::set("ACTUAL_CONFIG_DIR", dir.path().to_str().unwrap());
+        // A fetch would send this key to the real API and come back rejected.
+        let _key = EnvGuard::set("OPENAI_API_KEY", ENV_KEY);
+
+        let live = crate::model_cache::get_openai_models(None, None);
+        assert_eq!(live, LiveModels::Listed(Vec::new()));
+        let line = provenance_line(
+            openai_family(),
+            false,
+            Some(&live),
+            crate::model_cache::read_openai_cache_timestamp(),
+        );
+        assert_eq!(
+            line,
+            "(hardcoded — the provider listed no usable models, checked 3h ago)"
+        );
     }
 }

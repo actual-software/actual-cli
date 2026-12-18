@@ -6,8 +6,9 @@
 //!   They are synchronous so they can be called from any non-async context
 //!   (e.g. the `actual models` command).
 //! - A 24-hour TTL cache is stored at `~/.actualai/actual/model-cache.yaml`.
-//! - On any error (no API key, network failure, parse error) the function returns
-//!   an empty `Vec` so the caller can fall back to the static hardcoded list.
+//! - They return a [`LiveModels`] saying whether a key was found, whether the
+//!   provider rejected it or the fetch failed, or which models it listed, so the
+//!   caller can fall back to the static hardcoded list and say why.
 //! - Each provider's cache entry is independent: an expired OpenAI cache does not
 //!   force an Anthropic re-fetch, and vice versa.
 
@@ -17,6 +18,22 @@ use serde::{Deserialize, Serialize};
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
+
+/// What one provider's live model lookup found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveModels {
+    /// No API key in the environment or the config, or only an empty one.
+    NoKey,
+    /// The provider rejected the key (HTTP 401 or 403). `from_config` is true
+    /// when the key came from the config file rather than the environment.
+    KeyRejected { from_config: bool },
+    /// The list couldn't be fetched: a network error, another HTTP error, or a
+    /// response that didn't parse.
+    FetchFailed,
+    /// The models the provider listed, fetched now or read from a fresh cache.
+    /// Empty when the provider listed none that apply.
+    Listed(Vec<String>),
+}
 
 /// One provider's entry in the model cache file.
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
@@ -181,14 +198,9 @@ pub(crate) async fn fetch_openai_models_async(
     }
 
     if !status.is_success() {
-        let body = response
-            .bytes()
-            .await
-            .map(|b| String::from_utf8_lossy(&b[..b.len().min(512)]).into_owned())
-            .unwrap_or_default();
         return Err(ActualError::RunnerFailed {
             message: format!("OpenAI models API returned {status}"),
-            stderr: body,
+            stderr: String::new(),
         });
     }
 
@@ -290,14 +302,9 @@ pub(crate) async fn fetch_anthropic_models_async(
         }
 
         if !status.is_success() {
-            let body = response
-                .bytes()
-                .await
-                .map(|b| String::from_utf8_lossy(&b[..b.len().min(512)]).into_owned())
-                .unwrap_or_default();
             return Err(ActualError::RunnerFailed {
                 message: format!("Anthropic models API returned {status}"),
-                stderr: body,
+                stderr: String::new(),
             });
         }
 
@@ -341,8 +348,8 @@ fn build_cache_runtime() -> Result<tokio::runtime::Runtime, String> {
 /// function, passing provider-specific parameters (env var name, default base
 /// URL, cache accessors, and async fetcher).
 ///
-/// Returns an empty `Vec` on any error (graceful degradation — the caller is
-/// expected to merge this with the hardcoded static list).
+/// Never fails: an error becomes [`LiveModels::KeyRejected`] or
+/// [`LiveModels::FetchFailed`], and the caller shows the hardcoded list.
 fn get_models_cached<F, Fut>(
     env_var_name: &str,
     config_key: Option<&str>,
@@ -351,7 +358,7 @@ fn get_models_cached<F, Fut>(
     cache_getter: impl Fn(&ModelCacheFile) -> &ProviderCache,
     cache_setter: impl FnOnce(&mut ModelCacheFile, ProviderCache),
     fetcher: F,
-) -> Vec<String>
+) -> LiveModels
 where
     F: FnOnce(String, String, std::time::Duration) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<String>, crate::error::ActualError>>,
@@ -380,20 +387,21 @@ fn get_models_cached_with_runtime<F, Fut, R>(
     cache_setter: impl FnOnce(&mut ModelCacheFile, ProviderCache),
     fetcher: F,
     runtime_builder: R,
-) -> Vec<String>
+) -> LiveModels
 where
     F: FnOnce(String, String, std::time::Duration) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<String>, crate::error::ActualError>>,
     R: FnOnce() -> Result<tokio::runtime::Runtime, String>,
 {
-    // Resolve API key (env var takes priority)
-    let api_key = std::env::var(env_var_name)
-        .ok()
-        .or_else(|| config_key.map(|s| s.to_string()));
-
-    let Some(api_key) = api_key else {
-        return Vec::new(); // no key available — skip silently
+    // Resolve the API key. The env var takes priority, and an empty value
+    // counts as no key, as codex-cli treats it.
+    let (api_key, from_config) = match std::env::var(env_var_name) {
+        Ok(key) => (key, false),
+        Err(_) => (config_key.unwrap_or_default().to_string(), true),
     };
+    if api_key.is_empty() {
+        return LiveModels::NoKey;
+    }
 
     let ttl = DEFAULT_CACHE_TTL_HOURS;
 
@@ -406,7 +414,7 @@ where
         })
     });
     if let Some(Some(models)) = cached {
-        return models;
+        return LiveModels::Listed(models);
     }
 
     // Fetch live
@@ -417,7 +425,7 @@ where
         Ok(rt) => rt,
         Err(msg) => {
             tracing::warn!("{msg}");
-            return Vec::new();
+            return LiveModels::FetchFailed;
         }
     };
 
@@ -435,11 +443,23 @@ where
                 );
                 save_cache_file(&path, &file);
             }
-            models
+            LiveModels::Listed(models)
+        }
+        // The fetchers map 401 and 403 to `ApiKeyMissing`. The status line
+        // says the key was rejected, so there's nothing to add here.
+        Err(crate::error::ActualError::ApiKeyMissing { .. }) => {
+            LiveModels::KeyRejected { from_config }
+        }
+        // Log only the message, which names the status or failure kind:
+        // `RunnerFailed`'s Display adds a "Runner failed:" prefix and a stderr
+        // line that held the provider's response body before #1146.
+        Err(crate::error::ActualError::RunnerFailed { message, .. }) => {
+            tracing::warn!("live model list unavailable: {message}");
+            LiveModels::FetchFailed
         }
         Err(e) => {
-            tracing::warn!("{env_var_name} model fetch failed (using hardcoded fallback): {e}");
-            Vec::new()
+            tracing::warn!("live model list unavailable: {e}");
+            LiveModels::FetchFailed
         }
     }
 }
@@ -450,8 +470,8 @@ where
 
 /// Fetch Anthropic models: return cached list if fresh, otherwise fetch live.
 ///
-/// Returns an empty `Vec` on any error (graceful degradation — the caller is
-/// expected to merge this with the hardcoded static list).
+/// Says why there's no list when there isn't one (see [`LiveModels`]); the
+/// caller then shows the hardcoded list.
 ///
 /// # Arguments
 ///
@@ -460,7 +480,7 @@ where
 /// * `base_url` — `None` in production, `Some("http://...")` in tests to
 ///   override the Anthropic base URL.  When `Some`, the TTL check is skipped
 ///   so tests always exercise the network path.
-pub fn get_anthropic_models(config_key: Option<&str>, base_url: Option<&str>) -> Vec<String> {
+pub fn get_anthropic_models(config_key: Option<&str>, base_url: Option<&str>) -> LiveModels {
     get_models_cached(
         "ANTHROPIC_API_KEY",
         config_key,
@@ -480,8 +500,8 @@ pub fn get_anthropic_models(config_key: Option<&str>, base_url: Option<&str>) ->
 
 /// Fetch OpenAI models: return cached list if fresh, otherwise fetch live.
 ///
-/// Returns an empty `Vec` on any error (graceful degradation — the caller is
-/// expected to merge this with the hardcoded static list).
+/// Says why there's no list when there isn't one (see [`LiveModels`]); the
+/// caller then shows the hardcoded list.
 ///
 /// # Arguments
 ///
@@ -490,7 +510,7 @@ pub fn get_anthropic_models(config_key: Option<&str>, base_url: Option<&str>) ->
 /// * `base_url` — `None` in production, `Some("http://...")` in tests to
 ///   override the OpenAI base URL.  When `Some`, the TTL check is skipped so
 ///   tests always exercise the network path.
-pub fn get_openai_models(config_key: Option<&str>, base_url: Option<&str>) -> Vec<String> {
+pub fn get_openai_models(config_key: Option<&str>, base_url: Option<&str>) -> LiveModels {
     get_models_cached(
         "OPENAI_API_KEY",
         config_key,
@@ -921,13 +941,6 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_get_anthropic_models_no_api_key_returns_empty() {
-        let _guard = EnvGuard::remove("ANTHROPIC_API_KEY");
-        let result = get_anthropic_models(None, None);
-        assert!(result.is_empty());
-    }
-
-    #[test]
     fn test_get_anthropic_models_uses_cache_when_fresh() {
         use crate::testutil::{EnvGuard as TEnvGuard, ENV_MUTEX};
 
@@ -948,17 +961,11 @@ mod tests {
 
         let _config_dir_guard = TEnvGuard::set("ACTUAL_CONFIG_DIR", dir.path().to_str().unwrap());
 
-        let result = get_anthropic_models(Some("sk-ant-from-config"), None);
+        let LiveModels::Listed(result) = get_anthropic_models(Some("sk-ant-from-config"), None)
+        else {
+            panic!("expected a listed result");
+        };
         assert!(result.contains(&"claude-cached-model".to_string()));
-    }
-
-    #[test]
-    fn test_get_anthropic_models_fetch_error_returns_empty() {
-        let result = get_anthropic_models(
-            Some("sk-ant-test"),
-            Some("http://127.0.0.1:1"), // nothing listening on port 1
-        );
-        assert!(result.is_empty());
     }
 
     #[test]
@@ -992,7 +999,11 @@ mod tests {
         });
 
         let server_url = rx.recv().expect("server url");
-        let result = get_anthropic_models(Some("sk-ant-test"), Some(&server_url));
+        let LiveModels::Listed(result) =
+            get_anthropic_models(Some("sk-ant-test"), Some(&server_url))
+        else {
+            panic!("expected a listed result");
+        };
 
         assert!(result.contains(&"claude-live-model".to_string()));
 
@@ -1033,7 +1044,10 @@ mod tests {
         let _config_dir_guard = TEnvGuard::set("ACTUAL_CONFIG_DIR", dir.path().to_str().unwrap());
 
         // Anthropic cache is fresh — should return cached without network call
-        let result = get_anthropic_models(Some("sk-ant-from-config"), None);
+        let LiveModels::Listed(result) = get_anthropic_models(Some("sk-ant-from-config"), None)
+        else {
+            panic!("expected a listed result");
+        };
         assert!(result.contains(&"claude-cached-fresh".to_string()));
 
         // OpenAI cache is stale — verify it is not fresh
@@ -1072,7 +1086,11 @@ mod tests {
         });
 
         let server_url = rx.recv().expect("server url");
-        let result = get_anthropic_models(Some("sk-ant-test"), Some(&server_url));
+        let LiveModels::Listed(result) =
+            get_anthropic_models(Some("sk-ant-test"), Some(&server_url))
+        else {
+            panic!("expected a listed result");
+        };
         assert!(result.contains(&"claude-no-cache-model".to_string()));
     }
 
@@ -1184,14 +1202,6 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_get_openai_models_no_api_key_returns_empty() {
-        // Ensure env var is absent for this test
-        let _guard = EnvGuard::remove("OPENAI_API_KEY");
-        let result = get_openai_models(None, None);
-        assert!(result.is_empty(), "no API key should return empty");
-    }
-
-    #[test]
     fn test_get_openai_models_uses_cache_when_fresh() {
         use crate::testutil::{EnvGuard, ENV_MUTEX};
 
@@ -1214,18 +1224,10 @@ mod tests {
         // Point config dir to our temp dir
         let _config_dir_guard = EnvGuard::set("ACTUAL_CONFIG_DIR", dir.path().to_str().unwrap());
 
-        let result = get_openai_models(Some("sk-from-config"), None);
+        let LiveModels::Listed(result) = get_openai_models(Some("sk-from-config"), None) else {
+            panic!("expected a listed result");
+        };
         assert!(result.contains(&"gpt-cached-model".to_string()));
-    }
-
-    #[test]
-    fn test_get_openai_models_fetch_error_returns_empty() {
-        // Use a base_url that cannot connect — should return empty gracefully
-        let result = get_openai_models(
-            Some("sk-test"),
-            Some("http://127.0.0.1:1"), // nothing listening on port 1
-        );
-        assert!(result.is_empty());
     }
 
     #[test]
@@ -1265,7 +1267,10 @@ mod tests {
         });
 
         let server_url = rx.recv().expect("server url");
-        let result = get_openai_models(Some("sk-test"), Some(&server_url));
+        let LiveModels::Listed(result) = get_openai_models(Some("sk-test"), Some(&server_url))
+        else {
+            panic!("expected a listed result");
+        };
 
         assert!(result.contains(&"gpt-live-model".to_string()));
 
@@ -1276,27 +1281,6 @@ mod tests {
         assert!(loaded.openai.models.contains(&"gpt-live-model".to_string()));
 
         drop(handle);
-    }
-
-    /// When ACTUAL_CONFIG is set to an empty string, `config_dir()` fails and
-    /// `cache_path()` returns `None`. The fetch still runs and returns models,
-    /// but no cache file is written.
-    #[test]
-    fn test_get_openai_models_no_cache_path_still_fetches() {
-        use crate::testutil::{EnvGuard, ENV_MUTEX};
-
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let _no_key = EnvGuard::remove("OPENAI_API_KEY");
-        // Setting ACTUAL_CONFIG to "" causes config_dir() to return Err, so
-        // cache_path() returns None. The fetch should still succeed (or fail
-        // gracefully), but the key point is we exercise the None branch.
-        let _bad_config = EnvGuard::set("ACTUAL_CONFIG", "");
-        let _no_dir = EnvGuard::remove("ACTUAL_CONFIG_DIR");
-
-        // With no API key and a bad base_url, the fetch fails gracefully → empty
-        let result = get_openai_models(None, Some("http://127.0.0.1:1"));
-        // We just verify it doesn't panic and returns empty (no key)
-        assert!(result.is_empty());
     }
 
     /// When the fetch succeeds but ACTUAL_CONFIG is empty (so cache_path() → None),
@@ -1337,7 +1321,10 @@ mod tests {
 
         let server_url = rx.recv().expect("server url");
         // ACTUAL_CONFIG="" → cache_path() returns None → no cache write, but fetch still works
-        let result = get_openai_models(Some("sk-test"), Some(&server_url));
+        let LiveModels::Listed(result) = get_openai_models(Some("sk-test"), Some(&server_url))
+        else {
+            panic!("expected a listed result");
+        };
         assert!(result.contains(&"gpt-no-cache-model".to_string()));
     }
 
@@ -1661,7 +1648,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_models_cached_with_runtime_error_returns_empty() {
+    fn test_get_models_cached_with_runtime_error_is_fetch_failed() {
         // Exercises the Err branch in get_models_cached_with_runtime by
         // injecting a runtime builder that always fails.
         use crate::testutil::{EnvGuard as TEnvGuard, ENV_MUTEX};
@@ -1679,7 +1666,7 @@ mod tests {
             stub_fetcher,
             || Err("synthetic runtime build failure".to_string()),
         );
-        assert!(result.is_empty());
+        assert_eq!(result, LiveModels::FetchFailed);
     }
 
     /// A model cache serde_yml 0.0.12 wrote reads back unchanged.
