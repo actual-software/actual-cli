@@ -19,7 +19,7 @@ use crate::adr::overlap::{find_overlaps, ExistingDecision};
 use crate::adr::workflow::{self, DecisionEdit, LevelEdit, Listed, PolicyEdit};
 use crate::api::adr_types::{
     CreateRequest, Decision, DecisionAction, DecisionList, DecisionState, ImportRequest,
-    LifecycleAction, NewDecision, SaveStatus,
+    LifecycleAction, NewDecision, SaveStatus, WebDecision,
 };
 use crate::cli::args::{
     AdrCreateArgs, AdrIdArgs, AdrListArgs, AdrRejectArgs, AdrShowArgs, AdrUpdateArgs,
@@ -58,12 +58,16 @@ pub(super) async fn decisions(
 /// an AI-grouped decision's rows.
 async fn find(session: &Session, id: &str) -> Result<Listed, ActualError> {
     let rows = read(session, None).await?;
-    workflow::find(&rows, id).cloned().ok_or_else(|| {
-        ActualError::AdrNotFound(format!(
-            "No decision in your organization has the id {}.",
-            sanitize_server_text(id)
-        ))
-    })
+    workflow::find(&rows, id)
+        .cloned()
+        .ok_or_else(|| not_found(id))
+}
+
+fn not_found(id: &str) -> ActualError {
+    ActualError::AdrNotFound(format!(
+        "No decision in your organization has the id {}.",
+        sanitize_server_text(id)
+    ))
 }
 
 // ── list ───────────────────────────────────────────────────────────────────
@@ -187,6 +191,13 @@ pub(super) fn render_decision(decision: &Decision, file: Option<&str>) -> String
     row("Scope:", scope_text(decision));
     if let Some(base) = &decision.base_adr_id {
         row("Changes:", clean(base));
+    }
+    if let Some(open) = decision
+        .open_version_id
+        .as_ref()
+        .filter(|open| **open != decision.id)
+    {
+        row("Open change:", clean(open));
     }
     if let Some(context) = decision.context.as_deref().filter(|c| !c.trim().is_empty()) {
         out.push_str("\nContext\n");
@@ -968,6 +979,63 @@ async fn confirm_published(session: &Session, id: &str) -> Result<(), ActualErro
     )))
 }
 
+/// Accept or reject (`action`) what `id` names, setting `found` once the
+/// decision is found, and return what was done with the decision it was
+/// done to. A decision the read holds is changed once its state allows it
+/// and, when it has a change waiting for review, only when `id` is that
+/// change. From an API that keeps one row per rule, a change's ID the read
+/// doesn't hold, such as one updated since it was shown, is sent as it is:
+/// Actual AI accepts it only while it is still the change waiting for
+/// review, and otherwise answers `version_changed`.
+async fn review(
+    session: &Session,
+    id: &str,
+    action: LifecycleAction,
+    found: &mut Option<Reviewed>,
+) -> Result<(DecisionAction, WebDecision), ActualError> {
+    let verb = if action == LifecycleAction::Reject {
+        "reject"
+    } else {
+        "accept"
+    };
+    let rows = read(session, None).await?;
+    let (write, decision) = match workflow::find(&rows, id) {
+        Some(listed) => {
+            *found = Some(Reviewed::listed(listed));
+            if let Some(refusal) = workflow::review_refusal(listed, id, verb) {
+                return Err(refusal);
+            }
+            let write = workflow::lifecycle_write(listed, action, &session.org_id)
+                .map_err(ActualError::AdrNotAllowed)?;
+            (write, listed.decision.clone())
+        }
+        None if workflow::keeps_versions(&rows) => (
+            workflow::version_review_write(id, action, &session.org_id),
+            WebDecision {
+                id: id.to_string(),
+                ..WebDecision::default()
+            },
+        ),
+        None => return Err(not_found(id)),
+    };
+    session
+        .client
+        .write_decision(&write)
+        .await
+        .map_err(|e| match e {
+            ActualError::AdrVersionChanged { open, .. } => {
+                ActualError::AdrVersionChanged { open, action: verb }
+            }
+            e => e,
+        })?;
+    let result = DecisionAction {
+        success: true,
+        adr_id: decision.id.clone(),
+        reason_saved: None,
+    };
+    Ok((result, decision))
+}
+
 /// Run lifecycle `action`, setting `found` once the decision is found.
 async fn run_lifecycle(
     args: &AdrIdArgs,
@@ -975,9 +1043,15 @@ async fn run_lifecycle(
     found: &mut Option<Reviewed>,
 ) -> Result<String, ActualError> {
     let session = session(&args.api).await?;
-    let listed = find(&session, &args.id).await?;
-    *found = Some(Reviewed::listed(&listed));
-    let result = change(&session, &listed, action).await?;
+    let mut grouped = false;
+    let result = if matches!(action, LifecycleAction::Accept | LifecycleAction::Reject) {
+        review(&session, &args.id, action, found).await?.0
+    } else {
+        let listed = find(&session, &args.id).await?;
+        *found = Some(Reviewed::listed(&listed));
+        grouped = workflow::is_group(&listed.decision);
+        change(&session, &listed, action).await?
+    };
     if args.api.json {
         return Ok(format!("{}\n", json_text(&result)));
     }
@@ -985,7 +1059,7 @@ async fn run_lifecycle(
     let done = match action {
         LifecycleAction::Publish => format!("Published {id}"),
         LifecycleAction::Unpublish => format!("Moved {id} back to draft"),
-        LifecycleAction::Archive if workflow::is_group(&listed.decision) => {
+        LifecycleAction::Archive if grouped => {
             format!("Archived {id}. A grouped decision can't be restored yet")
         }
         LifecycleAction::Archive => {
@@ -1012,10 +1086,8 @@ async fn run_reject(
     found: &mut Option<Reviewed>,
 ) -> Result<String, ActualError> {
     let session = session(&args.api).await?;
-    let listed = find(&session, &args.id).await?;
-    *found = Some(Reviewed::listed(&listed));
-    let mut result = change(&session, &listed, LifecycleAction::Reject).await?;
-    let feedback = workflow::rejection_feedback(&listed.decision, &session.org_id, &args.reason);
+    let (mut result, decision) = review(&session, &args.id, LifecycleAction::Reject, found).await?;
+    let feedback = workflow::rejection_feedback(&decision, &session.org_id, &args.reason);
     result.reason_saved = Some(session.client.write_decision(&feedback).await.is_ok());
     if args.api.json {
         return Ok(format!("{}\n", json_text(&result)));
@@ -1109,6 +1181,7 @@ mod tests {
                 id: format!("{ADR}:rule-1"),
                 level: RuleLevel::MustNot,
                 statement: "Skip it.".to_string(),
+                policy_id: None,
             }],
             scope: Some(DecisionScope {
                 root: "backend".to_string(),
@@ -1120,6 +1193,8 @@ mod tests {
                 path: "storage".to_string(),
             }),
             base_adr_id: Some("base-1".to_string()),
+            open_version_id: None,
+            merged_ids: Vec::new(),
         }
     }
 
@@ -2849,5 +2924,233 @@ mod tests {
             assert_eq!(own["actual.adr.decision_id"], ADR);
             assert_eq!(own["actual.adr.command.outcome"], "succeeded");
         }
+    }
+
+    // ── one row per rule: changes by version ID ──
+
+    const RULE: &str = "44444444-4444-4444-8444-444444444444";
+    const V1: &str = "55555555-5555-4555-8555-555555555551";
+    const V2: &str = "55555555-5555-4555-8555-555555555552";
+
+    /// A suggested rule as an API that keeps one row per rule reads it:
+    /// identified by its change waiting for review, `open`.
+    fn suggested_rule(open: &str) -> String {
+        format!(
+            r#"{{"id":"{open}","title":"Page reads","status":"suggested","ruleId":"{RULE}",
+                "openVersionId":"{open}","primaryAdrId":"{open}","memberAdrIds":["{open}"],
+                "kind":"single","sourceRepoUniqueId":"{REPO}","policyRules":[
+                {{"id":"R-44444444-001","adrId":"{open}","policyId":"R-44444444-001",
+                  "level":"MUST","statement":"Page every read."}}]}}"#
+        )
+    }
+
+    fn read_with(
+        server: &mut mockito::Server,
+        adrs: &[String],
+        suggestions: &[String],
+    ) -> mockito::Mock {
+        server
+            .mock("GET", READ)
+            .match_query(org_read())
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"adrs":[{}],"suggestions":[{}]}}"#,
+                adrs.join(","),
+                suggestions.join(",")
+            ))
+            .create()
+    }
+
+    fn accept_args(server: &mockito::Server, id: &str) -> AdrIdArgs {
+        AdrIdArgs {
+            id: id.to_string(),
+            api: api(server),
+        }
+    }
+
+    #[test]
+    fn accept_sends_the_change_id_it_was_given_and_refuses_a_rule_id() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let mut server = mockito::Server::new();
+        read_with(&mut server, &[], &[suggested_rule(V2)]);
+        let accept = server
+            .mock("POST", "/v1/gcp/product/adr-accept")
+            .match_body(Matcher::Json(
+                json!({"organization_id": ORG, "suggestion_id": V2}),
+            ))
+            .with_status(200)
+            .with_body(r#"{"success":true}"#)
+            .expect(1)
+            .create();
+        let text = block(run_lifecycle(
+            &accept_args(&server, V2),
+            LifecycleAction::Accept,
+            &mut None,
+        ))
+        .unwrap();
+        assert!(text.contains(&format!("Accepted {V2}.")), "{text}");
+
+        // The rule's own ID could mean a change folded in after it was read,
+        // so it's refused and names the change to review; nothing is sent.
+        let err = block(run_lifecycle(
+            &accept_args(&server, RULE),
+            LifecycleAction::Accept,
+            &mut None,
+        ))
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{RULE} is a rule with a change waiting for review, and accept takes the \
+                 change's ID: review it with `actual adr show {V2}`, then run \
+                 `actual adr accept {V2}`."
+            )
+        );
+        assert_eq!(err.exit_code(), 3);
+        accept.assert();
+    }
+
+    #[test]
+    fn a_change_updated_since_it_was_read_is_refused_with_exit_code_3() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let mut server = mockito::Server::new();
+        // V1 was folded into V2, so the read no longer holds it: it's sent
+        // as it is, and Actual AI refuses it.
+        let read = read_with(&mut server, &[], &[suggested_rule(V2)]);
+        let mut refused = |route: &str| {
+            server
+                .mock("POST", format!("/v1/gcp/product/{route}").as_str())
+                .match_body(Matcher::PartialJson(json!({"suggestion_id": V1})))
+                .with_status(409)
+                .with_body(format!(
+                    r#"{{"error":"version_changed","message":"Changed.","open_version_id":"{V2}"}}"#
+                ))
+                .expect(1)
+                .create()
+        };
+        let (accept, reject) = (refused("adr-accept"), refused("adr-reject"));
+        let err = block(run_lifecycle(
+            &accept_args(&server, V1),
+            LifecycleAction::Accept,
+            &mut None,
+        ))
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("This change was updated after you read it; review {V2} and accept again.")
+        );
+        assert_eq!(err.exit_code(), 3);
+        let args = AdrRejectArgs {
+            id: V1.to_string(),
+            reason: "Not ours.".to_string(),
+            api: api(&server),
+        };
+        let err = block(run_reject(&args, &mut None)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("This change was updated after you read it; review {V2} and reject again.")
+        );
+        accept.assert();
+        reject.assert();
+
+        // An accepted rule keeps its earlier change's ID; naming it while a
+        // newer change waits is refused the same way, before anything is
+        // sent.
+        read.remove();
+        read_with(
+            &mut server,
+            &[format!(
+                r#"{{"id":"{RULE}","title":"Page reads","status":"accepted","openVersionId":"{V2}",
+                    "memberAdrIds":["{RULE}","{V1}"],"policyRules":[]}}"#
+            )],
+            &[],
+        );
+        let err = block(run_lifecycle(
+            &accept_args(&server, V1),
+            LifecycleAction::Accept,
+            &mut None,
+        ))
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("This change was updated after you read it; review {V2} and accept again.")
+        );
+        accept.assert();
+    }
+
+    #[test]
+    fn an_unknown_id_from_todays_api_is_not_sent() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let mut server = mockito::Server::new();
+        read_with(
+            &mut server,
+            &[web_json(ADR, "T", "suggested", &[("MUST", "A.")])],
+            &[],
+        );
+        let accept = server
+            .mock("POST", "/v1/gcp/product/adr-accept")
+            .expect(0)
+            .create();
+        let err = block(run_lifecycle(
+            &accept_args(&server, V1),
+            LifecycleAction::Accept,
+            &mut None,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, ActualError::AdrNotFound(_)), "{err:?}");
+        accept.assert();
+    }
+
+    #[test]
+    fn show_finds_an_accepted_rule_by_the_change_id_it_was_accepted_by() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let mut server = mockito::Server::new();
+        let before = read_with(&mut server, &[], &[suggested_rule(V1)]);
+        server
+            .mock("POST", "/v1/gcp/product/adr-accept")
+            .match_body(Matcher::PartialJson(json!({"suggestion_id": V1})))
+            .with_status(200)
+            .with_body(r#"{"success":true}"#)
+            .create();
+        block(run_lifecycle(
+            &accept_args(&server, V1),
+            LifecycleAction::Accept,
+            &mut None,
+        ))
+        .unwrap();
+        // Accepted, the rule reads by its own ID and keeps V1 among its
+        // members; a newer change V2 has opened on it since.
+        before.remove();
+        read_with(
+            &mut server,
+            &[format!(
+                r#"{{"id":"{RULE}","title":"Page reads","status":"accepted","openVersionId":"{V2}",
+                    "memberAdrIds":["{RULE}","{V1}"],"policyRules":[
+                    {{"id":"R-44444444-001","adrId":"{RULE}","policyId":"R-44444444-001",
+                      "level":"MUST","statement":"Page every read."}}]}}"#
+            )],
+            &[],
+        );
+        let mut args = AdrShowArgs {
+            id: V1.to_string(),
+            api: api(&server),
+        };
+        let text = block(run_show(&args)).unwrap();
+        assert!(text.contains(&format!("ID:          {RULE}")), "{text}");
+        assert!(text.contains(&format!("Open change: {V2}")), "{text}");
+        args.api.json = true;
+        let json: serde_json::Value =
+            serde_json::from_str(&block(run_show(&args)).unwrap()).unwrap();
+        assert_eq!(json["id"], RULE);
+        assert_eq!(json["open_version_id"], V2);
+        assert_eq!(json["policies"][0]["policy_id"], "R-44444444-001");
     }
 }

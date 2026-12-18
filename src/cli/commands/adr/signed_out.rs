@@ -26,9 +26,9 @@ use crate::adr::files::{self, split_header, write_atomic, DecisionFile, DECISION
 use crate::adr::header::{description_for, render_header, AdrHeader, REPOSITORY_ROOT};
 use crate::adr::names::decision_doc_file_name;
 use crate::adr::refresh::{
-    fingerprint, in_drafts, is_decision_candidate, policy_rule_id, read_normalized, relative,
-    Applied, RuleSource,
+    fingerprint, in_drafts, is_decision_candidate, read_normalized, relative, Applied, RuleSource,
 };
+use crate::adr::rule_body::policy_rule_id;
 use crate::adr::save_check::check_document;
 use crate::adr::workflow::DecisionEdit;
 use crate::api::adr_types::{
@@ -195,6 +195,7 @@ fn view(file: &DecisionFile) -> Decision {
                 id: policy_rule_id(id, i + 1),
                 level: policy.level,
                 statement: policy.statement.clone(),
+                policy_id: None,
             })
             .collect(),
         scope: Some(DecisionScope {
@@ -203,6 +204,8 @@ fn view(file: &DecisionFile) -> Decision {
         }),
         category: None,
         base_adr_id: None,
+        open_version_id: None,
+        merged_ids: Vec::new(),
     }
 }
 
@@ -337,6 +340,7 @@ fn rule_source(root: &Path, file: &DecisionFile, doc: &ContextFile) -> RuleSourc
         scope_root: meta.root.unwrap_or_else(|| REPOSITORY_ROOT.to_string()),
         scope_paths: meta.paths,
         policies: doc.policies.clone(),
+        policy_ids: None,
         doc: Some(discovery::relative(root, &file.path)),
     }
 }

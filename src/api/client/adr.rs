@@ -172,6 +172,18 @@ fn adr_error_from_body(status: StatusCode, body: AdrErrorBody) -> ActualError {
         StatusCode::UNAUTHORIZED => ActualError::NotLoggedIn,
         StatusCode::FORBIDDEN => access_denied(message.as_deref()),
         StatusCode::SERVICE_UNAVAILABLE => ActualError::ServiceUnavailable,
+        // The command that sent the write names its own verb.
+        StatusCode::CONFLICT if body.error.as_deref() == Some("version_changed") => {
+            ActualError::AdrVersionChanged {
+                open: body
+                    .open_version_id
+                    .as_deref()
+                    .map(sanitize_server_text)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| "it".to_string()),
+                action: "try",
+            }
+        }
         StatusCode::BAD_REQUEST => {
             let mut reasons: Vec<String> = body
                 .schema_issues()

@@ -1421,6 +1421,12 @@ pub struct AdrRefreshArgs {
     #[arg(long, hide = true)]
     pub full: bool,
 
+    /// Rewrite every rule file that differs from its decision, whoever wrote
+    /// it, and list the files rewritten. Without it, a rule file is
+    /// rewritten only when its decision changed.
+    #[arg(long)]
+    pub rewrite: bool,
+
     #[command(flatten)]
     pub api: AdrApiOptions,
 }
