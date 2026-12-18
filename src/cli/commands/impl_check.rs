@@ -657,8 +657,8 @@ fn skipped_note(diff: &Diff) -> Option<String> {
     );
     let repositories = left_out_note(
         &diff.no_commit,
-        "Git found no commit in this repository, so it was left out.",
-        "Git found no commit in these repositories, so they were left out.",
+        "Git found no commit in this nested repository, so it was left out.",
+        "Git found no commit in these nested repositories, so they were left out.",
     );
     let sentences: Vec<String> = [size, text, repositories].into_iter().flatten().collect();
     (!sentences.is_empty()).then(|| sentences.join("\n"))
@@ -2374,7 +2374,7 @@ mod tests {
         assert!(!diff.text.contains("nested"), "{}", diff.text);
         assert_eq!(
             skipped_note(&diff).unwrap(),
-            "Git found no commit in this repository, so it was left out. Review it yourself: nested"
+            "Git found no commit in this nested repository, so it was left out. Review it yourself: nested"
         );
     }
 
@@ -2391,7 +2391,7 @@ mod tests {
         assert!(diff.text.contains("service.rs"), "{}", diff.text);
         assert_eq!(
             skipped_note(&diff).unwrap(),
-            "Git found no commit in these repositories, so they were left out. Review them yourself: a nested, deep/b"
+            "Git found no commit in these nested repositories, so they were left out. Review them yourself: a nested, deep/b"
         );
     }
 
@@ -2442,7 +2442,7 @@ mod tests {
         assert_eq!(diff.text, "");
         assert_eq!(
             skipped_note(&diff).unwrap(),
-            "Git found no commit in this repository, so it was left out. Review it yourself: scratch"
+            "Git found no commit in this nested repository, so it was left out. Review it yourself: scratch"
         );
         assert_eq!(
             not_checked_report(&diff),
