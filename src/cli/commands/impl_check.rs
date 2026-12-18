@@ -1208,6 +1208,10 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     if super::adr_report::settled(&session, &diff_digest) {
         return;
     }
+    // Rules are judged, cleared and asked about against the text the judge
+    // reads; `diff_digest` also covers what was left out, so it tells turns
+    // apart but would make a cleared rule look stale.
+    let text_digest = governance_session::content_digest(&diff_text);
     let ask = super::adr_report::prepare(
         session_id,
         &session,
@@ -1224,7 +1228,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
         session_id,
         &rules_dir,
         &session,
-        &diff_digest,
+        &text_digest,
     ) {
         emit(reply);
         return;
@@ -1288,7 +1292,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
             },
             session_id,
             agent_id: envelope.agent_id.as_deref(),
-            artifact_digest: &diff_digest,
+            artifact_digest: &text_digest,
             root: &root,
             rules_dir: &rules_dir,
             max_rounds: args.max_rounds,
@@ -4464,6 +4468,46 @@ mod tests {
             notice.contains("repository of its own") && notice.contains("vendor/lib"),
             "{out:?}"
         );
+    }
+
+    /// A rule cleared against a diff that left something out stays cleared
+    /// while nothing changes: the next Stop does not ask the judge again.
+    #[cfg(all(unix, feature = "telemetry"))]
+    #[test]
+    fn test_exec_hook_with_keeps_a_rule_cleared_beside_a_nested_repository() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); }\n",
+        )
+        .unwrap();
+        repository_with_a_commit(repo.path(), "vendor/lib");
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "followed", "span": "Sign every access token with RS256.", "reason": "uses RS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "not_applicable", "span": "", "reason": "no logging"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+
+        stop(&args, "sess-cleared-nested");
+        stop(&args, "sess-cleared-nested");
+
+        let rounds = governance_session::load("sess-cleared-nested", &rules)
+            .diff
+            .rounds;
+        assert_eq!(rounds, 1, "an unchanged diff is not judged again");
     }
 
     /// Only a nested repository changed: nothing was judged, and the turn is
