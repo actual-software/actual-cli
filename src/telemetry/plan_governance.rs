@@ -42,8 +42,10 @@ const SEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 pub const MAX_EVENTS_PER_BATCH: usize = 100;
 
 /// Get or create this installation's opaque, per-install telemetry
-/// identifier: a random UUIDv4, generated once, persisted under the config
-/// dir, and reused forever after.
+/// identifier: a random UUIDv4, generated once the telemetry notice has been
+/// recorded ([`crate::telemetry::notice`]), persisted under the config dir, and
+/// reused forever after. Before the notice, each call returns a fresh id that
+/// is written nowhere; an id an install already saved is kept.
 ///
 /// Never derived from a username, email, hostname, MAC address, or any
 /// other identifying material — purely a random token, the same category as
@@ -70,6 +72,11 @@ pub fn distinct_id() -> String {
         return existing;
     }
     let fresh = uuid::Uuid::new_v4().to_string();
+    // No id is saved on a device whose owner hasn't been shown the telemetry
+    // notice: until then each run carries a fresh one written nowhere.
+    if !crate::telemetry::notice::recorded() {
+        return fresh;
+    }
     let _ = std::fs::create_dir_all(&dir);
     let _ = crate::config::paths::write_secure(&path, fresh.as_bytes());
     fresh
@@ -460,11 +467,33 @@ mod tests {
 
     // --- distinct_id ---
 
+    /// The telemetry notice recorded in `dir`, which lets `distinct_id` save an id.
+    /// Before the notice is recorded no id is saved, and each call carries a
+    /// fresh one, so events can't be tied to the install. An id saved earlier
+    /// is kept.
+    #[test]
+    fn test_distinct_id_saves_nothing_before_the_notice() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::set("ACTUAL_CONFIG_DIR", tmp.path().to_str().unwrap());
+
+        let first = distinct_id();
+        let second = distinct_id();
+        assert_ne!(first, second, "an unsaved id must not repeat across runs");
+        assert!(!tmp.path().join(DISTINCT_ID_FILE).exists());
+
+        let saved = uuid::Uuid::new_v4().to_string();
+        std::fs::create_dir_all(tmp.path()).unwrap();
+        std::fs::write(tmp.path().join(DISTINCT_ID_FILE), &saved).unwrap();
+        assert_eq!(distinct_id(), saved, "an install's existing id is kept");
+    }
+
     #[test]
     fn test_distinct_id_is_stable_across_calls() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let _guard = EnvGuard::set("ACTUAL_CONFIG_DIR", tmp.path().to_str().unwrap());
+        crate::testutil::notice_recorded(tmp.path());
 
         let first = distinct_id();
         let second = distinct_id();
@@ -494,7 +523,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _guard = EnvGuard::set("ACTUAL_CONFIG_DIR", tmp.path().to_str().unwrap());
 
-        std::fs::create_dir_all(tmp.path()).unwrap();
+        crate::testutil::notice_recorded(tmp.path());
         std::fs::write(tmp.path().join(DISTINCT_ID_FILE), "not-a-uuid\0garbage").unwrap();
 
         let id = distinct_id();
