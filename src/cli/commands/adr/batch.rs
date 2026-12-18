@@ -794,10 +794,7 @@ fn render(report: &BatchReport) -> String {
             count(report.saved.len() - accepted, "draft", "drafts"),
         );
         if accepted > 0 {
-            out.push_str(
-                "`actual adr refresh` writes the accepted decisions' rule files; for a repository \
-                 connected through GitHub, Actual AI also opens a pull request with them.\n",
-            );
+            out.push_str("`actual adr refresh` writes the accepted decisions' rule files.\n");
         }
     }
     out.push_str(&render_notes(report));
@@ -1298,7 +1295,11 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(text.contains("opens a pull request"), "{text}");
+        assert!(
+            text.contains("`actual adr refresh` writes the accepted decisions' rule files.\n"),
+            "{text}"
+        );
+        assert!(!text.contains("pull request"), "{text}");
         assert!(!text.contains("until"), "{text}");
         assert!(
             text.contains("\nSkipped (4):\n  docs/adr/c-synced.md: already decision"),
