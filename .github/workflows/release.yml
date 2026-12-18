@@ -404,25 +404,82 @@ jobs:
         working-directory: dist
         run: sha256sum --check --strict SHA256SUMS
 
-      - name: Create GitHub Release
+      # Re-running this job has to finish a release it left half done, such as
+      # a mirror that failed after this repository's page went up. So a page
+      # is created only when it's missing. A page that exists must hold this
+      # run's files: the ones it lacks are added and a draft is published,
+      # but nothing on it is replaced, since its SHA256SUMS may already be
+      # signed and in the Homebrew formula. Anything else stops the job before
+      # signing and Homebrew (docs/RELEASE_SIGNING.md#a-release-that-stopped-partway).
+      - name: Publish both release pages
+        working-directory: dist
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLI_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIRROR_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+          MIRROR_REPO: actual-software/actual-releases
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes \
-            dist/*.tar.gz dist/SHA256SUMS
+          files=(*.tar.gz SHA256SUMS)
+          declare -A page todo
+          # Checks one page and records what it needs: "create", or the files
+          # it lacks. Both pages are checked before either is written, so a
+          # mismatch on either changes nothing.
+          check() {
+            local repo=$1 n f want have missing=()
+            # The list includes drafts. `gh release view` can report a draft
+            # as "release not found" when its lookup errors, and creating
+            # then would leave two releases for one tag.
+            page[$repo]=$(gh api --paginate "repos/$repo/releases?per_page=100" |
+              jq -c --arg t "$GITHUB_REF_NAME" '.[] | select(.tag_name == $t)')
+            n=$(jq -s length <<<"${page[$repo]}")
+            if [ "$n" = 0 ]; then
+              todo[$repo]=create
+              return
+            elif [ "$n" != 1 ]; then
+              echo "::error::$repo has $n $GITHUB_REF_NAME releases (ids $(jq -s -r 'map(.id) | join(", ")' <<<"${page[$repo]}")). Delete the extra draft by id, then re-run the failed jobs. See docs/RELEASE_SIGNING.md#a-release-that-stopped-partway."
+              return 1
+            fi
+            echo "$repo already has a $GITHUB_REF_NAME release; checking it against this run's files"
+            for f in "${files[@]}"; do
+              want="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+              have=$(jq -r --arg f "$f" '.assets[] | select(.name == $f) | .digest' <<<"${page[$repo]}")
+              if [ -z "$have" ]; then
+                missing+=("$f")
+              elif [ "$have" = null ]; then
+                echo "::error::$repo's $GITHUB_REF_NAME release has an unfinished $f. Delete it (gh release delete-asset $GITHUB_REF_NAME $f --repo $repo) and re-run the failed jobs."
+                return 1
+              elif [ "$have" != "$want" ]; then
+                echo "::error::$repo's $GITHUB_REF_NAME release has a different $f than this run built ($have, not $want). See docs/RELEASE_SIGNING.md#a-release-that-stopped-partway."
+                return 1
+              fi
+            done
+            if [ "${#missing[@]}" -gt 0 ] && jq -e '.assets[] | select(.name == "SHA256SUMS.minisig")' <<<"${page[$repo]}" >/dev/null; then
+              echo "::error::$repo's $GITHUB_REF_NAME release is already signed but lacks ${missing[*]}. See docs/RELEASE_SIGNING.md#a-release-that-stopped-partway."
+              return 1
+            fi
+            todo[$repo]="${missing[*]}"
+          }
+          # Creates a page, or adds the files it lacks and publishes a draft.
+          write() {
+            local repo=$1
+            shift
+            if [ "${todo[$repo]}" = create ]; then
+              gh release create "$GITHUB_REF_NAME" --repo "$repo" --title "$GITHUB_REF_NAME" "$@" "${files[@]}"
+              return
+            fi
+            if [ -n "${todo[$repo]}" ]; then
+              # shellcheck disable=SC2086 # file names, split on purpose
+              gh release upload "$GITHUB_REF_NAME" --repo "$repo" ${todo[$repo]}
+            fi
+            if [ "$(jq -r .draft <<<"${page[$repo]}")" = true ]; then
+              gh release edit "$GITHUB_REF_NAME" --repo "$repo" --draft=false
+            fi
+          }
 
-      - name: Mirror to public releases repo
-        env:
-          GH_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --repo actual-software/actual-releases \
-            --title "$GITHUB_REF_NAME" \
-            --notes "Release assets for actual-cli $GITHUB_REF_NAME. Source: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            dist/*.tar.gz dist/SHA256SUMS
+          GH_TOKEN=$CLI_TOKEN check "$GITHUB_REPOSITORY"
+          GH_TOKEN=$MIRROR_TOKEN check "$MIRROR_REPO"
+          GH_TOKEN=$CLI_TOKEN write "$GITHUB_REPOSITORY" --generate-notes
+          GH_TOKEN=$MIRROR_TOKEN write "$MIRROR_REPO" \
+            --notes "Release assets for actual-cli $GITHUB_REF_NAME. Source: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
 
   # Signs the release's SHA256SUMS with the primary key in Cloud KMS and adds
   # SHA256SUMS.minisig to both release pages. Google trusts this job through
