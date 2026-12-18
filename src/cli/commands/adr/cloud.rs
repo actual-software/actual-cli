@@ -705,10 +705,7 @@ fn render_created(outcome: &CreateOutcome, repo: &Repo) -> String {
         sanitize_server_text(&created.adr_id),
     );
     if created.status == "accepted" {
-        out.push_str(
-            "`actual adr refresh` writes its rule file; for a repository connected through \
-             GitHub, Actual AI also opens a pull request with it.\n",
-        );
+        out.push_str("`actual adr refresh` writes its rule file.\n");
     } else {
         let _ = writeln!(
             out,
@@ -1559,7 +1556,11 @@ mod tests {
         let text = block(run_create(&args, tmp.path(), true)).unwrap();
         assert!(text.contains("\"Untitled\""), "{text}");
         assert!(text.contains("as accepted"), "{text}");
-        assert!(text.contains("opens a pull request"), "{text}");
+        assert!(
+            text.contains("`actual adr refresh` writes its rule file.\n"),
+            "{text}"
+        );
+        assert!(!text.contains("pull request"), "{text}");
         args.api.json = true;
         let json = block(run_create(&args, tmp.path(), true)).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
