@@ -10,6 +10,7 @@ pub mod error;
 pub mod generation;
 pub mod model_cache;
 pub mod net;
+pub mod plugin_verify;
 pub(crate) mod reason_text;
 pub mod release_verify;
 pub mod rules;

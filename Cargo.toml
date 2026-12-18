@@ -39,6 +39,8 @@ serde_json = "1"
 serde-saphyr = { version = "2", default-features = false, features = ["serialize", "deserialize"] }
 serde_yaml = "0.9"
 toml = "1.1"
+# Turns the Actual plugin off in Codex's config.toml, keeping every other line.
+toml_edit = "0.22"
 regex = "1"
 zip = "9.0.5"
 # OTLP log events go out as binary protobuf built with the official messages:
@@ -94,6 +96,9 @@ self_update = { version = "1.3", default-features = false, features = [
     "compression-tar-gz",
     "progress-bar",
 ] }
+# The Actual plugin's release archive, unpacked to check an update against it.
+tar = "0.4"
+flate2 = "1"
 
 # Utilities
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
@@ -162,8 +167,6 @@ rand = "0.8"
 # made at runtime for the same reason.
 ring = "0.17"
 blake2 = "0.10"
-tar = "0.4"
-flate2 = "1"
 # The official types' own OTLP/JSON encoding, to check the file sink's JSON
 # lines against the protobuf the endpoint receives.
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = [

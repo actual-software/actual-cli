@@ -2463,6 +2463,20 @@ pub enum PluginAction {
     /// Code. In Codex, run it once after installing the plugin, then start a
     /// new thread and trust the Actual hooks.
     Update(PluginUpdateArgs),
+    /// Print what the plugin's session start tells the coding agent
+    ///
+    /// Prints a note for the agent when the last plugin update didn't match
+    /// the release Actual published or couldn't be checked, and nothing
+    /// otherwise. The Actual plugin runs it as a session starts.
+    Notice(PluginNoticeArgs),
+}
+
+/// Arguments for `actual plugin notice`
+#[derive(Parser, Debug)]
+pub struct PluginNoticeArgs {
+    /// The coding agent whose session is starting.
+    #[arg(long, value_enum)]
+    pub agent: PluginAgent,
 }
 
 /// The coding agents the Actual plugin installs into.
