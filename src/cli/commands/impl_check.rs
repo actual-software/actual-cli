@@ -842,15 +842,45 @@ fn empty_tree_id(root: &Path) -> Result<String, ActualError> {
     }
 }
 
+/// The variables that tell git which repository, index or object store to use
+/// instead of finding them from the folder it runs in: git's own
+/// `git rev-parse --local-env-vars`, less the two that carry `-c` settings,
+/// which git also keeps when it runs inside a submodule. Those two still reach
+/// git, so a caller's `git -c core.worktree=...` would too: that is the
+/// caller's own setting, kept as git keeps it.
+const GIT_REPOSITORY_VARIABLES: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
 /// `--no-pager` and `color.ui=never` keep the captured text free of a pager
 /// and ANSI escapes even when the user's config says `color.ui=always`.
 /// (`--no-ext-diff` is a `diff` option, so it lives on the `diff` call.)
+///
+/// Git finds the repository from `root` alone: the [`GIT_REPOSITORY_VARIABLES`]
+/// are cleared. A git hook exports `GIT_DIR` and `GIT_INDEX_FILE` for the
+/// repository it runs in, and inherited, they would make a call in a nested
+/// repository answer for the outer one.
 fn git_command(root: &Path, index: Option<&Path>) -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
     cmd.args(["--no-pager", "-c", "color.ui=never"])
         .current_dir(root)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    for name in GIT_REPOSITORY_VARIABLES {
+        cmd.env_remove(name);
+    }
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
@@ -2376,6 +2406,67 @@ mod tests {
             skipped_note(&diff).unwrap(),
             "Git found no commit in this nested repository, so it was left out. Review it yourself: nested"
         );
+    }
+
+    /// Names the repository the child run of
+    /// [`test_working_tree_diff_ignores_a_git_hooks_repository_variables`] checks.
+    const HOOK_REPO: &str = "ACTUAL_TEST_HOOK_REPO";
+
+    /// A git hook exports `GIT_DIR` and `GIT_INDEX_FILE` for the repository it
+    /// runs in, and sometimes `GIT_WORK_TREE`. Inherited, they would make
+    /// every git call answer for that repository, so the nested one would read
+    /// as having the outer repository's commit and be handed to git again.
+    /// The variables are set only on a child run of this test, so no other
+    /// test's git ever sees them.
+    #[test]
+    fn test_working_tree_diff_ignores_a_git_hooks_repository_variables() {
+        let Some(root) = std::env::var_os(HOOK_REPO).map(PathBuf::from) else {
+            let repo = git_repo_with_baseline();
+            nested_repo(repo.path(), "nested", false);
+            std::fs::write(repo.path().join("service.rs"), "fn handler() { 1 }\n").unwrap();
+            let git_dir = repo.path().join(".git");
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let name = "test_working_tree_diff_ignores_a_git_hooks_repository_variables";
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{module}::{name}"), "--test-threads=1"])
+                .env(HOOK_REPO, repo.path())
+                .env("GIT_DIR", &git_dir)
+                .env("GIT_WORK_TREE", repo.path())
+                .env("GIT_INDEX_FILE", git_dir.join("index"))
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success(), "{out}");
+            assert!(out.contains("1 passed"), "{out}");
+            return;
+        };
+        let diff = working_tree_diff(&root).unwrap();
+        assert!(diff.text.contains("service.rs"), "{}", diff.text);
+        assert!(!diff.text.contains("nested"), "{}", diff.text);
+        assert_eq!(diff.no_commit, vec!["nested"]);
+    }
+
+    /// The list is git's own, less the two variables that carry `-c` settings,
+    /// so a git that adds a repository variable fails here rather than letting
+    /// it through.
+    #[test]
+    fn test_git_repository_variables_match_gits_own_list() {
+        let output = std::process::Command::new("git")
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .expect("git is available in the test environment");
+        let mut gits: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|name| !matches!(*name, "GIT_CONFIG_PARAMETERS" | "GIT_CONFIG_COUNT"))
+            .map(str::to_string)
+            .collect();
+        let mut ours: Vec<String> = GIT_REPOSITORY_VARIABLES
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        gits.sort();
+        ours.sort();
+        assert_eq!(ours, gits);
     }
 
     /// Every such repository is left out, not only the first one git would
