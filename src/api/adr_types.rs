@@ -218,6 +218,11 @@ pub struct WebDecision {
     /// reject take. An API that stores one row per rule sends it.
     #[serde(default)]
     pub open_version_id: Option<String>,
+    /// The rule's version that governs, which an update sends back as its
+    /// base so a change saved in between is refused instead of overwritten.
+    /// An API that stores one row per rule sends it.
+    #[serde(default)]
+    pub current_version_no: Option<i64>,
 }
 
 /// One policy of a [`WebDecision`]: `adr_id` is the row that holds it and
@@ -345,6 +350,11 @@ pub struct GroupUpdateRequest {
     pub organization_id: String,
     pub group_id: String,
     pub content: GroupContent,
+    /// The rule's stored policy IDs in the order the update read them, so a
+    /// reorder saved in between is refused instead of editing the wrong
+    /// policy. Sent only when every policy read carried its stored ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_order: Option<Vec<String>>,
 }
 
 /// The content of a [`GroupUpdateRequest`].
@@ -354,16 +364,23 @@ pub struct GroupContent {
     #[serde(flatten)]
     pub fields: DecisionFields,
     pub policy_rules: Vec<PolicyRuleEdit>,
+    /// The `currentVersionNo` the update read, its base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_version_no: Option<i64>,
 }
 
-/// One policy of a [`GroupContent`]. The route matches policies to the row's
-/// old ones by position.
+/// One policy of a [`GroupContent`]. The route matches a policy by its
+/// stored `policy_id` when it has one, and otherwise to the row's old ones by
+/// position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyRuleEdit {
     pub adr_id: String,
     pub statement: String,
     pub level: RuleLevel,
+    /// The stored ID of the policy this one keeps; none for a new policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<String>,
 }
 
 /// `POST adr-group-policies-save`, the web app's edit of an AI-grouped
@@ -617,8 +634,11 @@ mod tests {
                     adr_id: "a".into(),
                     statement: "s".into(),
                     level: RuleLevel::Should,
+                    policy_id: None,
                 }],
+                current_version_no: None,
             },
+            policy_order: None,
         };
         assert_eq!(
             serde_json::to_value(&update).unwrap(),

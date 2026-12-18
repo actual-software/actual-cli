@@ -561,8 +561,15 @@ pub fn edit_write(
                 adr_id: entry.rule.map_or(member, |rule| &rule.adr_id).to_string(),
                 statement: entry.statement.clone(),
                 level: entry.level,
+                policy_id: entry.rule.and_then(|rule| rule.policy_id.clone()),
             })
             .collect();
+        // The order read, when every policy carries its stored ID: the server
+        // refuses the save if someone reordered them in between.
+        let policy_order = rules
+            .iter()
+            .map(|rule| rule.policy_id.clone())
+            .collect::<Option<Vec<String>>>();
         let request = GroupUpdateRequest {
             organization_id: org_id.to_string(),
             group_id: decision
@@ -572,7 +579,9 @@ pub fn edit_write(
             content: GroupContent {
                 fields,
                 policy_rules,
+                current_version_no: decision.current_version_no,
             },
+            policy_order,
         };
         ("adr-group-update", serde_json::to_value(request))
     };
@@ -1001,6 +1010,52 @@ mod tests {
                 {"adrId": ROW, "statement": "Back up nightly.", "level": "SHOULD"}
             ])
         );
+    }
+
+    #[test]
+    fn an_edit_of_a_rule_with_stored_ids_names_its_base_and_the_order_it_read() {
+        let mut stored = single("accepted");
+        stored.current_version_no = Some(4);
+        stored.policy_rules[0].policy_id = Some("R-LM-001".to_string());
+        stored.policy_rules[1].policy_id = Some("R-0B6F2A1E-007".to_string());
+        let edit = DecisionEdit {
+            policies: Some(vec![
+                PolicyEdit {
+                    id: None,
+                    level: RuleLevel::Should,
+                    statement: "Back up nightly.".to_string(),
+                },
+                PolicyEdit {
+                    id: Some(format!("{ROW}:r2")),
+                    level: RuleLevel::Must,
+                    statement: "Use schemas.".to_string(),
+                },
+            ]),
+            ..DecisionEdit::default()
+        };
+        let sent = edit_of(stored, &edit);
+        assert_eq!(sent.route, "adr-group-update");
+        assert_eq!(sent.body["content"]["currentVersionNo"], 4);
+        assert_eq!(
+            sent.body["content"]["policyRules"],
+            json!([
+                {"adrId": ROW, "statement": "Back up nightly.", "level": "SHOULD"},
+                {"adrId": ROW, "statement": "Use schemas.", "level": "MUST", "policyId": "R-0B6F2A1E-007"}
+            ])
+        );
+        // The order as read, not as edited: it is the server's check that no
+        // one reordered in between.
+        assert_eq!(
+            sent.body["policy_order"],
+            json!(["R-LM-001", "R-0B6F2A1E-007"])
+        );
+
+        // A rule only some of whose policies carry a stored ID sends no order.
+        let mut partial = single("accepted");
+        partial.policy_rules[1].policy_id = Some("R-0B6F2A1E-007".to_string());
+        let sent = edit_of(partial, &DecisionEdit::default());
+        assert!(sent.body.get("policy_order").is_none(), "{}", sent.body);
+        assert!(sent.body["content"].get("currentVersionNo").is_none());
     }
 
     #[test]
