@@ -2967,6 +2967,60 @@ pub(super) fn emit(json: String) {
     println!("{json}");
 }
 
+/// [`emit`], then count what the agent reads in `json` toward the session's
+/// record of what Actual added to context (see [`super::brief_ledger`]), under
+/// `kind`'s gate. The reply goes out first, so the count, which can wait on
+/// the record's lock, never holds it back; and it goes out whatever
+/// `rules brief --max-context-chars` allows. The count is best effort.
+pub(super) fn emit_to_agent(
+    json: String,
+    session_id: Option<&str>,
+    rules_dir: &Path,
+    kind: check::ArtifactKind,
+) {
+    let chars = agent_chars(&json);
+    emit(json);
+    record_for_agent(chars, session_id, rules_dir, kind);
+}
+
+/// Count `chars` of a reply the agent read, as [`emit_to_agent`] does.
+fn record_for_agent(
+    chars: usize,
+    session_id: Option<&str>,
+    rules_dir: &Path,
+    kind: check::ArtifactKind,
+) {
+    if let (Some(session_id), Some(dir)) = (
+        session_id.filter(|id| !id.is_empty()),
+        super::brief_ledger::ledger_dir(),
+    ) {
+        let key = super::brief_ledger::LedgerKey {
+            session_id,
+            rules_dir: &super::rules_brief::resolve(rules_dir),
+        };
+        super::brief_ledger::record_check_message(&dir, &key, kind, chars);
+    }
+}
+
+/// The characters of a hook reply that reach the agent's context: a deny's
+/// `permissionDecisionReason`, an `additionalContext`, and a Codex block's
+/// `reason`, which Codex sends back to the model. A `systemMessage` and a
+/// Codex `stopReason` are shown to the user alone and count for nothing.
+/// Counted with `chars()`, as briefs are.
+pub(super) fn agent_chars(json: &str) -> usize {
+    let Ok(reply) = serde_json::from_str::<serde_json::Value>(json) else {
+        return 0;
+    };
+    let text = |value: &serde_json::Value| value.as_str().map_or(0, |s| s.chars().count());
+    let inner = &reply["hookSpecificOutput"];
+    let block_reason = if reply["decision"] == "block" {
+        text(&reply["reason"])
+    } else {
+        0
+    };
+    text(&inner["permissionDecisionReason"]) + text(&inner["additionalContext"]) + block_reason
+}
+
 /// Which runner judged a round, worded for its reply (see
 /// [`conflict_copy::checked_with`]).
 struct Judge {
@@ -3099,7 +3153,7 @@ fn reply(run: &HookRun<'_>, reply: Reply, advice: Option<&str>) {
         }
         (Reply::Deny(reason), Some(question)) => deny(&format!("{reason}\n\n{question}")),
     };
-    emit(json);
+    emit_to_agent(json, run.session_id, run.rules_dir, run.kind);
 }
 
 /// Count a round that ended without judging anything in the session summary.
@@ -3634,10 +3688,15 @@ fn finish_verdicts(
             // Sent back to the agent, which shows the user the picker.
             let reason = codex_picker_reason(&conflicts, partial, kind, &picker, checked_line);
             // The reason goes to the agent; the advice, beside it, to the user.
-            emit(match advice {
-                Some(advice) => run.host.deny_with_notice(&remind(reason), advice),
-                None => run.host.deny(&remind(reason)),
-            });
+            emit_to_agent(
+                match advice {
+                    Some(advice) => run.host.deny_with_notice(&remind(reason), advice),
+                    None => run.host.deny(&remind(reason)),
+                },
+                run.session_id,
+                run.rules_dir,
+                kind,
+            );
         } else if ask {
             // Codex shows a stop reason to the user only.
             let reason = codex_ask_reason(&conflicts, partial, kind, checked_line);
@@ -3645,7 +3704,12 @@ fn finish_verdicts(
                 Some(advice) => format!("{reason}\n\n{advice}"),
                 None => reason,
             };
-            emit(run.host.stop(&remind(reason)));
+            emit_to_agent(
+                run.host.stop(&remind(reason)),
+                run.session_id,
+                run.rules_dir,
+                kind,
+            );
         } else {
             let deny_reason = hook_deny_reason_for(
                 run.host,
@@ -3967,6 +4031,105 @@ pub(crate) mod tests {
 
     use crate::rules::types::RuleLevel;
     use crate::testutil::{EnvGuard, ENV_MUTEX};
+
+    /// What the agent reads in each reply shape: a deny's reason, a Codex
+    /// block's reason and an `additionalContext`, never a line for the user.
+    #[test]
+    fn test_agent_chars_counts_only_what_the_agent_reads() {
+        assert_eq!(agent_chars(&HookHost::Claude.deny("Rule é-1")), 8);
+        assert_eq!(agent_chars(&HookHost::Codex.deny("Rule é-1")), 8);
+        assert_eq!(
+            agent_chars(&HookHost::Claude.deny_with_notice("abc", "for the user")),
+            3
+        );
+        assert_eq!(
+            agent_chars(&HookHost::Codex.deny_with_notice("abc", "for the user")),
+            3
+        );
+        assert_eq!(agent_chars(&HookHost::Claude.notice("for the user")), 0);
+        assert_eq!(agent_chars(&HookHost::Codex.notice("for the user")), 0);
+        // Codex shows a stop reason to the user alone.
+        assert_eq!(agent_chars(&HookHost::Codex.stop("choose")), 0);
+        assert_eq!(
+            agent_chars(&codex_prompt_context("UserPromptSubmit", "twelve chars")),
+            12
+        );
+        assert_eq!(agent_chars("not json"), 0);
+    }
+
+    fn context_record(
+        session_id: &str,
+        rules_dir: &Path,
+    ) -> super::super::brief_ledger::BriefLedger {
+        super::super::brief_ledger::load(
+            &super::super::brief_ledger::ledger_dir().unwrap(),
+            &super::super::brief_ledger::LedgerKey {
+                session_id,
+                rules_dir: &super::super::rules_brief::resolve(rules_dir),
+            },
+        )
+    }
+
+    /// The reply is printed before the count waits on the record's lock, so a
+    /// contended record never holds the reply back; the count still lands
+    /// once the lock is free.
+    #[test]
+    fn test_emit_to_agent_prints_before_it_waits_on_the_record() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let rules_dir = home.path().join("rules");
+        let dir = super::super::brief_ledger::ledger_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        EMITTED.with(|cell| cell.borrow_mut().clear());
+        let held = super::super::brief_ledger::lock(&dir, Duration::ZERO).unwrap();
+        super::super::brief_ledger::tests::release_on_retry(
+            move || {
+                let printed = EMITTED.with(|cell| cell.borrow().len());
+                assert_eq!(printed, 1, "the reply waited on the record's lock");
+                held.unlock().unwrap();
+            },
+            || {
+                emit_to_agent(
+                    HookHost::Claude.deny("Rule R-1"),
+                    Some("sess-order"),
+                    &rules_dir,
+                    check::ArtifactKind::Diff,
+                )
+            },
+        );
+        assert_eq!(EMITTED.with(|cell| cell.take()).len(), 1);
+        assert_eq!(
+            context_record("sess-order", &rules_dir)
+                .context_chars
+                .impl_check,
+            8
+        );
+    }
+
+    /// A reply that only the user sees adds nothing to the record, and is
+    /// still printed.
+    #[test]
+    fn test_a_notice_only_reply_adds_nothing_to_the_record() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let rules_dir = home.path().join("rules");
+        EMITTED.with(|cell| cell.borrow_mut().clear());
+        for host in [HookHost::Claude, HookHost::Codex] {
+            emit_to_agent(
+                host.notice("impl-check could not read the working-tree diff"),
+                Some("sess-notice"),
+                &rules_dir,
+                check::ArtifactKind::Diff,
+            );
+        }
+        assert_eq!(EMITTED.with(|cell| cell.take()).len(), 2);
+        assert_eq!(
+            context_record("sess-notice", &rules_dir),
+            super::super::brief_ledger::BriefLedger::default()
+        );
+    }
 
     thread_local! {
         pub(in crate::cli::commands) static EMITTED: std::cell::RefCell<Vec<String>> =
