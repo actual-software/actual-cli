@@ -2562,7 +2562,8 @@ mod tests {
     }
 
     /// Every such repository is left out, not only the first one git would
-    /// name, including one with a space and one in a folder.
+    /// name, including one with a space and one in a folder. The repository
+    /// with a commit beside them is left out too, with its own reason.
     #[test]
     fn test_working_tree_diff_leaves_out_every_nested_repository_with_no_commit() {
         let repo = git_repo_with_baseline();
@@ -2574,7 +2575,7 @@ mod tests {
         assert!(diff.text.contains("service.rs"), "{}", diff.text);
         assert_eq!(
             skipped_note(&diff).unwrap(),
-            "Git found no commit in these nested repositories, so they were left out. Review them yourself: a nested, deep/b"
+            "Git found no commit in these nested repositories, so they were left out. Review them yourself: a nested, deep/b\nThis folder is a repository of its own, so the changes inside it weren't checked. Review it yourself: c"
         );
     }
 
@@ -2624,6 +2625,8 @@ mod tests {
                 "detail": "every changed path was left out of the check",
                 "documents_selected": 0,
                 "skipped_files": ["scratch"],
+                "left_out": [{"path": "scratch", "reason": "no_commit"}],
+                "coverage": {"changed_files": 1, "judged_files": 0},
             })
         );
     }
@@ -2853,7 +2856,7 @@ mod tests {
             serde_json::json!({
                 "status": "not_checked",
                 "reason": "files_skipped",
-                "detail": "every changed file was left out of the check",
+                "detail": "every changed path was left out of the check",
                 "documents_selected": 0,
                 "skipped_files": ["vendor/lib"],
                 "left_out": [{"path": "vendor/lib", "reason": "nested_repository"}],
