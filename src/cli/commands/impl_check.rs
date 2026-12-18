@@ -207,7 +207,10 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
             ),
             skipped_files: diff.left_out(),
             left_out: diff.left_out_with_reasons(),
-            coverage: diff.coverage(&diff_text),
+            // Coverage says how much of the change the rules were judged
+            // against, so a run that judged nothing gives none.
+            coverage: matches!(outcome, Outcome::Verdicts { .. })
+                .then(|| diff.coverage(&diff_text)),
         };
         println!(
             "{}",
@@ -365,7 +368,8 @@ fn print_nothing_to_check(json: bool, diff: &Diff) {
 /// `skipped_files` lists the paths left out, as it always has; `left_out`
 /// lists the same paths in the same order, each with its
 /// [`LeftOutReason`]. Both are absent when nothing was left out.
-/// `coverage` is always present: see [`Coverage`].
+/// `coverage` is present when the judge ran, and absent for `no_rules_apply`,
+/// `no_runner` and `check_failed`: see [`Coverage`].
 #[derive(serde::Serialize)]
 struct ImplJson<'a> {
     #[serde(flatten)]
@@ -374,7 +378,8 @@ struct ImplJson<'a> {
     skipped_files: Vec<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     left_out: Vec<LeftOut<'a>>,
-    coverage: Coverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage: Option<Coverage>,
 }
 
 /// The diff text for direct-mode use: `--diff-file`, then an explicit stdin
