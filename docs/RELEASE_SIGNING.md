@@ -67,6 +67,17 @@ Sign while the run's artifacts still exist. They're kept for the repository's ar
 
 Maintainers will find the one-time setup of the signing keys, the audit of who signed what, and the steps for rotating to the spare key in the team's internal docs.
 
+### A release that stopped partway
+
+If `GitHub Releases` fails, for example because the mirror's token expired after the actual-cli page went up, fix the cause and use **Re-run failed jobs**. It reuses the files this run built: a page that's missing is created, a page that exists gets only the files it lacks (and is published if it was left as a draft), and nothing already on a page is replaced. Signing, Homebrew and npm then follow as usual. Close the "npm doesn't have <tag> yet" issue the failed run opened once npm has it.
+
+Don't use **Re-run all jobs** once a release page exists. It builds the tarballs again, and if their bytes differ from what's on a page, the job stops instead of publishing. It also stops if a page holds a different file, a signature next to missing files, or a file GitHub has no checksum for, or if the tag has two releases. It checks both pages before it writes to either, so it changes nothing, and the error names the repository and what's wrong. Then:
+
+- An upload that didn't finish: the error gives the command that deletes that one file. Run it and re-run the failed jobs.
+- Two releases for one tag: the error lists their ids. Find the draft (`gh api repos/<repo>/releases/<id> --jq .draft`), delete it by id (`gh api -X DELETE repos/<repo>/releases/<id>`), and re-run the failed jobs. `gh release delete <tag>` can't choose between two releases with the same tag.
+- Anything else, if nothing has been signed and Homebrew and npm don't have the release yet: on both actual-cli and actual-releases, delete the release page if its files differ from the run you'll re-run (`gh release delete <tag> --repo <repo>`, which keeps the tag), then re-run that run's failed jobs.
+- Otherwise leave the pages as they are and fix forward with a new release, as below.
+
 ### A bad release
 
 `actual update --auto` upgrades installs to npm's `latest` at their next session start, from 0.19.2 on (0.19.1 and earlier look once a day), and Homebrew and hand-downloaded copies read npm's `latest` too. To stop a bad release:
