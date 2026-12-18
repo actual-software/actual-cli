@@ -4135,6 +4135,41 @@ fn test_adr_normalize_keeps_going_past_a_doc_it_cant_write() {
     std::fs::set_permissions(&docs[1], std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
+/// A write that fails partway, as on a full disk, leaves each doc as it was:
+/// here a file-size limit of 0 makes every write fail after it starts.
+#[test]
+#[cfg(unix)]
+fn test_adr_normalize_leaves_docs_whole_when_a_write_fails_partway() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let docs = three_adrs(dir.path());
+    let before: Vec<_> = docs.iter().map(|d| std::fs::read(d).unwrap()).collect();
+
+    let status = std::process::Command::new("bash")
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 0; exec \"$0\" adr normalize --all --yes --no-model --root \"$1\"")
+        .arg(assert_cmd::cargo::cargo_bin!("actual"))
+        .arg(dir.path())
+        .env_remove("ACTUAL_CONFIG")
+        .env("ACTUAL_CONFIG_DIR", home.path())
+        .env("ACTUAL_NO_TELEMETRY", "1")
+        .env("ACTUAL_NO_UPDATE_CHECK", "1")
+        .status()
+        .unwrap();
+
+    assert_eq!(status.code(), Some(5));
+    for (doc, text) in docs.iter().zip(&before) {
+        assert_eq!(&std::fs::read(doc).unwrap(), text, "{}", doc.display());
+    }
+    let left: Vec<_> = std::fs::read_dir(dir.path().join("docs/adr"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 /// The refresh the plugin's hooks run: signed out it follows docs/adr, says
 /// nothing once the rule files match, and exits 0 even for a file it can't
 /// read as a decision.

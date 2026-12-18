@@ -1303,8 +1303,15 @@ fn reindex(
 }
 
 fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
-    path.parent().map(std::fs::create_dir_all).transpose()?;
-    std::fs::write(path, text)
+    // Renaming over a file ignores its permissions, so first fail on one
+    // this run may not write, such as a read-only doc, leaving it unchanged.
+    // One it may write is replaced whole, so a write that fails partway, as
+    // on a full disk, never leaves it empty.
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    crate::adr::files::replace_file(path, text)
 }
 
 /// A person to ask at the terminal, and whether they've been told about
