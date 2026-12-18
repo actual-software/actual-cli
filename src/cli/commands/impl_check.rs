@@ -329,7 +329,7 @@ fn not_checked_report(diff: &Diff) -> serde_json::Value {
         "reason": if skipped.is_empty() { "empty_diff" } else { "files_skipped" },
         "detail": if skipped.is_empty() {
             "the diff is empty -- nothing to check"
-        } else if diff.not_utf8.is_empty() && diff.no_commit.is_empty() && diff.gitlinks.is_empty() {
+        } else if diff.too_large_files.len() == skipped.len() {
             "every changed file is too large to check"
         } else {
             "every changed path was left out of the check"
@@ -495,8 +495,7 @@ pub(super) struct Diff {
 
 /// Why a path was left out of the check, as `--json`'s `left_out` names it.
 /// Each reason is one list on [`Diff`], and [`Diff::left_out_with_reasons`]
-/// chains them in this order, so a new reason is a variant here and one more
-/// list there.
+/// chains them in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum LeftOutReason {
@@ -585,7 +584,9 @@ impl Diff {
     /// the text, each path left out with its reason in
     /// [`Self::left_out_with_reasons`]'s order, and the gitlinks' sections.
     /// The text alone would read a turn that only moves a submodule, or only
-    /// changes a file too large to check, as the same change as before.
+    /// leaves out another file, as the same change as before. A file already
+    /// left out that changes again keeps its path and reason, so it doesn't
+    /// change the digest.
     pub(super) fn digest(&self) -> String {
         let left_out = self.left_out_with_reasons();
         if left_out.is_empty() {
