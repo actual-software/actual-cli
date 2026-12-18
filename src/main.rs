@@ -32,6 +32,9 @@ fn main() {
         std::process::exit(code);
     }
     drop(input);
+    if actual_cli::telemetry::notice::shows_in_terminal(&cli.command) {
+        actual_cli::telemetry::notice::show_in_terminal(&mut std::io::stderr());
+    }
     let update_notice = update_check::should_run_after(&cli.command);
     // `actual plugin` prints what a check found itself.
     let plugin_notice = update_notice && !matches!(cli.command, Command::Plugin(_));

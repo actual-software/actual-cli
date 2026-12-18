@@ -46,7 +46,7 @@ pub(super) fn reply(
         return brief(ctx, raw, &envelope, read);
     }
     let reply = match kind {
-        HookKind::SessionStart => session_start(ctx, raw, &envelope),
+        HookKind::SessionStart => return session_start_with_notice(ctx, raw, &envelope),
         HookKind::TurnStart => turn_start(ctx, raw),
         HookKind::BeforeTool => match tool {
             "ExitPlanMode" if !codex => plan_gate(ctx, raw, override_command),
@@ -179,6 +179,32 @@ fn context_reply(event: &str, context: &str) -> String {
 }
 
 // ── Session start ────────────────────────────────────────────────────────
+
+/// The session start's reply with the CLI's telemetry notice shown to the
+/// person as its `systemMessage`, after anything it already shows, on a
+/// session someone watches: on `startup`, for the plugin (not the neutral
+/// form), and outside print mode. The notice is recorded once the reply is
+/// written, so one that never arrives is shown again next time.
+fn session_start_with_notice(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<Delivery<String>> {
+    let reply = session_start(ctx, raw, envelope);
+    let due = !ctx.hooks_off()
+        && !ctx.neutral
+        && envelope["source"].as_str() == Some("startup")
+        && !ctx.print_mode();
+    let Some(notice) = due.then(crate::telemetry::notice::pending).flatten() else {
+        return reply.map(Delivery::new);
+    };
+    let mut value: Value = reply
+        .as_deref()
+        .and_then(|reply| serde_json::from_str(reply).ok())
+        .unwrap_or_else(|| json!({}));
+    let shown = match value["systemMessage"].as_str() {
+        Some(shown) if !shown.is_empty() => format!("{shown}\n\n{}", notice.text),
+        _ => notice.text.clone(),
+    };
+    value["systemMessage"] = json!(shown);
+    Some(Delivery::with_notice(value.to_string(), Some(notice)))
+}
 
 fn session_start(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<String> {
     if ctx.hooks_off() {

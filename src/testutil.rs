@@ -88,6 +88,17 @@ pub const UNLOADABLE_TELEMETRY_OPT_OUT: &str = "telemetry:\n  enabled: false\nba
 #[cfg(feature = "telemetry")]
 pub const LOADABLE_TELEMETRY_ON: &str = "batch_size: 10\n";
 
+/// Records the telemetry notice as shown in config dir `dir`, so a sender
+/// saves the install's `telemetry-id` as it does once someone has seen it.
+pub fn notice_recorded(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("telemetry-notice"),
+        format!(r#"{{"version":{}}}"#, crate::telemetry::notice::VERSION),
+    )
+    .unwrap();
+}
+
 /// Two v2 rule documents with one file stem (`same-stem.md`) in different
 /// directories, each a distinct decision with its own `adr_id`,
 /// `candidate_group_id` and root, so only the path tells them apart. Discovery

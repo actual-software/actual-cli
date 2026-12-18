@@ -95,6 +95,9 @@ fn build_runtime() -> Result<tokio::runtime::Runtime, ActualError> {
 /// non-sensitive identity fields.
 fn print_success(creds: &StoredCredentials) {
     print!("{}", format_success(creds));
+    if let Some(text) = crate::telemetry::notice::after_sign_in(creds) {
+        println!("\n{text}");
+    }
 }
 
 /// The summary `print_success` prints, with control characters dropped from
