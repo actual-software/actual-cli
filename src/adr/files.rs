@@ -288,6 +288,13 @@ pub fn rule_files_by_id(root: &Path) -> std::collections::BTreeMap<String, PathB
 /// renamed over it, so a check reading the folder never sees half a file.
 /// Creates the directory.
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), ActualError> {
+    Ok(replace_file(path, text)?)
+}
+
+/// [`write_atomic`], with the system's error. A write that fails partway,
+/// as on a full disk, leaves `path` as it was and no temporary file behind.
+/// The new file keeps the old one's permissions.
+pub fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -301,11 +308,16 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), ActualError> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.subsec_nanos());
     let temp = dir.join(format!(".{name}.{}-{nanos}.tmp", std::process::id()));
-    std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, path).inspect_err(|_| {
+    let written = std::fs::write(&temp, text)
+        .and_then(|()| match std::fs::metadata(path) {
+            Ok(old) => std::fs::set_permissions(&temp, old.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&temp, path));
+    if written.is_err() {
         let _ = std::fs::remove_file(&temp);
-    })?;
-    Ok(())
+    }
+    written
 }
 
 /// The rule file under `<root>/.actual/rules/` whose header names `adr_id`.
