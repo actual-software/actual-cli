@@ -1770,6 +1770,7 @@ fn test_impl_check_direct_mode_reads_the_diff_from_diff_file() {
 /// `--json` names a submodule the diff carries only as its commit in
 /// `left_out`, with its reason, keeps it in `skipped_files`, and counts what
 /// was judged against what changed in `coverage`. The rest is still judged.
+/// A run that judged nothing, such as one with no runner, gives no coverage.
 #[cfg(unix)]
 #[test]
 fn test_impl_check_json_reports_left_out_and_coverage() {
@@ -1798,6 +1799,24 @@ fn test_impl_check_json_reports_left_out_and_coverage() {
         value["coverage"],
         serde_json::json!({"changed_files": 2, "judged_files": 1})
     );
+
+    // With no runner nothing was judged, so no coverage is claimed.
+    let output = fixture
+        .cmd()
+        .args(["--json", "--diff-file", diff_file.to_str().unwrap()])
+        .env("CLAUDE_BINARY", "/nonexistent/path/to/claude")
+        .assert()
+        .code(6)
+        .get_output()
+        .stdout
+        .clone();
+    let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(value["reason"], "no_runner", "{value}");
+    assert_eq!(
+        value["left_out"],
+        serde_json::json!([{"path": "vendor/lib", "reason": "nested_repository"}])
+    );
+    assert!(value.get("coverage").is_none(), "{value}");
 }
 
 #[cfg(unix)]
