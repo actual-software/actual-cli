@@ -83,18 +83,19 @@ pub fn policy_rule_id(adr_id: &str, n: usize) -> String {
     format!("{}-{n:03}", rule_id_prefix(adr_id))
 }
 
-/// The rule file body: `# <title>`, a blank line, the scope line, a blank line, `### Rules`, a blank line, then one `- **<id>** <LEVEL>: <statement>` bullet per rule, ending with a newline. `rules` holds each rule's id, its level as a rule file spells it (`MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT`, `MAY`) and its statement.
+/// The rule file body: `# <title>`, a blank line, the scope line, then, when there are rules, a blank line, `### Rules`, a blank line and one `- **<id>** <LEVEL>: <statement>` bullet per rule, ending with a newline. `rules` holds each rule's id, its level as a rule file spells it (`MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT`, `MAY`) and its statement.
 ///
 /// The rule-file parser reads every rule of this body when the title and each
 /// statement have text, each level is one of those keywords, and `scope_line`
 /// comes from [`scope_line`]; it drops a rule with an empty statement or an
 /// unknown level.
 pub fn render_rule_body(title: &str, scope_line: &str, rules: &[(&str, &str, &str)]) -> String {
-    let mut body = format!(
-        "# {}\n\n{}\n\n### Rules\n\n",
-        one_line(title),
-        one_line(scope_line)
-    );
+    let mut body = format!("# {}\n\n{}\n", one_line(title), one_line(scope_line));
+    // A rule with nothing to follow here, such as one that only waives
+    // another's policy, gets no Rules heading.
+    if !rules.is_empty() {
+        body.push_str("\n### Rules\n\n");
+    }
     for (id, level, statement) in rules {
         body.push_str(&format!(
             "- **{}** {}: {}\n",
@@ -268,6 +269,7 @@ mod tests {
             "# Two line title\n\nScope: a b.\n\n### Rules\n\n\
              - **R-1-001** MUST: First line ``` ## heading indented\n"
         );
-        assert_eq!(render_rule_body("T", "S", &[]), "# T\n\nS\n\n### Rules\n\n");
+        // No policies left, such as a waiver-only rule: no Rules heading.
+        assert_eq!(render_rule_body("T", "S", &[]), "# T\n\nS\n");
     }
 }
