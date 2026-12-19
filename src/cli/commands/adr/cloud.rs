@@ -3027,8 +3027,9 @@ mod tests {
                 .mock("POST", format!("/v1/gcp/product/{route}").as_str())
                 .match_body(Matcher::PartialJson(json!({"suggestion_id": V1})))
                 .with_status(409)
+                // As api-service answers: the open change under both spellings.
                 .with_body(format!(
-                    r#"{{"error":"version_changed","message":"Changed.","open_version_id":"{V2}"}}"#
+                    r#"{{"error":"version_changed","message":"Changed.","openVersionId":"{V2}","open_version_id":"{V2}"}}"#
                 ))
                 .expect(1)
                 .create()

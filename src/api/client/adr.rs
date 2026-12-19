@@ -177,6 +177,7 @@ fn adr_error_from_body(status: StatusCode, body: AdrErrorBody) -> ActualError {
             ActualError::AdrVersionChanged {
                 open: body
                     .open_version_id
+                    .or(body.open_version_id_camel)
                     .as_deref()
                     .map(sanitize_server_text)
                     .filter(|id| !id.is_empty())

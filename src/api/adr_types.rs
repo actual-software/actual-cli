@@ -447,9 +447,13 @@ pub struct AdrErrorBody {
     pub query_errors: Option<SchemaErrors>,
     #[serde(default, rename = "pathParameterErrors")]
     pub path_errors: Option<SchemaErrors>,
-    /// With `version_changed`, the change waiting for review now.
-    #[serde(default, alias = "openVersionId")]
+    /// With `version_changed`, the change waiting for review now. Actual AI
+    /// sends it under both spellings, so each has its own field: an alias
+    /// would refuse the body as a duplicate.
+    #[serde(default)]
     pub open_version_id: Option<String>,
+    #[serde(default, rename = "openVersionId")]
+    pub open_version_id_camel: Option<String>,
 }
 
 /// The issues one part of a refused request had.
