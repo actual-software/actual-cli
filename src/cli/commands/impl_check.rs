@@ -69,7 +69,7 @@
 //! prints a clean, informational result and exits 0 rather than erroring,
 //! and `--claude-hook` mode emits a non-blocking notice and returns, mirroring
 //! exactly how `plan_check_hook::resolve_plan` returning `None` is handled in
-//! `plan_check::exec_hook_with`.
+//! `plan_check::exec_hook_checked`.
 //!
 //! **The revision loop needs no plan-check bootstrap.** `GovernanceSession`
 //! is still one file per `(session_id, rules_dir)` so a human override
@@ -159,7 +159,7 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
         } else {
             Ok(())
         };
-        return result.and(write_res);
+        return super::keep_answer(result, write_res);
     }
     let note = skipped_note(&diff);
     let diff_text = std::mem::take(&mut diff.text);
@@ -241,9 +241,10 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     } else {
         Ok(())
     };
-    let result = result
-        .and_then(|()| check_engine::direct_exit(&outcome, args.strict))
-        .and(write_res);
+    let result = super::keep_answer(
+        result.and_then(|()| check_engine::direct_exit(&outcome, args.strict)),
+        write_res,
+    );
 
     // Same reasoning as `plan_check::exec_direct`'s identical block: only
     // `Outcome::Verdicts` is a real governance decision, and
@@ -300,15 +301,19 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
 /// so as `not_checked`, a panel run shows the error, and both exit
 /// [`check_engine::NOT_CHECKED_EXIT`] rather than a conflict's 1.
 fn diff_unreadable(json: bool, error: &ActualError) -> Result<(), ActualError> {
-    if json {
-        let _ = super::write_stdout(format_args!("{}\n", diff_unreadable_report(error)));
+    let written = if json {
+        super::write_stdout(format_args!("{}\n", diff_unreadable_report(error)))
     } else {
         eprintln!(
             "{}",
             super::render_error(error, term_size::terminal_width())
         );
-    }
-    Err(ActualError::Reported(check_engine::NOT_CHECKED_EXIT))
+        Ok(())
+    };
+    super::keep_answer(
+        Err(ActualError::Reported(check_engine::NOT_CHECKED_EXIT)),
+        written,
+    )
 }
 
 /// The `--json` result for a diff that couldn't be read.
@@ -1149,7 +1154,7 @@ fn git_ok(root: &Path, index: Option<&Path>, args: &[&str], what: &str) -> Resul
 
 // ── --claude-hook mode ───────────────────────────────────────────────────
 
-/// Read the hook payload from real stdin and hand it to [`exec_hook_with`].
+/// Read the hook payload from real stdin and hand it to [`exec_hook_checked`].
 ///
 /// See `plan_check::exec_hook`'s own doc comment for why this is kept to one
 /// fallible line: the same real-stdin-in-a-test-harness hazard applies here.

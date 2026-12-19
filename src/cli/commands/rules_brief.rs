@@ -26,7 +26,8 @@
 //!
 //! **Fail open, always.** An unreadable envelope, a path outside the
 //! repository, a missing rule set, an unbuildable index: each produces empty
-//! stdout and exit 0. A governance aid that breaks an agent's edit loop when
+//! stdout and exit 0. Only a reply that can't be written exits 5, and since
+//! nothing is recorded until it is written, the next read sends it again. A governance aid that breaks an agent's edit loop when
 //! it malfunctions is worse than one that says nothing.
 //!
 //! **Once per session.** A decision already briefed in this context is not

@@ -1533,7 +1533,8 @@ pub struct RulesBriefArgs {
     /// `PostToolUse` on `Read` is the main path: context delivered there
     /// reaches the model before its first edit. `PreToolUse` on `Edit` or
     /// `Write` is the reminder for files that were never read. Every failure
-    /// degrades to empty stdout and exit 0.
+    /// degrades to empty stdout and exit 0, except a reply that can't be
+    /// written, which exits 5 and is sent again on the next read.
     #[arg(long)]
     pub claude_hook: bool,
 
@@ -1550,7 +1551,8 @@ pub struct RulesBriefArgs {
     /// path: the files a read-only shell command names (`cat`, `sed -n`,
     /// `head`, `grep`, ...) are briefed. `PreToolUse` on `apply_patch` briefs
     /// the files a patch adds or updates. Every failure degrades to empty
-    /// stdout and exit 0. Capability marker: codex-hook
+    /// stdout and exit 0, except a reply that can't be written, which exits 5
+    /// and is sent again on the next read. Capability marker: codex-hook
     #[arg(long, conflicts_with_all = ["claude_hook", "claude_session_start", "file"])]
     pub codex_hook: bool,
 
@@ -1685,7 +1687,7 @@ pub struct SessionSummaryArgs {
     /// an ADR was added, an area with no ADR found or a check counted, and the
     /// line changed since it was last shown, recording it as shown. When the
     /// rules can't be read, the line says so beside the checks. Prints nothing
-    /// otherwise, and always exits 0.
+    /// otherwise, and exits 0, or 5 when the line can't be written.
     #[arg(long)]
     pub claude_hook: bool,
 
@@ -1947,8 +1949,10 @@ pub struct RulesEvalArgs {
     after_help = "Exit codes: 0 when checked with no conflict (conforming or \
 requires_decision), and when no rule applies. 1 when a rule conflicts. 6 when the check \
 couldn't run: no runner was available or the judge call failed. With --strict, also 6 \
-when no rule applies or only some of the rules that apply were judged. --json's `reason` \
-says why nothing was judged."
+when no rule applies or only some of the rules that apply were judged. 5 when the check \
+would have exited 0 but its report couldn't be written, or the plan file couldn't be \
+read; a report that can't be written never changes a 1 or a 6. --json's `reason` says \
+why nothing was judged."
 )]
 pub struct PlanCheckArgs {
     /// The plan to check. Omit to read from `--plan-file` or stdin. Ignored
@@ -1976,7 +1980,8 @@ pub struct PlanCheckArgs {
     /// Parse a Claude Code `PreToolUse` hook envelope from stdin and emit the
     /// hook's JSON contract on stdout instead of a panel. This is the mode
     /// `hooks/plan-gate.sh` drives; every failure degrades to fail-open rather
-    /// than an error exit, per that contract.
+    /// than an error exit, per that contract, except a reply that can't be
+    /// written, which exits 5.
     #[arg(long)]
     pub claude_hook: bool,
 
@@ -2120,7 +2125,9 @@ requires_decision), and when no rule applies or the diff is empty. 1 when a rule
 conflicts. 6 when the check couldn't run: no runner was available, the judge call failed, \
 every changed path was left out, or the diff wasn't a readable git diff. With --strict, also 6 when \
 no rule applies, the diff is empty, or only some of the rules that apply were judged. \
---json's `reason` says why nothing was judged."
+5 when the check would have exited 0 but its report couldn't be written, or the diff file \
+couldn't be read; a report that can't be written never changes a 1 or a 6. --json's \
+`reason` says why nothing was judged."
 )]
 pub struct ImplCheckArgs {
     /// Read the diff from this file instead of stdin or the working-tree
@@ -2155,7 +2162,7 @@ pub struct ImplCheckArgs {
     /// that could bring in other commits, against `HEAD`, saying the turn's
     /// commits weren't checked. See docs.actual.ai/cli/impl-check).
     /// Every failure degrades to fail-open rather than an error exit, per that
-    /// contract.
+    /// contract, except a reply that can't be written, which exits 5.
     ///
     /// An envelope whose `hook_event_name` is `UserPromptSubmit` checks
     /// nothing and prints nothing: it records `HEAD`, or the empty tree before

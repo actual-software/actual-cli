@@ -5384,6 +5384,8 @@ fn test_unwritable_stdout_checks_keep_verdict_exit_codes() {
             let case = format!("not_checked {args:?} full_disk={full_disk}: {stderr}");
             assert_eq!(out.status.code(), Some(6), "{case}");
             assert!(!stderr.contains("panicked"), "{case}");
+            // The verdict wins the exit code, but a full disk still says so.
+            assert_eq!(stderr.contains("the disk is full"), full_disk, "{case}");
         }
     }
 
@@ -5425,7 +5427,36 @@ fn test_unwritable_stdout_checks_keep_verdict_exit_codes() {
             let case = format!("conflict {args:?} full_disk={full_disk}: {stderr}");
             assert_eq!(out.status.code(), Some(1), "{case}");
             assert!(!stderr.contains("panicked"), "{case}");
+            assert_eq!(stderr.contains("the disk is full"), full_disk, "{case}");
         }
+    }
+
+    // An unreadable diff is not checked either: 6, and a full disk still says so.
+    let unreadable = fixture.repo.path().join("unreadable.diff");
+    std::fs::write(&unreadable, [0xff, 0xfe, 0x00]).unwrap();
+    for full_disk in [true, false] {
+        let out = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
+            .args([
+                "impl-check",
+                "--no-rank",
+                "--json",
+                "--repo",
+                repo_str,
+                "--diff-file",
+                unreadable.to_str().unwrap(),
+            ])
+            .current_dir(fixture.repo.path())
+            .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
+            .env("ACTUAL_NO_TELEMETRY", "1")
+            .stdin(Stdio::null())
+            .stdout(unwritable_stdout(full_disk))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let case = format!("diff_unreadable full_disk={full_disk}: {stderr}");
+        assert_eq!(out.status.code(), Some(6), "{case}");
+        assert!(!stderr.contains("panicked"), "{case}");
+        assert_eq!(stderr.contains("the disk is full"), full_disk, "{case}");
     }
 
     // 3. Conforming / selection-only / session summary -> exits 5 on unwritable stdout.
