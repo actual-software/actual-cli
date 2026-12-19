@@ -32,7 +32,7 @@ use crate::adr::rule_body::policy_rule_id;
 use crate::adr::save_check::check_document;
 use crate::adr::workflow::DecisionEdit;
 use crate::api::adr_types::{
-    Decision, DecisionList, DecisionPolicy, DecisionScope, DecisionState, LifecycleAction,
+    Decision, DecisionList, DecisionPolicy, DecisionScope, DecisionState, LifecycleAction, WebLevel,
 };
 use crate::cli::args::{AdrAction, AdrIdArgs, AdrListArgs, AdrShowArgs, AdrUpdateArgs};
 use crate::cli::commands::sync::resolve_cwd;
@@ -193,7 +193,7 @@ fn view(file: &DecisionFile) -> Decision {
             .enumerate()
             .map(|(i, policy)| DecisionPolicy {
                 id: policy_rule_id(id, i + 1),
-                level: policy.level,
+                level: WebLevel::Level(policy.level),
                 statement: policy.statement.clone(),
                 policy_id: None,
             })

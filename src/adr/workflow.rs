@@ -18,7 +18,7 @@ use crate::api::adr_types::{
     Decision, DecisionFields, DecisionList, DecisionPolicy, DecisionScope, DecisionState,
     DecisionWrite, DecisionsResponse, GroupContent, GroupPoliciesInput, GroupPoliciesSaveRequest,
     GroupPolicyAdd, GroupPolicyEdit, GroupPolicyRef, GroupUpdateRequest, LifecycleAction,
-    PolicyRuleEdit, WebDecision, WebPolicyRule, WebScope,
+    PolicyRuleEdit, WebDecision, WebLevel, WebPolicyRule, WebScope,
 };
 use crate::error::{sanitize_server_text, ActualError};
 use crate::rules::types::RuleLevel;
@@ -74,7 +74,7 @@ pub fn view(listed: &Listed) -> Decision {
     let policies = if decision.policy_rules.is_empty() {
         let unleveled = |(index, statement): (usize, &String)| DecisionPolicy {
             id: format!("{}:unleveled-{index}", decision.id),
-            level: RuleLevel::Must,
+            level: WebLevel::Level(RuleLevel::Must),
             statement: statement.clone(),
             policy_id: None,
         };
@@ -400,11 +400,18 @@ pub struct DecisionEdit {
 struct NextPolicy<'a> {
     rule: Option<&'a WebPolicyRule>,
     statement: String,
-    level: RuleLevel,
+    /// `None` for a waiver, which keeps its level.
+    level: Option<RuleLevel>,
 }
 
 fn not_a_policy(id: &str) -> String {
     format!("Policy {id} is not a policy of this decision.")
+}
+
+fn waiver_level(id: &str) -> String {
+    format!(
+        "Policy {id} switches off another decision's policy here, so it has no level to change. Change it in Actual AI."
+    )
 }
 
 /// The policy list `edit` leaves, from the decision's `rules`.
@@ -423,11 +430,15 @@ fn next_policies<'a>(
         .map(|rule| NextPolicy {
             rule: Some(rule),
             statement: rule.statement.clone(),
-            level: rule.level,
+            level: rule.level.picked(),
         })
         .collect();
     for change in &edit.levels {
-        next[position(&change.id)?].level = change.level;
+        let entry = &mut next[position(&change.id)?];
+        if entry.level.is_none() {
+            return Err(waiver_level(&change.id));
+        }
+        entry.level = Some(change.level);
     }
     if let Some(policies) = &edit.policies {
         let mut seen = HashSet::new();
@@ -437,6 +448,9 @@ fn next_policies<'a>(
                 None => None,
                 Some(id) => {
                     let rule = &rules[position(id)?];
+                    if rule.level == WebLevel::Waived {
+                        return Err(waiver_level(id));
+                    }
                     if !seen.insert(id.as_str()) {
                         return Err(format!("Policy {id} is listed twice."));
                     }
@@ -446,7 +460,7 @@ fn next_policies<'a>(
             next.push(NextPolicy {
                 rule,
                 statement: js_trim(&policy.statement).to_string(),
-                level: policy.level,
+                level: Some(policy.level),
             });
         }
     }
@@ -534,12 +548,15 @@ pub fn edit_write(
                 policy_rule_id: rule.id.clone(),
             })
             .collect();
+        // A new policy always has the level the edit gave it.
         let adds = next
             .iter()
             .filter(|entry| entry.rule.is_none())
-            .map(|entry| GroupPolicyAdd {
-                statement: entry.statement.clone(),
-                level: entry.level,
+            .filter_map(|entry| {
+                Some(GroupPolicyAdd {
+                    statement: entry.statement.clone(),
+                    level: entry.level?,
+                })
             })
             .collect();
         let request = GroupPoliciesSaveRequest {
@@ -607,7 +624,7 @@ mod tests {
         WebPolicyRule {
             id: id.to_string(),
             adr_id: adr_id.to_string(),
-            level,
+            level: WebLevel::Level(level),
             statement: statement.to_string(),
             policy_id: None,
         }
@@ -727,7 +744,10 @@ mod tests {
         assert_eq!(decision.status, "accepted");
         assert_eq!(decision.repo_unique_id.as_deref(), Some("repo"));
         assert_eq!(decision.policies[1].id, format!("{ROW}:r2"));
-        assert_eq!(decision.policies[1].level, RuleLevel::Should);
+        assert_eq!(
+            decision.policies[1].level,
+            WebLevel::Level(RuleLevel::Should)
+        );
         assert_eq!(decision.scope.unwrap().paths, ["src/**"]);
 
         let grouped = view(&listed_as(group("suggested"), DecisionState::Suggested));
@@ -748,7 +768,7 @@ mod tests {
             ("single", "Untitled")
         );
         assert_eq!(bare.policies[0].id, "d:unleveled-0");
-        assert_eq!(bare.policies[0].level, RuleLevel::Must);
+        assert_eq!(bare.policies[0].level, WebLevel::Level(RuleLevel::Must));
         assert_eq!(bare.scope, None);
     }
 
@@ -1056,6 +1076,44 @@ mod tests {
         let sent = edit_of(partial, &DecisionEdit::default());
         assert!(sent.body.get("policy_order").is_none(), "{}", sent.body);
         assert!(sent.body["content"].get("currentVersionNo").is_none());
+    }
+
+    #[test]
+    fn a_waiver_is_read_kept_without_a_level_on_save_and_its_level_never_changes() {
+        // As the decisions read sends a waiver: a level nobody picks.
+        let mut decision = single("accepted");
+        decision.policy_rules[1] = serde_json::from_value(json!({
+            "id": "R-0B6F2A1E-002", "adrId": ROW, "policyId": "R-0B6F2A1E-002",
+            "level": "WAIVED", "statement": "Services may share the audit schema."
+        }))
+        .unwrap();
+        decision.policy_rules[0].policy_id = Some("R-0B6F2A1E-001".to_string());
+        let shown = view(&listed_as(decision.clone(), DecisionState::Active));
+        assert_eq!(shown.policies[1].level.as_str(), "WAIVED");
+
+        let edit = DecisionEdit {
+            title: Some("Use Postgres everywhere".to_string()),
+            ..DecisionEdit::default()
+        };
+        let sent = edit_of(decision.clone(), &edit);
+        assert_eq!(
+            sent.body["content"]["policyRules"][1],
+            json!({"adrId": ROW, "statement": "Services may share the audit schema.", "policyId": "R-0B6F2A1E-002"})
+        );
+        assert_eq!(
+            sent.body["policy_order"],
+            json!(["R-0B6F2A1E-001", "R-0B6F2A1E-002"])
+        );
+
+        let relevel = DecisionEdit {
+            levels: vec![LevelEdit {
+                id: format!("{ROW}:R-0B6F2A1E-002"),
+                level: RuleLevel::Must,
+            }],
+            ..DecisionEdit::default()
+        };
+        let refused = edit_write(&listed_as(decision, DecisionState::Active), &relevel, ORG);
+        assert!(refused.unwrap_err().contains("has no level to change"));
     }
 
     #[test]
