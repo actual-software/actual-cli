@@ -2932,6 +2932,12 @@ fn test_impl_check_report_writes_the_result_as_markdown() {
 
     let output = run(&diff, &["--json"]).code(6).get_output().stdout.clone();
     let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    // `--report` leaves `--json`'s own key order alone.
+    assert!(
+        output.starts_with(b"{\n  \"status\""),
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
     assert_eq!(value["reason"], "no_runner", "{value}");
     let markdown = std::fs::read_to_string(&report).unwrap();
     assert!(
@@ -2953,6 +2959,38 @@ fn test_impl_check_report_writes_the_result_as_markdown() {
     run(&unreadable, &[]).code(6);
     let markdown = std::fs::read_to_string(&report).unwrap();
     assert!(markdown.contains("is not valid UTF-8"), "{markdown}");
+
+    // A run that stops on an error leaves no report, not the last one.
+    run(&repo.path().join("missing.diff"), &[]).code(5);
+    assert!(
+        !report.exists(),
+        "an earlier run's report was left in place"
+    );
+
+    // A report path that is the diff itself leaves the diff to be read.
+    let same = repo.path().join("same.diff");
+    std::fs::copy(&diff, &same).unwrap();
+    actual_in(
+        repo.path(),
+        config_dir.path(),
+        &[
+            "impl-check",
+            "--no-rank",
+            "--runner",
+            "claude-cli",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--diff-file",
+            same.to_str().unwrap(),
+            "--report",
+            same.to_str().unwrap(),
+            "--json",
+        ],
+    )
+    .env("CLAUDE_BINARY", "/nonexistent/path/to/claude")
+    .assert()
+    .code(6)
+    .stdout(predicate::str::contains("no_runner"));
 
     actual_in(
         repo.path(),
