@@ -185,6 +185,9 @@ fn adr_error_from_body(status: StatusCode, body: AdrErrorBody) -> ActualError {
                 action: "try",
             }
         }
+        StatusCode::CONFLICT if body.error.as_deref() == Some("order_changed") => {
+            ActualError::AdrOrderChanged
+        }
         StatusCode::BAD_REQUEST => {
             let mut reasons: Vec<String> = body
                 .schema_issues()
@@ -665,5 +668,21 @@ mod tests {
         );
         let bare = adr_error_from_body(StatusCode::BAD_GATEWAY, AdrErrorBody::default());
         assert!(matches!(&bare, ActualError::ApiError(m) if m == "HTTP 502 Bad Gateway"));
+    }
+
+    #[test]
+    fn a_reorder_since_the_read_says_to_show_it_again_and_exits_3() {
+        // As api-service answers an update whose policy_order is stale.
+        let reordered = adr_error_from_body(
+            StatusCode::CONFLICT,
+            body(
+                r#"{"error":"order_changed","message":"This decision's policies were reordered after you read it. Check it, then save again.","policy_ids":["R-2","R-1"]}"#,
+            ),
+        );
+        assert_eq!(
+            reordered.to_string(),
+            "This decision's policies were reordered after you read it, so nothing was saved. Run `actual adr show` on it, then update again."
+        );
+        assert_eq!(reordered.exit_code(), 3);
     }
 }
