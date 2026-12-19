@@ -46,24 +46,34 @@ pub(super) fn markdown(report: &Value) -> String {
     out.push_str("## Architecture check\n\n");
     out.push_str(&format!(
         "**{}**\n\n",
-        headline(status, conflicts.len(), decisions.len())
+        headline(
+            status,
+            str_field(report, "reason"),
+            conflicts.len(),
+            decisions.len()
+        )
     ));
 
-    if status == "not_checked" {
+    let nothing_to_say = matches!(
+        str_field(report, "reason"),
+        Some("no_rules_apply" | "empty_diff")
+    );
+    if status == "not_checked" && !nothing_to_say {
         if let Some(detail) = str_field(report, "detail") {
             // A runner's error can span lines and end in an empty `stderr:`.
             let detail = one_line(detail);
             let detail = detail.strip_suffix(" stderr:").unwrap_or(&detail);
-            out.push_str(&format!("{}\n\n", sentence(&escape(detail))));
+            out.push_str(&format!("{}\n\n", sentence(&detail_text(detail))));
         }
-    } else {
+    } else if status != "not_checked" {
         out.push_str(&summary_line(report, verdicts.len()));
         if let Some(partial) = report.get("partial") {
             let judged = partial.get("judged").and_then(Value::as_u64).unwrap_or(0);
             let total = partial.get("total").and_then(Value::as_u64).unwrap_or(0);
             out.push_str(&format!(
-                "> [!WARNING]\n> Only {judged} of the {total} rules that apply were judged. The \
-                 rest weren't, so this result covers part of the change.\n\n"
+                "> [!WARNING]\n> Only {judged} of the {total} rules that apply were judged, so \
+                 a conflict with one of the other {} wouldn't show here.\n\n",
+                total.saturating_sub(judged)
             ));
         }
     }
@@ -92,7 +102,8 @@ pub(super) fn markdown(report: &Value) -> String {
         for verdict in &followed {
             out.push_str(&format!(
                 "| {} | {} | {} |\n",
-                code(str_field(verdict, "rule_id").unwrap_or("")),
+                // A table splits a row on `|` even inside a code span.
+                code(str_field(verdict, "rule_id").unwrap_or("")).replace('|', "\\|"),
                 level_words(str_field(verdict, "level").unwrap_or("")),
                 cell(str_field(verdict, "statement").unwrap_or(""))
             ));
@@ -124,8 +135,20 @@ pub(super) fn markdown(report: &Value) -> String {
     let skipped = string_list(report.get("skipped_files"));
     if !skipped.is_empty() {
         out.push_str("**Left out of the check**, so review them yourself:\n\n");
+        let left_out = report.get("left_out").and_then(Value::as_array);
         for file in &skipped {
-            out.push_str(&format!("- {}\n", code(file)));
+            let why = left_out
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|e| str_field(e, "path") == Some(file.as_str()))
+                })
+                .and_then(|e| str_field(e, "reason"))
+                .and_then(left_out_words);
+            match why {
+                Some(why) => out.push_str(&format!("- {}: {why}\n", code(file))),
+                None => out.push_str(&format!("- {}\n", code(file))),
+            }
         }
         out.push('\n');
     }
@@ -137,19 +160,59 @@ pub(super) fn markdown(report: &Value) -> String {
     out
 }
 
+/// A not-checked detail as text, with each `(install: …)` command the
+/// runner probe gives kept in a code span, so it copies as it reads.
+fn detail_text(detail: &str) -> String {
+    let mut out = String::new();
+    let mut rest = detail;
+    while let Some(start) = rest.find("(install: ") {
+        let command_start = start + "(install: ".len();
+        let Some(end) = rest[command_start..].find(')') else {
+            break;
+        };
+        out.push_str(&escape(&rest[..start]));
+        out.push_str(&format!(
+            "(install: {})",
+            code(&rest[command_start..command_start + end])
+        ));
+        rest = &rest[command_start + end + 1..];
+    }
+    out.push_str(&escape(rest));
+    out
+}
+
+/// Why `--json`'s `left_out` says a path wasn't judged, in words.
+fn left_out_words(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "too_large" => "its changes are too large to check",
+        "not_utf8" => "its changes aren't text",
+        "no_commit" => "a repository inside this one with no commit",
+        "nested_repository" => "a repository of its own, so the changes inside it weren't checked",
+        _ => return None,
+    })
+}
+
 /// The report's first line: what a reviewer needs before anything else.
-fn headline(status: &str, conflicts: usize, decisions: usize) -> String {
-    match status {
-        "conflicting" => format!(
-            "❌ The change conflicts with {}.",
-            count(conflicts, "architecture rule", "architecture rules")
-        ),
-        "requires_decision" => format!(
-            "⚠️ The change replaces {} and needs a person to decide.",
-            count(decisions, "rule", "rules")
-        ),
-        "conforming" => "✅ The change conforms to the architecture rules that apply.".to_string(),
-        _ => "⏭️ The change wasn't checked.".to_string(),
+fn headline(status: &str, reason: Option<&str>, conflicts: usize, decisions: usize) -> String {
+    match (status, reason) {
+        (_, Some("no_rules_apply")) => "No architecture rule applies to this change.".to_string(),
+        (_, Some("empty_diff")) => {
+            "The change is empty, so there was nothing to check.".to_string()
+        }
+        _ => match status {
+            "conflicting" => format!(
+                "❌ The change conflicts with {}.",
+                count(conflicts, "architecture rule", "architecture rules")
+            ),
+            "requires_decision" => format!(
+                "⚠️ The change replaces {} and needs a person to decide.",
+                count(decisions, "rule", "rules")
+            ),
+            "conforming" => {
+                "✅ The change conforms to the architecture rules that apply.".to_string()
+            }
+            _ => "⏭️ The change wasn't checked.".to_string(),
+        },
     }
 }
 
@@ -179,8 +242,8 @@ fn verdict_block(verdict: &Value) -> String {
     let mut block = format!("#### {}", code(rule_id));
     if let Some(title) = str_field(verdict, "title") {
         match str_field(verdict, "url").filter(|url| is_web_link(url)) {
-            Some(url) => block.push_str(&format!(": [{}]({url})", escape(title))),
-            None => block.push_str(&format!(": {}", escape(title))),
+            Some(url) => block.push_str(&format!(": [{}]({url})", escape(&one_line(title)))),
+            None => block.push_str(&format!(": {}", escape(&one_line(title)))),
         }
     }
     block.push_str("\n\n");
@@ -257,7 +320,8 @@ fn one_line(text: &str) -> String {
 /// notifies), and `#12`, `GH-12` and `owner/repo#12` become issue links even
 /// as `\#12`. A zero-width space after the `@`, `#` or `GH-` breaks each of
 /// those, and a backslash before the `:` of `://` or the `.` of `www.` stops a
-/// bare URL from becoming a link.
+/// bare URL from becoming a link. A `$` is written as `<span>$</span>`, the
+/// form GitHub gives for a dollar sign that doesn't start math.
 fn escape(text: &str) -> String {
     const ZWSP: char = '\u{200B}';
     let mut out = String::with_capacity(text.len());
@@ -275,10 +339,17 @@ fn escape(text: &str) -> String {
                 out.push('@');
                 out.push(ZWSP);
             }
-            '-' if ends_with_ignore_case(&out, "gh") => {
+            '-' if ends_with_ignore_case(&out, "gh")
+                && !text[..i.saturating_sub(2)]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric()) =>
+            {
                 out.push('-');
                 out.push(ZWSP);
             }
+            // `$…$` renders as math, which a backslash doesn't stop.
+            '$' => out.push_str("<span>$</span>"),
             ':' if rest.starts_with("//") => out.push_str("\\:"),
             '.' if ends_with_ignore_case(&out, "www") => out.push_str("\\."),
             '\\' | '`' | '*' | '_' | '[' | ']' | '|' | '~' | '!' => {
@@ -496,14 +567,22 @@ mod tests {
             "reason": "files_skipped",
             "detail": "every changed file is too large to check",
             "documents_selected": 0,
-            "skipped_files": ["assets/big.json"]
+            "skipped_files": ["assets/big.json", "vendor/lib"],
+            "left_out": [
+                {"path": "assets/big.json", "reason": "too_large"},
+                {"path": "vendor/lib", "reason": "nested_repository"}
+            ]
         }));
         assert!(md.contains("⏭️ The change wasn't checked."), "{md}");
         assert!(
             md.contains("\nEvery changed file is too large to check.\n"),
             "{md}"
         );
-        assert!(md.contains("- `assets/big.json`"));
+        assert!(md.contains("- `assets/big.json`: its changes are too large to check\n"));
+        assert!(
+            md.contains("- `vendor/lib`: a repository of its own"),
+            "{md}"
+        );
         assert!(!md.contains("judged from"));
     }
 
@@ -514,7 +593,10 @@ mod tests {
         report["unjudged_covering"] = json!({"rules": 15, "documents": ["api-versioning"]});
         let md = markdown(&report);
         assert!(
-            md.contains("Only 40 of the 55 rules that apply were judged."),
+            md.contains(
+                "Only 40 of the 55 rules that apply were judged, so a conflict with one of the \
+                 other 15 wouldn't show here."
+            ),
             "{md}"
         );
         assert!(md.contains(
@@ -530,8 +612,11 @@ mod tests {
         report["verdicts"][0]["span"] = json!("```\n</details><script>x</script>\n```");
         report["verdicts"][0]["url"] = json!("javascript:alert(1)");
         report["verdicts"][1]["statement"] = json!("a | b");
+        report["verdicts"][1]["rule_id"] = json!("X|<img src=x> @a");
         let md = markdown(&report);
-        assert!(!md.contains("<img"), "{md}");
+        // A rule id can't end its table cell and spill out as HTML.
+        assert!(md.contains("| `X\\|<img src=x> @a` | SHOULD |"), "{md}");
+        assert!(!md.contains("<img src=x onerror"), "{md}");
         assert!(md.contains("\\[here\\](https\\://evil.example) &lt;img"));
         assert!(!md.contains("](javascript:"));
         assert!(md.contains("#### `use-postgres/1`: Store state in Postgres\n"));
@@ -562,8 +647,43 @@ mod tests {
         assert!(md.contains("@\u{200B}backlineint"), "{md}");
         assert!(md.contains("\\#\u{200B}1 "), "{md}");
         assert!(md.contains("https\\://evil.example"), "{md}");
+        // `$…$` would render as math.
+        assert_eq!(escape("$x$"), "<span>$</span>x<span>$</span>");
+        // GitHub links `GH-2` after any letter but an ASCII one.
+        assert_eq!(escape("éGH-2").matches("GH-\u{200B}").count(), 1);
         // Ordinary hyphens, colons and dots are left alone.
-        assert_eq!(escape("a-b c: d.e"), "a-b c: d.e");
+        assert_eq!(escape("a-b c: d.e high-level"), "a-b c: d.e high-level");
+    }
+
+    #[test]
+    fn a_change_no_rule_applies_to_reads_as_settled_not_failed() {
+        let md = markdown(&json!({
+            "status": "not_checked",
+            "reason": "no_rules_apply",
+            "detail": "no committed rule document applies to this diff",
+            "documents_selected": 0
+        }));
+        assert!(
+            md.contains("**No architecture rule applies to this change.**"),
+            "{md}"
+        );
+        assert!(
+            !md.contains("wasn't checked") && !md.contains("committed rule"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn an_install_hint_copies_as_written() {
+        let md = markdown(&json!({
+            "status": "not_checked",
+            "reason": "no_runner",
+            "detail": "no runner available: claude-cli: binary not found (install: npm install -g @anthropic-ai/claude-code)",
+        }));
+        assert!(
+            md.contains("(install: `npm install -g @anthropic-ai/claude-code`)."),
+            "{md}"
+        );
     }
 
     #[test]

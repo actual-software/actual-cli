@@ -141,6 +141,18 @@ pub fn exec(args: &ImplCheckArgs) -> Result<(), ActualError> {
 // ── direct mode ──────────────────────────────────────────────────────────
 
 fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
+    // An earlier run's report must not stand for this one: a run that stops
+    // on an error leaves no report. Only a regular file that isn't the diff
+    // being checked is removed, so `/dev/stdout` or the input stay.
+    if let Some(path) = &args.report {
+        let is_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+        let is_diff = args.diff_file.as_ref().is_some_and(|diff| {
+            std::fs::canonicalize(diff).ok() == std::fs::canonicalize(path).ok()
+        });
+        if is_file && !is_diff {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     let root = repo_root(args.repo.as_ref());
     let mut diff = match resolve_direct_diff(args, &root) {
         Ok(diff) => diff,
@@ -198,24 +210,22 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     )?;
 
     let width = term_size::terminal_width();
-    let report = (args.json || args.report.is_some()).then(|| {
-        serde_json::to_value(ImplJson {
-            check: check_json(&outcome, ArtifactKind::Diff).locate(
-                &rules_dir,
-                &root,
-                Some(&diff_text),
-            ),
-            skipped_files: diff.left_out(),
-            left_out: diff.left_out_with_reasons(),
-            // Coverage says how much of the change the rules were judged
-            // against, so a run that judged nothing gives none.
-            coverage: matches!(outcome, Outcome::Verdicts { .. })
-                .then(|| diff.coverage(&diff_text)),
-        })
-        .expect("impl check report is serializable — this is a programmer error")
+    let report = (args.json || args.report.is_some()).then(|| ImplJson {
+        check: check_json(&outcome, ArtifactKind::Diff).locate(&rules_dir, &root, Some(&diff_text)),
+        skipped_files: diff.left_out(),
+        left_out: diff.left_out_with_reasons(),
+        // Coverage says how much of the change the rules were judged
+        // against, so a run that judged nothing gives none.
+        coverage: matches!(outcome, Outcome::Verdicts { .. }).then(|| diff.coverage(&diff_text)),
     });
     if let Some(report) = &report {
-        write_report(args, report);
+        // The report reads a `Value`; `--json` prints the struct itself, so
+        // its keys keep their declared order.
+        write_report(
+            args,
+            &serde_json::to_value(report)
+                .expect("impl check report is serializable — this is a programmer error"),
+        );
     }
     let write_res = if let (true, Some(report)) = (args.json, &report) {
         super::write_stdout(format_args!(

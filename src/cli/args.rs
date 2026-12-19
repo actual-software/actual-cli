@@ -2352,9 +2352,12 @@ pub struct ImplCheckArgs {
     pub json: bool,
 
     /// Also write the result as a Markdown report to this file, for a person
-    /// reviewing the change: a pull request artifact, a CI job summary or a
-    /// comment. It says what `--json` says. The panel or `--json` still
-    /// prints, and the exit code is the check's. Direct mode only.
+    /// reviewing the change: a CI job summary, a pull request artifact or a
+    /// comment. It says what `--json` says, and an error that stops the
+    /// command leaves no file. Write it outside the checkout, or a later check
+    /// of the working tree takes it in as part of the change. The panel or
+    /// `--json` still prints, and the exit code is the check's. Direct mode
+    /// only, and not with `--selection-only`.
     #[arg(
         long,
         value_name = "PATH",
