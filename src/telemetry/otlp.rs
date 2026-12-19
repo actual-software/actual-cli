@@ -174,8 +174,12 @@ const SIGNED_IN_ONLY: [&str; 9] = [
 /// diff's changed files fall outside the declared paths of; 15 adds
 /// `actual.plugin.version`, `actual.agent.host` and `actual.install.channel`
 /// to every record; 16 also removes email addresses and home directories
-/// from `actual.override.reason_text`.
-const SCHEMA_VERSION: i64 = 16;
+/// from `actual.override.reason_text`; 17 and 18 are ADR Enforce v2's, on the
+/// line it shares with this one; 19 adds
+/// `actual.filter.dropped.excluded_language`, which counts the rule files a
+/// plan's languages leave out, files `excluded_path` counted before when their
+/// root or excludes also ruled out the plan's paths.
+const SCHEMA_VERSION: i64 = 19;
 
 /// `deployment.environment.name`: release builds are the ones users run.
 const ENVIRONMENT: &str = if cfg!(debug_assertions) {
@@ -944,6 +948,10 @@ impl Origin {
             count("actual.filter.index_size", tally.index_size),
             count("actual.filter.dropped.inactive", tally.inactive),
             count("actual.filter.dropped.excluded_path", tally.excluded_path),
+            count(
+                "actual.filter.dropped.excluded_language",
+                tally.excluded_language,
+            ),
             count("actual.filter.dropped.no_match", tally.no_match),
             count("actual.filter.dropped.below_floor", tally.below_floor),
             count("actual.filter.dropped.capped", tally.capped),
@@ -1898,7 +1906,7 @@ mod tests {
         assert_eq!(value("log.record.uid"), value("actual.event.id"));
         assert_eq!(
             value("actual.event.schema_version"),
-            serde_json::json!({"intValue": "16"})
+            serde_json::json!({"intValue": "19"})
         );
         assert_eq!(value("actual.action.id")["stringValue"], "action-1");
         assert_eq!(value("actual.session.id")["stringValue"], "session-1");
@@ -2567,7 +2575,7 @@ mod tests {
                 .value
                 .as_ref()
                 .and_then(|value| value.value.as_ref()),
-            Some(&common::any_value::Value::IntValue(16))
+            Some(&common::any_value::Value::IntValue(19))
         );
         assert_eq!(keys[4], "actual.session.id");
         assert_eq!(string(record.attributes[4].value.as_ref()), "session-1");
@@ -2601,10 +2609,11 @@ mod tests {
     fn filter_tally() -> FilterTally {
         use crate::rules::scope::KeptFile;
         FilterTally {
-            index_size: 9,
+            index_size: 12,
             min_score: 0.25,
             inactive: 1,
             excluded_path: 1,
+            excluded_language: 3,
             no_match: 1,
             below_floor: 1,
             capped: 1,
@@ -2645,11 +2654,15 @@ mod tests {
         );
         assert_eq!(
             value("actual.filter.index_size"),
-            serde_json::json!({"intValue": "9"})
+            serde_json::json!({"intValue": "12"})
         );
         assert_eq!(
             value("actual.filter.dropped.window"),
             serde_json::json!({"intValue": "1"})
+        );
+        assert_eq!(
+            value("actual.filter.dropped.excluded_language"),
+            serde_json::json!({"intValue": "3"})
         );
         assert_eq!(
             value("actual.filter.dropped.brief_cap"),
@@ -2786,7 +2799,7 @@ mod tests {
                 "4bf92f3577b34da6a3ce929d0e0e473",
             ),
             whole.replace("00f067aa0ba902b7", "00f067aa0ba902bz"),
-            whole.replace(r#"{"intValue":"16"}"#, r#"{"intValue":"sixteen"}"#),
+            whole.replace(r#"{"intValue":"19"}"#, r#"{"intValue":"nineteen"}"#),
         ];
         assert!(damaged[2..].iter().all(|line| line != whole), "{damaged:?}");
         assert!(records(&damaged).is_empty(), "{damaged:?}");

@@ -44,6 +44,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use crate::rules::scope::language::PlanLanguages;
 use crate::rules::scope::signals::{self, DocumentSignals, PathGlob};
 use crate::rules::scope::tally::FilterTally;
 use crate::rules::{RuleDocument, RuleLevel, RuleSetLoadReport};
@@ -323,6 +324,10 @@ pub struct Query {
     /// file, so a document declaring other paths doesn't govern it however
     /// well its words match the file's name.
     pub exact_paths: bool,
+    /// The languages a plan touches, set by [`Query::with_plan_languages`].
+    /// A document that declares languages none of which the plan touches is
+    /// left out. Empty, the default, filters nothing.
+    pub languages: PlanLanguages,
 }
 
 impl Query {
@@ -333,7 +338,21 @@ impl Query {
             min_score: 0.0,
             diff: false,
             exact_paths: false,
+            languages: PlanLanguages::default(),
         }
+    }
+
+    /// The query for a plan's text, with the plan's languages.
+    pub fn for_plan(text: impl Into<String>) -> Self {
+        Self::new(text).with_plan_languages()
+    }
+
+    /// Read the languages of a plan: those its `Languages:` line states and
+    /// those of the files it names, with any given by [`Self::with_paths`].
+    /// Call it after those paths are set, as `rules select` does for `--file`.
+    pub fn with_plan_languages(mut self) -> Self {
+        self.languages = PlanLanguages::of(&self.text, &self.all_paths());
+        self
     }
 
     /// Hold every document that declares paths to the query's paths: one
@@ -973,6 +992,7 @@ impl ScopeIndex {
                 QueryPaths {
                     paths: &query_paths,
                     diff: query.diff || query.exact_paths,
+                    languages: &query.languages,
                 },
                 weights,
             ) {
@@ -980,6 +1000,7 @@ impl ScopeIndex {
                 // query names": the root or an exclude does, or the declared
                 // paths cover none of a diff's changed files.
                 Scored::Excluded | Scored::OutOfScope => tally.excluded_path += 1,
+                Scored::OtherLanguage => tally.excluded_language += 1,
                 Scored::NoMatch => tally.no_match += 1,
                 // Applied here rather than inside the cap so it is a statement
                 // about the match, not about the budget: a document below the
@@ -1110,9 +1131,17 @@ impl ScopeIndex {
         let QueryPaths {
             paths: query_paths,
             diff,
+            languages,
         } = query;
         let mut contributions: Vec<FieldContribution> = Vec::new();
         let mut score = 0.0;
+
+        // A document written for other languages than the plan's is out,
+        // decided first like the root and excludes below, so no signal brings
+        // it back.
+        if languages.rules_out(&doc.languages) {
+            return Scored::OtherLanguage;
+        }
 
         // An exclude, or a path outside the document's root, is a hard
         // negative, decided before any signal is scored so that no path to a
@@ -1207,6 +1236,7 @@ impl ScopeIndex {
 struct QueryPaths<'a> {
     paths: &'a [String],
     diff: bool,
+    languages: &'a PlanLanguages,
 }
 
 /// What scoring one document came to.
@@ -1217,6 +1247,8 @@ enum Scored {
     Excluded,
     /// A diff changes files none of the document's declared paths match.
     OutOfScope,
+    /// The document declares languages, and the plan touches none of them.
+    OtherLanguage,
     /// No signal scored.
     NoMatch,
 }

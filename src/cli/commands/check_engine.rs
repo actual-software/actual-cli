@@ -445,7 +445,7 @@ fn prepare_round(
     let plan_digest = governance_session::content_digest(plan_text);
     let resolved = scope::resolve_in(rules_dir, root, knobs.rebuild)?;
     let query = match kind {
-        check::ArtifactKind::Plan => Query::new(plan_text),
+        check::ArtifactKind::Plan => Query::for_plan(plan_text),
         check::ArtifactKind::Diff => Query::for_diff(plan_text),
     };
     let prefiltered = select::prefilter(&resolved.index, &query, knobs.limit, knobs.candidates);
@@ -573,10 +573,15 @@ pub(super) fn selection_report(
         use_rank,
         &GovernanceSession::default(),
     )?;
+    // A plan's languages, from its `Languages:` line and the paths it names,
+    // as the selection used them. A diff is selected by its changed files.
+    let languages =
+        matches!(kind, check::ArtifactKind::Plan).then(|| Query::for_plan(plan_text).languages);
     Ok(match round {
         PreparedRound::Stopped {
             outcome, selection, ..
         } => serde_json::json!({
+            "languages": languages,
             "selection": selection,
             "rules": [],
             "rules_considered": 0,
@@ -588,6 +593,7 @@ pub(super) fn selection_report(
             },
         }),
         PreparedRound::Prepared(prepared) => serde_json::json!({
+            "languages": languages,
             "selection": prepared.selection,
             "rules": prepared
                 .gathered
@@ -9613,6 +9619,81 @@ pub(crate) mod tests {
             filtered_without_a_runner(root.path(), "Sign tokens", &none, check::ArtifactKind::Plan);
         assert!(matches!(outcome, Outcome::NothingApplies));
         assert_eq!((tally.capped, tally.kept.len()), (1, 0));
+    }
+
+    /// A plan's languages leave out the rules written for other languages:
+    /// those its `Languages:` line states, else those of the paths it names,
+    /// and both together when it has both, so the line can't take away a
+    /// language a named file has. A plan with neither keeps every rule.
+    #[test]
+    fn test_a_plans_languages_leave_out_rules_for_other_languages() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let signing = v2_oauth("accepted").replace("root: .", "root: .\n    languages: [rust]");
+        let migrations = "---\nversion: 2\nname: cross-cutting-key-migrations-3c3c\nmetadata:\n  actual:\n    adr_id: adr-migrations\n  scope:\n    root: .\n    languages:\n      - postgresql\n---\n\n# Reversible Migrations: Signing Key Tables\n\nThese rules are ALWAYS ACTIVE for signing key table migrations.\n\n### Rules\n\n- **R-M-001** MUST: give every signing key migration a down step.\n";
+        let root = seed(&[
+            ("cross-cutting-token-signing-1c57.md", signing.as_str()),
+            ("cross-cutting-key-migrations-3c3c.md", migrations),
+        ]);
+        let plan = "Sign access tokens with RS256 and add a signing key table migration.";
+        let report = |plan: &str| {
+            selection_report(
+                plan,
+                root.path(),
+                &crate::rules::rules_dir(root.path()),
+                &no_runner_args().check_knobs(),
+                check::ArtifactKind::Plan,
+                false,
+            )
+            .unwrap()
+        };
+        let considered = |report: &serde_json::Value| -> Vec<String> {
+            let mut slugs: Vec<String> = report["selection"]["considered"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|rule| rule["slug"].as_str().unwrap().to_string())
+                .collect();
+            slugs.sort();
+            slugs
+        };
+        let both = vec![
+            "cross-cutting-key-migrations-3c3c".to_string(),
+            "cross-cutting-token-signing-1c57".to_string(),
+        ];
+
+        let stated = report(&format!("{plan}\n\nLanguages: [sql]"));
+        assert_eq!(
+            considered(&stated),
+            vec!["cross-cutting-key-migrations-3c3c"]
+        );
+        assert_eq!(
+            stated["languages"],
+            serde_json::json!({"languages": ["sql"], "stated": ["sql"], "from_paths": []})
+        );
+
+        let named = report(&format!("{plan} Write it in db/migrations/002_keys.sql."));
+        assert_eq!(
+            considered(&named),
+            vec!["cross-cutting-key-migrations-3c3c"]
+        );
+        assert_eq!(named["languages"]["from_paths"], serde_json::json!(["sql"]));
+
+        let joined = report(&format!(
+            "{plan} Write it in db/migrations/002_keys.sql.\n\nLanguages: [rust]"
+        ));
+        assert_eq!(considered(&joined), both);
+
+        assert_eq!(considered(&report(plan)), both);
+
+        let (_, tally) = filtered_without_a_runner(
+            root.path(),
+            &format!("{plan}\n\nLanguages: [python]"),
+            &no_runner_args(),
+            check::ArtifactKind::Plan,
+        );
+        assert_eq!((tally.excluded_language, tally.excluded_path), (2, 0));
     }
 
     /// A diff wholly outside a rule's root drops the rule by path.

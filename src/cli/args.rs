@@ -1772,6 +1772,10 @@ pub struct RulesSelectArgs {
     /// Omitting it narrows the query to the path signal alone, which is rarely
     /// what you want from this command — see `--file`.
     ///
+    /// As in `plan-check`, a rule file that declares languages is left out
+    /// when neither a `Languages:` line in the plan nor the language of a file
+    /// it or `--file` names is one of them. `--json` reports the `languages`.
+    ///
     /// A blank plan beside a `--file` is accepted, as it was when the plan was
     /// required and `""` was the only path-only form. A blank plan with no
     /// `--file` is refused by `rules select` itself.
@@ -1953,6 +1957,11 @@ says why nothing was judged."
 pub struct PlanCheckArgs {
     /// The plan to check. Omit to read from `--plan-file` or stdin. Ignored
     /// under `--claude-hook`, which resolves the plan from the hook envelope.
+    ///
+    /// A rule file that declares languages is checked only against a plan
+    /// that touches one of them: a language a line such as
+    /// `Languages: [typescript, sql]` in the plan names, or the language of a
+    /// file it names, by extension.
     #[arg(value_name = "PLAN")]
     pub plan: Vec<String>,
 
@@ -2038,10 +2047,10 @@ pub struct PlanCheckArgs {
     )]
     pub max_rules: u64,
 
-    /// Print, as JSON, what the conformance judge would be handed — every
-    /// stage-1 candidate with its stage-2 score, the selected documents and
-    /// the rules gathered from them — and stop before the judge. Direct mode
-    /// only.
+    /// Print, as JSON, what the conformance judge would be handed — the
+    /// plan's languages, every stage-1 candidate with its stage-2 score, the
+    /// selected documents and the rules gathered from them — and stop before
+    /// the judge. Direct mode only.
     #[arg(long, conflicts_with_all = ["claude_hook", "codex_hook"])]
     pub selection_only: bool,
 
@@ -2055,8 +2064,9 @@ pub struct PlanCheckArgs {
     #[arg(long)]
     pub model: Option<String>,
 
-    /// Print the result as JSON instead of a panel. Ignored under
-    /// `--claude-hook`, which always emits the hook's own JSON contract.
+    /// Print the result as JSON instead of a panel, with the plan's
+    /// `languages` and where they came from. Ignored under `--claude-hook`,
+    /// which always emits the hook's own JSON contract.
     #[arg(long)]
     pub json: bool,
 

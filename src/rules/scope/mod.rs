@@ -41,6 +41,7 @@ pub mod baseline;
 pub mod cache;
 pub mod eval;
 pub mod index;
+pub mod language;
 pub mod rank;
 pub mod select;
 pub mod signals;
@@ -58,6 +59,7 @@ pub use index::{
     diff_parts, diff_sections, leave_out_largest, part_count, Field, GlobMatch, IndexedDocument,
     Match, Query, ScopeIndex, Weights, DIFF_PART_BYTES,
 };
+pub use language::PlanLanguages;
 pub use rank::{Candidate, RankedVerdict, Verdict};
 pub use select::{
     prefilter, select, Prefiltered, SelectedRule, Selection, Stage, Stage2, UnjudgedCovering,

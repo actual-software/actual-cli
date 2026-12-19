@@ -164,7 +164,7 @@ use crate::cli::commands::{rules_brief, rules_scope};
 use crate::cli::ui::term_size;
 use crate::error::ActualError;
 use crate::rules::check::{ArtifactKind, CheckedRule};
-use crate::rules::scope::{self, Query};
+use crate::rules::scope::{self, PlanLanguages, Query};
 
 #[cfg(feature = "telemetry")]
 use crate::cli::commands::check_engine::send_governance_events;
@@ -229,7 +229,7 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
     let width = term_size::terminal_width();
     if args.json {
         let check = check_json(&outcome, ArtifactKind::Plan).locate(&rules_dir, &root, None);
-        println!("{}", plan_json(check, folders.as_ref()));
+        println!("{}", plan_json(check, &plan_text, folders.as_ref()));
     } else {
         println!(
             "{}",
@@ -522,18 +522,24 @@ fn codex_plan(envelope: &HookEnvelope) -> Option<(String, bool)> {
         .map(|plan| (plan, picker))
 }
 
-/// Direct mode's `--json`: the check, and beside it the folder pass when the
-/// plan names a folder it could judge.
+/// Direct mode's `--json`: the check, the plan's languages the selection used,
+/// and beside them the folder pass when the plan names a folder it could judge.
 #[derive(Serialize)]
 struct PlanJson<'a> {
     #[serde(flatten)]
     check: CheckJson,
+    languages: PlanLanguages,
     #[serde(skip_serializing_if = "Option::is_none")]
     folders: Option<&'a FolderPass>,
 }
 
-fn plan_json(check: CheckJson, folders: Option<&FolderPass>) -> String {
-    let report = PlanJson { check, folders };
+fn plan_json(check: CheckJson, plan: &str, folders: Option<&FolderPass>) -> String {
+    let languages = Query::for_plan(plan).languages;
+    let report = PlanJson {
+        check,
+        languages,
+        folders,
+    };
     serde_json::to_string_pretty(&report)
         .expect("plan check report is serializable — this is a programmer error")
 }
@@ -3212,16 +3218,26 @@ mod tests {
 
         let report: serde_json::Value = serde_json::from_str(&plan_json(
             check_json(&Outcome::NothingApplies, ArtifactKind::Plan),
+            "Edit src/billing/invoice.py.\n\nLanguages: [sql]",
             Some(&pass),
         ))
         .unwrap();
         let without: serde_json::Value = serde_json::from_str(&plan_json(
             check_json(&Outcome::NothingApplies, ArtifactKind::Plan),
+            "",
             None,
         ))
         .unwrap();
 
         assert_eq!(report["status"], "not_checked");
+        assert_eq!(
+            report["languages"],
+            serde_json::json!({
+                "languages": ["python", "sql"],
+                "stated": ["sql"],
+                "from_paths": ["python"],
+            })
+        );
         assert_eq!(
             report["folders"],
             serde_json::json!({
