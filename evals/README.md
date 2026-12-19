@@ -159,12 +159,21 @@ Run from the repository root. `D` is the working directory, `R` the clone.
 
 Every script documents its flags and stages in its docstring and `--help`.
 
+## Judge eval
+
+`judge-eval.sh` measures the judge itself rather than selection: it runs
+`impl-check` on each case in `tests/fixtures/judge_corpus/` several times with
+one runner and scores the verdicts. CONTRIBUTING.md's "Judge eval" section has
+its options and exit codes.
+
 ## Checks
 
 `evals/smoke.sh` compiles every script, runs each `--help`, and checks `run.sh`
-parses and refuses a `--dir` inside the checkout. It needs no model, binary or
-repository. CI runs it (`.github/workflows/evals.yml`) on pull requests that
-touch `evals/`.
+parses and refuses a `--dir` inside the checkout. It also checks
+`judge-eval.sh` refuses bad options and scores a stub `actual`'s answers. It
+needs no model, binary or repository. CI runs it
+(`.github/workflows/evals.yml`) on pull requests that touch `evals/` or either
+corpus.
 
 ## Not yet done
 

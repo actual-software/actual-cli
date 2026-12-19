@@ -1377,6 +1377,84 @@ done
     assert!(!stdin.contains("text piped to actual"), "{stdin}");
 }
 
+/// `ACTUAL_JUDGE_EFFORT` reaches the judge: the level it names is the one
+/// `claude` is asked for, unset is `low`, and a value that isn't a level
+/// stops the check before any judge call, naming the variable.
+#[cfg(unix)]
+#[test]
+fn test_plan_check_judge_effort_follows_actual_judge_effort() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let check = GovernedPlanCheck::new("http://127.0.0.1:9");
+    let argv = check.config_dir.path().join("judge-argv.txt");
+    let envelope = r#"{"type":"result","subtype":"success","is_error":false,"structured_output":{"verdicts":[{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-001","verdict":"followed","span":"Sign every access token with RS256.","reason":"uses RS256"},{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-002","verdict":"not_applicable","span":"","reason":"no logging"}]}}"#;
+    std::fs::write(
+        &check.fake_claude,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"auth\" ]; then printf '%s' '{{\"loggedIn\":true}}'; exit 0; fi\necho \"$*\" >> \"{}\"\nprintf '%s' '{envelope}'\n",
+            argv.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&check.fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let judged = |effort: Option<&str>| {
+        let _ = std::fs::remove_file(&argv);
+        let mut command = check.cmd();
+        command.arg("--json").env("ACTUAL_NO_TELEMETRY", "1");
+        match effort {
+            Some(value) => command.env("ACTUAL_JUDGE_EFFORT", value),
+            None => command.env_remove("ACTUAL_JUDGE_EFFORT"),
+        };
+        let output = command.output().unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (
+            output.status.code(),
+            report,
+            std::fs::read_to_string(&argv).ok(),
+        )
+    };
+
+    let (code, report, args) = judged(Some("medium"));
+    assert_eq!(code, Some(0), "{report}");
+    assert!(args.unwrap().contains("--effort medium"), "{report}");
+    let (_, report, args) = judged(None);
+    assert!(args.unwrap().contains("--effort low"), "{report}");
+    let (code, report, args) = judged(Some("fast"));
+    assert_eq!(code, Some(6), "{report}");
+    assert_eq!(report["status"], "not_checked", "{report}");
+    assert!(
+        report["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("ACTUAL_JUDGE_EFFORT is \"fast\""),
+        "{report}"
+    );
+    assert_eq!(args, None, "the judge was called: {report}");
+
+    // A value that isn't a level stops the check whatever the runner, even
+    // one with no effort setting and with no rule that applies.
+    let empty = tempfile::tempdir().unwrap();
+    let output = cmd()
+        .args(["plan-check", "--rules-dir"])
+        .arg(empty.path())
+        .args([
+            "--runner",
+            "anthropic-api",
+            "--json",
+            GovernedPlanCheck::PLAN,
+        ])
+        .env("ACTUAL_CONFIG_DIR", check.config_dir.path())
+        .env_remove("ACTUAL_CONFIG")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("ACTUAL_NO_TELEMETRY", "1")
+        .env("ACTUAL_JUDGE_EFFORT", "fast")
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(6), "{report}");
+    assert_eq!(report["reason"], "check_failed", "{report}");
+}
+
 // ── plan-check-override: the interactive-terminal gate ──────────────────
 //
 // `exec_override` refuses unless stdin is a real terminal *and*
