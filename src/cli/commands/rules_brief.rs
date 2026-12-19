@@ -181,13 +181,10 @@ pub fn exec(args: &RulesBriefArgs) -> Result<(), ActualError> {
         return Ok(());
     }
     if args.claude_hook {
-        emit(hook_reply(&read_stdin(), args));
-        // Always `Ok`: see the fail-open note in the module docs.
-        return Ok(());
+        return emit(hook_delivery(&read_stdin(), args));
     }
     if args.codex_hook {
-        emit(codex_hook_reply(&read_stdin(), args));
-        return Ok(());
+        return emit(codex_hook_delivery(&read_stdin(), args));
     }
     exec_direct(args)
 }
@@ -319,12 +316,163 @@ fn report(reason: NoBrief, detail: &str) -> Option<String> {
     None
 }
 
-/// Print a reply, or nothing. Split out so the decision to stay silent is
-/// testable without a process boundary.
-fn emit(reply: Option<String>) {
-    if let Some(line) = reply {
-        println!("{line}");
+/// One hook reply plus the session state updates to persist only after stdout
+/// accepts the line, so a broken pipe or full disk never marks an undelivered
+/// brief as already briefed (#1183).
+struct PendingDelivery {
+    line: String,
+    pending: PendingBriefState,
+}
+
+#[derive(Default)]
+struct PendingBriefState {
+    session: Option<PendingSession>,
+}
+
+struct PendingSession {
+    session_id: String,
+    agent_id: Option<String>,
+    rules_dir: PathBuf,
+    memory: Option<PendingMemory>,
+    ledger: Option<PendingLedger>,
+    #[cfg(feature = "telemetry")]
+    telemetry: Vec<PendingTelemetry>,
+}
+
+struct PendingMemory {
+    dir: PathBuf,
+    state: brief_memory::BriefSession,
+    dirty: bool,
+}
+
+struct PendingLedger {
+    dir: PathBuf,
+    base_chars: usize,
+    base_budget_spent: bool,
+    added_keys: Vec<String>,
+    added_chars: usize,
+    mark_budget_spent: bool,
+}
+
+#[cfg(feature = "telemetry")]
+struct PendingTelemetry {
+    adrs: Vec<super::brief_telemetry::BriefedAdr>,
+    tally: crate::rules::scope::FilterTally,
+}
+
+impl PendingBriefState {
+    fn session_for(&mut self, who: SessionIdentity<'_>, key_dir: &Path) -> &mut PendingSession {
+        self.session.get_or_insert_with(|| PendingSession {
+            session_id: who.session_id.to_string(),
+            agent_id: who.agent_id.map(str::to_string),
+            rules_dir: key_dir.to_path_buf(),
+            memory: None,
+            ledger: None,
+            #[cfg(feature = "telemetry")]
+            telemetry: Vec::new(),
+        })
     }
+
+    fn memory_for(
+        &mut self,
+        who: SessionIdentity<'_>,
+        key_dir: &Path,
+    ) -> Option<&mut PendingMemory> {
+        let s = self.session_for(who, key_dir);
+        if s.memory.is_none() {
+            let dir = brief_memory::sessions_dir()?;
+            let key = SessionKey {
+                session_id: &s.session_id,
+                agent_id: s.agent_id.as_deref(),
+                rules_dir: &s.rules_dir,
+            };
+            let state = brief_memory::load(&dir, &key);
+            s.memory = Some(PendingMemory {
+                dir,
+                state,
+                dirty: false,
+            });
+        }
+        s.memory.as_mut()
+    }
+
+    fn ledger_for(
+        &mut self,
+        who: SessionIdentity<'_>,
+        key_dir: &Path,
+    ) -> Option<&mut PendingLedger> {
+        let s = self.session_for(who, key_dir);
+        if s.ledger.is_none() {
+            let dir = brief_ledger::ledger_dir()?;
+            let key = LedgerKey {
+                session_id: &s.session_id,
+                rules_dir: &s.rules_dir,
+            };
+            let base = brief_ledger::load(&dir, &key);
+            s.ledger = Some(PendingLedger {
+                dir,
+                base_chars: base.briefed_chars,
+                base_budget_spent: base.budget_spent,
+                added_keys: Vec::new(),
+                added_chars: 0,
+                mark_budget_spent: false,
+            });
+        }
+        s.ledger.as_mut()
+    }
+
+    fn commit(self) {
+        let Some(s) = self.session else {
+            return;
+        };
+        if let Some(ledger) = s.ledger {
+            let key = LedgerKey {
+                session_id: &s.session_id,
+                rules_dir: &s.rules_dir,
+            };
+            if !ledger.added_keys.is_empty() || ledger.added_chars > 0 || ledger.mark_budget_spent {
+                brief_ledger::record_brief(
+                    &ledger.dir,
+                    &key,
+                    ledger.added_keys.iter().map(String::as_str),
+                    ledger.added_chars,
+                    ledger.mark_budget_spent,
+                );
+            }
+            #[cfg(feature = "telemetry")]
+            for item in s.telemetry {
+                super::brief_telemetry::report_adrs(
+                    &ledger.dir,
+                    &key,
+                    s.agent_id.as_deref(),
+                    &item.adrs,
+                    &item.tally,
+                );
+            }
+        }
+        if let Some(memory) = s.memory {
+            if memory.dirty {
+                let key = SessionKey {
+                    session_id: &s.session_id,
+                    agent_id: s.agent_id.as_deref(),
+                    rules_dir: &s.rules_dir,
+                };
+                brief_memory::store(&memory.dir, &key, &memory.state);
+            }
+        }
+    }
+}
+
+/// Print a reply, or nothing, and persist its session updates only after the
+/// write succeeds. Split out so the decision to stay silent is testable
+/// without a process boundary.
+fn emit(delivery: Option<PendingDelivery>) -> Result<(), ActualError> {
+    let Some(delivery) = delivery else {
+        return Ok(());
+    };
+    super::write_stdout(format_args!("{}\n", delivery.line))?;
+    delivery.pending.commit();
+    Ok(())
 }
 
 /// Direct mode: the brief for `--file`, as text. The hook's own output is
@@ -338,10 +486,9 @@ fn exec_direct(args: &RulesBriefArgs) -> Result<(), ActualError> {
     };
     let root = repo_root(args, crate::cli::commands::sync::resolve_cwd);
     match brief_for(&root, &file, args, None) {
-        Ok(brief) => println!("{brief}"),
-        Err(reason) => println!("{}", reason.sentence(&file)),
+        Ok(brief) => super::write_stdout(format_args!("{brief}\n")),
+        Err(reason) => super::write_stdout(format_args!("{}\n", reason.sentence(&file))),
     }
-    Ok(())
 }
 
 /// Read the whole envelope, when one was actually piped in.
@@ -411,7 +558,7 @@ fn stdin_is_char_device() -> bool {
 ///
 /// Every failure path returns `None`, so a caller cannot turn a malformed
 /// envelope into a non-zero exit.
-fn hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
+fn hook_delivery(raw: &str, args: &RulesBriefArgs) -> Option<PendingDelivery> {
     let envelope: HookEnvelope = serde_json::from_str(raw).ok()?;
 
     // A `PostToolUse` on some other tool, a `PreToolUse` on a shell command,
@@ -435,18 +582,37 @@ fn hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
         session_id,
         agent_id: envelope.agent_id.as_deref().filter(|id| !id.is_empty()),
     });
-    let brief = match brief_for(&root, &file, args, session) {
+    let mut pending = PendingBriefState::default();
+    let brief = match brief_for_pending(&root, &file, args, session, &mut pending) {
         Ok(brief) => brief,
         Err(NoBrief::BudgetSpent) => {
             report(
                 NoBrief::BudgetSpent,
                 &relative_to_root(&root, &file).unwrap_or(file),
             );
-            return budget_notice(&root, args, session).map(|note| context_reply(event, note));
+            let note = budget_notice(&root, args, session, &mut pending)?;
+            return Some(PendingDelivery {
+                line: context_reply(event, note),
+                pending,
+            });
         }
-        Err(reason) => return report(reason, &relative_to_root(&root, &file).unwrap_or(file)),
+        Err(reason) => {
+            report(reason, &relative_to_root(&root, &file).unwrap_or(file));
+            return None;
+        }
     };
-    Some(context_reply(event, brief))
+    Some(PendingDelivery {
+        line: context_reply(event, brief),
+        pending,
+    })
+}
+
+#[cfg(test)]
+fn hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
+    hook_delivery(raw, args).map(|delivery| {
+        delivery.pending.commit();
+        delivery.line
+    })
 }
 
 /// The `additionalContext` reply naming `event`.
@@ -510,8 +676,8 @@ fn counted(n: usize, singular: &str) -> String {
 }
 
 /// The Codex hook's reply for one envelope, or `None` for silence. Like
-/// [`hook_reply`], every failure is silence.
-fn codex_hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
+/// [`hook_delivery`], every failure is silence.
+fn codex_hook_delivery(raw: &str, args: &RulesBriefArgs) -> Option<PendingDelivery> {
     let envelope: CodexEnvelope = serde_json::from_str(raw).ok()?;
     let event = envelope.hook_event_name?;
     let tool = envelope.tool_name?;
@@ -535,6 +701,7 @@ fn codex_hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
         agent_id: envelope.agent_id.as_deref().filter(|id| !id.is_empty()),
     });
 
+    let mut pending = PendingBriefState::default();
     let mut briefs = Vec::new();
     // Each delivered brief beside the file it is for, for the user's line.
     let mut briefed = Vec::new();
@@ -542,7 +709,7 @@ fn codex_hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
     for file in files {
         let file = file.to_string_lossy().into_owned();
         let shown = relative_to_root(&root, &file).unwrap_or_else(|| file.clone());
-        match brief_for(&root, &file, args, session) {
+        match brief_for_pending(&root, &file, args, session, &mut pending) {
             Ok(brief) => {
                 briefed.push((shown, brief.clone()));
                 briefs.push(brief);
@@ -550,7 +717,7 @@ fn codex_hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
             Err(reason) => {
                 report(reason, &shown);
                 if reason == NoBrief::BudgetSpent {
-                    if let Some(note) = budget_notice(&root, args, session) {
+                    if let Some(note) = budget_notice(&root, args, session, &mut pending) {
                         briefs.push(note);
                         budget_spent = true;
                     }
@@ -567,7 +734,18 @@ fn codex_hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
     } else {
         codex_notice(&briefed, budget_spent)
     };
-    Some(notice_reply(event, briefs.join("\n\n"), notice))
+    Some(PendingDelivery {
+        line: notice_reply(event, briefs.join("\n\n"), notice),
+        pending,
+    })
+}
+
+#[cfg(test)]
+fn codex_hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
+    codex_hook_delivery(raw, args).map(|delivery| {
+        delivery.pending.commit();
+        delivery.line
+    })
 }
 
 /// [`EXHAUSTED_NOTICE`], the first time this session's budget turns a brief
@@ -577,26 +755,23 @@ fn budget_notice(
     root: &Path,
     args: &RulesBriefArgs,
     session: Option<SessionIdentity<'_>>,
+    pending: &mut PendingBriefState,
 ) -> Option<String> {
     let who = session?;
     if args.max_session_chars == Some(0) {
         return None;
     }
-    let dir = brief_ledger::ledger_dir()?;
     let rules_dir = resolve(
         &args
             .rules_dir
             .clone()
             .unwrap_or_else(|| crate::rules::rules_dir(root)),
     );
-    let key = LedgerKey {
-        session_id: who.session_id,
-        rules_dir: &rules_dir,
-    };
-    if brief_ledger::load(&dir, &key).budget_spent {
+    let ledger = pending.ledger_for(who, &rules_dir)?;
+    if ledger.base_budget_spent || ledger.mark_budget_spent {
         return None;
     }
-    brief_ledger::update(&dir, &key, |ledger| ledger.budget_spent = true);
+    ledger.mark_budget_spent = true;
     Some(EXHAUSTED_NOTICE.to_string())
 }
 
@@ -631,12 +806,28 @@ fn brief_heading(decision: &AdrGroup) -> &str {
         .unwrap_or_else(|| decision.label())
 }
 
-/// The brief for one file, or the reason none was produced.
+/// The brief for one file, committing session updates immediately (for direct
+/// mode, where `session` is `None`, and in-process unit tests).
 fn brief_for(
     root: &Path,
     file: &str,
     args: &RulesBriefArgs,
     session: Option<SessionIdentity<'_>>,
+) -> Result<String, NoBrief> {
+    let mut pending = PendingBriefState::default();
+    let brief = brief_for_pending(root, file, args, session, &mut pending)?;
+    pending.commit();
+    Ok(brief)
+}
+
+/// The brief for one file, keeping session updates in `pending` until stdout
+/// accepts the reply.
+fn brief_for_pending(
+    root: &Path,
+    file: &str,
+    args: &RulesBriefArgs,
+    session: Option<SessionIdentity<'_>>,
+    pending: &mut PendingBriefState,
 ) -> Result<String, NoBrief> {
     let Some(relative) = relative_to_root(root, file) else {
         return Err(NoBrief::OutsideRoot);
@@ -670,16 +861,9 @@ fn brief_for(
     // may be handed the same directory spelled differently (a symlink, a `..`),
     // and a reset that misses the file leaves a compacted agent unbriefed.
     let key_dir = resolve(&rules_dir);
-    let memory = session.and_then(|who| {
-        let dir = brief_memory::sessions_dir()?;
-        let key = SessionKey {
-            session_id: who.session_id,
-            agent_id: who.agent_id,
-            rules_dir: &key_dir,
-        };
-        let state = brief_memory::load(&dir, &key);
-        Some((dir, key, state))
-    });
+    let has_memory = session
+        .and_then(|who| pending.memory_for(who, &key_dir))
+        .is_some();
     // Read before the cap and the filter: afterwards an empty list cannot say
     // whether the search found nothing, `--limit 0` left no room, or the
     // session had already stated all of it.
@@ -699,8 +883,10 @@ fn brief_for(
         })
         .collect();
     decisions.truncate(args.limit);
-    if let Some((_, _, state)) = &memory {
-        decisions.retain(|decision| !state.has_briefed(&decision.key));
+    if has_memory {
+        if let Some(memory) = pending.session.as_ref().and_then(|s| s.memory.as_ref()) {
+            decisions.retain(|decision| !memory.state.has_briefed(&decision.key));
+        }
     }
     let offered = files_of(&decisions);
     tally.brief_cap += matched - offered;
@@ -755,7 +941,15 @@ fn brief_for(
         file,
         &ranked,
         &decisions,
-        memory.as_ref().map(|(_, _, state)| state),
+        has_memory
+            .then(|| {
+                pending
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.memory.as_ref())
+                    .map(|m| &m.state)
+            })
+            .flatten(),
         args.max_chars,
     );
     let reserve = note.as_ref().map_or(0, |note| note.chars().count() + 1);
@@ -787,56 +981,60 @@ fn brief_for(
     // The budget is checked before anything is recorded, so a brief turned
     // away here stays eligible: the memory does not count it as delivered,
     // and neither does the session summary.
-    if let (Some(cap), Some(who), Some(dir)) =
-        (args.max_session_chars, session, brief_ledger::ledger_dir())
-    {
-        let key = LedgerKey {
-            session_id: who.session_id,
-            rules_dir: &key_dir,
-        };
-        // Once the session was told briefing has stopped, a smaller brief
-        // that would still fit stays out too: the notice says briefing is
-        // quiet from here.
-        let ledger = brief_ledger::load(&dir, &key);
-        if ledger.budget_spent || ledger.briefed_chars.saturating_add(chars) > cap {
-            return Err(NoBrief::BudgetSpent);
+    if let (Some(cap), Some(who)) = (args.max_session_chars, session) {
+        if let Some(ledger) = pending.ledger_for(who, &key_dir) {
+            // Once the session was told briefing has stopped, a smaller brief
+            // that would still fit stays out too: the notice says briefing is
+            // quiet from here.
+            if ledger.base_budget_spent
+                || ledger.mark_budget_spent
+                || ledger
+                    .base_chars
+                    .saturating_add(ledger.added_chars)
+                    .saturating_add(chars)
+                    > cap
+            {
+                return Err(NoBrief::BudgetSpent);
+            }
         }
     }
 
     // The session-wide record counts what the memory below remembers, by the
     // same rule, but keys on the session alone: subagents add to one count,
-    // and compaction never resets it.
-    if let (Some(who), Some(dir)) = (session, brief_ledger::ledger_dir()) {
-        let key = LedgerKey {
-            session_id: who.session_id,
-            rules_dir: &key_dir,
-        };
-        let added = rendered
-            .shown
-            .iter()
-            .map(|&position| decisions[position].key.as_str());
-        brief_ledger::record_brief(&dir, &key, added, chars);
-        // Telemetry counts by a different rule: any ADR with a rule the agent
-        // was just given, however its decision was trimmed.
-        #[cfg(feature = "telemetry")]
-        super::brief_telemetry::report(
-            &dir,
-            &key,
-            who.agent_id,
-            rendered.reached.iter().copied(),
-            &tally,
-        );
+    // and compaction never resets it. Both updates stay in `pending` until
+    // `emit` confirms stdout accepted the reply.
+    if let Some(who) = session {
+        if let Some(ledger) = pending.ledger_for(who, &key_dir) {
+            ledger.added_keys.extend(
+                rendered
+                    .shown
+                    .iter()
+                    .map(|&position| decisions[position].key.clone()),
+            );
+            ledger.added_chars = ledger.added_chars.saturating_add(chars);
+            // Telemetry counts by a different rule: any ADR with a rule the agent
+            // was just given, however its decision was trimmed.
+            #[cfg(feature = "telemetry")]
+            {
+                let adrs = super::brief_telemetry::logical_adrs(rendered.reached.iter().copied());
+                if let Some(s) = pending.session.as_mut() {
+                    s.telemetry.push(PendingTelemetry { adrs, tally });
+                }
+            }
+        }
     }
 
     // Only decisions that contributed everything they could are remembered:
     // shown in full, or trimmed to `--rules-per-decision`, which is a ceiling
     // no later read can lift. A decision `--max-chars` left out or trimmed
     // stays eligible, because a read with less competition can fit it whole.
-    if let Some((dir, key, mut state)) = memory {
-        for position in rendered.shown {
-            state.record(&decisions[position].key);
+    if has_memory {
+        if let Some(memory) = pending.session.as_mut().and_then(|s| s.memory.as_mut()) {
+            for position in rendered.shown {
+                memory.state.record(&decisions[position].key);
+                memory.dirty = true;
+            }
         }
-        brief_memory::store(&dir, &key, &state);
     }
     Ok(rendered.brief)
 }
@@ -3172,8 +3370,12 @@ mod tests {
     /// contract means by "empty stdout".
     #[test]
     fn test_emit_prints_nothing_for_silence() {
-        emit(None);
-        emit(Some("{}".to_string()));
+        emit(None).unwrap();
+        emit(Some(PendingDelivery {
+            line: "{}".to_string(),
+            pending: PendingBriefState::default(),
+        }))
+        .unwrap();
     }
 
     /// Only a pipe or a redirected file carries an envelope. A terminal and
