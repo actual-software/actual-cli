@@ -517,8 +517,9 @@ pub enum Change {
     Rewrite { path: PathBuf, text: String },
     /// A rule file whose decision no longer governs.
     Remove { path: PathBuf },
-    /// The rule file of a row merged into a decision that has its own file.
-    Merged { path: PathBuf },
+    /// The rule file of a row merged into a decision that has its own file,
+    /// with how many of its policy IDs that file doesn't print.
+    Merged { path: PathBuf, changed_ids: usize },
 }
 
 /// What a refresh does: each change with the decision it is for, and the
@@ -802,10 +803,18 @@ pub fn plan_from_cloud(
                 continue;
             }
             if let Some(path) = on_disk.get(row).filter(|path| **path != own) {
-                planner
-                    .plan
-                    .changes
-                    .push((id.clone(), Change::Merged { path: path.clone() }));
+                let kept = source.policy_ids.as_deref().unwrap_or_default();
+                let changed_ids = policy_ids_in(path)
+                    .iter()
+                    .filter(|id| !kept.contains(id))
+                    .count();
+                planner.plan.changes.push((
+                    id.clone(),
+                    Change::Merged {
+                        path: path.clone(),
+                        changed_ids,
+                    },
+                ));
             }
             if record.rules.contains_key(row) {
                 planner.plan.drop.push(row.clone());
@@ -833,6 +842,9 @@ pub struct Applied {
     pub removed: Vec<String>,
     /// The rule files of rows merged into one decision's file, removed.
     pub merged: Vec<String>,
+    /// How many policy IDs those files printed that the decisions' own
+    /// files don't.
+    pub merged_changed_ids: usize,
     /// Each change that failed, with the reason.
     pub problems: Vec<String>,
     /// Why the record of these changes couldn't be saved, when it couldn't:
@@ -868,7 +880,13 @@ pub fn apply(root: &Path, plan: Plan) -> (Applied, BTreeMap<String, Entry>, Vec<
                 &mut applied.rewritten,
             ),
             Change::Remove { path } => (path, remove(path), &mut applied.removed),
-            Change::Merged { path } => (path, remove(path), &mut applied.merged),
+            Change::Merged { path, changed_ids } => {
+                let result = remove(path);
+                if result.is_ok() {
+                    applied.merged_changed_ids += changed_ids;
+                }
+                (path, result, &mut applied.merged)
+            }
         };
         match result {
             Ok(()) => done.push(relative(root, path)),
@@ -891,6 +909,15 @@ pub fn apply(root: &Path, plan: Plan) -> (Applied, BTreeMap<String, Entry>, Vec<
         .filter(|id| !failed.contains(id))
         .collect();
     (applied, set, drop)
+}
+
+/// The policy IDs the rule file at `path` prints; none when it can't be read.
+fn policy_ids_in(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| crate::rules::parse::parse_rule_document(path, &text).ok())
+        .map(|doc| doc.rules.into_iter().map(|rule| rule.id).collect())
+        .unwrap_or_default()
 }
 
 /// Remove `path`; one already gone counts as removed.

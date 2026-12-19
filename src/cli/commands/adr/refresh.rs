@@ -1326,8 +1326,13 @@ fn message(
     }
     if !applied.merged.is_empty() {
         let count = applied.merged.len();
+        let ids = match applied.merged_changed_ids {
+            0 => "policy IDs are unchanged".to_string(),
+            1 => "1 policy ID changed, so use the ID its rule file lists now".to_string(),
+            n => format!("{n} policy IDs changed, so use the IDs their rule files list now"),
+        };
         lines.push(format!(
-            "Merged {count} rule {} into one per rule; policy IDs are unchanged.",
+            "Merged {count} rule {} into one per rule; {ids}.",
             if count == 1 { "file" } else { "files" }
         ));
     }
@@ -2655,8 +2660,23 @@ mod tests {
         let header_only = |id: &str| {
             format!("---\nversion: 2\nmetadata:\n  actual:\n    adr_id: {id}\n    status: accepted\n---\n# Old\n")
         };
-        let a = write(root, ".actual/rules/page-a.md", &header_only(MEMBER_A));
-        let b = write(root, ".actual/rules/page-b.md", &header_only(MEMBER_B));
+        // A's one policy ID is the rule's; B prints the rule's and two it no
+        // longer has.
+        let with_rules =
+            |id: &str, rules: &str| format!("{}\n### Rules\n\n{rules}", header_only(id));
+        let a = write(
+            root,
+            ".actual/rules/page-a.md",
+            &with_rules(MEMBER_A, "- **R-AAAAAAAA-001** MUST: Page every read.\n"),
+        );
+        let b = write(
+            root,
+            ".actual/rules/page-b.md",
+            &with_rules(
+                MEMBER_B,
+                "- **R-BBBBBBBB-001** MAY: Cache a page.\n- **R-BBBBBBBB-002** MUST: Log a page.\n- **R-BBBBBBBB-003** MAY: Trace a page.\n",
+            ),
+        );
         // Not the merged rule's: an AI group read without stored policy IDs
         // (today's API), another rule's file, and a file with no header.
         let kept = [
@@ -2710,7 +2730,7 @@ mod tests {
         assert!(report
             .message
             .unwrap()
-            .ends_with("\nMerged 2 rule files into one per rule; policy IDs are unchanged."),);
+            .ends_with("\nMerged 2 rule files into one per rule; 2 policy IDs changed, so use the IDs their rule files list now."),);
         let again = refresh(root, &args(Some(&server)), TODAY, Some(&records));
         assert!(
             again.merged.is_empty() && again.written.is_empty() && again.message.is_none(),
