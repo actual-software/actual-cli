@@ -581,7 +581,8 @@ struct JsonClaim {
 pub fn exec(args: &RulesReportUseArgs) -> Result<(), ActualError> {
     let stdin = std::io::stdin();
     let piped = (!stdin.is_terminal()).then_some(stdin);
-    answer(args, piped).map(|line| println!("{line}"))
+    let line = answer(args, piped)?;
+    super::write_stdout(format_args!("{line}\n"))
 }
 
 /// [`exec_with`], reading the claims from `piped` when no flag gives them.

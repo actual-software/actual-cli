@@ -1709,7 +1709,7 @@ pub fn exec_override(args: &PlanCheckOverrideArgs) -> Result<(), ActualError> {
         let mut raw = String::new();
         let _ = std::io::stdin().read_to_string(&mut raw);
         if let Some(out) = exec_override_hook_with(args, &raw) {
-            println!("{out}");
+            super::write_stdout(format_args!("{out}\n"))?;
         }
         return Ok(());
     }
@@ -2189,15 +2189,14 @@ fn exec_override_impl(args: &PlanCheckOverrideArgs) -> Result<(), ActualError> {
     for rule in &args.rules {
         panel = panel.kv("Rule", rule);
     }
-    println!(
-        "{}",
+    super::write_stdout(format_args!(
+        "{}\n",
         panel
             .separator()
             .line("This rule won't block again this session. Your next check in the session")
             .line("will say so once.")
             .render(width)
-    );
-    Ok(())
+    ))
 }
 
 /// The deny reason: every conflicting rule id, the rule's own statement
@@ -2987,10 +2986,10 @@ pub(super) fn partial_coverage_note(
 /// Print exactly one line: the single call site that writes to stdout for
 /// either `--claude-hook` command, so "stdout is exactly one JSON object, or
 /// nothing" is enforceable by inspection rather than by discipline.
-pub(super) fn emit(json: String) {
+pub(super) fn emit(json: String) -> Result<(), ActualError> {
     #[cfg(test)]
     tests::EMITTED.with(|cell| cell.borrow_mut().push(json.clone()));
-    println!("{json}");
+    super::write_stdout(format_args!("{json}\n"))
 }
 
 /// Which runner judged a round, worded for its reply (see
@@ -3043,7 +3042,7 @@ enum Reply {
 /// fixed, as the reason of a block that would
 /// otherwise have been a notice (which stays beside it for the user), or as
 /// the reason of a block on an otherwise silent pass.
-fn reply(run: &HookRun<'_>, reply: Reply, advice: Option<&str>) {
+fn reply(run: &HookRun<'_>, reply: Reply, advice: Option<&str>) -> Result<(), ActualError> {
     let on_block = matches!(reply, Reply::Deny(_));
     let question = run
         .ask
@@ -3087,7 +3086,7 @@ fn reply(run: &HookRun<'_>, reply: Reply, advice: Option<&str>) {
         (Some(note), Some(_)) => run.host.deny_with_notice(reason, &with_advice(note)),
     };
     let json = match (reply, question) {
-        (Reply::Passed { notes: None, .. }, None) => return,
+        (Reply::Passed { notes: None, .. }, None) => return Ok(()),
         (
             Reply::Passed {
                 notes: Some(notes),
@@ -3116,7 +3115,7 @@ fn reply(run: &HookRun<'_>, reply: Reply, advice: Option<&str>) {
         }
         (Reply::Status(message), None) => match run.host.status(&message) {
             Some(json) => json,
-            None => return,
+            None => return Ok(()),
         },
         (Reply::Notice(message), None) => run.host.notice(&with_advice(&message)),
         (Reply::Deny(reason), None) => deny(&reason),
@@ -3125,7 +3124,7 @@ fn reply(run: &HookRun<'_>, reply: Reply, advice: Option<&str>) {
         }
         (Reply::Deny(reason), Some(question)) => deny(&format!("{reason}\n\n{question}")),
     };
-    emit(json);
+    emit(json)
 }
 
 /// Count a round that ended without judging anything in the session summary.
@@ -3148,13 +3147,13 @@ pub(super) fn record_not_checked(
 
 /// A round that couldn't check anything: say so with the step that gets the
 /// next one to run, and count it.
-fn not_checked(run: &HookRun<'_>, cause: &conflict_copy::NotChecked) {
+fn not_checked(run: &HookRun<'_>, cause: &conflict_copy::NotChecked) -> Result<(), ActualError> {
     record_not_checked(run.session_id, run.rules_dir, run.kind);
     reply(
         run,
         Reply::Notice(conflict_copy::not_checked(run.kind, run.host, cause)),
         None,
-    );
+    )
 }
 
 /// The decisions `conflicts` break, by title, each once, for the session's
@@ -3179,10 +3178,11 @@ fn checked_counts(verdicts: &[CheckedRule], partial: Option<(usize, usize)>) -> 
 }
 
 /// Emit [`HookHost::status`]'s line, which is nothing on Codex.
-pub(super) fn emit_status(host: HookHost, message: &str) {
+pub(super) fn emit_status(host: HookHost, message: &str) -> Result<(), ActualError> {
     if let Some(json) = host.status(message) {
-        emit(json);
+        emit(json)?;
     }
+    Ok(())
 }
 
 /// Everything [`finish_hook`] needs from a `--claude-hook` command that is
@@ -3310,10 +3310,18 @@ fn absolute(path: &Path) -> std::path::PathBuf {
 /// loop state is reached through [`GovernanceSession::loop_state_mut`], so
 /// nothing in here names a specific gate.
 ///
-/// INVARIANT: never returns an error and never panics on its own — every
-/// branch ends in a notice or a deny, so a caller's `--claude-hook` path
-/// cannot reach an ordinary nonzero exit through it.
-pub(super) fn finish_hook(run: &HookRun<'_>, session: &mut GovernanceSession, outcome: Outcome) {
+/// INVARIANT: every branch ends in a notice or a deny rather than a logic
+/// error, propagating only an unwritable stdout (`IoError`, exit 5).
+#[cfg(test)]
+fn finish_hook(run: &HookRun<'_>, session: &mut GovernanceSession, outcome: Outcome) {
+    finish_hook_checked(run, session, outcome).unwrap();
+}
+
+pub(super) fn finish_hook_checked(
+    run: &HookRun<'_>,
+    session: &mut GovernanceSession,
+    outcome: Outcome,
+) -> Result<(), ActualError> {
     let copy = artifact_copy(run.kind);
     // A round that reaches a verdict sends its selection with the round's
     // other records; one that stops short sends it alone.
@@ -3363,16 +3371,16 @@ pub(super) fn finish_hook(run: &HookRun<'_>, session: &mut GovernanceSession, ou
                     copy.noun
                 )),
                 None,
-            );
+            )
         }
         Outcome::NoRunner { reason, .. } => {
             tracing::info!("{} did not run: {reason}", copy.governance);
             let pinned = crate::config::paths::load().ok().and_then(|cfg| cfg.runner);
-            not_checked(run, &conflict_copy::NotChecked::NoRunner(pinned));
+            not_checked(run, &conflict_copy::NotChecked::NoRunner(pinned))
         }
         Outcome::CheckFailed { reason, .. } => {
             tracing::info!("{} did not run: {reason}", copy.governance);
-            not_checked(run, &conflict_copy::NotChecked::of_failure(&reason));
+            not_checked(run, &conflict_copy::NotChecked::of_failure(&reason))
         }
         Outcome::Verdicts {
             verdicts,
@@ -3406,7 +3414,7 @@ fn finish_verdicts(
     judge: Option<Judge>,
     partial: Option<(usize, usize)>,
     headers: &BTreeMap<String, AdrMeta>,
-) {
+) -> Result<(), ActualError> {
     let judge_ran = judge.is_some();
     let checked_line = judge.as_ref().map(|judge| judge.checked.as_str());
     let advice = judge.as_ref().and_then(|judge| judge.advice.as_deref());
@@ -3561,7 +3569,7 @@ fn finish_verdicts(
                     decision_titles(&conflicts),
                     checked_counts(&verdicts, partial),
                 );
-                reply(
+                let write_res = reply(
                     run,
                     Reply::Notice(with_override_reminder(
                         message,
@@ -3598,7 +3606,7 @@ fn finish_verdicts(
                     false,
                     (session.loop_state(kind).rounds, run.max_rounds),
                 );
-                return;
+                return write_res;
             }
             #[cfg(feature = "telemetry")]
             records.extend(settle_episodes(
@@ -3656,14 +3664,14 @@ fn finish_verdicts(
         }
         let remind =
             |text: String| with_override_reminder(text, session, run.rules_dir, session_id);
-        if let Some(picker) = picker {
+        let write_res = if let Some(picker) = picker {
             // Sent back to the agent, which shows the user the picker.
             let reason = codex_picker_reason(&conflicts, partial, kind, &picker, checked_line);
             // The reason goes to the agent; the advice, beside it, to the user.
             emit(match advice {
                 Some(advice) => run.host.deny_with_notice(&remind(reason), advice),
                 None => run.host.deny(&remind(reason)),
-            });
+            })
         } else if ask {
             // Codex shows a stop reason to the user only.
             let reason = codex_ask_reason(&conflicts, partial, kind, checked_line);
@@ -3671,7 +3679,7 @@ fn finish_verdicts(
                 Some(advice) => format!("{reason}\n\n{advice}"),
                 None => reason,
             };
-            emit(run.host.stop(&remind(reason)));
+            emit(run.host.stop(&remind(reason)))
         } else {
             let deny_reason = hook_deny_reason_for(
                 run.host,
@@ -3681,8 +3689,8 @@ fn finish_verdicts(
                 kind,
                 checked_line,
             );
-            reply(run, Reply::Deny(remind(deny_reason)), advice);
-        }
+            reply(run, Reply::Deny(remind(deny_reason)), advice)
+        };
         record_hook_round(
             run,
             session,
@@ -3707,7 +3715,7 @@ fn finish_verdicts(
             true,
             (session.loop_state(kind).rounds, run.max_rounds),
         );
-        return;
+        return write_res;
     }
 
     if let Some(session_id) = session_id {
@@ -3777,7 +3785,7 @@ fn finish_verdicts(
             (checked, total),
         );
     }
-    reply(
+    let write_res = reply(
         run,
         Reply::Passed {
             headline: conflict_copy::passed(checked, total, checked_line),
@@ -3813,6 +3821,7 @@ fn finish_verdicts(
             (session.loop_state(kind).rounds, run.max_rounds),
         );
     }
+    write_res
 }
 
 /// Bring the block episodes of `run`'s loop up to date with a judged round, and
@@ -5030,8 +5039,8 @@ pub(crate) mod tests {
     #[test]
     fn test_emit_status_is_silent_on_codex() {
         // Printing is not captured here; this pins that both arms run.
-        emit_status(HookHost::Codex, "No rule applies.");
-        emit_status(HookHost::Claude, "No rule applies.");
+        emit_status(HookHost::Codex, "No rule applies.").unwrap();
+        emit_status(HookHost::Claude, "No rule applies.").unwrap();
     }
 
     #[test]
