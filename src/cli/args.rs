@@ -2429,11 +2429,12 @@ pub struct PlanCheckOverrideArgs {
     pub repo: Option<std::path::PathBuf>,
 
     /// Rules directory this override applies to, overriding
-    /// `<repo>/.actual/rules`. Must match what the hook resolved for this
+    /// `<repo>/.actual/rules`. Must name the folder the hook used for this
     /// session (`ACTUAL_RULES_DIR`, if the denial came from a monorepo
     /// subproject) — this is what makes the override land on the same
     /// governed context the denial came from, rather than a same-named but
-    /// unrelated one.
+    /// unrelated one. Any path to that folder works: relative to the current
+    /// directory, absolute, or through a symlink.
     #[arg(long, value_name = "PATH")]
     pub rules_dir: Option<std::path::PathBuf>,
 }

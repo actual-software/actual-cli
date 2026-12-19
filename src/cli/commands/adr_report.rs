@@ -466,6 +466,10 @@ fn question(
         shell_word(&root.to_string_lossy()),
     );
     if rules_dir != crate::rules::rules_dir(root) {
+        // The folder as this session's state names it: absolute, so the
+        // agent's answer reaches that state from whatever folder it runs the
+        // command in, and without `..`, which the plugin won't approve.
+        let rules_dir = governance_session::context_dir(rules_dir);
         command.push_str(" --rules-dir ");
         command.push_str(&shell_word(&rules_dir.to_string_lossy()));
     }
@@ -523,10 +527,7 @@ pub(super) fn keep_plan(session_id: &str, rules_dir: &Path, plan: &str) {
 /// Where this session's saved diff lives: a `.diff` file beside the session's
 /// state, named by a digest of the session id.
 pub(super) fn saved_diff_path(session_id: &str) -> Option<PathBuf> {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(session_id.as_bytes());
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    governance_session::sessions_dir().map(|dir| dir.join(format!("{hex}.diff")))
+    governance_session::session_file(session_id, "diff")
 }
 
 /// Keep `diff`, the diff a round judged only part of the rules for, so the
@@ -1462,11 +1463,28 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
             .unwrap();
         assert_eq!((legacy.adr_ref.clone(), legacy.adr_ids.len()), (None, 0));
 
+        // The repository's folder resolved, as macOS's /var is /private/var.
         let other_rules = fx.repo.path().join("other-rules");
         let text = question("s1", "0-x", fx.repo.path(), &other_rules, &[], ANSWER);
+        let resolved_other = fx.repo.path().canonicalize().unwrap().join("other-rules");
         assert!(text.contains(&format!(
             " --rules-dir {} --claim",
-            shell_word(&other_rules.to_string_lossy())
+            shell_word(&resolved_other.to_string_lossy())
+        )));
+        // A relative rules folder is printed absolute, so the agent's answer
+        // reaches it from whatever folder the agent is in.
+        let relative = Path::new("svc/.actual/rules");
+        let text = question("s1", "0-x", fx.repo.path(), relative, &[], ANSWER);
+        let absolute = std::env::current_dir().unwrap().join(relative);
+        assert!(text.contains(&format!(
+            " --rules-dir {} --claim",
+            shell_word(&absolute.to_string_lossy())
+        )));
+        let roundabout = Path::new("svc/../svc/.actual/rules");
+        let text = question("s1", "0-x", fx.repo.path(), roundabout, &[], ANSWER);
+        assert!(text.contains(&format!(
+            " --rules-dir {} --claim",
+            shell_word(&absolute.to_string_lossy())
         )));
     }
 
@@ -1739,6 +1757,18 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
         let recorded = governance_session::load("s1", &rules).adr_ask.unwrap();
         assert_eq!(recorded.token, "0-abcdef01");
         assert!(!recorded.action_id.is_empty());
+
+        // Another rules folder of the session asks once per turn too, also
+        // when every prompt was recorded under the first folder.
+        let svc = fx.repo.path().join("svc/.actual/rules");
+        assert!(mark("s1", &svc, &ask, false));
+        assert!(!mark("s1", &svc, &ask, false), "already asked this turn");
+        governance_session::update("s1", &rules, |s| s.turn += 1);
+        let next = PreparedAsk {
+            turn: 1,
+            ..ask.clone()
+        };
+        assert!(mark("s1", &svc, &next, false), "a new turn asks again");
     }
 
     /// Each claim is checked against what the question listed and against the
