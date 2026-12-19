@@ -18,8 +18,8 @@
 //! supersession" claim prints exactly one JSON object naming the rule id
 //! and the conflicting span; and every other outcome — no plan resolvable,
 //! no rules, no runner, a crashed judge call — fails open. `--claude-hook`
-//! never returns `Err` from [`exec`]: every fallible step is caught and
-//! turned into a fail-open notice, the same invariant `crate::rules::discover`
+//! returns `Err` from [`exec`] only when its reply can't be written (exit 5):
+//! every other fallible step is caught and turned into a fail-open notice, the same invariant `crate::rules::discover`
 //! documents for its per-file loop. `permission Decision: "allow"` is never
 //! emitted anywhere in this module or in [`plan_check_hook`] — there is no
 //! function that produces it — because a gate has no business granting the
@@ -251,9 +251,10 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
     } else {
         Ok(())
     };
-    let result = result
-        .and_then(|()| check_engine::direct_exit(&outcome, args.strict))
-        .and(write_res);
+    let result = super::keep_answer(
+        result.and_then(|()| check_engine::direct_exit(&outcome, args.strict)),
+        write_res,
+    );
 
     // Only recorded and emitted when the pipeline actually reached a verdict -- the
     // other `Outcome` variants are "could not check" infra states, not
@@ -338,13 +339,13 @@ fn resolve_direct_plan(args: &PlanCheckArgs) -> Result<String, ActualError> {
 
 // ── --claude-hook mode ───────────────────────────────────────────────────
 
-/// Read the hook payload from real stdin and hand it to [`exec_hook_with`].
+/// Read the hook payload from real stdin and hand it to [`exec_hook_checked`].
 ///
 /// Kept to this one fallible line on purpose: `std::io::stdin()` is real
 /// process I/O, and calling it from an in-process unit test risks blocking on
 /// whatever the test harness's own stdin happens to be (a real terminal,
 /// notably — CI's closed/redirected stdin is not a given everywhere this runs).
-/// Everything that does not touch the real world lives in [`exec_hook_with`],
+/// Everything that does not touch the real world lives in [`exec_hook_checked`],
 /// which takes the bytes as a plain `&str` and is exercised directly; this
 /// wrapper itself is covered by a subprocess test in `tests/cli_test.rs`,
 /// which controls stdin safely because it drives a separate process.

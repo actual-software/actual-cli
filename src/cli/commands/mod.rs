@@ -207,6 +207,29 @@ pub(crate) fn write_stdout(args: std::fmt::Arguments<'_>) -> Result<(), ActualEr
     Ok(())
 }
 
+/// How a check that has already decided its `answer` ends when writing its
+/// report gave `written`. An answer that is an error keeps its exit code (1
+/// for a conflict, 6 for a check that couldn't run), so a script never reads a
+/// lost report as a different result; a full disk still shows its error, while
+/// a reader that stopped reading shows nothing. A successful answer whose
+/// report couldn't be written exits 5.
+pub(crate) fn keep_answer(
+    answer: Result<(), ActualError>,
+    written: Result<(), ActualError>,
+) -> Result<(), ActualError> {
+    match (answer, written) {
+        (Ok(()), written) => written,
+        (Err(answer), Err(e)) => {
+            if !matches!(&e, ActualError::IoError(io) if io.kind() == std::io::ErrorKind::BrokenPipe)
+            {
+                eprintln!("{}", render_error(&e, term_size::terminal_width()));
+            }
+            Err(answer)
+        }
+        (Err(answer), Ok(())) => Err(answer),
+    }
+}
+
 /// Convert a command result to an exit code, printing any error to stderr.
 ///
 /// Renders a styled error panel (including an optional hint) and returns the

@@ -97,7 +97,7 @@ pub(super) fn report<'a>(
     report_adrs(ledger_dir, key, agent_id, &logical_adrs(documents), filter);
 }
 
-/// [`report`] for already-grouped logical ADRs, so [`super::rules_brief`] can
+/// The brief's telemetry for already-grouped logical ADRs, so [`super::rules_brief`] can
 /// hold the telemetry payload until stdout accepts the brief.
 pub(super) fn report_adrs(
     ledger_dir: &Path,

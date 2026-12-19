@@ -1573,6 +1573,7 @@ fn send_override_events(
 /// `"impl-check --claude-hook"` — both share this one wrapper rather than
 /// each hardcoding their own copy of the violation-event assembly above.
 #[cfg(feature = "telemetry")]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn send_hook_governance_events(
     command: &str,
     root: &Path,
@@ -1582,6 +1583,8 @@ pub(super) fn send_hook_governance_events(
     blocked: bool,
     // `(round_index, round_total)` for the `--claude-hook` revision loop.
     rounds: (u32, u32),
+    // 0, or the exit code of a reply that couldn't be written.
+    exit_code: i32,
 ) {
     let violations: Vec<(&str, &str, crate::api::types::PlanGovernanceDecision)> = verdicts
         .iter()
@@ -1594,15 +1597,14 @@ pub(super) fn send_hook_governance_events(
             )
         })
         .collect();
-    // The hook's own contract never returns a non-zero exit -- `exec()`
-    // always returns `Ok(())` after `exec_hook` -- so `exit_code` is always
-    // 0 here regardless of `decision`.
+    // A hook exits 0 whatever `decision` is, unless its line couldn't be
+    // written (`exit_code`, 5).
     send_governance_events(
         command,
         root,
         started_at,
         decision,
-        0,
+        exit_code,
         &violations,
         Some(rounds),
     );
@@ -2987,9 +2989,21 @@ pub(super) fn partial_coverage_note(
 /// either `--claude-hook` command, so "stdout is exactly one JSON object, or
 /// nothing" is enforceable by inspection rather than by discipline.
 pub(super) fn emit(json: String) -> Result<(), ActualError> {
+    // Unit tests read the line from `EMITTED`: a real write would bypass the
+    // test harness's capture and land in its output.
     #[cfg(test)]
-    tests::EMITTED.with(|cell| cell.borrow_mut().push(json.clone()));
+    {
+        tests::EMITTED.with(|cell| cell.borrow_mut().push(json));
+        Ok(())
+    }
+    #[cfg(not(test))]
     super::write_stdout(format_args!("{json}\n"))
+}
+
+/// The exit code a hook round's telemetry reports for its reply's write.
+#[cfg(feature = "telemetry")]
+fn written_exit(write_res: &Result<(), ActualError>) -> i32 {
+    write_res.as_ref().err().map_or(0, ActualError::exit_code)
 }
 
 /// Which runner judged a round, worded for its reply (see
@@ -3185,7 +3199,7 @@ pub(super) fn emit_status(host: HookHost, message: &str) -> Result<(), ActualErr
     Ok(())
 }
 
-/// Everything [`finish_hook`] needs from a `--claude-hook` command that is
+/// Everything [`finish_hook_checked`] needs from a `--claude-hook` command that is
 /// not the session or the pipeline's outcome. The two commands differ only in
 /// the values they put here — which artifact kind they judge, the label their
 /// telemetry carries, and where the artifact text came from — never in what
@@ -3605,6 +3619,7 @@ fn finish_verdicts(
                     &verdicts,
                     false,
                     (session.loop_state(kind).rounds, run.max_rounds),
+                    written_exit(&write_res),
                 );
                 return write_res;
             }
@@ -3714,6 +3729,7 @@ fn finish_verdicts(
             &verdicts,
             true,
             (session.loop_state(kind).rounds, run.max_rounds),
+            written_exit(&write_res),
         );
         return write_res;
     }
@@ -3819,6 +3835,7 @@ fn finish_verdicts(
             &verdicts,
             false,
             (session.loop_state(kind).rounds, run.max_rounds),
+            written_exit(&write_res),
         );
     }
     write_res
