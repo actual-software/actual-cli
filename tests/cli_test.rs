@@ -5261,18 +5261,6 @@ fn test_unwritable_stdout_exits_5_without_panicking() {
     for args in commands {
         for full_disk in [true, false] {
             let config_dir = tempfile::tempdir().unwrap();
-            let stdout = if full_disk {
-                Stdio::from(
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open("/dev/full")
-                        .unwrap(),
-                )
-            } else {
-                let (reader, writer) = std::io::pipe().unwrap();
-                drop(reader);
-                Stdio::from(writer)
-            };
             let out = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
                 .args(*args)
                 .current_dir(config_dir.path())
@@ -5281,7 +5269,7 @@ fn test_unwritable_stdout_exits_5_without_panicking() {
                 .env_remove("ACTUAL_TOKEN")
                 .env("ACTUAL_NO_TELEMETRY", "1")
                 .stdin(Stdio::null())
-                .stdout(stdout)
+                .stdout(unwritable_stdout(full_disk))
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -5298,5 +5286,334 @@ fn test_unwritable_stdout_exits_5_without_panicking() {
                 assert!(!stderr.contains("Error"), "{case}");
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn unwritable_stdout(full_disk: bool) -> std::process::Stdio {
+    use std::process::Stdio;
+
+    if full_disk {
+        Stdio::from(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+    } else {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        Stdio::from(writer)
+    }
+}
+
+/// #1183 slice 1: `impl-check`, `plan-check`, and `session summary` never
+/// panic when stdout is `/dev/full` or a closed pipe. Conflicts keep exit 1,
+/// not-checked runs keep exit 6, and conforming/informational writes exit 5.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_unwritable_stdout_checks_keep_verdict_exit_codes() {
+    use std::process::Stdio;
+
+    let fixture = GovernedPlanCheck::new("http://127.0.0.1:1");
+    let diff_file = fixture.repo.path().join("change.diff");
+    std::fs::write(
+        &diff_file,
+        "diff --git a/src/auth/tokens.rs b/src/auth/tokens.rs\n\
+         --- a/src/auth/tokens.rs\n\
+         +++ b/src/auth/tokens.rs\n\
+         @@ -1 +1 @@\n\
+         -fn sign() {}\n\
+         +fn sign() { let _alg = \"HS256\"; }\n",
+    )
+    .unwrap();
+    let empty_bin = tempfile::tempdir().unwrap();
+    let repo_str = fixture.repo.path().to_str().unwrap();
+    let diff_str = diff_file.to_str().unwrap();
+
+    // 1. No runner on PATH -> not_checked keeps exit 6 on both `/dev/full` and closed pipe.
+    for full_disk in [true, false] {
+        for args in [
+            vec![
+                "impl-check",
+                "--no-rank",
+                "--repo",
+                repo_str,
+                "--diff-file",
+                diff_str,
+            ],
+            vec![
+                "impl-check",
+                "--no-rank",
+                "--json",
+                "--repo",
+                repo_str,
+                "--diff-file",
+                diff_str,
+            ],
+            vec![
+                "plan-check",
+                "--no-rank",
+                "--repo",
+                repo_str,
+                "Sign access tokens with HS256 in src/auth/tokens.rs",
+            ],
+            vec![
+                "plan-check",
+                "--no-rank",
+                "--json",
+                "--repo",
+                repo_str,
+                "Sign access tokens with HS256 in src/auth/tokens.rs",
+            ],
+        ] {
+            let out = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
+                .args(&args)
+                .current_dir(fixture.repo.path())
+                .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
+                .env("ACTUAL_NO_TELEMETRY", "1")
+                .env("PATH", empty_bin.path())
+                .env_remove("ANTHROPIC_API_KEY")
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("CURSOR_API_KEY")
+                .stdin(Stdio::null())
+                .stdout(unwritable_stdout(full_disk))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let case = format!("not_checked {args:?} full_disk={full_disk}: {stderr}");
+            assert_eq!(out.status.code(), Some(6), "{case}");
+            assert!(!stderr.contains("panicked"), "{case}");
+        }
+    }
+
+    // 2. Conflict -> keeps exit 1 even when stdout cannot be written.
+    judge_finds_r_a_001_violated(&fixture.fake_claude);
+    for full_disk in [true, false] {
+        for args in [
+            vec![
+                "impl-check",
+                "--no-rank",
+                "--runner",
+                "claude-cli",
+                "--repo",
+                repo_str,
+                "--diff-file",
+                diff_str,
+            ],
+            vec![
+                "plan-check",
+                "--no-rank",
+                "--runner",
+                "claude-cli",
+                "--repo",
+                repo_str,
+                "Sign access tokens with HS256 in src/auth/tokens.rs",
+            ],
+        ] {
+            let out = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
+                .args(&args)
+                .current_dir(fixture.repo.path())
+                .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
+                .env("ACTUAL_NO_TELEMETRY", "1")
+                .env("CLAUDE_BINARY", &fixture.fake_claude)
+                .stdin(Stdio::null())
+                .stdout(unwritable_stdout(full_disk))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let case = format!("conflict {args:?} full_disk={full_disk}: {stderr}");
+            assert_eq!(out.status.code(), Some(1), "{case}");
+            assert!(!stderr.contains("panicked"), "{case}");
+        }
+    }
+
+    // 3. Conforming / selection-only / session summary -> exits 5 on unwritable stdout.
+    let conforming = r#"{"type":"result","subtype":"success","is_error":false,"structured_output":{"verdicts":[{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-001","verdict":"conforming","span":"RS256","reason":"uses RS256"},{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-002","verdict":"conforming","span":"","reason":"no logging"}]}}"#;
+    std::fs::write(
+        &fixture.fake_claude,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"auth\" ]; then printf '%s' '{{\"loggedIn\":true}}'; exit 0; fi\nprintf '%s' '{conforming}'\n"
+        ),
+    )
+    .unwrap();
+    for full_disk in [true, false] {
+        for args in [
+            vec![
+                "impl-check",
+                "--no-rank",
+                "--runner",
+                "claude-cli",
+                "--repo",
+                repo_str,
+                "--diff-file",
+                diff_str,
+            ],
+            vec![
+                "plan-check",
+                "--no-rank",
+                "--runner",
+                "claude-cli",
+                "--repo",
+                repo_str,
+                "Sign access tokens with RS256 in src/auth/tokens.rs",
+            ],
+            vec![
+                "session",
+                "summary",
+                "--session",
+                "sess-unwritable-1",
+                "--repo",
+                repo_str,
+                "--json",
+            ],
+        ] {
+            let out = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
+                .args(&args)
+                .current_dir(fixture.repo.path())
+                .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
+                .env("ACTUAL_NO_TELEMETRY", "1")
+                .env("CLAUDE_BINARY", &fixture.fake_claude)
+                .stdin(Stdio::null())
+                .stdout(unwritable_stdout(full_disk))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let case = format!("exit5 {args:?} full_disk={full_disk}: {stderr}");
+            assert_eq!(out.status.code(), Some(5), "{case}");
+            assert!(!stderr.contains("panicked"), "{case}");
+            if full_disk {
+                assert!(
+                    stderr.contains("couldn't write the output: the disk is full. Free up space"),
+                    "{case}"
+                );
+            } else {
+                assert!(!stderr.contains("Error"), "{case}");
+            }
+        }
+    }
+}
+
+/// #1183 slice 2: `rules` subcommands exit 5 without panicking on unwritable
+/// stdout, and `rules brief --claude-hook` only records a brief as delivered
+/// after stdout accepts it so the next read still receives the brief.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_unwritable_stdout_rules_and_brief_record_after_write() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let fixture = GovernedPlanCheck::new("http://127.0.0.1:1");
+    let target = fixture.repo.path().join("src/auth/tokens.rs");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "pub fn sign() {}\n").unwrap();
+    let repo_str = fixture.repo.path().to_str().unwrap();
+    let file_str = target.to_str().unwrap();
+
+    let eval_cases = fixture.repo.path().join("eval-cases.json");
+    std::fs::write(&eval_cases, "[]\n").unwrap();
+    let eval_str = eval_cases.to_str().unwrap();
+
+    for full_disk in [true, false] {
+        for args in [
+            vec!["rules", "ls", repo_str],
+            vec!["rules", "ls", "--json", repo_str],
+            vec!["rules", "index", repo_str],
+            vec!["rules", "select", "--repo", repo_str, "--file", file_str],
+            vec!["rules", "eval", "--repo", repo_str, "--golden", eval_str],
+            vec!["rules", "brief", "--repo", repo_str, "--file", file_str],
+        ] {
+            let out = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
+                .args(&args)
+                .current_dir(fixture.repo.path())
+                .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
+                .env("ACTUAL_NO_TELEMETRY", "1")
+                .stdin(Stdio::null())
+                .stdout(unwritable_stdout(full_disk))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let case = format!("rules {args:?} full_disk={full_disk}: {stderr}");
+            assert_eq!(out.status.code(), Some(5), "{case}");
+            assert!(!stderr.contains("panicked"), "{case}");
+            if full_disk {
+                assert!(
+                    stderr.contains("couldn't write the output: the disk is full. Free up space"),
+                    "{case}"
+                );
+            } else {
+                assert!(!stderr.contains("Error"), "{case}");
+            }
+        }
+    }
+
+    // Both `/dev/full` and a closed pipe on `rules brief --claude-hook` must
+    // exit 5 AND not mark the decision as already briefed, so a second run
+    // with working stdout delivers it.
+    for (idx, full_disk) in [false, true].into_iter().enumerate() {
+        let envelope = serde_json::json!({
+            "session_id": format!("sess-unwritable-brief-{idx}"),
+            "cwd": repo_str,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Read",
+            "tool_input": { "file_path": file_str }
+        })
+        .to_string();
+
+        let mut first = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
+            .args(["rules", "brief", "--claude-hook", "--repo", repo_str])
+            .current_dir(fixture.repo.path())
+            .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
+            .env("ACTUAL_NO_TELEMETRY", "1")
+            .stdin(Stdio::piped())
+            .stdout(unwritable_stdout(full_disk))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        first
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(envelope.as_bytes())
+            .unwrap();
+        let first_out = first.wait_with_output().unwrap();
+        let first_stderr = String::from_utf8_lossy(&first_out.stderr);
+        assert_eq!(
+            first_out.status.code(),
+            Some(5),
+            "full_disk={full_disk}: {first_stderr}"
+        );
+        assert!(
+            !first_stderr.contains("panicked"),
+            "full_disk={full_disk}: {first_stderr}"
+        );
+
+        let mut second = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
+            .args(["rules", "brief", "--claude-hook", "--repo", repo_str])
+            .current_dir(fixture.repo.path())
+            .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
+            .env("ACTUAL_NO_TELEMETRY", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        second
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(envelope.as_bytes())
+            .unwrap();
+        let second_out = second.wait_with_output().unwrap();
+        let second_stdout = String::from_utf8_lossy(&second_out.stdout);
+        let second_stderr = String::from_utf8_lossy(&second_out.stderr);
+        assert!(
+            second_out.status.success(),
+            "second run failed (full_disk={full_disk}): {second_stderr}"
+        );
+        assert!(
+            second_stdout.contains("R-A-001"),
+            "expected brief after unwritable stdout (full_disk={full_disk}), got stdout={second_stdout:?} stderr={second_stderr:?}"
+        );
     }
 }

@@ -43,11 +43,13 @@ fn exec_ls(args: &RulesLsArgs) -> Result<(), ActualError> {
     let report = load_rule_set(&root)?;
 
     if args.json {
-        println!("{}", render_json(&report, &root));
+        super::write_stdout(format_args!("{}\n", render_json(&report, &root)))
     } else {
-        println!("{}", render_panel(&report, term_size::terminal_width()));
+        super::write_stdout(format_args!(
+            "{}\n",
+            render_panel(&report, term_size::terminal_width())
+        ))
     }
-    Ok(())
 }
 
 /// `MUST 7 · SHOULD 1 · MAY 1`, listing only the levels the document uses so a

@@ -8,6 +8,7 @@ use crate::generation::format::{CURSOR_RULES_DIR, CURSOR_RULES_FILENAME};
 use crate::generation::OutputFormat;
 
 pub mod adr;
+#[deny(clippy::print_stdout)]
 mod adr_report;
 pub mod advisor;
 pub mod auth;
@@ -17,6 +18,7 @@ pub(crate) mod brief_memory;
 #[cfg(feature = "telemetry")]
 mod brief_telemetry;
 pub mod cache;
+#[deny(clippy::print_stdout)]
 pub(crate) mod check_engine;
 #[cfg(feature = "telemetry")]
 mod check_telemetry;
@@ -29,7 +31,9 @@ pub mod create_token;
 pub mod enforcement_log;
 pub(crate) mod governance_session;
 pub(crate) mod hook_host;
+#[deny(clippy::print_stdout)]
 pub mod impl_check;
+#[deny(clippy::print_stdout)]
 mod impl_check_hook;
 pub mod login;
 pub mod logout;
@@ -38,19 +42,26 @@ pub mod mint_token;
 pub mod models;
 #[cfg(feature = "telemetry")]
 mod override_telemetry;
+#[deny(clippy::print_stdout)]
 pub mod plan_check;
+#[deny(clippy::print_stdout)]
 mod plan_check_hook;
 pub mod plugin_update;
 pub mod repo;
 pub mod report_bug;
+#[deny(clippy::print_stdout)]
 pub mod rules;
+#[deny(clippy::print_stdout)]
 pub mod rules_brief;
+#[deny(clippy::print_stdout)]
 pub mod rules_rank;
+#[deny(clippy::print_stdout)]
 pub mod rules_scope;
 #[deny(clippy::print_stdout)]
 pub mod runners;
 pub mod self_update;
 pub mod session_end;
+#[deny(clippy::print_stdout)]
 pub mod session_summary;
 #[cfg(feature = "telemetry")]
 mod session_usage;

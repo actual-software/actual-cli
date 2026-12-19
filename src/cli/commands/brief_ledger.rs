@@ -213,18 +213,23 @@ pub fn load(dir: &Path, key: &LedgerKey<'_>) -> BriefLedger {
 }
 
 /// Add `decision_keys` to the record for `key`, with the `chars` of brief
-/// they arrived in, best effort.
+/// they arrived in and whether this reply exhausted the session budget, in one
+/// locked update, best effort.
 pub fn record_brief<'k>(
     dir: &Path,
     key: &LedgerKey<'_>,
     decision_keys: impl IntoIterator<Item = &'k str>,
     chars: usize,
+    budget_spent: bool,
 ) {
     update(dir, key, |ledger| {
         ledger
             .briefed
             .extend(decision_keys.into_iter().map(str::to_string));
         ledger.briefed_chars = ledger.briefed_chars.saturating_add(chars);
+        if budget_spent {
+            ledger.budget_spent = true;
+        }
     });
 }
 

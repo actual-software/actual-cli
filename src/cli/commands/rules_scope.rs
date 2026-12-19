@@ -46,14 +46,13 @@ pub fn exec_index(args: &RulesIndexArgs) -> Result<(), ActualError> {
     }
     let resolved = scope::resolve(&root, args.rebuild || args.clear)?;
     if args.json {
-        println!("{}", render_index_json(&resolved));
+        super::write_stdout(format_args!("{}\n", render_index_json(&resolved)))
     } else {
-        println!(
-            "{}",
+        super::write_stdout(format_args!(
+            "{}\n",
             render_index_panel(&resolved, &root, term_size::terminal_width())
-        );
+        ))
     }
-    Ok(())
 }
 
 /// Documents, globs and terms, plus the terms the corpus rendered worthless.
@@ -183,8 +182,8 @@ pub fn exec_select(args: &RulesSelectArgs) -> Result<(), ActualError> {
 
     if args.by_adr {
         let groups = resolved.index.search_adrs(&query, args.limit);
-        println!(
-            "{}",
+        return super::write_stdout(format_args!(
+            "{}\n",
             if args.json {
                 render_adr_json(&resolved.index, &query, &groups, args.limit, args.explain)
             } else {
@@ -197,8 +196,7 @@ pub fn exec_select(args: &RulesSelectArgs) -> Result<(), ActualError> {
                     term_size::terminal_width(),
                 )
             }
-        );
-        return Ok(());
+        ));
     }
 
     let run = run_selection(&resolved.index, &query, args)?;
@@ -211,13 +209,13 @@ pub fn exec_select(args: &RulesSelectArgs) -> Result<(), ActualError> {
     );
 
     if args.json {
-        println!(
-            "{}",
+        super::write_stdout(format_args!(
+            "{}\n",
             render_select_json(&resolved.index, &query, &run, args.explain)
-        );
+        ))
     } else {
-        println!(
-            "{}",
+        super::write_stdout(format_args!(
+            "{}\n",
             render_select_panel(
                 &resolved.index,
                 &query,
@@ -225,9 +223,8 @@ pub fn exec_select(args: &RulesSelectArgs) -> Result<(), ActualError> {
                 args.explain,
                 term_size::terminal_width(),
             )
-        );
+        ))
     }
-    Ok(())
 }
 
 #[derive(Serialize)]
@@ -989,14 +986,13 @@ pub fn exec_eval(args: &RulesEvalArgs) -> Result<(), ActualError> {
     }
 
     if args.json {
-        println!("{}", to_json(&comparison));
+        super::write_stdout(format_args!("{}\n", to_json(&comparison)))
     } else {
-        println!(
-            "{}",
+        super::write_stdout(format_args!(
+            "{}\n",
             render_eval_panel(&comparison, term_size::terminal_width())
-        );
+        ))
     }
-    Ok(())
 }
 
 /// Apply `--ablate` switches to the default weights.

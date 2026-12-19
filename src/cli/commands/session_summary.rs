@@ -105,13 +105,10 @@ pub fn exec(args: &SessionArgs) -> Result<(), ActualError> {
 
 fn exec_summary(args: &SessionSummaryArgs) -> Result<(), ActualError> {
     if args.claude_hook {
-        emit(hook_line(&rules_brief::read_stdin(), args));
-        // Always `Ok`: see the fail-open note in the module docs.
-        return Ok(());
+        return emit(hook_line(&rules_brief::read_stdin(), args));
     }
     if args.codex_hook {
-        emit(hook_line(&rules_brief::read_stdin(), args).map(|line| codex_reply(&line)));
-        return Ok(());
+        return emit(hook_line(&rules_brief::read_stdin(), args).map(|line| codex_reply(&line)));
     }
     let Some(session_id) = args.session.as_deref() else {
         return Err(ActualError::ConfigError(
@@ -119,8 +116,7 @@ fn exec_summary(args: &SessionSummaryArgs) -> Result<(), ActualError> {
                 .to_string(),
         ));
     };
-    emit(direct_output(session_id, args)?);
-    Ok(())
+    emit(direct_output(session_id, args)?)
 }
 
 /// The line as a Codex `Stop` hook reply. Codex reads a `Stop` hook's stdout
@@ -133,10 +129,11 @@ fn codex_reply(line: &str) -> String {
 
 /// Print the line, or nothing. Split out so the decision to stay silent is
 /// testable without a process boundary.
-fn emit(line: Option<String>) {
+fn emit(line: Option<String>) -> Result<(), ActualError> {
     if let Some(line) = line {
-        println!("{line}");
+        super::write_stdout(format_args!("{line}\n"))?;
     }
+    Ok(())
 }
 
 /// The hook's line for one `Stop` envelope, or `None` for silence. Every
@@ -1525,7 +1522,7 @@ mod tests {
 
     #[test]
     fn test_emit_prints_a_line_or_nothing() {
-        emit(Some("Actual AI: 1 of 1 ADR added to context".to_string()));
-        emit(None);
+        emit(Some("Actual AI: 1 of 1 ADR added to context".to_string())).unwrap();
+        emit(None).unwrap();
     }
 }

@@ -86,9 +86,9 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::args::ImplCheckArgs;
 use crate::cli::commands::check_engine::{
-    self, capped_read, check_json, deny_summary, direct_decision, emit, emit_status, finish_hook,
-    record_direct_round, record_not_checked, render_panel, run_pipeline, run_pipeline_filtered,
-    HookRun, Outcome,
+    self, capped_read, check_json, deny_summary, direct_decision, emit, emit_status,
+    finish_hook_checked, record_direct_round, record_not_checked, render_panel, run_pipeline,
+    run_pipeline_filtered, HookRun, Outcome,
 };
 use crate::cli::commands::codex_rollout;
 use crate::cli::commands::governance_session::{self, GovernanceSession, TurnStart};
@@ -133,8 +133,7 @@ impl ImplCheckArgs {
 
 pub fn exec(args: &ImplCheckArgs) -> Result<(), ActualError> {
     if let Some(host) = HookHost::select(args.claude_hook, args.codex_hook) {
-        exec_hook(args, host);
-        return Ok(());
+        return exec_hook(args, host);
     }
     exec_direct(args)
 }
@@ -151,15 +150,16 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
         Err(e) => return Err(e),
     };
     if diff.text.trim().is_empty() {
-        print_nothing_to_check(args.json, &diff);
+        let write_res = print_nothing_to_check(args.json, &diff);
         // A change made only of left-out files is one nobody judged; an empty
         // one has nothing to judge, which fails only under `--strict`.
         // `--selection-only` never judges, so it keeps exit 0.
-        return if !args.selection_only && (args.strict || !diff.left_out().is_empty()) {
+        let result = if !args.selection_only && (args.strict || !diff.left_out().is_empty()) {
             Err(ActualError::Reported(check_engine::NOT_CHECKED_EXIT))
         } else {
             Ok(())
         };
+        return result.and(write_res);
     }
     let note = skipped_note(&diff);
     let diff_text = std::mem::take(&mut diff.text);
@@ -177,9 +177,9 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
             ArtifactKind::Diff,
             !args.no_rank,
         )?;
-        println!("{report}");
+        super::write_stdout(format_args!("{report}\n"))?;
         if let Some(note) = &note {
-            println!("{note}");
+            super::write_stdout(format_args!("{note}\n"))?;
         }
         return Ok(());
     }
@@ -198,7 +198,7 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     )?;
 
     let width = term_size::terminal_width();
-    if args.json {
+    let write_res = if args.json {
         let report = ImplJson {
             check: check_json(&outcome, ArtifactKind::Diff).locate(
                 &rules_dir,
@@ -212,20 +212,24 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
             coverage: matches!(outcome, Outcome::Verdicts { .. })
                 .then(|| diff.coverage(&diff_text)),
         };
-        println!(
-            "{}",
+        super::write_stdout(format_args!(
+            "{}\n",
             serde_json::to_string_pretty(&report)
                 .expect("impl check report is serializable — this is a programmer error")
-        );
+        ))
     } else {
-        println!(
-            "{}",
+        super::write_stdout(format_args!(
+            "{}\n",
             render_panel(&outcome, &diff_text, &rules_dir, width, ArtifactKind::Diff)
-        );
-        if let Some(note) = &note {
-            println!("{note}");
-        }
-    }
+        ))
+        .and_then(|()| {
+            if let Some(note) = &note {
+                super::write_stdout(format_args!("{note}\n"))
+            } else {
+                Ok(())
+            }
+        })
+    };
 
     let result = if let Outcome::Verdicts { verdicts, .. } = &outcome {
         let conflicts: Vec<&CheckedRule> = verdicts.iter().filter(|v| v.verdict.blocks()).collect();
@@ -237,7 +241,9 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     } else {
         Ok(())
     };
-    let result = result.and_then(|()| check_engine::direct_exit(&outcome, args.strict));
+    let result = result
+        .and_then(|()| check_engine::direct_exit(&outcome, args.strict))
+        .and(write_res);
 
     // Same reasoning as `plan_check::exec_direct`'s identical block: only
     // `Outcome::Verdicts` is a real governance decision, and
@@ -295,7 +301,7 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
 /// [`check_engine::NOT_CHECKED_EXIT`] rather than a conflict's 1.
 fn diff_unreadable(json: bool, error: &ActualError) -> Result<(), ActualError> {
     if json {
-        println!("{}", diff_unreadable_report(error));
+        let _ = super::write_stdout(format_args!("{}\n", diff_unreadable_report(error)));
     } else {
         eprintln!(
             "{}",
@@ -348,10 +354,9 @@ fn not_checked_report(diff: &Diff) -> serde_json::Value {
 /// the module doc), just a clean, exit-0 report distinct from
 /// `Outcome::NothingApplies` (which means "rules exist, but none apply to
 /// this material" — a different fact than "there is no material at all").
-fn print_nothing_to_check(json: bool, diff: &Diff) {
+fn print_nothing_to_check(json: bool, diff: &Diff) -> Result<(), ActualError> {
     if json {
-        println!("{}", not_checked_report(diff));
-        return;
+        return super::write_stdout(format_args!("{}\n", not_checked_report(diff)));
     }
     let width = term_size::terminal_width();
     let panel = crate::cli::ui::panel::Panel::titled("Implementation check").separator();
@@ -359,7 +364,7 @@ fn print_nothing_to_check(json: bool, diff: &Diff) {
         Some(note) => panel.wrapped(&note),
         None => panel.line("Nothing to check: the diff is empty."),
     };
-    println!("{}", panel.render(width));
+    super::write_stdout(format_args!("{}\n", panel.render(width)))
 }
 
 /// Direct mode's `--json`: the check, and beside it what the diff left out
@@ -1148,34 +1153,37 @@ fn git_ok(root: &Path, index: Option<&Path>, args: &[&str], what: &str) -> Resul
 ///
 /// See `plan_check::exec_hook`'s own doc comment for why this is kept to one
 /// fallible line: the same real-stdin-in-a-test-harness hazard applies here.
-fn exec_hook(args: &ImplCheckArgs, host: HookHost) {
+fn exec_hook(args: &ImplCheckArgs, host: HookHost) -> Result<(), ActualError> {
     let raw = match capped_read(std::io::stdin(), "the hook payload") {
         Ok(text) => text,
         Err(_) => {
-            emit(host.notice("impl-check could not read the hook payload on stdin"));
-            return;
+            return emit(host.notice("impl-check could not read the hook payload on stdin"));
         }
     };
-    exec_hook_with(args, host, &raw);
+    exec_hook_checked(args, host, &raw)
+}
+
+#[cfg(test)]
+fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
+    exec_hook_checked(args, host, raw).unwrap();
 }
 
 /// Run the `--claude-hook` path against an already-read payload.
 ///
 /// Only resolving the diff and running the pipeline live here; everything
 /// after the pipeline's outcome (session bookkeeping, deny, round limit,
-/// notices, telemetry) is `check_engine::finish_hook`, shared with
+/// notices, telemetry) is `check_engine::finish_hook_checked`, shared with
 /// `plan-check` so the two gates cannot drift.
 ///
-/// INVARIANT: same as `plan_check::exec_hook_with` — every fallible step
+/// INVARIANT: same as `plan_check::exec_hook_checked` — every fallible step
 /// below is matched explicitly and turned into a fail-open notice (or, for a
-/// real violation, a deny) rather than propagating an error, so this
-/// function never reaches an ordinary nonzero exit on its own.
-fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
+/// real violation, a deny) rather than propagating an error, except an
+/// unwritable stdout (`IoError`, exit 5).
+fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<(), ActualError> {
     let envelope: HookEnvelope = match serde_json::from_str(raw) {
         Ok(envelope) => envelope,
         Err(_) => {
-            emit(host.notice("impl-check could not parse the hook payload as JSON"));
-            return;
+            return emit(host.notice("impl-check could not parse the hook payload as JSON"));
         }
     };
     // Codex runs `UserPromptSubmit` and tool hooks inside spawned subagents
@@ -1192,23 +1200,23 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     if host == HookHost::Codex && envelope.is_picker_answer() {
         if !from_subagent {
             if let Some(reply) = codex_answer(args, &envelope) {
-                emit(reply);
+                return emit(reply);
             }
         }
-        return;
+        return Ok(());
     }
     if envelope.is_turn_start() {
         if from_subagent {
-            return;
+            return Ok(());
         }
         record_turn_start(args, &envelope);
         start_prompt_rank(args, host, &envelope);
         if host == HookHost::Codex {
             if let Some(reply) = codex_turn_start_reply(args, &envelope) {
-                emit(reply);
+                return emit(reply);
             }
         }
-        return;
+        return Ok(());
     }
     // A Codex Plan-mode turn makes no edits, and its `Stop` belongs to the
     // plan gate. An unknown mode still runs the check: skipping it would let
@@ -1218,7 +1226,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
         HookHost::Claude => codex_rollout::TurnFacts::default(),
     };
     if facts.plan_mode == Some(true) {
-        return;
+        return Ok(());
     }
 
     let root = repo_root(args.repo.as_ref());
@@ -1255,11 +1263,10 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
         Ok(diff) => diff.fit_parts(args.parts_allowed()),
         Err(e) => {
             record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
-            emit(host.notice(&format!(
+            return emit(host.notice(&format!(
                 "impl-check could not read the working-tree diff in {}: {e}",
                 root.display()
             )));
-            return;
         }
     };
     // A turn whose commits can't be told from other history is checked on
@@ -1274,10 +1281,9 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     if diff_text.trim().is_empty() {
         if let Some(note) = &note {
             record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
-            emit(host.notice(note));
-            return;
+            return emit(host.notice(note));
         }
-        emit_status(
+        return emit_status(
             host,
             if base.is_some() {
                 "impl-check found no diff to check (nothing has changed since this turn started and there are no untracked files)."
@@ -1285,10 +1291,9 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
                 "impl-check found no diff to check (working tree matches HEAD and there are no untracked files)."
             },
         );
-        return;
     }
     if super::adr_report::settled(&session, &diff_digest) {
-        return;
+        return Ok(());
     }
     // Rules are judged, cleared and asked about against the text the judge
     // reads; `diff_digest` also covers what was left out, so it tells turns
@@ -1312,8 +1317,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
         &session,
         &text_digest,
     ) {
-        emit(reply);
-        return;
+        return emit(reply);
     }
 
     #[cfg(feature = "telemetry")]
@@ -1335,11 +1339,10 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
         Ok(run) => run,
         Err(e) => {
             record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
-            emit(host.notice(&format!(
+            return emit(host.notice(&format!(
                 "impl-check could not read {}: {e}",
                 rules_dir.display()
             )));
-            return;
         }
     };
 
@@ -1364,7 +1367,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
         .as_ref()
         .filter(|start| base.as_deref() == Some(start.head.as_str()))
         .map(|start| start.file_digests.clone());
-    finish_hook(
+    finish_hook_checked(
         &HookRun {
             host,
             kind: ArtifactKind::Diff,
@@ -1392,7 +1395,7 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
         },
         &mut session,
         outcome,
-    );
+    )
 }
 
 /// What the rollout says about the turn a Codex `Stop` envelope ends: its
@@ -4876,8 +4879,9 @@ mod tests {
         args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
         let raw = serde_json::json!({"session_id": "sess-impl-telemetry-1"}).to_string();
 
-        let events =
-            with_captured_plan_governance_events(|| exec_hook_with(&args, HookHost::Claude, &raw));
+        let events = with_captured_plan_governance_events(|| {
+            exec_hook_with(&args, HookHost::Claude, &raw);
+        });
 
         let completed = events
             .iter()
@@ -4982,8 +4986,9 @@ mod tests {
         };
         take_captured();
 
-        let governance =
-            with_captured_plan_governance_events(|| exec_hook_with(&args, HookHost::Claude, &raw));
+        let governance = with_captured_plan_governance_events(|| {
+            exec_hook_with(&args, HookHost::Claude, &raw);
+        });
 
         let records = take_captured();
         assert_eq!(
@@ -5027,8 +5032,9 @@ mod tests {
         assert_eq!(attribute(&records[2], "actual.gate.outcome"), "breached");
         assert_eq!(attribute(&records[2], "actual.gate.type"), "implementation");
 
-        let governance =
-            with_captured_plan_governance_events(|| exec_hook_with(&args, HookHost::Claude, &raw));
+        let governance = with_captured_plan_governance_events(|| {
+            exec_hook_with(&args, HookHost::Claude, &raw);
+        });
         let session =
             governance_session::load("sess-impl-otlp-1", &crate::rules::rules_dir(repo.path()));
         assert_eq!(session.diff.rounds, 2, "the next Stop was judged too");

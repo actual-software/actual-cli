@@ -86,6 +86,7 @@ pub(super) fn group_headers<'a>(headers: impl IntoIterator<Item = &'a AdrMeta>) 
 /// after the brief's [`otlp::FILTER_EVALUATED`] record for the selection
 /// `filter` accounts for. A brief that adds no ADR sends neither.
 /// Best-effort and silent, like the brief itself.
+#[cfg(test)]
 pub(super) fn report<'a>(
     ledger_dir: &Path,
     key: &LedgerKey<'_>,
@@ -93,10 +94,21 @@ pub(super) fn report<'a>(
     documents: impl IntoIterator<Item = &'a RuleDocument>,
     filter: &FilterTally,
 ) {
+    report_adrs(ledger_dir, key, agent_id, &logical_adrs(documents), filter);
+}
+
+/// [`report`] for already-grouped logical ADRs, so [`super::rules_brief`] can
+/// hold the telemetry payload until stdout accepts the brief.
+pub(super) fn report_adrs(
+    ledger_dir: &Path,
+    key: &LedgerKey<'_>,
+    agent_id: Option<&str>,
+    adrs: &[BriefedAdr],
+    filter: &FilterTally,
+) {
     let Some(destination) = Destination::resolve() else {
         return;
     };
-    let adrs = logical_adrs(documents);
     if adrs.is_empty() {
         return;
     }

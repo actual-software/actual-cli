@@ -152,7 +152,7 @@ use serde::Serialize;
 use crate::cli::args::PlanCheckArgs;
 use crate::cli::commands::brief_ledger::{self, LedgerKey};
 use crate::cli::commands::check_engine::{
-    self, capped_read, check_json, deny_summary, direct_decision, emit, finish_hook,
+    self, capped_read, check_json, deny_summary, direct_decision, emit, finish_hook_checked,
     record_direct_round, record_not_checked, render_panel, run_pipeline, run_pipeline_filtered,
     CheckJson, HookRun, Outcome,
 };
@@ -177,8 +177,7 @@ pub(super) fn repo_root(explicit: Option<&PathBuf>) -> PathBuf {
 
 pub fn exec(args: &PlanCheckArgs) -> Result<(), ActualError> {
     if let Some(host) = HookHost::select(args.claude_hook, args.codex_hook) {
-        exec_hook(args, host);
-        return Ok(());
+        return exec_hook(args, host);
     }
     exec_direct(args)
 }
@@ -202,8 +201,7 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
             crate::rules::check::ArtifactKind::Plan,
             !args.no_rank,
         )?;
-        println!("{report}");
-        return Ok(());
+        return super::write_stdout(format_args!("{report}\n"));
     }
 
     // The pass the hook runs before its judge, reported by `--json` and noted
@@ -227,12 +225,12 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
     )?;
 
     let width = term_size::terminal_width();
-    if args.json {
+    let write_res = if args.json {
         let check = check_json(&outcome, ArtifactKind::Plan).locate(&rules_dir, &root, None);
-        println!("{}", plan_json(check, folders.as_ref()));
+        super::write_stdout(format_args!("{}\n", plan_json(check, folders.as_ref())))
     } else {
-        println!(
-            "{}",
+        super::write_stdout(format_args!(
+            "{}\n",
             render_panel(
                 &outcome,
                 &plan_text,
@@ -240,8 +238,8 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
                 width,
                 crate::rules::check::ArtifactKind::Plan,
             )
-        );
-    }
+        ))
+    };
 
     let result = if let Outcome::Verdicts { verdicts, .. } = &outcome {
         let conflicts: Vec<&CheckedRule> = verdicts.iter().filter(|v| v.verdict.blocks()).collect();
@@ -253,7 +251,9 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
     } else {
         Ok(())
     };
-    let result = result.and_then(|()| check_engine::direct_exit(&outcome, args.strict));
+    let result = result
+        .and_then(|()| check_engine::direct_exit(&outcome, args.strict))
+        .and(write_res);
 
     // Only recorded and emitted when the pipeline actually reached a verdict -- the
     // other `Outcome` variants are "could not check" infra states, not
@@ -348,7 +348,7 @@ fn resolve_direct_plan(args: &PlanCheckArgs) -> Result<String, ActualError> {
 /// which takes the bytes as a plain `&str` and is exercised directly; this
 /// wrapper itself is covered by a subprocess test in `tests/cli_test.rs`,
 /// which controls stdin safely because it drives a separate process.
-fn exec_hook(args: &PlanCheckArgs, host: HookHost) {
+fn exec_hook(args: &PlanCheckArgs, host: HookHost) -> Result<(), ActualError> {
     // Capped via `capped_read`, same as `resolve_direct_plan`'s reads: an
     // over-long, non-UTF8, or outright unreadable payload all collapse to
     // the same fail-open notice here -- unlike direct mode, this path has no
@@ -357,42 +357,42 @@ fn exec_hook(args: &PlanCheckArgs, host: HookHost) {
     let raw = match capped_read(std::io::stdin(), "the hook payload") {
         Ok(text) => text,
         Err(_) => {
-            emit(host.notice("plan-check could not read the hook payload on stdin"));
-            return;
+            return emit(host.notice("plan-check could not read the hook payload on stdin"));
         }
     };
-    exec_hook_with(args, host, &raw);
+    exec_hook_checked(args, host, &raw)
+}
+
+#[cfg(test)]
+fn exec_hook_with(args: &PlanCheckArgs, host: HookHost, raw: &str) {
+    exec_hook_checked(args, host, raw).unwrap();
 }
 
 /// Run the `--claude-hook` path against an already-read payload.
 ///
 /// Resolving the plan and running the pipeline live here; everything after
 /// the pipeline's outcome (session bookkeeping, deny, round limit, notices,
-/// telemetry) is `check_engine::finish_hook`, shared with `impl-check`.
+/// telemetry) is `check_engine::finish_hook_checked`, shared with `impl-check`.
 ///
 /// INVARIANT: [`exec`] always sees this path complete normally — every
 /// fallible step below is matched explicitly and turned into a fail-open
 /// notice (or, for a real violation, a deny) rather than propagating an
-/// error, so this function has no path that reaches an ordinary nonzero
-/// exit. The only way [`exec`] could surface one from this path is an actual
-/// Rust panic, which this function's own logic never triggers.
-fn exec_hook_with(args: &PlanCheckArgs, host: HookHost, raw: &str) {
+/// error, except an unwritable stdout (`IoError`, exit 5).
+fn exec_hook_checked(args: &PlanCheckArgs, host: HookHost, raw: &str) -> Result<(), ActualError> {
     let envelope: HookEnvelope = match serde_json::from_str(raw) {
         Ok(envelope) => envelope,
         Err(_) => {
-            emit(host.notice("plan-check could not parse the hook payload as JSON"));
-            return;
+            return emit(host.notice("plan-check could not parse the hook payload as JSON"));
         }
     };
 
     let (plan_text, picker_available) = match host {
         HookHost::Claude => {
             let Some((plan_text, _source)) = plan_check_hook::resolve_plan(&envelope) else {
-                emit(host.notice(
+                return emit(host.notice(
                     "plan-check found no plan text to check (no tool_input.plan, no readable \
                      planFilePath, and no plan_mode attachment in the transcript)",
                 ));
-                return;
             };
             (plan_text, false)
         }
@@ -400,7 +400,7 @@ fn exec_hook_with(args: &PlanCheckArgs, host: HookHost, raw: &str) {
         // mode, or proposed no plan, is the common case and says nothing.
         HookHost::Codex => match codex_plan(&envelope) {
             Some(found) => found,
-            None => return,
+            None => return Ok(()),
         },
     };
 
@@ -436,8 +436,7 @@ fn exec_hook_with(args: &PlanCheckArgs, host: HookHost, raw: &str) {
         &session,
         &plan_digest,
     ) {
-        emit(reply);
-        return;
+        return emit(reply);
     }
 
     // Noted before the judge runs, so a judge that outlasts the hook's
@@ -467,15 +466,14 @@ fn exec_hook_with(args: &PlanCheckArgs, host: HookHost, raw: &str) {
             // Counted as not checked, as `impl_check` does, so the session
             // summary doesn't read as if this round ran (#1110).
             record_not_checked(session_id, &rules_dir, ArtifactKind::Plan);
-            emit(host.notice(&format!(
+            return emit(host.notice(&format!(
                 "plan-check could not read {}: {e}",
                 rules_dir.display()
             )));
-            return;
         }
     };
 
-    finish_hook(
+    finish_hook_checked(
         &HookRun {
             host,
             kind: ArtifactKind::Plan,
@@ -503,7 +501,7 @@ fn exec_hook_with(args: &PlanCheckArgs, host: HookHost, raw: &str) {
         },
         &mut session,
         outcome,
-    );
+    )
 }
 
 /// The plan a Codex `Stop` envelope's turn proposed, when that turn ran in
@@ -1651,8 +1649,9 @@ mod tests {
         let raw = serde_json::json!({"tool_input": {"plan": "Sign access tokens with RS256"}})
             .to_string();
 
-        let events =
-            with_captured_plan_governance_events(|| exec_hook_with(&args, HookHost::Claude, &raw));
+        let events = with_captured_plan_governance_events(|| {
+            exec_hook_with(&args, HookHost::Claude, &raw);
+        });
 
         let names: Vec<_> = events.iter().map(|e| e.event).collect();
         assert!(
@@ -1754,8 +1753,9 @@ mod tests {
         .to_string();
         take_captured();
 
-        let governance =
-            with_captured_plan_governance_events(|| exec_hook_with(&args, HookHost::Claude, &raw));
+        let governance = with_captured_plan_governance_events(|| {
+            exec_hook_with(&args, HookHost::Claude, &raw);
+        });
 
         let records = take_captured();
         let events: Vec<&str> = records
@@ -2051,8 +2051,9 @@ mod tests {
         let raw = serde_json::json!({"tool_input": {"plan": "Sign access tokens with RS256"}})
             .to_string();
 
-        let events =
-            with_captured_plan_governance_events(|| exec_hook_with(&args, HookHost::Claude, &raw));
+        let events = with_captured_plan_governance_events(|| {
+            exec_hook_with(&args, HookHost::Claude, &raw);
+        });
 
         let completed = events
             .iter()
@@ -2365,8 +2366,9 @@ mod tests {
         // Round 1: normal deny, not under test here.
         exec_hook_with(&args, HookHost::Claude, &raw);
         // Round 2: round limit exceeded -> pass, `warn` not `block`.
-        let events =
-            with_captured_plan_governance_events(|| exec_hook_with(&args, HookHost::Claude, &raw));
+        let events = with_captured_plan_governance_events(|| {
+            exec_hook_with(&args, HookHost::Claude, &raw);
+        });
 
         let completed = events
             .iter()
