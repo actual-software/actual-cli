@@ -51,6 +51,9 @@ pub(super) fn markdown(report: &Value) -> String {
 
     if status == "not_checked" {
         if let Some(detail) = str_field(report, "detail") {
+            // A runner's error can span lines and end in an empty `stderr:`.
+            let detail = one_line(detail);
+            let detail = detail.strip_suffix(" stderr:").unwrap_or(&detail);
             out.push_str(&format!("{}\n\n", sentence(&escape(detail))));
         }
     } else {
@@ -143,7 +146,7 @@ fn headline(status: &str, conflicts: usize, decisions: usize) -> String {
         ),
         "requires_decision" => format!(
             "⚠️ The change replaces {} and needs a person to decide.",
-            count(decisions, "decision", "decisions")
+            count(decisions, "rule", "rules")
         ),
         "conforming" => "✅ The change conforms to the architecture rules that apply.".to_string(),
         _ => "⏭️ The change wasn't checked.".to_string(),
@@ -249,14 +252,36 @@ fn one_line(text: &str) -> String {
 /// characters that start markup or HTML are backslash-escaped or written as
 /// entities, so a rule or a judge's reason can't format, link or embed
 /// anything.
+///
+/// GitHub also links text no escape reaches: `@login` mentions (and
+/// notifies), and `#12`, `GH-12` and `owner/repo#12` become issue links even
+/// as `\#12`. A zero-width space after the `@`, `#` or `GH-` breaks each of
+/// those, and a backslash before the `:` of `://` or the `.` of `www.` stops a
+/// bare URL from becoming a link.
 fn escape(text: &str) -> String {
+    const ZWSP: char = '\u{200B}';
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    for (i, c) in text.char_indices() {
+        let rest = &text[i + c.len_utf8()..];
         match c {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '&' => out.push_str("&amp;"),
-            '\\' | '`' | '*' | '_' | '[' | ']' | '#' | '|' | '~' | '!' => {
+            '#' => {
+                out.push_str("\\#");
+                out.push(ZWSP);
+            }
+            '@' => {
+                out.push('@');
+                out.push(ZWSP);
+            }
+            '-' if ends_with_ignore_case(&out, "gh") => {
+                out.push('-');
+                out.push(ZWSP);
+            }
+            ':' if rest.starts_with("//") => out.push_str("\\:"),
+            '.' if ends_with_ignore_case(&out, "www") => out.push_str("\\."),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '|' | '~' | '!' => {
                 out.push('\\');
                 out.push(c);
             }
@@ -264,6 +289,12 @@ fn escape(text: &str) -> String {
         }
     }
     out
+}
+
+fn ends_with_ignore_case(text: &str, suffix: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= suffix.len()
+        && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 /// Text for a table cell: one line, as [`prose`], with no `|` that could end
@@ -445,8 +476,15 @@ mod tests {
         let mut report = conflict();
         report["status"] = json!("requires_decision");
         report["verdicts"][0]["verdict"] = json!("requires_decision");
+        report["verdicts"][1]["doc_slug"] = json!("use-postgres");
+        report["verdicts"][1]["verdict"] = json!("requires_decision");
+        report["documents_selected"] = json!(1);
         let md = markdown(&report);
-        assert!(md.contains("⚠️ The change replaces 1 decision and needs a person to decide."));
+        // Two rules from one decision: the headline counts rules.
+        assert!(
+            md.contains("⚠️ The change replaces 2 rules and needs a person to decide."),
+            "{md}"
+        );
         assert!(md.contains("### Needs a decision"));
         assert!(!md.contains("### Conflicts"));
     }
@@ -494,12 +532,51 @@ mod tests {
         report["verdicts"][1]["statement"] = json!("a | b");
         let md = markdown(&report);
         assert!(!md.contains("<img"), "{md}");
-        assert!(md.contains("\\[here\\](https://evil.example) &lt;img"));
+        assert!(md.contains("\\[here\\](https\\://evil.example) &lt;img"));
         assert!(!md.contains("](javascript:"));
         assert!(md.contains("#### `use-postgres/1`: Store state in Postgres\n"));
         // The quote's own ``` can't close its fence, so the script stays inside it.
         assert!(md.contains("````text\n```\n</details><script>x</script>\n```\n````"));
         assert!(md.contains("| a \\| b |"));
+    }
+
+    #[test]
+    fn text_from_the_change_cannot_mention_people_or_link_issues_or_urls() {
+        // GitHub links these even when backslash-escaped; each must come out
+        // broken by a zero-width space or an escaped `:` or `.`.
+        let md = escape(
+            "cc @backlineint @actual-software/maintainers, fixes #1 and gh-2, \
+             also actual-software/actual-cli#1186, see https://evil.example and www.evil.example",
+        );
+        for live in [
+            "@backlineint",
+            "@actual-software",
+            "#1",
+            "gh-2",
+            "cli#1186",
+            "https://",
+            "www.",
+        ] {
+            assert!(!md.contains(live), "{live} stays live in {md}");
+        }
+        assert!(md.contains("@\u{200B}backlineint"), "{md}");
+        assert!(md.contains("\\#\u{200B}1 "), "{md}");
+        assert!(md.contains("https\\://evil.example"), "{md}");
+        // Ordinary hyphens, colons and dots are left alone.
+        assert_eq!(escape("a-b c: d.e"), "a-b c: d.e");
+    }
+
+    #[test]
+    fn a_runners_multi_line_error_reads_as_one_sentence() {
+        let md = markdown(&json!({
+            "status": "not_checked",
+            "reason": "check_failed",
+            "detail": "Runner failed: Claude Code exited without producing a result\nstderr: ",
+        }));
+        assert!(
+            md.contains("\nRunner failed: Claude Code exited without producing a result.\n"),
+            "{md}"
+        );
     }
 
     #[test]
