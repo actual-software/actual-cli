@@ -1,6 +1,6 @@
 # Judge corpus
 
-Cases for `scripts/judge-eval.sh`, which runs the conformance judge behind
+Cases for `evals/judge-eval.sh`, which runs the conformance judge behind
 `plan-check` and `impl-check` on each one several times with a chosen runner.
 
 Each case is a folder: `rules/` (the rule files the judge reads), `change.diff`

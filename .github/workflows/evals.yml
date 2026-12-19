@@ -6,6 +6,7 @@ on:
     paths:
       - "evals/**"
       - "tests/fixtures/scope_corpus/**"
+      - "tests/fixtures/judge_corpus/**"
       - ".github/workflows/evals.yml"
 
 permissions: {}
