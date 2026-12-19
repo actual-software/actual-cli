@@ -464,6 +464,7 @@ impl ActualError {
 /// limit(ed)" (as the API runners word it after their retries) or "hit your
 /// limit" (Claude Code at its plan's cap). A bare "429" isn't enough, since a
 /// path or an id can hold it.
+/// evals/judge-eval.sh keeps a copy of these phrases.
 pub(crate) fn names_rate_limit(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     [
