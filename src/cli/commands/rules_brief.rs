@@ -3311,6 +3311,7 @@ mod tests {
         let buckets = [
             "inactive",
             "excluded_path",
+            "excluded_language",
             "no_match",
             "below_floor",
             "capped",

@@ -28,7 +28,7 @@ use crate::rules::scope::{
     eval::{CaseResult, EvaluationReport, GoldenCase, Scores},
     index::{AdrGroup, Field, Match, Query, ScopeIndex, Weights},
     select::{self, Selection, Stage2},
-    IndexSource, ResolvedIndex,
+    IndexSource, PlanLanguages, ResolvedIndex,
 };
 
 fn repo_root(explicit: Option<&PathBuf>) -> PathBuf {
@@ -175,9 +175,7 @@ pub fn exec_select(args: &RulesSelectArgs) -> Result<(), ActualError> {
     let root = repo_root(args.repo.as_ref());
     let min_score = min_score(args, &root)?;
     let resolved = scope::resolve(&root, args.rebuild)?;
-    let query = Query::new(args.plan.join(" "))
-        .with_paths(args.files.clone())
-        .with_min_score(min_score);
+    let query = select_query(args, min_score);
     #[cfg(feature = "telemetry")]
     let started = std::time::Instant::now();
 
@@ -230,10 +228,21 @@ pub fn exec_select(args: &RulesSelectArgs) -> Result<(), ActualError> {
     Ok(())
 }
 
+/// The query `rules select` runs: the plan, the `--file` paths, the floor, and
+/// the plan's languages, as `plan-check` reads them.
+fn select_query(args: &RulesSelectArgs, min_score: f64) -> Query {
+    Query::new(args.plan.join(" "))
+        .with_paths(args.files.clone())
+        .with_min_score(min_score)
+        .with_plan_languages()
+}
+
 #[derive(Serialize)]
 struct JsonAdrSelection<'a> {
     plan: &'a str,
     paths: Vec<String>,
+    /// The plan's languages, which leave out rules written for others.
+    languages: &'a PlanLanguages,
     indexed_documents: usize,
     /// Counted in decisions, not documents, under `--by-adr`.
     limit: usize,
@@ -271,6 +280,7 @@ fn render_adr_json(
     to_json(&JsonAdrSelection {
         plan: &query.text,
         paths: query.all_paths(),
+        languages: &query.languages,
         indexed_documents: index.len(),
         limit,
         min_score: query.min_score,
@@ -921,6 +931,8 @@ fn index_evidence(index: &ScopeIndex, query: &Query, selection: &Selection) -> V
 
 #[derive(Serialize)]
 struct JsonSelection<'a> {
+    /// The plan's languages, which leave out rules written for others.
+    languages: &'a PlanLanguages,
     #[serde(flatten)]
     selection: &'a Selection,
     /// The effective floor after flag/config/default resolution.
@@ -952,6 +964,7 @@ fn render_select_json(
     explain: bool,
 ) -> String {
     let payload = JsonSelection {
+        languages: &query.languages,
         selection: &run.selection,
         min_score: query.min_score,
         runner: run.runner.as_deref(),
@@ -1082,7 +1095,8 @@ pub(crate) fn run_evaluation(
     for case in cases {
         let query = Query::new(case.plan.clone())
             .with_paths(case.paths.clone())
-            .with_min_score(min_score);
+            .with_min_score(min_score)
+            .with_plan_languages();
         let selected: Vec<String> = index
             .search_weighted(&query, limit, weights)
             .into_iter()
@@ -1145,7 +1159,8 @@ fn evaluate_two_stage(
     for case in cases {
         let query = Query::new(case.plan.clone())
             .with_paths(case.paths.clone())
-            .with_min_score(args.min_score);
+            .with_min_score(args.min_score)
+            .with_plan_languages();
         let prefiltered = select::prefilter(index, &query, args.limit, args.candidates);
         // The same call `rules select` makes, gate included. A measurement that
         // ranked cases the command would have left alone would be reporting a
@@ -2216,6 +2231,67 @@ mod tests {
             panel.contains("nothing — no filename segment matched"),
             "{panel}"
         );
+    }
+
+    /// `rules select` leaves out a rule written for a language the plan
+    /// doesn't touch, as `plan-check` does, and both JSON shapes say which
+    /// languages the plan got. Without the Python file, both rules match.
+    #[test]
+    fn test_select_leaves_out_rules_for_languages_the_plan_does_not_touch() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let doc = |slug: &str, language: &str, title: &str| {
+            format!("---\nversion: 2\nname: {slug}\nmetadata:\n  actual:\n    adr_id: id-{slug}\n  scope:\n    root: .\n    languages: [{language}]\n---\n\n# {title}: Invoice Paid Column\n\nScope: applies to the invoice paid column.\n\n### Rules\n\n- **R-A-001** MUST: a rule.\n")
+        };
+        let root = seed(&[
+            (
+                "cross-cutting-invoice-migrations-5a5a.md",
+                &doc("cross-cutting-invoice-migrations-5a5a", "sql", "Migrations"),
+            ),
+            (
+                "cross-cutting-invoice-models-6b6b.md",
+                &doc("cross-cutting-invoice-models-6b6b", "python", "Models"),
+            ),
+        ]);
+        let index = resolved(root.path()).index;
+        let plan = vec!["add the invoice paid column".to_string()];
+        let selected = |files: Vec<String>| {
+            let args = RulesSelectArgs {
+                plan: plan.clone(),
+                files,
+                ..select_args(root.path(), 5)
+            };
+            let query = select_query(&args, 0.0);
+            let run = run_selection(&index, &query, &args).expect("selection succeeds");
+            let plain: serde_json::Value =
+                serde_json::from_str(&render_select_json(&index, &query, &run, false)).unwrap();
+            let groups = index.search_adrs(&query, 5);
+            let by_adr: serde_json::Value =
+                serde_json::from_str(&render_adr_json(&index, &query, &groups, 5, false)).unwrap();
+            assert_eq!(plain["languages"], by_adr["languages"]);
+            let mut slugs: Vec<String> = plain["selected"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hit| hit["slug"].as_str().unwrap().to_string())
+                .collect();
+            slugs.sort();
+            (
+                slugs,
+                plain["languages"].clone(),
+                by_adr["decisions"].as_array().unwrap().len(),
+            )
+        };
+
+        let (slugs, languages, decisions) = selected(vec!["app/invoices.py".to_string()]);
+        assert_eq!(slugs, vec!["cross-cutting-invoice-models-6b6b"]);
+        assert_eq!(languages["from_paths"], serde_json::json!(["python"]));
+        assert_eq!(decisions, 1);
+
+        let (slugs, _, decisions) = selected(Vec::new());
+        assert_eq!(slugs.len(), 2);
+        assert_eq!(decisions, 2);
     }
 
     #[test]

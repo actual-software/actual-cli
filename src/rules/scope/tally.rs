@@ -25,6 +25,8 @@ pub struct FilterTally {
     /// the query is a diff and the file declares paths that none of its changed
     /// files match.
     pub excluded_path: usize,
+    /// The file declares languages, and the plan touches none of them.
+    pub excluded_language: usize,
     /// Scored nothing against the query.
     pub no_match: usize,
     /// Scored under [`Self::min_score`].
@@ -77,6 +79,7 @@ impl FilterTally {
     pub fn accounted(&self) -> usize {
         self.inactive
             + self.excluded_path
+            + self.excluded_language
             + self.no_match
             + self.below_floor
             + self.capped
@@ -156,9 +159,10 @@ mod tests {
     #[test]
     fn test_accounted_sums_every_bucket() {
         let tally = FilterTally {
-            index_size: 46,
+            index_size: 56,
             inactive: 1,
             excluded_path: 2,
+            excluded_language: 10,
             no_match: 3,
             below_floor: 4,
             capped: 5,
@@ -169,6 +173,6 @@ mod tests {
             kept: vec![KeptFile::of(&hit(None, None, 1.0))],
             ..FilterTally::default()
         };
-        assert_eq!(tally.accounted(), 46);
+        assert_eq!(tally.accounted(), 56);
     }
 }
