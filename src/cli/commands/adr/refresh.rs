@@ -47,7 +47,7 @@ use crate::adr::refresh::{
     self as core, Applied, ChangedSince, CloudRule, ConnectedRepo, FullReadFailures, Governing,
     Origin, Planner, Record, RuleSource, Unnormalized, Unresolved, RECORD_FORMAT,
 };
-use crate::api::adr_types::Decision;
+use crate::api::adr_types::{Decision, WebLevel};
 use crate::api::{resolve_api_url, ActualApiClient};
 use crate::auth::refresh::{needs_refresh, turned_down};
 use crate::auth::store::{self, StoredCredentials};
@@ -1179,12 +1179,16 @@ fn rule_source(decision: &Decision) -> RuleSource {
             .as_ref()
             .map(|scope| scope.paths.clone())
             .unwrap_or_default(),
+        // A waiver switches another rule's policy off; it is no rule to follow,
+        // so the file leaves it out, as Actual AI's rule files do.
         policies: decision
             .policies
             .iter()
-            .map(|policy| Policy {
-                level: policy.level,
-                statement: policy.statement.clone(),
+            .filter_map(|policy| {
+                Some(Policy {
+                    level: policy.level.picked()?,
+                    statement: policy.statement.clone(),
+                })
             })
             .collect(),
         // Stored IDs only when every policy has one, so a stored ID and a
@@ -1192,6 +1196,7 @@ fn rule_source(decision: &Decision) -> RuleSource {
         policy_ids: decision
             .policies
             .iter()
+            .filter(|policy| policy.level != WebLevel::Waived)
             .map(|policy| policy.policy_id.clone())
             .collect(),
         doc: None,

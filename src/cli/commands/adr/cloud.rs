@@ -213,7 +213,7 @@ pub(super) fn render_decision(decision: &Decision, file: Option<&str>) -> String
         let _ = writeln!(
             out,
             "  {:<10} {}\n             id {}",
-            rule_spelling(policy.level),
+            policy.level.picked().map_or("WAIVED", rule_spelling),
             clean(&policy.statement),
             clean(&policy.id)
         );
@@ -1176,7 +1176,7 @@ mod tests {
             context: Some("First.\n\nSecond.".to_string()),
             policies: vec![DecisionPolicy {
                 id: format!("{ADR}:rule-1"),
-                level: RuleLevel::MustNot,
+                level: crate::api::adr_types::WebLevel::Level(RuleLevel::MustNot),
                 statement: "Skip it.".to_string(),
                 policy_id: None,
             }],

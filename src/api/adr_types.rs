@@ -73,7 +73,7 @@ pub enum LifecycleAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DecisionPolicy {
     pub id: String,
-    pub level: RuleLevel,
+    pub level: WebLevel,
     pub statement: String,
     /// The ID its rule file prints, such as `R-0B6F2A1E-001`, when Actual AI
     /// stores one.
@@ -225,6 +225,35 @@ pub struct WebDecision {
     pub current_version_no: Option<i64>,
 }
 
+/// A policy's level as the decisions read sends it: a level people pick, or
+/// `WAIVED`, which switches another rule's wider policy off where both apply.
+/// Nobody picks `WAIVED`: Actual AI sends it only on a stored override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebLevel {
+    #[serde(rename = "WAIVED")]
+    Waived,
+    #[serde(untagged)]
+    Level(RuleLevel),
+}
+
+impl WebLevel {
+    /// The spelling `show` and `list` print.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Waived => "WAIVED",
+            Self::Level(level) => level.as_str(),
+        }
+    }
+
+    /// The level people pick, or `None` for a waiver.
+    pub fn picked(self) -> Option<RuleLevel> {
+        match self {
+            Self::Waived => None,
+            Self::Level(level) => Some(level),
+        }
+    }
+}
+
 /// One policy of a [`WebDecision`]: `adr_id` is the row that holds it and
 /// `id` its rule id in that row.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -232,7 +261,7 @@ pub struct WebDecision {
 pub struct WebPolicyRule {
     pub id: String,
     pub adr_id: String,
-    pub level: RuleLevel,
+    pub level: WebLevel,
     pub statement: String,
     /// The stored ID the policy's rule file prints. An API that stores one
     /// row per rule sends it.
@@ -377,7 +406,10 @@ pub struct GroupContent {
 pub struct PolicyRuleEdit {
     pub adr_id: String,
     pub statement: String,
-    pub level: RuleLevel,
+    /// None for a waiver, which keeps its level: the routes take only the
+    /// levels people pick.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<RuleLevel>,
     /// The stored ID of the policy this one keeps; none for a new policy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_id: Option<String>,
@@ -410,7 +442,9 @@ pub struct GroupPolicyEdit {
     pub adr_id: String,
     pub policy_rule_id: String,
     pub statement: String,
-    pub level: RuleLevel,
+    /// None for a waiver, as in [`PolicyRuleEdit`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<RuleLevel>,
 }
 
 /// A removed policy of an AI-grouped decision.
@@ -540,7 +574,10 @@ mod tests {
         assert_eq!(decision.kind.as_deref(), Some("single"));
         assert_eq!(decision.schema_version, Some(2));
         assert_eq!(decision.policy_rules[0].adr_id, decision.id);
-        assert_eq!(decision.policy_rules[0].level, RuleLevel::ShouldNot);
+        assert_eq!(
+            decision.policy_rules[0].level,
+            WebLevel::Level(RuleLevel::ShouldNot)
+        );
         let scope = decision.scope.as_ref().unwrap();
         assert_eq!(scope.languages.as_deref(), Some(&["rust".to_string()][..]));
         assert_eq!(
@@ -637,7 +674,7 @@ mod tests {
                 policy_rules: vec![PolicyRuleEdit {
                     adr_id: "a".into(),
                     statement: "s".into(),
-                    level: RuleLevel::Should,
+                    level: Some(RuleLevel::Should),
                     policy_id: None,
                 }],
                 current_version_no: None,
@@ -666,7 +703,7 @@ mod tests {
                     adr_id: "a".into(),
                     policy_rule_id: "R-1".into(),
                     statement: "s".into(),
-                    level: RuleLevel::Must,
+                    level: Some(RuleLevel::Must),
                 }],
                 removes: vec![GroupPolicyRef {
                     adr_id: "b".into(),
