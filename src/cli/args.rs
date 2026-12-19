@@ -978,6 +978,10 @@ pub enum AdrAction {
     Restore(AdrIdArgs),
 
     /// Accept a suggestion in Actual AI
+    #[command(mut_arg("id", |id| id.help(
+        "The suggestion's id, as `actual adr list` prints it. When a change to a rule waits for review, \
+         the change's id, which `actual adr show` prints as \"Open change\""
+    )))]
     Accept(AdrIdArgs),
 
     /// Reject a suggestion in Actual AI, with a reason
@@ -1434,7 +1438,9 @@ pub struct AdrRefreshArgs {
 /// Arguments for `adr reject`
 #[derive(Parser, Debug)]
 pub struct AdrRejectArgs {
-    /// The suggestion's id, as `actual adr list` prints it.
+    /// The suggestion's id, as `actual adr list` prints it. When a change to
+    /// a rule waits for review, the change's id, which `actual adr show`
+    /// prints as "Open change".
     #[arg(value_name = "ID")]
     pub id: String,
 
