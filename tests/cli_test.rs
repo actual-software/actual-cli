@@ -5579,73 +5579,62 @@ fn test_unwritable_stdout_rules_and_brief_record_after_write() {
         }
     }
 
-    // Both `/dev/full` and a closed pipe on `rules brief --claude-hook` must
-    // exit 5 AND not mark the decision as already briefed, so a second run
-    // with working stdout delivers it.
-    for (idx, full_disk) in [false, true].into_iter().enumerate() {
-        let envelope = serde_json::json!({
-            "session_id": format!("sess-unwritable-brief-{idx}"),
-            "cwd": repo_str,
-            "hook_event_name": "PostToolUse",
-            "tool_name": "Read",
-            "tool_input": { "file_path": file_str }
-        })
-        .to_string();
+    // Both `/dev/full` and a closed pipe must exit 5 AND not mark the
+    // decision as already briefed, so a second run with working stdout
+    // delivers it: `rules brief --claude-hook`, and `actual hook` for a host
+    // and in the neutral form.
+    let routes: [&[&str]; 3] = [
+        &["rules", "brief", "--claude-hook", "--repo", repo_str],
+        &["hook", "after_tool", "--host", "claude-code"],
+        &["hook", "after_tool"],
+    ];
+    for (route, argv) in routes.iter().enumerate() {
+        for (idx, full_disk) in [false, true].into_iter().enumerate() {
+            let session = format!("sess-unwritable-brief-{route}-{idx}");
+            let envelope = if argv.len() == 2 {
+                serde_json::json!({"session_id": session, "cwd": repo_str,
+                    "tool_kind": "read", "files": [file_str]})
+            } else {
+                serde_json::json!({"session_id": session, "cwd": repo_str,
+                    "hook_event_name": "PostToolUse", "tool_name": "Read",
+                    "tool_input": {"file_path": file_str}})
+            }
+            .to_string();
+            let run = |stdout: Stdio| {
+                let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
+                    .args(*argv)
+                    .current_dir(fixture.repo.path())
+                    .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
+                    .env("ACTUAL_NO_TELEMETRY", "1")
+                    .env("ACTUAL_NO_UPDATE_CHECK", "1")
+                    .stdin(Stdio::piped())
+                    .stdout(stdout)
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(envelope.as_bytes())
+                    .unwrap();
+                child.wait_with_output().unwrap()
+            };
+            let case = format!("{argv:?} full_disk={full_disk}");
 
-        let mut first = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
-            .args(["rules", "brief", "--claude-hook", "--repo", repo_str])
-            .current_dir(fixture.repo.path())
-            .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
-            .env("ACTUAL_NO_TELEMETRY", "1")
-            .stdin(Stdio::piped())
-            .stdout(unwritable_stdout(full_disk))
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        first
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(envelope.as_bytes())
-            .unwrap();
-        let first_out = first.wait_with_output().unwrap();
-        let first_stderr = String::from_utf8_lossy(&first_out.stderr);
-        assert_eq!(
-            first_out.status.code(),
-            Some(5),
-            "full_disk={full_disk}: {first_stderr}"
-        );
-        assert!(
-            !first_stderr.contains("panicked"),
-            "full_disk={full_disk}: {first_stderr}"
-        );
+            let first = run(unwritable_stdout(full_disk));
+            let first_stderr = String::from_utf8_lossy(&first.stderr);
+            assert_eq!(first.status.code(), Some(5), "{case}: {first_stderr}");
+            assert!(!first_stderr.contains("panicked"), "{case}: {first_stderr}");
 
-        let mut second = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
-            .args(["rules", "brief", "--claude-hook", "--repo", repo_str])
-            .current_dir(fixture.repo.path())
-            .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
-            .env("ACTUAL_NO_TELEMETRY", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        second
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(envelope.as_bytes())
-            .unwrap();
-        let second_out = second.wait_with_output().unwrap();
-        let second_stdout = String::from_utf8_lossy(&second_out.stdout);
-        let second_stderr = String::from_utf8_lossy(&second_out.stderr);
-        assert!(
-            second_out.status.success(),
-            "second run failed (full_disk={full_disk}): {second_stderr}"
-        );
-        assert!(
-            second_stdout.contains("R-A-001"),
-            "expected brief after unwritable stdout (full_disk={full_disk}), got stdout={second_stdout:?} stderr={second_stderr:?}"
-        );
+            let second = run(Stdio::piped());
+            let second_stdout = String::from_utf8_lossy(&second.stdout);
+            let second_stderr = String::from_utf8_lossy(&second.stderr);
+            assert!(second.status.success(), "{case}: {second_stderr}");
+            assert!(
+                second_stdout.contains("R-A-001"),
+                "expected brief after unwritable stdout ({case}), got stdout={second_stdout:?} stderr={second_stderr:?}"
+            );
+        }
     }
 }

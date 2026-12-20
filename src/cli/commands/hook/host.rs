@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::context::{rule_files, run_self, Ctx, Tier};
+use super::Delivery;
 use crate::cli::args::{Cli, Command, HookHostName, HookKind, RulesAction};
 use crate::cli::commands::hook_host::HookHost;
 use crate::cli::commands::{impl_check, plan_check, rules_brief, session_summary};
@@ -23,29 +24,36 @@ use crate::cli::commands::{impl_check, plan_check, rules_brief, session_summary}
 const LAST_MESSAGE_NOTE: &str = "This run prints only your last message. After the command, end your turn by repeating, word for word, your final answer from before this question, and write nothing about this question.";
 const LAST_MESSAGE_NOTE_ON_BLOCK: &str = "This run prints only your last message. After the command, end your turn with your final answer to the user again, updated for what you changed to fix the above, and write nothing about this question.";
 
-/// The reply for one envelope, or `None` for silence.
+/// The reply for one envelope, or `None` for silence. A brief's records wait
+/// in the delivery until the caller has written it.
 pub(super) fn reply(
     kind: HookKind,
     ctx: &Ctx,
     raw: &str,
     override_command: Option<&str>,
-) -> Option<String> {
+) -> Option<Delivery<String>> {
     let envelope: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
     let tool = envelope["tool_name"].as_str().unwrap_or_default();
     let codex = ctx.host == HookHostName::Codex;
-    match kind {
+    let briefed = match (kind, tool) {
+        (HookKind::BeforeTool, "Edit" | "Write") => Some(false),
+        (HookKind::BeforeTool, "apply_patch") if codex => Some(false),
+        (HookKind::AfterTool, "Read") if !codex => Some(true),
+        (HookKind::AfterTool, "Bash") => Some(true),
+        _ => None,
+    };
+    if let Some(read) = briefed {
+        return brief(ctx, raw, &envelope, read);
+    }
+    let reply = match kind {
         HookKind::SessionStart => session_start(ctx, raw, &envelope),
         HookKind::TurnStart => turn_start(ctx, raw),
         HookKind::BeforeTool => match tool {
-            "Edit" | "Write" if !codex => brief(ctx, raw, &envelope, false),
-            "apply_patch" | "Edit" | "Write" if codex => brief(ctx, raw, &envelope, false),
             "ExitPlanMode" if !codex => plan_gate(ctx, raw, override_command),
             "Bash" if !codex => report_use_allow(ctx, &envelope),
             _ => None,
         },
         HookKind::AfterTool => match tool {
-            "Read" if !codex => brief(ctx, raw, &envelope, true),
-            "Bash" => brief(ctx, raw, &envelope, true),
             "request_user_input" if codex => gate_answer(ctx, raw),
             _ => None,
         },
@@ -57,7 +65,8 @@ pub(super) fn reply(
             _ => None,
         },
         HookKind::SessionEnd => session_end(ctx, raw),
-    }
+    };
+    reply.map(Delivery::new)
 }
 
 /// A command's arguments as `actual <argv>` would parse them, so every flag
@@ -364,7 +373,7 @@ pub(super) fn mod_briefs(read: bool, envelope: &Value, ctx: &Ctx) -> bool {
         .is_some_and(|session| envelope["session_id"] == session.as_str())
 }
 
-fn brief(ctx: &Ctx, raw: &str, envelope: &Value, read: bool) -> Option<String> {
+fn brief(ctx: &Ctx, raw: &str, envelope: &Value, read: bool) -> Option<Delivery<String>> {
     ctx.refresh(Tier::Tool).keep_news();
     if ctx.brief_off(read) {
         return None;
@@ -437,6 +446,7 @@ fn brief(ctx: &Ctx, raw: &str, envelope: &Value, read: bool) -> Option<String> {
         return None;
     };
     rules_brief::tool_hook_reply(raw, &args, ctx.host == HookHostName::ClaudeCode)
+        .map(|(line, briefs)| Delivery::with_briefs(line, briefs))
 }
 
 // ── Plans ────────────────────────────────────────────────────────────────

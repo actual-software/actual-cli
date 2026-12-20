@@ -141,6 +141,43 @@ pub struct Answer {
     pub checked: bool,
 }
 
+/// A reply, and what the briefs in it record for their session (what was
+/// briefed and the budget spent), which waits until the reply is written, so
+/// a reply that never arrives leaves nothing briefed (#1183).
+pub struct Delivery<T> {
+    pub reply: T,
+    briefs: rules_brief::PendingBriefState,
+}
+
+impl<T> Delivery<T> {
+    /// A reply that carries no brief.
+    pub(crate) fn new(reply: T) -> Self {
+        Self {
+            reply,
+            briefs: rules_brief::PendingBriefState::default(),
+        }
+    }
+
+    pub(super) fn with_briefs(reply: T, briefs: rules_brief::PendingBriefState) -> Self {
+        Self { reply, briefs }
+    }
+
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Delivery<U> {
+        Delivery {
+            reply: f(self.reply),
+            briefs: self.briefs,
+        }
+    }
+
+    /// Writes the reply with `write`, and records its briefs only once that
+    /// succeeds.
+    pub fn deliver<E>(self, write: impl FnOnce(&T) -> Result<(), E>) -> Result<(), E> {
+        write(&self.reply)?;
+        self.briefs.commit();
+        Ok(())
+    }
+}
+
 impl Answer {
     fn proceed(context: Option<String>) -> Self {
         Self {
@@ -285,26 +322,26 @@ impl Tool {
 /// The one function behind both routes. The rule brief answers here; every
 /// other kind runs Claude Code's hook in this process ([`host`]) and reads
 /// its reply back into the neutral answer, so the two can't disagree.
-pub fn answer(kind: HookKind, event: &Event) -> Answer {
+pub fn answer(kind: HookKind, event: &Event) -> Delivery<Answer> {
     let tool = Tool::of(kind);
     if let Some(missing) = tool.required.iter().find(|field| match **field {
         "session_id" => event.session_id.as_deref().unwrap_or_default().is_empty(),
         "tool_kind" => event.tool_kind.is_none(),
         _ => false,
     }) {
-        return Answer::not_checked(format!(
+        return Delivery::new(Answer::not_checked(format!(
             "{} needs {missing}, so nothing was checked.",
             tool.name()
-        ));
+        )));
     }
     let envelope = match (kind, event.tool_kind) {
         (HookKind::BeforeTool, Some(ToolKind::Edit))
-        | (HookKind::AfterTool, Some(ToolKind::Read)) => return Answer::proceed(brief(event)),
+        | (HookKind::AfterTool, Some(ToolKind::Read)) => return brief(event).map(Answer::proceed),
         (HookKind::BeforeTool | HookKind::PermissionRequest, Some(ToolKind::Plan)) => {
             let Some(plan) = event.plan.as_deref().filter(|plan| !plan.trim().is_empty()) else {
-                return Answer::not_checked(
+                return Delivery::new(Answer::not_checked(
                     "A plan needs its text in plan, so it was not checked.",
-                );
+                ));
             };
             let event_name = if kind == HookKind::BeforeTool {
                 "PreToolUse"
@@ -327,7 +364,7 @@ pub fn answer(kind: HookKind, event: &Event) -> Answer {
         // the other tool kinds name no file to brief, and only a plan asks
         // for approval.
         (HookKind::BeforeTool | HookKind::AfterTool | HookKind::PermissionRequest, _) => {
-            return Answer::proceed(None)
+            return Delivery::new(Answer::proceed(None))
         }
         (HookKind::SessionStart, _) => serde_json::json!({"hook_event_name": "SessionStart",
             "source": event.source.as_deref().unwrap_or("startup")}),
@@ -344,7 +381,11 @@ pub fn answer(kind: HookKind, event: &Event) -> Answer {
 
 /// `kind` answered by Claude Code's hook on `envelope`, with the event's
 /// session and folder, read back as the neutral answer.
-fn through_host(kind: HookKind, event: &Event, mut envelope: serde_json::Value) -> Answer {
+fn through_host(
+    kind: HookKind,
+    event: &Event,
+    mut envelope: serde_json::Value,
+) -> Delivery<Answer> {
     let cwd = cwd(event);
     envelope["session_id"] = serde_json::json!(event.session_id.as_deref().unwrap_or_default());
     envelope["cwd"] = serde_json::json!(cwd);
@@ -362,9 +403,14 @@ fn through_host(kind: HookKind, event: &Event, mut envelope: serde_json::Value) 
         _ => ctx.hooks_off(),
     };
     if off {
-        return Answer::not_checked("Actual is switched off here, so nothing was checked.");
+        return Delivery::new(Answer::not_checked(
+            "Actual is switched off here, so nothing was checked.",
+        ));
     }
-    from_reply(host::reply(kind, &ctx, &envelope.to_string(), None).as_deref())
+    match host::reply(kind, &ctx, &envelope.to_string(), None) {
+        Some(delivery) => delivery.map(|reply| from_reply(Some(&reply))),
+        None => Delivery::new(from_reply(None)),
+    }
 }
 
 /// A Claude Code hook reply as the neutral answer. Silence is a pass: the
@@ -405,9 +451,10 @@ fn cwd(event: &Event) -> PathBuf {
         .unwrap_or_else(super::sync::resolve_cwd)
 }
 /// The rules governing each file, as one context, or `None` when none do.
-fn brief(event: &Event) -> Option<String> {
+fn brief(event: &Event) -> Delivery<Option<String>> {
     let cwd = cwd(event);
     let root = super::impl_check::checkout_root(&cwd);
+    let mut pending = rules_brief::PendingBriefState::default();
     let briefs: Vec<String> = event
         .files
         .iter()
@@ -421,25 +468,27 @@ fn brief(event: &Event) -> Option<String> {
                 file,
                 event.session_id.as_deref(),
                 event.agent_id.as_deref(),
+                &mut pending,
             )
         })
         .collect();
-    (!briefs.is_empty()).then(|| briefs.join("\n\n"))
+    Delivery::with_briefs((!briefs.is_empty()).then(|| briefs.join("\n\n")), pending)
 }
 
 /// The neutral input from JSON, or the answer saying it could not be read.
-pub fn answer_json(kind: HookKind, input: serde_json::Value) -> Answer {
+pub fn answer_json(kind: HookKind, input: serde_json::Value) -> Delivery<Answer> {
     match serde_json::from_value::<Event>(input) {
         Ok(event) => answer(kind, &event),
-        Err(err) => Answer::not_checked(format!(
+        Err(err) => Delivery::new(Answer::not_checked(format!(
             "Actual couldn't read this hook's input, so nothing was checked: {err}"
-        )),
+        ))),
     }
 }
 
 /// The command route: the input on stdin, the answer on stdout. Exits 0
-/// whatever happens. With a host, silence is no output at all; without one,
-/// an input it can't read is answered `checked: false`.
+/// unless the answer can't be written (exit 5), and then records no brief.
+/// With a host, silence is no output at all; without one, an input it can't
+/// read is answered `checked: false`.
 pub fn exec(args: &HookArgs) -> Result<(), ActualError> {
     let raw = rules_brief::read_stdin();
     match args.host {
@@ -447,27 +496,39 @@ pub fn exec(args: &HookArgs) -> Result<(), ActualError> {
             let var = context::env_then_config();
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let ctx = context::Ctx::new(name, &var, cwd);
-            if let Some(reply) =
-                host::reply(args.kind, &ctx, &raw, args.override_command.as_deref())
-            {
-                println!("{reply}");
+            match host::reply(args.kind, &ctx, &raw, args.override_command.as_deref()) {
+                Some(delivery) => {
+                    delivery.deliver(|reply| super::write_stdout(format_args!("{reply}\n")))
+                }
+                None => Ok(()),
             }
         }
         None => {
             let input = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
-            let answer = answer_json(args.kind, input);
-            println!(
-                "{}",
-                serde_json::to_string(&answer).expect("answers serialize")
-            );
+            answer_json(args.kind, input).deliver(|answer| {
+                let json = serde_json::to_string(answer).expect("answers serialize");
+                super::write_stdout(format_args!("{json}\n"))
+            })
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The answer, written: what it briefed is recorded.
+    fn delivered(kind: HookKind, input: serde_json::Value) -> Answer {
+        let delivery = answer_json(kind, input);
+        let mut written = None;
+        delivery
+            .map(|answer| {
+                written = Some(answer);
+            })
+            .deliver(|()| Ok::<(), ()>(()))
+            .unwrap();
+        written.unwrap()
+    }
     use serde_json::json;
 
     /// A repository whose one rule document governs `src/api/**`.
@@ -498,7 +559,7 @@ mod tests {
     #[test]
     fn test_the_neutral_brief_matches_the_hook_brief() {
         let dir = governed_repo();
-        let read = answer_json(HookKind::AfterTool, event(&dir, "read", "src/api/users.rs"));
+        let read = delivered(HookKind::AfterTool, event(&dir, "read", "src/api/users.rs"));
         assert!(read.checked);
         assert_eq!(read.decision, Decision::Continue);
         let context = read.context.clone().expect("a governed read is briefed");
@@ -535,7 +596,7 @@ mod tests {
 
         // A shell read names its file in the command.
         std::fs::write(dir.path().join("src/api/users.rs"), "fn x() {}\n").unwrap();
-        let shell = answer_json(
+        let shell = delivered(
             HookKind::AfterTool,
             json!({"session_id": "s-shell", "cwd": dir.path(), "tool_kind": "shell",
                 "command": "cd src && cat api/users.rs | head -5"}),
@@ -548,17 +609,17 @@ mod tests {
                 .is_some_and(|n| n.contains("api/users.rs")),
             "{shell:?}"
         );
-        let write = answer_json(
+        let write = delivered(
             HookKind::AfterTool,
             json!({"session_id": "s-shell2", "cwd": dir.path(), "tool_kind": "shell",
                 "command": "cat src/api/users.rs > copy.rs"}),
         );
         assert_eq!(write, Answer::proceed(None));
 
-        let ungoverned = answer_json(HookKind::AfterTool, event(&dir, "read", "docs/notes.md"));
+        let ungoverned = delivered(HookKind::AfterTool, event(&dir, "read", "docs/notes.md"));
         assert_eq!(ungoverned, Answer::proceed(None));
         // A read reported before it ran is not briefed.
-        let early = answer_json(
+        let early = delivered(
             HookKind::BeforeTool,
             event(&dir, "read", "src/api/users.rs"),
         );
@@ -604,15 +665,15 @@ mod tests {
     /// pass.
     #[test]
     fn test_unreadable_input_and_unsupported_checks_are_not_checked() {
-        assert!(!answer_json(HookKind::BeforeTool, json!({"files": ["a.rs"]})).checked);
-        assert!(!answer_json(HookKind::BeforeTool, json!({"tool_kind": "plan"})).checked);
-        assert!(!answer_json(HookKind::TurnEnd, json!({"tool_kind": "other"})).checked);
+        assert!(!delivered(HookKind::BeforeTool, json!({"files": ["a.rs"]})).checked);
+        assert!(!delivered(HookKind::BeforeTool, json!({"tool_kind": "plan"})).checked);
+        assert!(!delivered(HookKind::TurnEnd, json!({"tool_kind": "other"})).checked);
         assert!(
-            !answer_json(HookKind::TurnEnd, json!({"cwd": "/"})).checked,
+            !delivered(HookKind::TurnEnd, json!({"cwd": "/"})).checked,
             "no session"
         );
-        assert!(!answer_json(HookKind::TurnStart, json!({"session_id": "s", "plan": 3})).checked);
-        let plan = answer_json(
+        assert!(!delivered(HookKind::TurnStart, json!({"session_id": "s", "plan": 3})).checked);
+        let plan = delivered(
             HookKind::BeforeTool,
             json!({"tool_kind": "plan", "plan": " "}),
         );

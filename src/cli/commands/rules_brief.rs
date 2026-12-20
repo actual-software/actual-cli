@@ -327,17 +327,10 @@ struct PendingDelivery {
     pending: PendingBriefState,
 }
 
-impl PendingDelivery {
-    /// The reply, with its session updates recorded now, for a caller that
-    /// writes the reply itself.
-    fn handed_over(self) -> String {
-        self.pending.commit();
-        self.line
-    }
-}
-
+/// What a brief records for its session (what was briefed and the budget it
+/// spent), held until its reply is written: [`Self::commit`] records it.
 #[derive(Default)]
-struct PendingBriefState {
+pub(crate) struct PendingBriefState {
     session: Option<PendingSession>,
 }
 
@@ -433,7 +426,7 @@ impl PendingBriefState {
         s.ledger.as_mut()
     }
 
-    fn commit(self) {
+    pub(crate) fn commit(self) {
         let Some(s) = self.session else {
             return;
         };
@@ -566,17 +559,22 @@ fn stdin_is_char_device() -> bool {
     }
 }
 
-/// Claude Code's reply for one envelope, with the session's brief state
-/// recorded as it is handed over.
+/// Claude Code's reply for one envelope, with its session state recorded.
 #[cfg(test)]
 pub(crate) fn hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
-    hook_delivery(raw, args).map(PendingDelivery::handed_over)
+    hook_delivery(raw, args).map(|delivery| {
+        delivery.pending.commit();
+        delivery.line
+    })
 }
 
-/// Codex's reply for one envelope, handed over the same way.
+/// Codex's reply for one envelope, with its session state recorded.
 #[cfg(test)]
 fn codex_hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
-    codex_hook_delivery(raw, args).map(PendingDelivery::handed_over)
+    codex_hook_delivery(raw, args).map(|delivery| {
+        delivery.pending.commit();
+        delivery.line
+    })
 }
 
 /// The hook's reply for one envelope, or `None` for silence.
@@ -698,10 +696,14 @@ fn codex_hook_delivery(raw: &str, args: &RulesBriefArgs) -> Option<PendingDelive
     tool_hook_delivery(raw, args, false)
 }
 
-/// [`tool_hook_delivery`]'s reply for `actual hook`, which writes it itself:
-/// the session's brief state is recorded as the reply is handed over.
-pub(crate) fn tool_hook_reply(raw: &str, args: &RulesBriefArgs, claude: bool) -> Option<String> {
-    tool_hook_delivery(raw, args, claude).map(PendingDelivery::handed_over)
+/// [`tool_hook_delivery`]'s reply for `actual hook`, which writes it itself
+/// and records what the brief holds only once it has.
+pub(crate) fn tool_hook_reply(
+    raw: &str,
+    args: &RulesBriefArgs,
+    claude: bool,
+) -> Option<(String, PendingBriefState)> {
+    tool_hook_delivery(raw, args, claude).map(|delivery| (delivery.line, delivery.pending))
 }
 
 /// The brief for one tool call on either host, with the user's line beside
@@ -808,13 +810,15 @@ fn budget_notice(
 /// run as Claude Code's hook: no session budget, which the Claude Code mod
 /// keeps. `rules_dir` defaults to the conventional one. `actual hook` and
 /// `actual mcp` call this, so both doors brief exactly what the command does.
-/// Logs the reason for a silence to stderr, as hook mode does.
+/// Logs the reason for a silence to stderr, as hook mode does. What it
+/// records for the session waits in `pending` until the reply is written.
 pub(crate) fn brief_file(
     root: &Path,
     rules_dir: Option<PathBuf>,
     file: &str,
     session_id: Option<&str>,
     agent_id: Option<&str>,
+    pending: &mut PendingBriefState,
 ) -> Option<String> {
     #[cfg(feature = "telemetry")]
     if let Some(id) = session_id.filter(|id| !id.is_empty()) {
@@ -841,7 +845,7 @@ pub(crate) fn brief_file(
             session_id,
             agent_id: agent_id.filter(|id| !id.is_empty()),
         });
-    match brief_for(root, file, &args, session) {
+    match brief_for_pending(root, file, &args, session, pending) {
         Ok(brief) => Some(brief),
         Err(reason) => report(
             reason,

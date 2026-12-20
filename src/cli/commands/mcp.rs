@@ -81,10 +81,12 @@ fn protocol_output() -> Box<dyn Write + Send> {
 
 /// One tool call: the neutral answer as JSON text, or an error the client
 /// reads as a failed call.
-fn call(name: &str, arguments: Value) -> Result<String, String> {
+/// What the answer's briefs record waits in the delivery until the reply is
+/// sent.
+fn call(name: &str, arguments: Value) -> Result<hook::Delivery<String>, String> {
     let tool = hook::Tool::named(name).ok_or_else(|| format!("Unknown tool: {name}"))?;
     let answer = hook::answer_json(tool.kind, arguments);
-    Ok(serde_json::to_string(&answer).expect("answers serialize"))
+    Ok(answer.map(|answer| serde_json::to_string(&answer).expect("answers serialize")))
 }
 
 /// How often a call with a progress token says it is still running.
@@ -143,12 +145,14 @@ fn root_paths(result: &Value) -> Vec<PathBuf> {
 
 type Output = Arc<Mutex<Box<dyn Write + Send>>>;
 
-fn send(out: &Output, message: Value) {
+/// Whether the message was written.
+fn send(out: &Output, message: Value) -> bool {
     // One write per message, so nothing can land between its parts.
     let line = format!("{message}\n");
     let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = out.write_all(line.as_bytes());
-    let _ = out.flush();
+    out.write_all(line.as_bytes())
+        .and_then(|()| out.flush())
+        .is_ok()
 }
 
 fn reply(out: &Output, id: &Value, result: Value) {
@@ -235,7 +239,7 @@ pub(crate) fn serve<F>(
     call: F,
     progress_every: Duration,
 ) where
-    F: Fn(&str, Value) -> Result<String, String> + Send + Sync + 'static,
+    F: Fn(&str, Value) -> Result<hook::Delivery<String>, String> + Send + Sync + 'static,
 {
     let out: Output = Arc::new(Mutex::new(output));
     let call = Arc::new(call);
@@ -355,19 +359,29 @@ pub(crate) fn serve<F>(
                         }
                     };
                     let _ = worker.join();
-                    let result = match outcome {
-                        Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
-                        Err(text) => {
-                            json!({"content": [{"type": "text", "text": text}], "isError": true})
-                        }
-                    };
                     let was_cancelled = cancelled
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&id.to_string());
-                    if !was_cancelled {
-                        reply(&out, &id, result);
-                    }
+                    // A cancelled call is never answered, so its briefs
+                    // aren't recorded either; nor are those of an answer
+                    // that couldn't be written.
+                    let answered = |result: Value| {
+                        let message = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                        if !was_cancelled && send(&out, message) {
+                            Ok(())
+                        } else {
+                            Err(())
+                        }
+                    };
+                    let _ = match outcome {
+                        Ok(delivery) => delivery.deliver(|text| {
+                            answered(json!({"content": [{"type": "text", "text": text}]}))
+                        }),
+                        Err(text) => answered(
+                            json!({"content": [{"type": "text", "text": text}], "isError": true}),
+                        ),
+                    };
                 }));
             }
             _ => error(&out, &id, -32601, "Method not found"),
@@ -415,7 +429,7 @@ mod tests {
             if name == "slow" {
                 std::thread::sleep(slow);
             }
-            Ok(name.to_string())
+            Ok(hook::Delivery::new(name.to_string()))
         };
         let input = [
             request(1, "slow"),
@@ -453,7 +467,9 @@ mod tests {
             if name == "slow" {
                 std::thread::sleep(Duration::from_millis(400));
             }
-            Ok(arguments["cwd"].as_str().unwrap_or("none").to_string())
+            Ok(hook::Delivery::new(
+                arguments["cwd"].as_str().unwrap_or("none").to_string(),
+            ))
         };
         let input = [
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -534,7 +550,7 @@ mod tests {
         .map(|m| m.to_string())
         .join("\n");
         let lines = Lines::default();
-        let handler = |_: &str, _: Value| Ok(String::new());
+        let handler = |_: &str, _: Value| Ok(hook::Delivery::new(String::new()));
         serve(
             Some(copy.path().to_path_buf()),
             input.as_bytes(),
@@ -585,16 +601,20 @@ mod tests {
                 "after_tool",
                 json!({"tool_kind": "read", "host": "claude-code"}),
             )
-            .unwrap(),
+            .unwrap()
+            .reply,
         )
         .unwrap();
         assert_eq!(
             host["checked"], false,
             "a hook-only field is refused, not ignored"
         );
-        let plan: Value =
-            serde_json::from_str(&call("before_tool", json!({"tool_kind": "plan"})).unwrap())
-                .unwrap();
+        let plan: Value = serde_json::from_str(
+            &call("before_tool", json!({"tool_kind": "plan"}))
+                .unwrap()
+                .reply,
+        )
+        .unwrap();
         assert_eq!(plan["checked"], false);
     }
 }
