@@ -103,7 +103,7 @@ const REASONS: [(&str, &str); 4] = [
 ];
 
 const REASON_LEAD: &str =
-    "Why keep it? To keep it without a reason, choose \"Type something.\" and type accepted.";
+    "Why keep it? To keep it without a reason, choose \"Type something else\" and type accepted.";
 
 /// How each reason code reads in the exception row.
 fn reason_words(code: &str) -> Option<&'static str> {

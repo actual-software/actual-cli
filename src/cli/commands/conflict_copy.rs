@@ -435,13 +435,14 @@ fn headline(kind: ArtifactKind, groups: &[Vec<&Conflict>]) -> String {
     };
     let object = match groups {
         [one] => format!("an architecture decision: {}", decision_name(one)),
+        _ if earlier => format!("{} architecture decisions", groups.len()),
         _ => format!("{} architecture decisions:", groups.len()),
     };
     let tail = if earlier {
         if groups.len() == 1 {
             ". This turn didn't change it."
         } else {
-            " This turn didn't change them."
+            ". This turn didn't change them."
         }
     } else if groups.len() == 1 {
         "."
@@ -1350,7 +1351,7 @@ mod tests {
         b.location = Some(at("src/b.ts"));
         let body = body(ArtifactKind::Diff, &[a, b]);
         assert!(
-            body.starts_with("src/a.ts, src/b.ts, from an earlier turn, still break 2 architecture decisions: This turn didn't change them."),
+            body.starts_with("src/a.ts, src/b.ts, from an earlier turn, still break 2 architecture decisions. This turn didn't change them."),
             "{body}"
         );
     }
