@@ -1977,6 +1977,9 @@ fn exec_override_hook_with(args: &PlanCheckOverrideArgs, raw: &str) -> Option<St
         session_id: Option<String>,
         hook_event_name: Option<String>,
         prompt: Option<String>,
+        /// `--dialog`: the denial, and the answers so far.
+        deny: Option<String>,
+        answers: Vec<String>,
     }
     let env: Env = serde_json::from_str(raw).ok()?;
     if env.hook_event_name.as_deref() != Some("UserPromptSubmit") {
@@ -1985,41 +1988,30 @@ fn exec_override_hook_with(args: &PlanCheckOverrideArgs, raw: &str) -> Option<St
     let session_id = env.session_id.filter(|s| !s.is_empty())?;
     #[cfg(feature = "telemetry")]
     crate::telemetry::debug::use_session(&session_id);
-    let root = repo_root(args.repo.as_ref());
-    let rules_dir = args
-        .rules_dir
-        .clone()
-        .unwrap_or_else(|| crate::rules::rules_dir(&root));
-    if args.list_blocking {
-        // Read-only: what the mod's dialog lists, from the same set `all`
-        // with this `--gate` would record.
-        // `rules` says what each blocking rule is and where, and `question`
-        // is the dialog's question, rendered here so it reads as the agent's
-        // reply does.
-        let session = governance_session::load(&session_id, &rules_dir);
-        let keys = blocking_keys(&session, args.gate);
-        let kind = match args.gate {
-            Some(OverrideGateArg::Plan) => check::ArtifactKind::Plan,
-            Some(OverrideGateArg::Impl) => check::ArtifactKind::Diff,
-            None if keys.iter().any(|k| session.diff.is_blocking(k)) => check::ArtifactKind::Diff,
-            None => check::ArtifactKind::Plan,
-        };
-        let mut locations = session.plan.locations.clone();
-        locations.extend(session.diff.locations.clone());
-        let mut conflicts = conflict_copy::from_keys(&keys, &rules_dir, &root, &locations);
-        for conflict in &mut conflicts {
-            let state = match args.gate {
-                Some(OverrideGateArg::Plan) => &session.plan,
-                Some(OverrideGateArg::Impl) => &session.diff,
-                None if session.diff.is_blocking(&conflict.key) => &session.diff,
-                None => &session.plan,
-            };
-            conflict.reason = state
-                .reasons
-                .get(&conflict.key)
-                .cloned()
-                .unwrap_or_default();
+    let (root, rules_dir) = match args.host {
+        Some(host) => super::hook::governed_from(host, crate::cli::commands::sync::resolve_cwd())?,
+        None => {
+            let root = repo_root(args.repo.as_ref());
+            let rules_dir = args
+                .rules_dir
+                .clone()
+                .unwrap_or_else(|| crate::rules::rules_dir(&root));
+            (root, rules_dir)
         }
+    };
+    if args.dialog {
+        return override_dialog_step(
+            args,
+            &session_id,
+            &root,
+            &rules_dir,
+            env.deny?,
+            &env.answers,
+        );
+    }
+    if args.list_blocking {
+        let (keys, conflicts, question) =
+            blocking_listing(args.gate, &session_id, &root, &rules_dir);
         let rules: Vec<serde_json::Value> = conflicts
             .iter()
             .map(|c| {
@@ -2038,14 +2030,182 @@ fn exec_override_hook_with(args: &PlanCheckOverrideArgs, raw: &str) -> Option<St
                 })
             })
             .collect();
-        let question =
-            (!conflicts.is_empty()).then(|| conflict_copy::dialog_question(kind, &conflicts));
         return Some(
             serde_json::json!({ "blocking": keys, "rules": rules, "question": question })
                 .to_string(),
         );
     }
-    let parsed = parse_override_prompt(env.prompt.as_deref()?)?;
+    let prompt = env.prompt?;
+    let prompt = match args.override_command.as_deref() {
+        Some(command) => match prompt.trim_start().strip_prefix(command) {
+            Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+                format!("{OVERRIDE_COMMAND}{rest}")
+            }
+            _ => prompt,
+        },
+        None => prompt,
+    };
+    let reply = record_override_prompt(args, &session_id, &root, &rules_dir, &prompt)?;
+    Some(match args.override_command.as_deref() {
+        Some(command) => show_override_command_in(&reply, command),
+        None => reply,
+    })
+}
+
+/// The rules `gate` is blocking now, with what each is and where, and the
+/// dialog's question naming them: read-only, from the same set `all` with
+/// this `--gate` would record.
+fn blocking_listing(
+    gate: Option<OverrideGateArg>,
+    session_id: &str,
+    root: &Path,
+    rules_dir: &Path,
+) -> (Vec<String>, Vec<conflict_copy::Conflict>, Option<String>) {
+    let args_gate = gate;
+    {
+        let session = governance_session::load(session_id, rules_dir);
+        let keys = blocking_keys(&session, args_gate);
+        let kind = match args_gate {
+            Some(OverrideGateArg::Plan) => check::ArtifactKind::Plan,
+            Some(OverrideGateArg::Impl) => check::ArtifactKind::Diff,
+            None if keys.iter().any(|k| session.diff.is_blocking(k)) => check::ArtifactKind::Diff,
+            None => check::ArtifactKind::Plan,
+        };
+        let mut locations = session.plan.locations.clone();
+        locations.extend(session.diff.locations.clone());
+        let mut conflicts = conflict_copy::from_keys(&keys, rules_dir, root, &locations);
+        for conflict in &mut conflicts {
+            let state = match args_gate {
+                Some(OverrideGateArg::Plan) => &session.plan,
+                Some(OverrideGateArg::Impl) => &session.diff,
+                None if session.diff.is_blocking(&conflict.key) => &session.diff,
+                None => &session.plan,
+            };
+            conflict.reason = state
+                .reasons
+                .get(&conflict.key)
+                .cloned()
+                .unwrap_or_default();
+        }
+        let question =
+            (!conflicts.is_empty()).then(|| conflict_copy::dialog_question(kind, &conflicts));
+        (keys, conflicts, question)
+    }
+}
+
+/// One step of the override dialog: see [`super::override_dialog`].
+fn override_dialog_step(
+    args: &PlanCheckOverrideArgs,
+    session_id: &str,
+    root: &Path,
+    rules_dir: &Path,
+    deny: String,
+    answers: &[String],
+) -> Option<String> {
+    use super::override_dialog as dialog;
+    if let Some(host) = args.host {
+        if !super::hook::dialog_on(host) {
+            return None;
+        }
+    }
+    let command = args.override_command.as_deref().unwrap_or(OVERRIDE_COMMAND);
+    if !deny.contains(command) {
+        return None;
+    }
+    let gate = match args.gate? {
+        OverrideGateArg::Plan => dialog::Gate::Plan,
+        OverrideGateArg::Impl => dialog::Gate::Impl,
+    };
+    let (keys, conflicts, question) = blocking_listing(args.gate, session_id, root, rules_dir);
+    let question = question?;
+    let rules: Vec<dialog::Blocking<'_>> = conflicts
+        .iter()
+        .map(|c| dialog::Blocking {
+            key: &c.key,
+            title: (!c.title.is_empty()).then_some(c.title.as_str()),
+            rule_id: (!c.rule_id.is_empty()).then_some(c.rule_id.as_str()),
+            place: c
+                .location
+                .as_ref()
+                .map(|l| format!("{}:{}", l.file, l.line)),
+            earlier_turn: c.location.as_ref().is_some_and(|l| l.earlier_turn),
+        })
+        .collect();
+    let reply = match answers {
+        [] => {
+            let detail = dialog::blocked_detail(&rules);
+            serde_json::json!({
+                "ask": dialog::first_question(gate, question),
+                "row": (!detail.is_empty()).then(|| super::session_summary::transcript_row("BLOCKED", &detail)),
+            })
+        }
+        [first, rest @ ..] => match (dialog::read_first(gate, first), rest) {
+            (dialog::First::Revise, _) => serde_json::json!({"deny": dialog::revised(gate, &deny)}),
+            (dialog::First::Typed(words), _) => {
+                serde_json::json!({"deny": dialog::typed(gate, &deny, &words)})
+            }
+            (dialog::First::Keep, []) => {
+                let signed_in = crate::auth::store::load().ok().map(|creds| creds.is_some());
+                serde_json::json!({"ask": dialog::why_question(signed_in)})
+            }
+            (dialog::First::Keep, [why, ..]) => {
+                let why = dialog::read_why(why);
+                let prompt = if why.is_empty() {
+                    format!("{OVERRIDE_COMMAND} all")
+                } else {
+                    format!("{OVERRIDE_COMMAND} all {why}")
+                };
+                let mut keep = args.clone();
+                keep.via = OverrideVia::Dialog;
+                let recorded = record_override_prompt(&keep, session_id, root, rules_dir, &prompt)
+                    .and_then(|reply| serde_json::from_str(&reply).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                match dialog::outcome(gate, &deny, &keys, &recorded) {
+                    Ok(note) => serde_json::json!({
+                        "pass": true,
+                        "note": note,
+                        "row": dialog::exception_row(&rules, &why),
+                    }),
+                    Err(deny) => serde_json::json!({"deny": deny}),
+                }
+            }
+        },
+    };
+    Some(reply.to_string())
+}
+
+/// A check-override reply with `command` in place of the bare command, inside
+/// this command's own sentences only: a reply also quotes rule keys and what
+/// the user typed, and a path such as `hooks/override-dialog.js` holds
+/// `/override`.
+fn show_override_command_in(reply: &str, command: &str) -> String {
+    const NAMED_IN: [&str; 4] = [
+        "typed % without naming a rule",
+        "the syntax: % <",
+        " via % (reason: ",
+        "type % yourself",
+    ];
+    NAMED_IN.iter().fold(reply.to_string(), |text, span| {
+        text.replace(
+            &span.replace('%', OVERRIDE_COMMAND),
+            &span.replace('%', command),
+        )
+    })
+}
+
+/// Record the override `prompt` asks for, as the user's own, and the hook
+/// JSON that says what was recorded; `None` when it isn't an override command.
+fn record_override_prompt(
+    args: &PlanCheckOverrideArgs,
+    session_id: &str,
+    root: &Path,
+    rules_dir: &Path,
+    prompt: &str,
+) -> Option<String> {
+    let session_id = session_id.to_string();
+    let root = root.to_path_buf();
+    let rules_dir = rules_dir.to_path_buf();
+    let parsed = parse_override_prompt(prompt)?;
     let say = |msg: String| {
         Some(
             serde_json::json!({"hookSpecificOutput": {
@@ -6896,6 +7056,9 @@ pub(crate) mod tests {
         let args = PlanCheckOverrideArgs {
             gate: Some(OverrideGateArg::Impl),
             list_blocking: true,
+            dialog: false,
+            host: None,
+            override_command: None,
             ..hook_args(repo.path())
         };
         let env =
@@ -7068,6 +7231,9 @@ pub(crate) mod tests {
         let args = PlanCheckOverrideArgs {
             gate: Some(OverrideGateArg::Plan),
             list_blocking: true,
+            dialog: false,
+            host: None,
+            override_command: None,
             ..hook_args(repo.path())
         };
         let env =
@@ -7942,6 +8108,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
         assert!(exec_override_impl(&args).is_ok());
 
@@ -7973,6 +8142,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
         assert!(exec_override_impl(&args).is_ok());
 
@@ -7997,6 +8169,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         }
     }
 
@@ -8035,6 +8210,9 @@ pub(crate) mod tests {
             via: OverrideVia::Dialog,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
             ..hook_args(repo.path())
         };
         let out = exec_override_hook_with(
@@ -8575,6 +8753,9 @@ pub(crate) mod tests {
             let args = PlanCheckOverrideArgs {
                 gate,
                 list_blocking: true,
+                dialog: false,
+                host: None,
+                override_command: None,
                 ..hook_args(repo.path())
             };
             let env = serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": session_id});
@@ -8639,6 +8820,98 @@ pub(crate) mod tests {
             list(OverrideGateArg::Plan),
             serde_json::json!({"blocking": [], "rules": [], "question": null})
         );
+    }
+
+    /// The dialog a denial raises, one step per call: the question with the
+    /// gate's rules, then what each answer comes to. Keep records exactly the
+    /// rules that gate lists, and a typed prompt may use the host's command.
+    #[test]
+    fn test_override_dialog_steps_from_question_to_pass() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = seed(&[("doc.md", OAUTH_DOC)]);
+        let rules_dir = crate::rules::rules_dir(repo.path());
+        let plan_only = governance_session::key("doc", "R-A-001");
+        let impl_only = governance_session::key("doc", "R-A-002");
+        let mut session = governance_session::load("sess-d1", &rules_dir);
+        session.plan.record_denial(&plan_only);
+        session.diff.record_denial(&impl_only);
+        governance_session::store("sess-d1", &rules_dir, &session);
+        let deny = "Blocked. Tell the user they can type `/actual:override <rule-id> [code] [reason]` (or all) (see `actual check-override --help`).";
+        let step = |answers: &[&str]| {
+            let args = PlanCheckOverrideArgs {
+                gate: Some(OverrideGateArg::Plan),
+                dialog: true,
+                override_command: Some("/actual:override".into()),
+                ..hook_args(repo.path())
+            };
+            let env = serde_json::json!({"hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-d1", "deny": deny, "answers": answers});
+            exec_override_hook_with(&args, &env.to_string())
+                .map(|out| serde_json::from_str::<serde_json::Value>(&out).unwrap())
+        };
+
+        let first = step(&[]).expect("a question");
+        let options = first["ask"]["options"].as_array().unwrap().clone();
+        assert!(first["ask"]["question"]
+            .as_str()
+            .unwrap()
+            .contains("(R-A-001)"));
+        assert!(first["row"]
+            .as_str()
+            .unwrap()
+            .starts_with("\u{258c} BLOCKED"));
+        let revise = step(&[options[0].as_str().unwrap()]).unwrap();
+        assert!(revise["deny"]
+            .as_str()
+            .unwrap()
+            .starts_with("Blocked. The user answered"));
+        let typed = step(&["only the tests"]).unwrap();
+        assert!(typed["deny"]
+            .as_str()
+            .unwrap()
+            .contains("they typed \"only the tests\""));
+        let keep = options[1].as_str().unwrap();
+        let why = step(&[keep]).unwrap();
+        assert_eq!(why["ask"]["header"], "Why keep it");
+        assert!(governance_session::load("sess-d1", &rules_dir)
+            .overrides
+            .is_empty());
+
+        let done = step(&[keep, "This ADR is wrong"]).unwrap();
+        assert_eq!(done["pass"], true, "{done}");
+        assert!(done["row"]
+            .as_str()
+            .unwrap()
+            .contains("reason: the ADR is wrong"));
+        let overridden: Vec<String> = governance_session::load("sess-d1", &rules_dir)
+            .overrides
+            .iter()
+            .map(|o| o.key.clone())
+            .collect();
+        assert_eq!(overridden, [plan_only]);
+        // Nothing left to ask about on the plan, and a denial that offers no
+        // override raises nothing.
+        assert_eq!(step(&[]), None);
+
+        // A typed prompt in the host's spelling records, and the reply names
+        // that spelling where it says what to type.
+        let typed_args = PlanCheckOverrideArgs {
+            override_command: Some("/actual:override".into()),
+            ..hook_args(repo.path())
+        };
+        let out = exec_override_hook_with(
+            &typed_args,
+            &prompt_env(
+                "UserPromptSubmit",
+                "sess-d1",
+                "/actual:override R-A-002 misread",
+            ),
+        )
+        .unwrap();
+        assert!(out.contains("via /actual:override (reason: "), "{out}");
+        assert!(out.contains(&impl_only), "{out}");
     }
 
     /// Naming a rule no gate is blocking still overrides it -- a pre-emptive
@@ -8810,6 +9083,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
 
         let events =
@@ -8899,6 +9175,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
 
         let events =
@@ -9056,6 +9335,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
 
         let events =
@@ -9098,6 +9380,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
 
         let events =
@@ -9167,6 +9452,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
         assert!(exec_override_impl(&args).is_ok());
 
@@ -9232,6 +9520,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
         assert!(exec_override_impl(&args).is_ok());
 
@@ -9261,6 +9552,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
         let err = exec_override_impl(&args).unwrap_err();
         assert!(err.to_string().contains("R-A-999"));
@@ -9295,6 +9589,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
         let err = exec_override_impl(&args).unwrap_err();
         assert!(matches!(err, ActualError::ConfigError(_)), "{err:?}");
@@ -9322,6 +9619,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
         let err = exec_override_impl(&args).unwrap_err();
         assert!(err.to_string().contains("no-such-doc::R-A-001"));
@@ -9348,6 +9648,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
         assert!(exec_override_impl(&args).is_err());
     }
@@ -9378,6 +9681,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
         assert!(exec_override_impl(&args).is_err());
         assert_eq!(
@@ -9411,6 +9717,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
         let err = exec_override_impl(&args).unwrap_err();
         let message = err.to_string();
@@ -9487,6 +9796,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
 
         let events =
@@ -9553,6 +9865,9 @@ pub(crate) mod tests {
             via: OverrideVia::Prompt,
             gate: None,
             list_blocking: false,
+            dialog: false,
+            host: None,
+            override_command: None,
         };
         let override_events =
             with_captured_plan_governance_events(|| assert!(exec_override_impl(&args).is_ok()));
@@ -10546,6 +10861,9 @@ pub(crate) mod tests {
                 via: OverrideVia::Prompt,
                 gate: None,
                 list_blocking: false,
+                dialog: false,
+                host: None,
+                override_command: None,
             };
             assert!(exec_override_impl(&args("R-A-001")).is_ok());
             let records = super::super::brief_telemetry::tests::take_captured();

@@ -43,6 +43,37 @@ mod context;
 mod host;
 use crate::error::ActualError;
 
+/// Where a host's hooks govern from `cwd`, the repository root and its rules
+/// folder, resolved as `actual hook` resolves them; `None` when every hook is
+/// off there or the folder holds no rule file. Commands a plugin runs beside
+/// its hooks take `--host` and call this, so the plugin passes only its
+/// working folder and both agree on the rule set.
+pub(crate) fn governed_from(
+    host: crate::cli::args::HookHostName,
+    cwd: PathBuf,
+) -> Option<(PathBuf, PathBuf)> {
+    let var = context::env_then_config();
+    let ctx = context::Ctx::new(host, &var, cwd);
+    if ctx.hooks_off() {
+        return None;
+    }
+    let root = ctx.repo_root();
+    let dir = ctx.rules_dir(&root);
+    (context::rule_files(&dir) > 0).then_some((root, dir))
+}
+
+/// Whether a check's denial may raise the override dialog: never unattended,
+/// else `ACTUAL_OVERRIDE_DIALOG`, else the `overrideDialog` row, on by default.
+pub(crate) fn dialog_on(host: crate::cli::args::HookHostName) -> bool {
+    let var = context::env_then_config();
+    let ctx = context::Ctx::new(host, &var, PathBuf::from("."));
+    !ctx.unattended()
+        && ctx.switch_on(
+            "ACTUAL_OVERRIDE_DIALOG",
+            "CLAUDE_PLUGIN_OPTION_OVERRIDEDIALOG",
+        )
+}
+
 /// What the host's tool does, in terms every host shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]

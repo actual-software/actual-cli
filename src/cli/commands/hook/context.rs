@@ -85,7 +85,7 @@ impl<'a> Ctx<'a> {
 
     /// `on` or `off` in the variable wins; otherwise the plugin's setting,
     /// which is on unless it is `false`.
-    fn switch_on(&self, var: &str, setting: &str) -> bool {
+    pub(super) fn switch_on(&self, var: &str, setting: &str) -> bool {
         match self.var(var).as_deref() {
             Some("on") => true,
             Some("off") => false,
