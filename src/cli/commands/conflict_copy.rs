@@ -698,37 +698,33 @@ pub(super) fn not_checked(kind: ArtifactKind, host: HookHost, cause: &NotChecked
 }
 
 /// What the user reads when a turn ends over conflicts without the agent
-/// being sent back: what is still broken, and how to fix or keep it. `tries`
-/// is the round limit that let it through, or `None` when an earlier turn
-/// left the conflicts and this one, already told, didn't change them.
+/// being sent back: how to keep or fix them first, so a host that cuts the
+/// text short still shows it, then why the agent wasn't sent back, then what
+/// is still broken, one line per place. `tries` is the round limit that let
+/// it through, or `None` when an earlier turn left the conflicts and this
+/// one, already told, didn't change them.
 pub(super) fn let_through(
     kind: ArtifactKind,
     host: HookHost,
     conflicts: &[Conflict],
     tries: Option<u32>,
 ) -> String {
-    let mut lines: Vec<String> = by_decision(conflicts)
-        .iter()
-        .map(|group| {
-            let mut places: Vec<String> = group
-                .iter()
-                .filter_map(|c| c.location.as_ref().map(place))
-                .collect();
-            places.dedup();
-            let at = match (kind, places.is_empty()) {
-                (ArtifactKind::Plan, _) => " in the plan".to_string(),
-                (ArtifactKind::Diff, true) => String::new(),
-                (ArtifactKind::Diff, false) => format!(" in {}", places.join(", ")),
-            };
-            format!("{} is still broken{at}.", decision_name(group))
-        })
-        .collect();
     let it = if conflicts.len() == 1 { "it" } else { "them" };
     let ids: Vec<String> = conflicts
         .iter()
         .map(|c| display(&c.rule_id, TITLE_MAX))
         .collect();
-    let stopped = match tries {
+    let mut lines = vec![match host {
+        // Also the neutral answer, which any agent shows.
+        HookHost::Claude => "Keep what's still broken by running `actual check-override` in a \
+             terminal, or ask your agent to fix it."
+            .to_string(),
+        HookHost::Codex => format!(
+            "Keep what's still broken: reply `actual override {} accepted`. Or ask Codex to fix it.",
+            if ids.len() == 1 { ids[0].as_str() } else { "all" }
+        ),
+    }];
+    lines.push(match tries {
         Some(tries) => format!(
             "Actual stopped blocking {it} after {}.",
             plural(tries as usize, "try", "tries")
@@ -736,19 +732,30 @@ pub(super) fn let_through(
         None => {
             format!("This turn didn't change {it}, so Actual didn't send the agent back again.")
         }
-    };
-    lines.push(match host {
-        HookHost::Claude => format!(
-            "{stopped} Ask Claude to fix {it}, or keep {it} by running `actual check-override` \
-             in a terminal."
-        ),
-        HookHost::Codex => {
-            format!(
-            "{stopped} Ask Codex to fix {it}, or keep {it}: reply `actual override {} accepted`.",
-            if ids.len() == 1 { ids[0].as_str() } else { "all" }
-        )
-        }
     });
+    // Decisions broken at the same places share one line.
+    let mut by_place: Vec<(String, Vec<String>)> = Vec::new();
+    for group in by_decision(conflicts) {
+        let mut places: Vec<String> = group
+            .iter()
+            .filter_map(|c| c.location.as_ref().map(place))
+            .collect();
+        places.dedup();
+        let at = match (kind, places.is_empty()) {
+            (ArtifactKind::Plan, _) => " in the plan".to_string(),
+            (ArtifactKind::Diff, true) => String::new(),
+            (ArtifactKind::Diff, false) => format!(" in {}", places.join(", ")),
+        };
+        let name = decision_name(&group);
+        match by_place.iter_mut().find(|(a, _)| *a == at) {
+            Some((_, names)) if names.contains(&name) => {}
+            Some((_, names)) => names.push(name),
+            None => by_place.push((at, vec![name])),
+        }
+    }
+    for (at, names) in by_place {
+        lines.push(format!("Still broken{at}: {}.", names.join(", ")));
+    }
     lines.join("\n")
 }
 
@@ -1216,12 +1223,38 @@ mod tests {
                 std::slice::from_ref(&c),
                 Some(3)
             ),
-            "\"API calls go through the shared http client\" is still broken in src/a.ts:2.\n\
-             Actual stopped blocking it after 3 tries. Ask Claude to fix it, or keep it by \
-             running `actual check-override` in a terminal."
+            "Keep what's still broken by running `actual check-override` in a terminal, \
+             or ask your agent to fix it.\n\
+             Actual stopped blocking it after 3 tries.\n\
+             Still broken in src/a.ts:2: \"API calls go through the shared http client\"."
         );
-        assert!(let_through(ArtifactKind::Diff, HookHost::Codex, &[c], Some(1))
-            .ends_with("after 1 try. Ask Codex to fix it, or keep it: reply `actual override R-A-001 accepted`."));
+        assert!(let_through(
+            ArtifactKind::Diff,
+            HookHost::Codex,
+            std::slice::from_ref(&c),
+            Some(1)
+        )
+        .starts_with(
+            "Keep what's still broken: reply `actual override R-A-001 accepted`. \
+                     Or ask Codex to fix it.\nActual stopped blocking it after 1 try."
+        ));
+        // Two decisions broken at one place, one of them under two rules and
+        // a second, shared title, read as one line naming each title once.
+        let mut b = conflict("other", "R-B-001", "Name the plugin by its marketplace");
+        b.location = c.location.clone();
+        let mut b2 = b.clone();
+        b2.rule_id = "R-B-002".to_string();
+        let mut d = conflict("dup", "R-D-001", "Name the plugin by its marketplace");
+        d.location = c.location.clone();
+        let text = let_through(ArtifactKind::Diff, HookHost::Claude, &[c, b, b2, d], None);
+        assert!(
+            text.ends_with(
+                "This turn didn't change them, so Actual didn't send the agent back again.\n\
+                 Still broken in src/a.ts:2: \"API calls go through the shared http client\", \
+                 \"Name the plugin by its marketplace\"."
+            ),
+            "{text}"
+        );
     }
 
     /// A conflict every one of whose places an earlier turn left reads as

@@ -7250,7 +7250,7 @@ pub(crate) mod tests {
             "{rule}"
         );
         let limit = round("print(key);", "R4");
-        assert!(limit.contains("still broken in k.rs:2."), "{limit}");
+        assert!(limit.contains("Still broken in k.rs:2: "), "{limit}");
         assert!(!limit.contains("k.rs:4"), "{limit}");
     }
 
@@ -7793,7 +7793,7 @@ pub(crate) mod tests {
         let log = std::fs::read_to_string(home.path().join(governance_session::AUDIT_LOG_NAME))
             .expect("the round-limit pass must be written to the audit log");
         assert!(
-            log.contains("is still broken.\\nActual stopped blocking it after 2 tries."),
+            log.contains("Actual stopped blocking it after 2 tries.\\nStill broken: (R-A-002)."),
             "{log}"
         );
     }
