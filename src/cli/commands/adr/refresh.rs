@@ -1731,6 +1731,44 @@ mod tests {
         assert!(json.contains("\"mode\": \"signed-out\""), "{json}");
     }
 
+    /// A checkout that pulls an edited doc with its old rule file, or whose
+    /// record took that file as it stood, still has the file rewritten:
+    /// `actual adr discover` calls it stale, and the two must agree.
+    #[test]
+    fn a_rule_file_written_from_an_older_doc_is_rewritten_with_a_fresh_record() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = signed_out(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let doc = |policy: &str| decision_file(ID, "accepted", "Use Postgres", policy);
+        write(root, "docs/adr/a.md", &doc("MUST: Use Postgres."));
+        let rule = root
+            .join(RULES_DIR)
+            .join(rule_file_name(ID, "Use Postgres"));
+        let elsewhere = config.path().join("other");
+        refresh(root, &args(None), TODAY, Some(&elsewhere));
+        let old = std::fs::read_to_string(&rule).unwrap();
+
+        write(root, "docs/adr/a.md", &doc("MUST: Use Postgres 17."));
+        let records = config.path().join(DIR_NAME);
+        let fresh = refresh(root, &args(None), TODAY, Some(&records));
+        assert_eq!(fresh.rewritten.len(), 1, "{fresh:?}");
+        assert!(std::fs::read_to_string(&rule)
+            .unwrap()
+            .contains("Postgres 17"));
+
+        // A record that already took the old file as it stood.
+        std::fs::write(&rule, &old).unwrap();
+        let again = refresh(root, &args(None), TODAY, Some(&records));
+        assert_eq!(again.rewritten.len(), 1, "{again:?}");
+        let quiet = refresh(root, &args(None), TODAY, Some(&records));
+        assert!(
+            quiet.written.is_empty() && quiet.rewritten.is_empty(),
+            "{quiet:?}"
+        );
+    }
+
     #[test]
     fn a_refresh_without_a_record_still_writes_and_reports() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
