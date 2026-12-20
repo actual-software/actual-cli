@@ -161,7 +161,7 @@ tui-test = { path = "crates/tui-test" }
 rsa = "0.10"
 # The system RNG rsa 0.10's key generation takes (rand 0.8's predates it)
 getrandom = { version = "0.4", features = ["sys_rng"] }
-p256 = { version = "0.13", features = ["pem", "pkcs8"] }
+p256 = { version = "0.14", features = ["pem", "pkcs8"] }
 rand = "0.8"
 # A throwaway minisign key and release archives for the self-update tests,
 # made at runtime for the same reason.
