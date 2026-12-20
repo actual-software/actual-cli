@@ -142,6 +142,8 @@ struct CodexEnvelope {
 #[serde(default)]
 struct CodexToolInput {
     command: Option<String>,
+    /// Claude Code's `Read`, `Edit` and `Write`, through [`tool_hook_reply`].
+    file_path: Option<String>,
 }
 
 /// What the session is told, once, when its brief budget runs out: the text
@@ -564,14 +566,16 @@ fn stdin_is_char_device() -> bool {
     }
 }
 
-/// Claude Code's reply for one envelope, for `actual hook`, which writes it
-/// itself: the session's brief state is recorded as the reply is handed over.
+/// Claude Code's reply for one envelope, with the session's brief state
+/// recorded as it is handed over.
+#[cfg(test)]
 pub(crate) fn hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
     hook_delivery(raw, args).map(PendingDelivery::handed_over)
 }
 
-/// Codex's reply for one envelope, as [`hook_reply`] hands it over.
-pub(crate) fn codex_hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
+/// Codex's reply for one envelope, handed over the same way.
+#[cfg(test)]
+fn codex_hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
     codex_hook_delivery(raw, args).map(PendingDelivery::handed_over)
 }
 
@@ -691,20 +695,40 @@ fn counted(n: usize, singular: &str) -> String {
 /// The Codex hook's reply for one envelope, or `None` for silence. Like
 /// [`hook_delivery`], every failure is silence.
 fn codex_hook_delivery(raw: &str, args: &RulesBriefArgs) -> Option<PendingDelivery> {
+    tool_hook_delivery(raw, args, false)
+}
+
+/// [`tool_hook_delivery`]'s reply for `actual hook`, which writes it itself:
+/// the session's brief state is recorded as the reply is handed over.
+pub(crate) fn tool_hook_reply(raw: &str, args: &RulesBriefArgs, claude: bool) -> Option<String> {
+    tool_hook_delivery(raw, args, claude).map(PendingDelivery::handed_over)
+}
+
+/// The brief for one tool call on either host, with the user's line beside
+/// it: `apply_patch` and the shell's reads on Codex; `Read`, `Edit`, `Write`
+/// and the shell's reads on Claude Code. Every failure is silence.
+fn tool_hook_delivery(raw: &str, args: &RulesBriefArgs, claude: bool) -> Option<PendingDelivery> {
     let envelope: CodexEnvelope = serde_json::from_str(raw).ok()?;
     let event = envelope.hook_event_name?;
     let tool = envelope.tool_name?;
-    let command = envelope.tool_input?.command?;
+    let input = envelope.tool_input?;
     let cwd = envelope_root(envelope.cwd);
+    let root = repo_root(args, || cwd.clone());
     let files = match (event.as_str(), tool.as_str()) {
         ("PostToolUse", "Bash") => {
+            let command = input.command?;
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            super::codex_paths::shell_read_paths(&command, &cwd, home.as_deref())
+            let also: &[&Path] = if claude { &[&cwd, &root] } else { &[] };
+            super::codex_paths::shell_read_paths(&command, &cwd, home.as_deref(), also)
         }
-        ("PreToolUse", "apply_patch") => super::codex_paths::patch_paths(&command, &cwd),
+        ("PreToolUse", "apply_patch") if !claude => {
+            super::codex_paths::patch_paths(&input.command?, &cwd)
+        }
+        ("PostToolUse", "Read") | ("PreToolUse", "Edit" | "Write") if claude => {
+            vec![PathBuf::from(input.file_path?)]
+        }
         _ => return None,
     };
-    let root = repo_root(args, || cwd.clone());
     let session_id = envelope.session_id.filter(|id| !id.is_empty());
     // A subagent starts with only the prompt it was spawned with, so its
     // context holds none of its parent's briefs: it gets a memory of its own,

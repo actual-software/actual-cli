@@ -1671,17 +1671,16 @@ pub struct RulesBriefArgs {
     /// in one session, counted across every agent in it. The first brief that
     /// would cross the line is dropped whole and replaced, once, by a note
     /// saying briefing has stopped; 0 turns briefing off. Hook modes only,
-    /// and only with a `session_id`; unset means no cap. Deliberately not
-    /// read from `ACTUAL_RULES_BRIEF_MAX_SESSION_CHARS`: on Claude Code the
-    /// actual-cli mod enforces that cap itself, and a second one here would
-    /// add a second exhaustion note. The Codex hook forwards it as this flag.
+    /// and only with a `session_id`; unset means no cap. `actual hook` sets it
+    /// from `ACTUAL_RULES_BRIEF_MAX_SESSION_CHARS`, else 48000.
     #[arg(long, value_name = "CHARS")]
     pub max_session_chars: Option<usize>,
 
-    /// Under `--codex-hook`, leave out the one-line `systemMessage` that tells
-    /// the user which files were briefed and how many ADRs and rules the
-    /// brief carried. The brief itself is unchanged.
-    #[arg(long, requires = "codex_hook")]
+    /// Under `--codex-hook`, and under `actual hook` on either host, leave out
+    /// the one-line `systemMessage` that tells the user which files were
+    /// briefed and how many ADRs and rules the brief carried. The brief itself
+    /// is unchanged.
+    #[arg(long)]
     pub no_brief_notice: bool,
 }
 
