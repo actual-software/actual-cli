@@ -329,7 +329,10 @@ pub fn applies_to(command: &Command) -> bool {
         | Command::UpdateCheck
         | Command::TelemetryFlush
         | Command::RankPrompt
-        | Command::SessionEnded => false,
+        | Command::SessionEnded
+        // A hook's answer and the MCP protocol are machine-read.
+        | Command::Hook(_)
+        | Command::Mcp => false,
     }
 }
 

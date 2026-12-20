@@ -617,7 +617,7 @@ fn hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
 }
 
 /// The `additionalContext` reply naming `event`.
-fn context_reply(event: String, context: String) -> String {
+pub(crate) fn context_reply(event: String, context: String) -> String {
     notice_reply(event, context, None)
 }
 
@@ -774,6 +774,52 @@ fn budget_notice(
     }
     ledger.mark_budget_spent = true;
     Some(EXHAUSTED_NOTICE.to_string())
+}
+
+/// The brief for one file in `root`, with the defaults `rules brief` has when
+/// run as Claude Code's hook: no session budget, which the Claude Code mod
+/// keeps. `rules_dir` defaults to the conventional one. `actual hook` and
+/// `actual mcp` call this, so both doors brief exactly what the command does.
+/// Logs the reason for a silence to stderr, as hook mode does.
+pub(crate) fn brief_file(
+    root: &Path,
+    rules_dir: Option<PathBuf>,
+    file: &str,
+    session_id: Option<&str>,
+    agent_id: Option<&str>,
+) -> Option<String> {
+    #[cfg(feature = "telemetry")]
+    if let Some(id) = session_id.filter(|id| !id.is_empty()) {
+        crate::telemetry::debug::use_session(id);
+    }
+    let args = RulesBriefArgs {
+        claude_hook: false,
+        claude_session_start: false,
+        codex_hook: false,
+        codex_session_start: false,
+        file: None,
+        repo: Some(root.to_path_buf()),
+        rules_dir,
+        limit: 2,
+        rules_per_decision: 8,
+        max_chars: crate::rules::brief::DEFAULT_MAX_CHARS,
+        min_score: None,
+        max_session_chars: None,
+        no_brief_notice: false,
+    };
+    let session = session_id
+        .filter(|id| !id.is_empty())
+        .map(|session_id| SessionIdentity {
+            session_id,
+            agent_id: agent_id.filter(|id| !id.is_empty()),
+        });
+    match brief_for(root, file, &args, session) {
+        Ok(brief) => Some(brief),
+        Err(reason) => report(
+            reason,
+            &relative_to_root(root, file).unwrap_or_else(|| file.to_string()),
+        ),
+    }
 }
 
 /// Who is being briefed, for the once-per-session memory.
