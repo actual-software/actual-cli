@@ -394,13 +394,24 @@ pub struct ModelsArgs {
     pub no_fetch: bool,
 }
 
-/// A hook kind: one tool of `actual mcp` and one `actual hook` argument.
+/// A hook kind: the `actual hook` argument, and, where it has a neutral
+/// form, a tool of `actual mcp` of the same name.
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookKind {
+    #[value(name = "session_start")]
+    SessionStart,
+    #[value(name = "turn_start")]
+    TurnStart,
     #[value(name = "before_tool")]
     BeforeTool,
     #[value(name = "after_tool")]
     AfterTool,
+    #[value(name = "turn_end")]
+    TurnEnd,
+    #[value(name = "permission_request")]
+    PermissionRequest,
+    #[value(name = "session_end")]
+    SessionEnd,
 }
 
 /// A host whose own hook format `actual hook` reads and writes.
@@ -408,6 +419,8 @@ pub enum HookKind {
 pub enum HookHostName {
     #[value(name = "claude-code")]
     ClaudeCode,
+    #[value(name = "codex")]
+    Codex,
 }
 
 #[derive(clap::Args, Debug)]
@@ -418,6 +431,10 @@ pub struct HookArgs {
     /// of the neutral input and answer
     #[arg(long)]
     pub host: Option<HookHostName>,
+    /// How the host shows the override command to the user, such as
+    /// `/actual:override`. Replies name the bare `/override` without it.
+    #[arg(long, value_name = "COMMAND")]
+    pub override_command: Option<String>,
 }
 
 /// Align coding agents with your architecture decisions

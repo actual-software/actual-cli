@@ -2995,21 +2995,50 @@ pub(super) fn partial_coverage_note(
 /// either `--claude-hook` command, so "stdout is exactly one JSON object, or
 /// nothing" is enforceable by inspection rather than by discipline.
 pub(super) fn emit(json: String) -> Result<(), ActualError> {
-    // Unit tests read the line from `EMITTED`: a real write would bypass the
-    // test harness's capture and land in its output.
+    // `actual hook` keeps the line to shape it for its host. Unit tests read
+    // it from `EMITTED`: a real write would bypass the test harness's
+    // capture and land in its output.
+    let kept = CAPTURED.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .map(|lines| lines.push(json.clone()))
+            .is_some()
+    });
     #[cfg(test)]
     {
+        let _ = kept;
         tests::EMITTED.with(|cell| cell.borrow_mut().push(json));
         Ok(())
     }
     #[cfg(not(test))]
-    super::write_stdout(format_args!("{json}\n"))
+    if kept {
+        Ok(())
+    } else {
+        super::write_stdout(format_args!("{json}\n"))
+    }
 }
 
 /// The exit code a hook round's telemetry reports for its reply's write.
 #[cfg(feature = "telemetry")]
 fn written_exit(write_res: &Result<(), ActualError>) -> i32 {
     write_res.as_ref().err().map_or(0, ActualError::exit_code)
+}
+
+thread_local! {
+    /// The lines [`emit`] would print, while [`captured`] runs.
+    static CAPTURED: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run a hook mode in this process and keep the line it would print, so
+/// `actual hook` can shape it for its host. `None` is silence.
+pub(crate) fn captured(run: impl FnOnce()) -> Option<String> {
+    CAPTURED.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+    run();
+    let lines = CAPTURED
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default();
+    lines.into_iter().last()
 }
 
 /// Which runner judged a round, worded for its reply (see

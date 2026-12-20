@@ -1173,6 +1173,14 @@ fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     exec_hook_checked(args, host, raw).unwrap();
 }
 
+/// The reply hook mode gives `raw` for `host`, without printing it.
+pub(crate) fn hook_reply(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Option<String> {
+    // Captured, the reply is never written, so the check can't fail on it.
+    check_engine::captured(|| {
+        let _ = exec_hook_checked(args, host, raw);
+    })
+}
+
 /// Run the `--claude-hook` path against an already-read payload.
 ///
 /// Only resolving the diff and running the pipeline live here; everything

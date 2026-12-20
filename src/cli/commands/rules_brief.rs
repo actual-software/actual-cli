@@ -196,7 +196,7 @@ pub fn exec(args: &RulesBriefArgs) -> Result<(), ActualError> {
 /// emptied: a subagent's `agent_id` clears its memory, never the parent's,
 /// and only the main agent's reset starts the session budget over.
 /// Silent whatever happens.
-fn session_start(raw: &str, args: &RulesBriefArgs) {
+pub(crate) fn session_start(raw: &str, args: &RulesBriefArgs) {
     let Ok(envelope) = serde_json::from_str::<HookEnvelope>(raw) else {
         return;
     };
@@ -323,6 +323,15 @@ fn report(reason: NoBrief, detail: &str) -> Option<String> {
 struct PendingDelivery {
     line: String,
     pending: PendingBriefState,
+}
+
+impl PendingDelivery {
+    /// The reply, with its session updates recorded now, for a caller that
+    /// writes the reply itself.
+    fn handed_over(self) -> String {
+        self.pending.commit();
+        self.line
+    }
 }
 
 #[derive(Default)]
@@ -555,6 +564,17 @@ fn stdin_is_char_device() -> bool {
     }
 }
 
+/// Claude Code's reply for one envelope, for `actual hook`, which writes it
+/// itself: the session's brief state is recorded as the reply is handed over.
+pub(crate) fn hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
+    hook_delivery(raw, args).map(PendingDelivery::handed_over)
+}
+
+/// Codex's reply for one envelope, as [`hook_reply`] hands it over.
+pub(crate) fn codex_hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
+    codex_hook_delivery(raw, args).map(PendingDelivery::handed_over)
+}
+
 /// The hook's reply for one envelope, or `None` for silence.
 ///
 /// Every failure path returns `None`, so a caller cannot turn a malformed
@@ -605,14 +625,6 @@ fn hook_delivery(raw: &str, args: &RulesBriefArgs) -> Option<PendingDelivery> {
     Some(PendingDelivery {
         line: context_reply(event, brief),
         pending,
-    })
-}
-
-#[cfg(test)]
-fn hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
-    hook_delivery(raw, args).map(|delivery| {
-        delivery.pending.commit();
-        delivery.line
     })
 }
 
@@ -738,14 +750,6 @@ fn codex_hook_delivery(raw: &str, args: &RulesBriefArgs) -> Option<PendingDelive
     Some(PendingDelivery {
         line: notice_reply(event, briefs.join("\n\n"), notice),
         pending,
-    })
-}
-
-#[cfg(test)]
-fn codex_hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
-    codex_hook_delivery(raw, args).map(|delivery| {
-        delivery.pending.commit();
-        delivery.line
     })
 }
 
