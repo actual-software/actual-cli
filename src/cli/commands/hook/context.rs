@@ -36,11 +36,19 @@ pub(super) struct Ctx<'a> {
     pub host: HookHostName,
     var: &'a dyn Fn(&str) -> Option<String>,
     cwd: PathBuf,
+    /// Answering the neutral form, for a client without the plugin: nothing
+    /// that updates or speaks for a plugin runs.
+    pub neutral: bool,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(host: HookHostName, var: &'a dyn Fn(&str) -> Option<String>, cwd: PathBuf) -> Self {
-        Self { host, var, cwd }
+        Self {
+            host,
+            var,
+            cwd,
+            neutral: false,
+        }
     }
 
     pub fn var(&self, name: &str) -> Option<String> {

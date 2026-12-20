@@ -180,14 +180,14 @@ fn session_start(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<String> {
         HookHostName::ClaudeCode => "claude",
         HookHostName::Codex => "codex",
     };
-    if source == "startup" {
+    if source == "startup" && !ctx.neutral {
         run_self(
             &["update", "--auto", "--agent", agent, "--budget", "20"],
             Duration::from_secs(22),
         );
     }
     let refresh = ctx.refresh(Tier::Turn);
-    let notice_due = matches!(source, "startup" | "resume");
+    let notice_due = matches!(source, "startup" | "resume") && !ctx.neutral;
     let plugin_notice = || {
         notice_due
             .then(|| {

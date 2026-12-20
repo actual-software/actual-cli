@@ -16,12 +16,22 @@
 //! `println!` anywhere in shared code lands in the log instead of corrupting
 //! a message.
 //!
-//! Scope: `initialize`, `ping`, `tools/list`, `tools/call` and cancellation.
-//! No roots or progress yet.
+//! **Roots stand in for the working folder.** When the client offers roots,
+//! the server asks for them once initialized and again when they change, and
+//! a call that names no `cwd` runs in the first one.
+//!
+//! **Long calls report progress.** A call that sends a progress token gets a
+//! `notifications/progress` every few seconds until it answers, so a client
+//! that resets its timeout on progress waits out a check that takes minutes.
+//!
+//! Scope: `initialize`, `ping`, `tools/list`, `tools/call`, cancellation,
+//! roots and progress.
 
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -29,7 +39,12 @@ use crate::cli::commands::hook;
 use crate::error::ActualError;
 
 pub fn exec() -> Result<(), ActualError> {
-    serve(std::io::stdin().lock(), protocol_output(), call);
+    serve(
+        std::io::stdin().lock(),
+        protocol_output(),
+        call,
+        PROGRESS_EVERY,
+    );
     Ok(())
 }
 
@@ -62,6 +77,12 @@ fn call(name: &str, arguments: Value) -> Result<String, String> {
     Ok(serde_json::to_string(&answer).expect("answers serialize"))
 }
 
+/// How often a call with a progress token says it is still running.
+const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+/// The id prefix of this server's own `roots/list` requests.
+const ROOTS_REQUEST: &str = "actual-roots-";
+
 fn tools() -> Value {
     hook::TOOLS
         .iter()
@@ -69,18 +90,54 @@ fn tools() -> Value {
             json!({
                 "name": tool.name(),
                 "description": tool.description,
-                "inputSchema": hook::input_schema(),
-                "annotations": {"readOnlyHint": true}
+                "inputSchema": tool.input_schema(),
             })
         })
+        .collect()
+}
+
+/// The local folders of a `roots/list` result: its `file://` URIs, decoded.
+fn root_paths(result: &Value) -> Vec<PathBuf> {
+    let decode = |text: &str| {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok());
+            match (bytes[i], hex) {
+                (b'%', Some(byte)) => {
+                    out.push(byte);
+                    i += 3;
+                }
+                (byte, _) => {
+                    out.push(byte);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8(out).ok()
+    };
+    result["roots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|root| root["uri"].as_str()?.strip_prefix("file://"))
+        .filter_map(|path| decode(path.strip_prefix("localhost").unwrap_or(path)))
+        .filter(|path| path.starts_with('/'))
+        .map(PathBuf::from)
         .collect()
 }
 
 type Output = Arc<Mutex<Box<dyn Write + Send>>>;
 
 fn send(out: &Output, message: Value) {
+    // One write per message, so nothing can land between its parts.
+    let line = format!("{message}\n");
     let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = writeln!(out, "{message}");
+    let _ = out.write_all(line.as_bytes());
     let _ = out.flush();
 }
 
@@ -97,14 +154,28 @@ fn error(out: &Output, id: &Value, code: i64, message: &str) {
 
 /// Serve newline-delimited JSON-RPC from `input` until it ends, then wait for
 /// the calls still running.
-pub(crate) fn serve<F>(input: impl BufRead, output: Box<dyn Write + Send>, call: F)
-where
+pub(crate) fn serve<F>(
+    input: impl BufRead,
+    output: Box<dyn Write + Send>,
+    call: F,
+    progress_every: Duration,
+) where
     F: Fn(&str, Value) -> Result<String, String> + Send + Sync + 'static,
 {
     let out: Output = Arc::new(Mutex::new(output));
     let call = Arc::new(call);
     let cancelled = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let roots = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let mut client_roots = false;
+    let mut roots_asked = 0u64;
     let mut running = Vec::new();
+    let mut ask_roots = |out: &Output| {
+        roots_asked += 1;
+        send(
+            out,
+            json!({"jsonrpc": "2.0", "id": format!("{ROOTS_REQUEST}{roots_asked}"), "method": "roots/list"}),
+        );
+    };
 
     for line in input.lines() {
         let Ok(line) = line else { break };
@@ -119,36 +190,89 @@ where
         let method = message["method"].as_str().unwrap_or_default();
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let Some(id) = message.get("id").cloned() else {
-            if method == "notifications/cancelled" {
-                if let Some(request) = params.get("requestId") {
-                    cancelled
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(request.to_string());
+            match method {
+                "notifications/cancelled" => {
+                    if let Some(request) = params.get("requestId") {
+                        cancelled
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(request.to_string());
+                    }
                 }
+                "notifications/initialized" | "notifications/roots/list_changed"
+                    if client_roots =>
+                {
+                    ask_roots(&out)
+                }
+                _ => {}
             }
             continue;
         };
         match method {
-            // A response to a request this server never sends.
-            "" => {}
-            "initialize" => reply(
-                &out,
-                &id,
-                json!({
-                    "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "actual", "version": env!("CARGO_PKG_VERSION")}
-                }),
-            ),
+            // A response: only this server's roots requests get one.
+            "" => {
+                if id.as_str().is_some_and(|id| id.starts_with(ROOTS_REQUEST)) {
+                    if let Some(result) = message.get("result") {
+                        *roots.lock().unwrap_or_else(|e| e.into_inner()) = root_paths(result);
+                    }
+                }
+            }
+            "initialize" => {
+                client_roots = params["capabilities"].get("roots").is_some();
+                reply(
+                    &out,
+                    &id,
+                    json!({
+                        "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "actual", "version": env!("CARGO_PKG_VERSION")}
+                    }),
+                )
+            }
             "ping" => reply(&out, &id, json!({})),
             "tools/list" => reply(&out, &id, json!({"tools": tools()})),
             "tools/call" => {
                 let (out, call, cancelled) = (out.clone(), call.clone(), cancelled.clone());
+                let root = roots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .first()
+                    .cloned();
                 running.push(std::thread::spawn(move || {
-                    let name = params["name"].as_str().unwrap_or_default();
-                    let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-                    let result = match call(name, arguments) {
+                    let name = params["name"].as_str().unwrap_or_default().to_string();
+                    let mut arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+                    if let (Some(fields), Some(root)) = (arguments.as_object_mut(), root) {
+                        fields
+                            .entry("cwd")
+                            .or_insert_with(|| json!(root.display().to_string()));
+                    }
+                    let token = params["_meta"].get("progressToken").cloned();
+                    let (done, finished) = mpsc::channel();
+                    let worker = std::thread::spawn(move || {
+                        let _ = done.send(call(&name, arguments));
+                    });
+                    let mut ticks = 0u64;
+                    let outcome = loop {
+                        match finished.recv_timeout(progress_every) {
+                            Ok(outcome) => break outcome,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if let Some(token) = &token {
+                                    ticks += 1;
+                                    send(
+                                        &out,
+                                        json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                                            "params": {"progressToken": token, "progress": ticks,
+                                                "message": "Actual is still checking."}}),
+                                    );
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                break Err("Actual stopped before it answered.".to_string())
+                            }
+                        }
+                    };
+                    let _ = worker.join();
+                    let result = match outcome {
                         Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
                         Err(text) => {
                             json!({"content": [{"type": "text", "text": text}], "isError": true})
@@ -220,7 +344,12 @@ mod tests {
         .join("\n");
         let lines = Lines::default();
         let start = Instant::now();
-        serve(input.as_bytes(), Box::new(lines.clone()), handler);
+        serve(
+            input.as_bytes(),
+            Box::new(lines.clone()),
+            handler,
+            Duration::from_secs(60),
+        );
 
         let got = lines.0.lock().unwrap();
         let ids: Vec<u64> = got.iter().map(|(_, v)| v["id"].as_u64().unwrap()).collect();
@@ -229,6 +358,71 @@ mod tests {
             got[0].0 - start < slow / 3,
             "the fast call waited behind the slow one"
         );
+    }
+
+    /// A client with roots gets asked for them once initialized, and a call
+    /// that names no folder runs in the first root; a long call with a
+    /// progress token reports progress until it answers.
+    #[test]
+    fn test_roots_fill_in_the_folder_and_long_calls_report_progress() {
+        let handler = |name: &str, arguments: Value| {
+            if name == "slow" {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            Ok(arguments["cwd"].as_str().unwrap_or("none").to_string())
+        };
+        let input = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"capabilities": {"roots": {"listChanged": true}}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": "actual-roots-1",
+                "result": {"roots": [{"uri": "file:///work/my%20repo"}, {"uri": "file:///other"}]}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "fast", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "fast", "arguments": {"cwd": "/mine"}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "slow", "arguments": {}, "_meta": {"progressToken": "t"}}}),
+        ]
+        .map(|m| m.to_string())
+        .join("\n");
+        let lines = Lines::default();
+        serve(
+            input.as_bytes(),
+            Box::new(lines.clone()),
+            handler,
+            Duration::from_millis(100),
+        );
+        let got: Vec<Value> = lines
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert_eq!(got[1]["method"], "roots/list", "{got:?}");
+        let answer = |id: u64| {
+            got.iter()
+                .find(|m| m["id"] == id)
+                .map(|m| m["result"]["content"][0]["text"].clone())
+        };
+        assert_eq!(answer(2), Some(json!("/work/my repo")));
+        assert_eq!(
+            answer(3),
+            Some(json!("/mine")),
+            "a folder the call names wins"
+        );
+        let progress: Vec<&Value> = got
+            .iter()
+            .filter(|m| m["method"] == "notifications/progress")
+            .collect();
+        assert!(progress.len() >= 2, "{progress:?}");
+        assert!(progress.iter().all(|m| m["params"]["progressToken"] == "t"));
+        let last_progress = got
+            .iter()
+            .rposition(|m| m["method"] == "notifications/progress");
+        let slow_answer = got.iter().position(|m| m["id"] == 4);
+        assert!(last_progress < slow_answer, "no progress after the answer");
     }
 
     /// Every listed tool is a hook kind `actual hook` takes, and an unknown
