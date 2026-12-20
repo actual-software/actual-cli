@@ -3069,7 +3069,10 @@ fn reply(run: &HookRun<'_>, reply: Reply, advice: Option<&str>) -> Result<(), Ac
         Some(message) => format!("{message}\n\n{note}"),
         None => note.to_string(),
     };
-    let reply = match (reply, run.note) {
+    // Anything but a deny shows the count when this session already named
+    // the same left-out paths; a deny (below) keeps the note in full.
+    let shown = run.note_once.and_then(|once| once.again).or(run.note);
+    let reply = match (reply, shown) {
         (
             Reply::Passed {
                 headline,
@@ -3093,6 +3096,8 @@ fn reply(run: &HookRun<'_>, reply: Reply, advice: Option<&str>) -> Result<(), Ac
         Some(advice) => format!("{message}\n\n{advice}"),
         None => message.to_string(),
     };
+    // A deny names the left-out paths in full even when this session was
+    // already told, so the agent's next step stays clear.
     let deny = |reason: &str| match (run.note, advice) {
         (None, None) => run.host.deny(reason),
         (Some(note), None) => run.host.deny_with_notice(reason, note),
@@ -3138,7 +3143,12 @@ fn reply(run: &HookRun<'_>, reply: Reply, advice: Option<&str>) -> Result<(), Ac
         }
         (Reply::Deny(reason), Some(question)) => deny(&format!("{reason}\n\n{question}")),
     };
-    emit(json)
+    emit(json)?;
+    // Only once the note in full was written does the session count as told.
+    if let Some(once) = run.note_once.filter(|once| once.again.is_none()) {
+        remember_left_out(run.session_id, run.rules_dir, once.key);
+    }
+    Ok(())
 }
 
 /// Count a round that ended without judging anything in the session summary.
@@ -3225,6 +3235,10 @@ pub(super) struct HookRun<'a> {
     /// A notice the user sees with whatever this round answers, such as the
     /// files left out of a diff because they were too large to check.
     pub note: Option<&'a str>,
+    /// When `note` names paths left out of the check: which set, and the
+    /// shorter note to show if an earlier round in this session already
+    /// named that set. See [`NoteOnce`].
+    pub note_once: Option<NoteOnce<'a>>,
     /// The diff a diff check judged, to say where each conflict is.
     pub diff: Option<&'a str>,
     /// Each changed file's digest of its part of the diff when the turn
@@ -3248,6 +3262,31 @@ pub(super) struct HookRun<'a> {
     /// What this round's selection kept and dropped.
     #[cfg(feature = "telemetry")]
     pub filter: Option<&'a FilterTally>,
+}
+
+/// The left-out part of a [`HookRun::note`], which names the same paths
+/// in full only once per session: later rounds that leave out the same set
+/// show `again`, a count, until the set changes. A deny keeps the note in
+/// full, so the agent still knows what it has to review.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct NoteOnce<'a> {
+    /// Names the set of paths left out, each with its reason.
+    pub key: &'a str,
+    /// The note to show instead of [`HookRun::note`], when this session
+    /// already named this set.
+    pub again: Option<&'a str>,
+}
+
+/// Remember that `key`'s set of left-out paths was named in full, so later
+/// rounds in the session give only a count. Kept per rules folder, like the
+/// rest of the session's check state, so a subproject with rules of its own
+/// names the paths again.
+pub(super) fn remember_left_out(session_id: Option<&str>, rules_dir: &Path, key: &str) {
+    if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
+        governance_session::update(session_id, rules_dir, |s| {
+            s.left_out_named = Some(key.to_string());
+        });
+    }
 }
 
 /// A direct run's decision: `block` on a conflict, `warn` when a rule needs a
@@ -6588,6 +6627,7 @@ pub(crate) mod tests {
             started: super::super::check_telemetry::Started::now(),
             #[cfg(feature = "telemetry")]
             filter: None,
+            note_once: None,
             diff: None,
             turn_files: None,
             commits_unchecked: false,
