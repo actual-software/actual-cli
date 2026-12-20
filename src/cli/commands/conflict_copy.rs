@@ -37,6 +37,9 @@ const QUOTE_MAX: usize = 240;
 /// many more there are, so its choices stay on screen.
 const DIALOG_MAX_DECISIONS: usize = 3;
 const DIALOG_MAX_RULES: usize = 6;
+/// Longest dialog question. Claude Code refuses a question of more than about
+/// 2,000 characters and shows no dialog at all.
+const DIALOG_QUESTION_MAX: usize = 1800;
 
 /// `text` on one line, without control characters, at most `max` characters
 /// (an ellipsis marks a cut).
@@ -513,13 +516,33 @@ pub(super) fn body(kind: ArtifactKind, conflicts: &[Conflict]) -> String {
 /// The question the plugin's dialog asks: the decisions and rules, where, a
 /// link and a one-line explanation, and "What should happen?". Never the quoted
 /// code. At most [`DIALOG_MAX_DECISIONS`] decisions and
-/// [`DIALOG_MAX_RULES`] rules, then how many more.
+/// [`DIALOG_MAX_RULES`] rules, then how many more, and at most
+/// [`DIALOG_QUESTION_MAX`] characters: the explanations go first, then rules
+/// from the end.
 pub(super) fn dialog_question(kind: ArtifactKind, conflicts: &[Conflict]) -> String {
+    let mut question = dialog_question_with(kind, conflicts, true, DIALOG_MAX_RULES);
+    let mut max_rules = DIALOG_MAX_RULES;
+    while question.chars().count() > DIALOG_QUESTION_MAX {
+        question = dialog_question_with(kind, conflicts, false, max_rules);
+        if max_rules == 1 {
+            break;
+        }
+        max_rules -= 1;
+    }
+    question
+}
+
+fn dialog_question_with(
+    kind: ArtifactKind,
+    conflicts: &[Conflict],
+    reasons: bool,
+    max_rules: usize,
+) -> String {
     let groups = by_decision(conflicts);
     let mut lines = vec![headline(kind, &groups)];
     let mut shown = 0;
     for group in groups.iter().take(DIALOG_MAX_DECISIONS) {
-        if shown == DIALOG_MAX_RULES {
+        if shown == max_rules {
             break;
         }
         let indent = if groups.len() == 1 {
@@ -528,7 +551,7 @@ pub(super) fn dialog_question(kind: ArtifactKind, conflicts: &[Conflict]) -> Str
             lines.push(decision_name(group));
             "  "
         };
-        for conflict in group.iter().take(DIALOG_MAX_RULES - shown) {
+        for conflict in group.iter().take(max_rules - shown) {
             let at = conflict
                 .location
                 .as_ref()
@@ -539,7 +562,7 @@ pub(super) fn dialog_question(kind: ArtifactKind, conflicts: &[Conflict]) -> Str
                 rule_line(conflict, DIALOG_STATEMENT_MAX)
             ));
             let reason = display_whole(&conflict.reason);
-            if !reason.is_empty() {
+            if reasons && !reason.is_empty() {
                 lines.push(format!("{indent}    Why: {reason}"));
             }
             shown += 1;
@@ -885,6 +908,27 @@ mod tests {
             question.contains("…and 2 more rules\nWhat should happen?"),
             "{question}"
         );
+    }
+
+    /// Claude Code shows no dialog for a question over about 2,000
+    /// characters: long explanations are dropped before any rule is.
+    #[test]
+    fn test_dialog_question_fits_claude_codes_limit() {
+        let many: Vec<Conflict> = (0..6)
+            .map(|i| Conflict {
+                reason: "The judge explains at length. ".repeat(12),
+                ..conflict(&format!("d{}", i / 3), &format!("R-{i}"), "D")
+            })
+            .collect();
+        let question = dialog_question(ArtifactKind::Diff, &many);
+        assert!(
+            question.chars().count() <= DIALOG_QUESTION_MAX,
+            "{question}"
+        );
+        assert_eq!(question.matches("✗").count(), 6, "{question}");
+        assert!(!question.contains("Why:"), "{question}");
+        let one = dialog_question(ArtifactKind::Diff, &many[..1]);
+        assert!(one.contains("Why: The judge explains"), "{one}");
     }
 
     /// A pass that judged every rule names no count; one that judged some
