@@ -28,9 +28,9 @@
 //! repository without rules. That is what keeps each plugin a wrapper that
 //! only finds the CLI.
 //!
-//! **The neutral form** covers the rule brief so far: `before_tool` and
-//! `after_tool`, which `actual mcp` serves. Every other kind, and a plan on
-//! `before_tool`, answers `checked: false` there until it has a neutral input.
+//! **The neutral form** covers every kind, and `actual mcp` serves it. The
+//! rule brief answers in it directly; every other kind runs Claude Code's
+//! hook in this process and reads its reply back ([`answer`]).
 
 use std::path::PathBuf;
 
@@ -54,19 +54,36 @@ pub enum ToolKind {
     Other,
 }
 
-/// The neutral input of `before_tool` and `after_tool`.
-#[derive(Debug, Deserialize)]
+/// The neutral input. Each kind reads the fields its schema lists
+/// ([`input_schema`]); a field no kind knows is refused, never ignored.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ToolEvent {
+pub struct Event {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
     pub agent_id: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
-    pub tool_kind: ToolKind,
+    #[serde(default)]
+    pub tool_kind: Option<ToolKind>,
     #[serde(default)]
     pub files: Vec<String>,
+    /// The plan a `plan` tool proposes.
+    #[serde(default)]
+    pub plan: Option<String>,
+    /// The command a `shell` tool runs.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// The person's message, at `turn_start`.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Why the session started: `startup`, `resume`, `clear` or `compact`.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Why the session ended, at `session_end`.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -81,10 +98,15 @@ pub enum Decision {
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Answer {
     pub decision: Decision,
+    /// Why, for the model: what a deny asks it to do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Context for the model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    /// A line for the person, not the model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     pub checked: bool,
 }
 
@@ -94,6 +116,7 @@ impl Answer {
             decision: Decision::Continue,
             reason: None,
             context,
+            notice: None,
             checked: true,
         }
     }
@@ -103,29 +126,73 @@ impl Answer {
             decision: Decision::Continue,
             reason: Some(reason.into()),
             context: None,
+            notice: None,
             checked: false,
         }
     }
 }
 
-/// One tool of the surface: the hook kind it answers, and what an MCP client
-/// is told it does.
+/// One tool of the surface: the hook kind it answers, what an MCP client is
+/// told it does, and the fields its input takes beside `session_id`,
+/// `agent_id` and `cwd`.
 pub struct Tool {
     pub kind: HookKind,
     pub description: &'static str,
+    fields: &'static [&'static str],
+    required: &'static [&'static str],
 }
 
 /// Every tool, in the order `actual mcp` lists them.
 pub const TOOLS: &[Tool] = &[
     Tool {
+        kind: HookKind::SessionStart,
+        description: "As a session starts, or after its context was compacted or cleared: \
+refreshes the repository's rule files and returns whether Actual governs it, as context.",
+        fields: &["source"],
+        required: &["session_id"],
+    },
+    Tool {
+        kind: HookKind::TurnStart,
+        description: "As each turn starts: records where the turn starts, so turn_end checks \
+the turn's own changes, and returns news about the rules as context.",
+        fields: &["prompt"],
+        required: &["session_id"],
+    },
+    Tool {
         kind: HookKind::BeforeTool,
-        description: "Before a tool runs: the rules governing the files it is about to change. \
-Answers allow, deny or continue, with checked false when nothing was checked.",
+        description: "Before a tool runs. For an edit: the rules governing the files it is \
+about to change, as context. For a plan: checks it against the rules and answers allow or \
+deny. For a shell command: allows the agent's own `actual rules report-use` answer. Answers \
+checked false when nothing was checked.",
+        fields: &["tool_kind", "files", "plan", "command"],
+        required: &["tool_kind"],
     },
     Tool {
         kind: HookKind::AfterTool,
-        description: "After a tool ran: the rules governing the files it read. Answers \
-continue, with checked false when nothing was checked.",
+        description: "After a tool ran: the rules governing the files it read, as context. \
+Answers continue, with checked false when nothing was checked.",
+        fields: &["tool_kind", "files"],
+        required: &["tool_kind"],
+    },
+    Tool {
+        kind: HookKind::TurnEnd,
+        description: "As a turn ends: checks the turn's changes against the rules. A deny \
+says what to fix before the turn ends. Takes minutes; send a progress token.",
+        fields: &[],
+        required: &["session_id"],
+    },
+    Tool {
+        kind: HookKind::PermissionRequest,
+        description: "When the host would ask the person to approve a plan: allows it when \
+Actual runs unattended (ACTUAL_UNATTENDED=on), and otherwise leaves the question to them.",
+        fields: &["tool_kind", "plan"],
+        required: &["session_id", "tool_kind"],
+    },
+    Tool {
+        kind: HookKind::SessionEnd,
+        description: "As a session ends: records that it ended, for the person's own stats.",
+        fields: &["reason"],
+        required: &["session_id"],
     },
 ];
 
@@ -146,48 +213,162 @@ impl Tool {
     pub fn named(name: &str) -> Option<&'static Tool> {
         TOOLS.iter().find(|tool| tool.name() == name)
     }
-}
 
-/// The neutral input's JSON schema, shared by every tool.
-pub fn input_schema() -> serde_json::Value {
-    serde_json::json!({
-        "type": "object",
-        "properties": {
+    fn of(kind: HookKind) -> &'static Tool {
+        TOOLS
+            .iter()
+            .find(|tool| tool.kind == kind)
+            .expect("every kind is a tool")
+    }
+
+    /// The tool's input as JSON schema.
+    pub fn input_schema(&self) -> serde_json::Value {
+        let all = serde_json::json!({
             "session_id": {"type": "string"},
             "agent_id": {"type": "string", "description": "Set when a subagent called the tool."},
-            "cwd": {"type": "string", "description": "The session's working folder."},
+            "cwd": {"type": "string", "description": "The session's working folder. Defaults to the client's first root."},
             "tool_kind": {"type": "string", "enum": ["plan", "edit", "read", "shell", "other"]},
-            "files": {"type": "array", "items": {"type": "string"}}
-        },
-        "required": ["tool_kind"],
-        "additionalProperties": false
-    })
-}
-
-/// The one function behind both routes.
-pub fn answer(kind: HookKind, event: &ToolEvent) -> Answer {
-    match (kind, event.tool_kind) {
-        (HookKind::BeforeTool, ToolKind::Edit) | (HookKind::AfterTool, ToolKind::Read) => {
-            Answer::proceed(brief(event))
-        }
-        (HookKind::BeforeTool, ToolKind::Plan) => Answer::not_checked(
-            "Actual doesn't check plans through this tool yet, so this plan was not checked.",
-        ),
-        // A brief before a read or after an edit arrives too late or twice,
-        // and the other tool kinds name no file to brief.
-        (HookKind::BeforeTool | HookKind::AfterTool, _) => Answer::proceed(None),
-        _ => Answer::not_checked("This hook kind has no neutral form yet, so nothing was checked."),
+            "files": {"type": "array", "items": {"type": "string"}},
+            "plan": {"type": "string", "description": "The plan, for tool_kind plan."},
+            "command": {"type": "string", "description": "The command, for tool_kind shell."},
+            "prompt": {"type": "string"},
+            "source": {"type": "string", "enum": ["startup", "resume", "clear", "compact"]},
+            "reason": {"type": "string"}
+        });
+        let properties: serde_json::Map<String, serde_json::Value> =
+            ["session_id", "agent_id", "cwd"]
+                .iter()
+                .chain(self.fields)
+                .map(|field| (field.to_string(), all[field].clone()))
+                .collect();
+        serde_json::json!({
+            "type": "object",
+            "properties": properties,
+            "required": self.required,
+            "additionalProperties": false
+        })
     }
 }
 
-/// The rules governing each file, as one context, or `None` when none do.
-fn brief(event: &ToolEvent) -> Option<String> {
-    let cwd = event
+/// The one function behind both routes. The rule brief answers here; every
+/// other kind runs Claude Code's hook in this process ([`host`]) and reads
+/// its reply back into the neutral answer, so the two can't disagree.
+pub fn answer(kind: HookKind, event: &Event) -> Answer {
+    let tool = Tool::of(kind);
+    if let Some(missing) = tool.required.iter().find(|field| match **field {
+        "session_id" => event.session_id.as_deref().unwrap_or_default().is_empty(),
+        "tool_kind" => event.tool_kind.is_none(),
+        _ => false,
+    }) {
+        return Answer::not_checked(format!(
+            "{} needs {missing}, so nothing was checked.",
+            tool.name()
+        ));
+    }
+    let envelope = match (kind, event.tool_kind) {
+        (HookKind::BeforeTool, Some(ToolKind::Edit))
+        | (HookKind::AfterTool, Some(ToolKind::Read)) => return Answer::proceed(brief(event)),
+        (HookKind::BeforeTool | HookKind::PermissionRequest, Some(ToolKind::Plan)) => {
+            let Some(plan) = event.plan.as_deref().filter(|plan| !plan.trim().is_empty()) else {
+                return Answer::not_checked(
+                    "A plan needs its text in plan, so it was not checked.",
+                );
+            };
+            let event_name = if kind == HookKind::BeforeTool {
+                "PreToolUse"
+            } else {
+                "PermissionRequest"
+            };
+            serde_json::json!({"hook_event_name": event_name, "tool_name": "ExitPlanMode",
+                "tool_input": {"plan": plan}})
+        }
+        (HookKind::BeforeTool, Some(ToolKind::Shell)) => serde_json::json!({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": event.command.as_deref().unwrap_or_default()}}),
+        // A brief before a read or after an edit arrives too late or twice,
+        // the other tool kinds name no file to brief, and only a plan asks
+        // for approval.
+        (HookKind::BeforeTool | HookKind::AfterTool | HookKind::PermissionRequest, _) => {
+            return Answer::proceed(None)
+        }
+        (HookKind::SessionStart, _) => serde_json::json!({"hook_event_name": "SessionStart",
+            "source": event.source.as_deref().unwrap_or("startup")}),
+        (HookKind::TurnStart, _) => serde_json::json!({"hook_event_name": "UserPromptSubmit",
+            "prompt": event.prompt.as_deref().unwrap_or_default()}),
+        (HookKind::TurnEnd, _) => {
+            serde_json::json!({"hook_event_name": "Stop", "stop_hook_active": false})
+        }
+        (HookKind::SessionEnd, _) => serde_json::json!({"hook_event_name": "SessionEnd",
+            "reason": event.reason.as_deref().unwrap_or("other")}),
+    };
+    through_host(kind, event, envelope)
+}
+
+/// `kind` answered by Claude Code's hook on `envelope`, with the event's
+/// session and folder, read back as the neutral answer.
+fn through_host(kind: HookKind, event: &Event, mut envelope: serde_json::Value) -> Answer {
+    let cwd = cwd(event);
+    envelope["session_id"] = serde_json::json!(event.session_id.as_deref().unwrap_or_default());
+    envelope["cwd"] = serde_json::json!(cwd);
+    if let Some(agent) = &event.agent_id {
+        envelope["agent_id"] = serde_json::json!(agent);
+    }
+    let var = |name: &str| std::env::var(name).ok();
+    let mut ctx = context::Ctx::new(crate::cli::args::HookHostName::ClaudeCode, &var, cwd);
+    ctx.neutral = true;
+    let off = match kind {
+        HookKind::TurnEnd => ctx.impl_check_off(),
+        _ if event.tool_kind == Some(ToolKind::Plan) && kind == HookKind::BeforeTool => {
+            ctx.plan_check_off()
+        }
+        _ => ctx.hooks_off(),
+    };
+    if off {
+        return Answer::not_checked("Actual is switched off here, so nothing was checked.");
+    }
+    from_reply(host::reply(kind, &ctx, &envelope.to_string(), None).as_deref())
+}
+
+/// A Claude Code hook reply as the neutral answer. Silence is a pass: the
+/// hook says something whenever it checked and found a problem, or couldn't
+/// check.
+fn from_reply(reply: Option<&str>) -> Answer {
+    let Some(reply) = reply else {
+        return Answer::proceed(None);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(reply) else {
+        return Answer::not_checked("Actual's answer couldn't be read, so nothing was checked.");
+    };
+    let output = &value["hookSpecificOutput"];
+    let text =
+        |value: &serde_json::Value| value.as_str().filter(|s| !s.is_empty()).map(String::from);
+    let decision = if output["permissionDecision"] == "deny" || value["decision"] == "block" {
+        Decision::Deny
+    } else if output["permissionDecision"] == "allow" || output["decision"]["behavior"] == "allow" {
+        Decision::Allow
+    } else {
+        Decision::Continue
+    };
+    Answer {
+        decision,
+        reason: text(&output["permissionDecisionReason"]).or_else(|| text(&value["reason"])),
+        context: text(&output["additionalContext"]),
+        notice: text(&value["systemMessage"]),
+        checked: true,
+    }
+}
+
+fn cwd(event: &Event) -> PathBuf {
+    event
         .cwd
         .as_deref()
         .filter(|cwd| !cwd.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(super::sync::resolve_cwd);
+        .unwrap_or_else(super::sync::resolve_cwd)
+}
+/// The rules governing each file, as one context, or `None` when none do.
+fn brief(event: &Event) -> Option<String> {
+    let cwd = cwd(event);
     let root = super::impl_check::checkout_root(&cwd);
     let briefs: Vec<String> = event
         .files
@@ -210,7 +391,7 @@ fn brief(event: &ToolEvent) -> Option<String> {
 
 /// The neutral input from JSON, or the answer saying it could not be read.
 pub fn answer_json(kind: HookKind, input: serde_json::Value) -> Answer {
-    match serde_json::from_value::<ToolEvent>(input) {
+    match serde_json::from_value::<Event>(input) {
         Ok(event) => answer(kind, &event),
         Err(err) => Answer::not_checked(format!(
             "Actual couldn't read this hook's input, so nothing was checked: {err}"
@@ -324,6 +505,41 @@ mod tests {
         assert_eq!(early, Answer::proceed(None));
     }
 
+    /// Each host reply reads back as the neutral answer it means, and one
+    /// that can't be read is not a pass.
+    #[test]
+    fn test_host_replies_read_back_as_neutral_answers() {
+        let read = |reply: serde_json::Value| from_reply(Some(&reply.to_string()));
+        let plan = read(json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+            "permissionDecision": "deny", "permissionDecisionReason": "R-1 breaks"}}));
+        assert_eq!(
+            (plan.decision, plan.reason.as_deref()),
+            (Decision::Deny, Some("R-1 breaks"))
+        );
+        let stop =
+            read(json!({"decision": "block", "reason": "fix it", "systemMessage": "1 conflict"}));
+        assert_eq!(
+            (
+                stop.decision,
+                stop.reason.as_deref(),
+                stop.notice.as_deref()
+            ),
+            (Decision::Deny, Some("fix it"), Some("1 conflict"))
+        );
+        let approve = read(
+            json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+            "decision": {"behavior": "allow", "updatedInput": {"plan": "p"}}}}),
+        );
+        assert_eq!(approve.decision, Decision::Allow);
+        let start = read(
+            json!({"hookSpecificOutput": {"hookEventName": "SessionStart",
+            "additionalContext": "governed"}}),
+        );
+        assert_eq!(start, Answer::proceed(Some("governed".into())));
+        assert_eq!(from_reply(None), Answer::proceed(None));
+        assert!(!from_reply(Some("not json")).checked);
+    }
+
     /// Input this surface can't read, and a check it can't run, are never a
     /// pass.
     #[test]
@@ -331,6 +547,16 @@ mod tests {
         assert!(!answer_json(HookKind::BeforeTool, json!({"files": ["a.rs"]})).checked);
         assert!(!answer_json(HookKind::BeforeTool, json!({"tool_kind": "plan"})).checked);
         assert!(!answer_json(HookKind::TurnEnd, json!({"tool_kind": "other"})).checked);
+        assert!(
+            !answer_json(HookKind::TurnEnd, json!({"cwd": "/"})).checked,
+            "no session"
+        );
+        assert!(!answer_json(HookKind::TurnStart, json!({"session_id": "s", "plan": 3})).checked);
+        let plan = answer_json(
+            HookKind::BeforeTool,
+            json!({"tool_kind": "plan", "plan": " "}),
+        );
+        assert!(!plan.checked, "a plan with no text is not checked");
         assert_eq!(
             serde_json::to_value(Answer::proceed(Some("rules".into()))).unwrap(),
             json!({"decision": "continue", "context": "rules", "checked": true})
