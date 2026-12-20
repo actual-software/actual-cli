@@ -97,6 +97,14 @@ const SWITCHES: &[Switch] = &[
         "all of the plugin's hooks, both checks included",
     ),
     (
+        "ACTUAL_CLI_INSTALL",
+        Accepts::Off,
+        "on",
+        None,
+        None,
+        "the plugin installing the CLI when a session starts without it",
+    ),
+    (
         "ACTUAL_PLAN_GATE",
         Accepts::Off,
         "on",
