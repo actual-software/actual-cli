@@ -683,7 +683,11 @@ fn report_use_allowed(ctx: &Ctx, envelope: &Value) -> bool {
     if command.contains('\\') {
         return false;
     }
-    let Some(rest) = command.strip_prefix("actual rules report-use ") else {
+    let cli = crate::cli::commands::adr_report::cli_word();
+    let Some(rest) = ["actual", cli.as_str()]
+        .iter()
+        .find_map(|word| command.strip_prefix(&format!("{word} rules report-use ")))
+    else {
         return false;
     };
     let Some(words) = split_words(rest) else {
@@ -881,6 +885,10 @@ mod tests {
         )));
         assert!(allowed(HookHostName::Codex, "PermissionRequest", &good));
         assert!(!allowed(HookHostName::Codex, "PreToolUse", &good));
+        // The CLI by its full path, as the question names it.
+        let me = std::env::current_exe().unwrap();
+        assert!(claude(&good.replacen("actual", &me.to_string_lossy(), 1)));
+        assert!(!claude(&good.replacen("actual", "/tmp/actual", 1)));
         for refused in [
             good.replace("s1", "s2"),
             good.replace(&r.to_string(), &o.to_string()),
