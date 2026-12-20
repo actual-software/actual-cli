@@ -2446,14 +2446,13 @@ pub struct PlanCheckOverrideArgs {
     )]
     pub session: Option<String>,
 
-    /// A rule to override, as `<doc-slug>::<rule-id>` (also as printed in the
-    /// deny message's suggested override command). Repeatable — one override
-    /// call can clear several rules at once, each recorded as its own
-    /// audit-log entry.
+    /// A rule to override, as `<doc-slug>::<rule-id>`. Repeatable — one
+    /// override call can clear several rules at once, each recorded as its
+    /// own audit-log entry. Without it, the command lists the rules blocking
+    /// the session and asks which to override.
     #[arg(
         long = "rule",
         value_name = "DOC_SLUG::RULE_ID",
-        required_unless_present = "claude_hook",
         num_args = 1..,
         value_parser = parse_rule_key
     )]
