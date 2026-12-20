@@ -697,13 +697,15 @@ pub(super) fn not_checked(kind: ArtifactKind, host: HookHost, cause: &NotChecked
     format!("Actual couldn't check {what} against your ADRs: {why}. Nothing was blocked. {step}")
 }
 
-/// What the user reads when the round limit lets a turn end over conflicts:
-/// what is still broken, and how to fix or keep it.
+/// What the user reads when a turn ends over conflicts without the agent
+/// being sent back: what is still broken, and how to fix or keep it. `tries`
+/// is the round limit that let it through, or `None` when an earlier turn
+/// left the conflicts and this one, already told, didn't change them.
 pub(super) fn let_through(
     kind: ArtifactKind,
     host: HookHost,
     conflicts: &[Conflict],
-    tries: u32,
+    tries: Option<u32>,
 ) -> String {
     let mut lines: Vec<String> = by_decision(conflicts)
         .iter()
@@ -726,17 +728,23 @@ pub(super) fn let_through(
         .iter()
         .map(|c| display(&c.rule_id, TITLE_MAX))
         .collect();
+    let stopped = match tries {
+        Some(tries) => format!(
+            "Actual stopped blocking {it} after {}.",
+            plural(tries as usize, "try", "tries")
+        ),
+        None => {
+            format!("This turn didn't change {it}, so Actual didn't send the agent back again.")
+        }
+    };
     lines.push(match host {
         HookHost::Claude => format!(
-            "Actual stopped blocking {it} after {}. Ask Claude to fix {it}, or keep {it} by \
-             running `actual check-override` in a terminal.",
-            plural(tries as usize, "try", "tries")
+            "{stopped} Ask Claude to fix {it}, or keep {it} by running `actual check-override` \
+             in a terminal."
         ),
         HookHost::Codex => {
             format!(
-            "Actual stopped blocking {it} after {}. Ask Codex to fix {it}, or keep {it}: reply \
-             `actual override {} accepted`.",
-            plural(tries as usize, "try", "tries"),
+            "{stopped} Ask Codex to fix {it}, or keep {it}: reply `actual override {} accepted`.",
             if ids.len() == 1 { ids[0].as_str() } else { "all" }
         )
         }
@@ -1206,13 +1214,13 @@ mod tests {
                 ArtifactKind::Diff,
                 HookHost::Claude,
                 std::slice::from_ref(&c),
-                3
+                Some(3)
             ),
             "\"API calls go through the shared http client\" is still broken in src/a.ts:2.\n\
              Actual stopped blocking it after 3 tries. Ask Claude to fix it, or keep it by \
              running `actual check-override` in a terminal."
         );
-        assert!(let_through(ArtifactKind::Diff, HookHost::Codex, &[c], 1)
+        assert!(let_through(ArtifactKind::Diff, HookHost::Codex, &[c], Some(1))
             .ends_with("after 1 try. Ask Codex to fix it, or keep it: reply `actual override R-A-001 accepted`."));
     }
 

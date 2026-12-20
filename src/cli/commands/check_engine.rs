@@ -3761,6 +3761,18 @@ fn finish_verdicts(
         // `--codex-ask` needs a session: the conflicts wait in it for the
         // user's next message, and an override is recorded against it.
         let ask = run.codex_ask && run.host == HookHost::Codex && session_id.is_some();
+        // This turn hasn't changed the diff since it started: every file's
+        // part of it is as it was, so the conflicts aren't the agent's doing.
+        let unchanged = kind == check::ArtifactKind::Diff
+            && run.turn_files.is_some_and(|then| {
+                run.diff.map(super::impl_check::file_digests).as_ref() == Some(then)
+            });
+        // The last round already denied every rule blocking now over a diff
+        // its turn hadn't changed, so the agent was told that once.
+        let told_unchanged = earlier.denied_unchanged
+            && blocking.iter().all(|c| {
+                earlier.deny_limit_exceeded(&governance_session::key(&c.doc_slug, &c.rule_id), 0)
+            });
         if session_id.is_some() {
             // Every currently-blocking rule gets its own denial recorded,
             // independent of any other rule's count — see `plan_check`'s
@@ -3778,6 +3790,7 @@ fn finish_verdicts(
             Some(&earlier),
         );
         let state = session.loop_state_mut(kind);
+        state.denied_unchanged = unchanged;
         for conflict in &conflicts {
             if session_id.is_some() && !conflict.reason.is_empty() {
                 state.reasons.insert(
@@ -3809,13 +3822,18 @@ fn finish_verdicts(
             // within budget keeps the whole call denied — the hook can only
             // deny or not deny the tool call as a whole, so an exhausted rule
             // cannot be waved through while a fresh one still needs to block.
-            if !exhausted.is_empty() && exhausted.len() == blocking.len() {
-                let keys: Vec<String> = exhausted
+            // Nor is the agent sent back a second time over a diff its turn
+            // still hasn't changed: the user decides those conflicts. A
+            // change made during the turn, even in a terminal, changes the
+            // diff and blocks as before.
+            let unchanged_again = told_unchanged && unchanged;
+            if unchanged_again || (!exhausted.is_empty() && exhausted.len() == blocking.len()) {
+                let keys: Vec<String> = blocking
                     .iter()
                     .map(|c| governance_session::key(&c.doc_slug, &c.rule_id))
                     .collect();
-                let mut message =
-                    conflict_copy::let_through(kind, run.host, &conflicts, run.max_rounds);
+                let tries = (!unchanged_again).then_some(run.max_rounds);
+                let mut message = conflict_copy::let_through(kind, run.host, &conflicts, tries);
                 if let Some(checked) = checked_line {
                     message = format!("{message}\n{checked}");
                 }
@@ -7093,6 +7111,48 @@ pub(crate) mod tests {
         let key = governance_session::key("cross-cutting-token-signing-1c57", "R-A-002");
         assert_eq!(stored.diff.locations[&key].line, 2);
         assert_eq!(stored.diff.reasons[&key], "logs it");
+        let outcome = |sid: &str| {
+            governance_session::load(sid, &rules_dir)
+                .last_check
+                .expect("a latest check")
+                .outcome
+        };
+        // Told once, the agent isn't sent back again for a change this turn
+        // didn't make: the turn ends, and the user reads why.
+        let again = r_a_002_round(
+            &run,
+            "s-old",
+            &rules_dir,
+            Verdict::Conflicting,
+            "log(key);",
+            "logs it",
+        );
+        assert!(
+            again.contains(
+                "This turn didn't change it, so Actual didn't send the agent back again."
+            ),
+            "{again}"
+        );
+        assert_eq!(
+            outcome("s-old"),
+            governance_session::CheckOutcome::LetThrough
+        );
+        // A change this turn made, a terminal's included, still blocks each
+        // round up to the limit.
+        let mut now = hook_run(check::ArtifactKind::Diff, Some("s-now"), &rules_dir, 3);
+        now.diff = Some(diff);
+        for _ in 0..2 {
+            r_a_002_round(
+                &now,
+                "s-now",
+                &rules_dir,
+                Verdict::Conflicting,
+                "log(key);",
+                "logs it",
+            );
+            assert_eq!(outcome("s-now"), governance_session::CheckOutcome::Blocked);
+        }
+        let mut session = governance_session::load("s-old", &rules_dir);
         finish_hook(&run, &mut session, Outcome::NothingApplies);
         assert!(governance_session::load("s-old", &rules_dir)
             .diff

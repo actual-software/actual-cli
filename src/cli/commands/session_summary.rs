@@ -292,7 +292,7 @@ fn check_row(last: &LastCheck) -> Option<String> {
             };
             transcript_row(
                 "LET THROUGH",
-                &format!("{adrs} still broken; won't block again this session"),
+                &format!("{adrs} still broken; the agent wasn't sent back"),
             )
         }
         _ => return None,
