@@ -41,6 +41,30 @@ pub(super) struct Ctx<'a> {
     pub neutral: bool,
 }
 
+/// The variable `name` from the environment, else the value the CLI's
+/// config gives it (`hooks.*`, [`crate::config::types::HooksConfig`]), so
+/// every host gets the same switches with or without a settings form. The
+/// config is read once, the first time a switch is asked for.
+pub(super) fn env_then_config() -> impl Fn(&str) -> Option<String> {
+    let hooks = std::cell::OnceCell::new();
+    move |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                hooks
+                    .get_or_init(|| {
+                        crate::config::paths::load()
+                            .ok()
+                            .and_then(|config| config.hooks)
+                    })
+                    .as_ref()
+                    .and_then(|hooks| hooks.as_var(name))
+                    .map(String::from)
+            })
+    }
+}
+
 impl<'a> Ctx<'a> {
     pub fn new(host: HookHostName, var: &'a dyn Fn(&str) -> Option<String>, cwd: PathBuf) -> Self {
         Self {
@@ -604,6 +628,47 @@ mod tests {
         assert!(!check(&["/usr/bin/claude", "--", "-p"]));
         assert!(!check(&["/usr/bin/claude", "--resume"]));
         assert!(check(&["node", "/x/claude.js", "--print"]));
+    }
+
+    /// The config switches a check off whatever the plugin's setting says,
+    /// a setting saved as off still counts when the config says on, and an
+    /// `ACTUAL_*` variable beats both.
+    #[test]
+    fn test_config_switches_sit_under_the_variables() {
+        use crate::config::types::HooksConfig;
+        let config = HooksConfig {
+            impl_check: Some(false),
+            plan_check: Some(true),
+            unattended: Some(true),
+            ..HooksConfig::default()
+        };
+        let check = |pairs: &[(&str, &str)], body: &dyn Fn(&Ctx) -> bool| {
+            let env = env(pairs);
+            let var = |name: &str| env(name).or_else(|| config.as_var(name).map(String::from));
+            body(&Ctx::new(
+                HookHostName::ClaudeCode,
+                &var,
+                PathBuf::from("/"),
+            ))
+        };
+        assert!(check(&[("CLAUDE_PLUGIN_OPTION_IMPLCHECK", "true")], &|c| c
+            .impl_check_off()));
+        assert!(!check(&[("ACTUAL_IMPL_CHECK", "on")], &|c| c.impl_check_off()));
+        assert!(check(
+            &[("CLAUDE_PLUGIN_OPTION_PLANCHECK", "false")],
+            &|c| c.plan_check_off()
+        ));
+        assert!(!check(&[], &|c| c.plan_check_off() || c.hooks_off()));
+        assert!(check(&[], &|c| c.unattended()));
+        assert!(!check(&[("ACTUAL_UNATTENDED", "off")], &|c| c.unattended()));
+        assert_eq!(
+            HooksConfig {
+                unattended: Some(false),
+                ..Default::default()
+            }
+            .as_var("ACTUAL_UNATTENDED"),
+            None
+        );
     }
 
     #[test]
