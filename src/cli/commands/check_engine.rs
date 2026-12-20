@@ -2389,15 +2389,21 @@ fn pick_rules(
     input: &mut dyn std::io::BufRead,
     out: &mut dyn std::io::Write,
 ) -> Result<Vec<String>, ActualError> {
-    let none = |why: &str| {
-        Err(ActualError::ConfigError(format!(
-            "{why} No override was recorded."
-        )))
-    };
+    // Nothing to fix in a config file: say why, and exit with no error panel.
+    fn none(
+        out: &mut dyn std::io::Write,
+        why: &str,
+        code: i32,
+    ) -> Result<Vec<String>, ActualError> {
+        let _ = writeln!(out, "{why} No override was recorded.");
+        Err(ActualError::Reported(code))
+    }
     if blocking.is_empty() {
         return none(
+            out,
             "Nothing is blocking in this session here. Run this from the repository the denial \
              came from, with the --session it names.",
+            1,
         );
     }
     let _ = writeln!(out, "Rules blocking this session:");
@@ -2422,7 +2428,7 @@ fn pick_rules(
     let _ = input.read_line(&mut line);
     let line = line.trim();
     if line.is_empty() {
-        return none("Cancelled.");
+        return none(out, "\nCancelled.", 4);
     }
     if line.eq_ignore_ascii_case("all") {
         return Ok(blocking.iter().map(|c| c.key.clone()).collect());
@@ -2436,7 +2442,16 @@ fn pick_rules(
         {
             Some(c) if !keys.contains(&c.key) => keys.push(c.key.clone()),
             Some(_) => {}
-            None => return none(&format!("'{word}' isn't one of the numbers listed.")),
+            None => {
+                return none(
+                    out,
+                    &format!(
+                        "'{word}' isn't one of the numbers listed. Run it again and type numbers \
+                         from the list, or all."
+                    ),
+                    1,
+                )
+            }
         }
     }
     Ok(keys)
@@ -4320,15 +4335,27 @@ pub(crate) mod tests {
         assert!(shown.contains("  2. Decision 2 (R-002)"), "{shown}");
         assert!(shown.contains("statement 2"), "{shown}");
         assert_eq!(pick("ALL\n").0.unwrap().len(), 3);
-        for refused in ["\n", "4\n", "0\n", "1 x\n"] {
-            let err = pick(refused).0.unwrap_err();
+        for (refused, code) in [("\n", 4), ("4\n", 1), ("0\n", 1), ("1 x\n", 1)] {
+            let (got, shown) = pick(refused);
+            assert_eq!(
+                got.unwrap_err(),
+                format!("exit status {code}"),
+                "{refused:?}"
+            );
             assert!(
-                err.contains("No override was recorded"),
-                "{refused:?}: {err}"
+                shown.ends_with("No override was recorded.\n"),
+                "{refused:?}: {shown}"
             );
         }
-        let err = pick_rules(&[], &mut "1\n".as_bytes(), &mut Vec::new()).unwrap_err();
-        assert!(err.to_string().contains("Nothing is blocking"), "{err}");
+        assert!(pick("4\n")
+            .1
+            .contains("'4' isn't one of the numbers listed. Run it again"));
+        let mut shown = Vec::new();
+        let err = pick_rules(&[], &mut "1\n".as_bytes(), &mut shown).unwrap_err();
+        assert!(matches!(err, ActualError::Reported(1)), "{err}");
+        assert!(String::from_utf8(shown)
+            .unwrap()
+            .contains("Nothing is blocking"));
     }
 
     fn render_json(outcome: &Outcome, kind: check::ArtifactKind) -> String {
