@@ -313,7 +313,7 @@ fn through_host(kind: HookKind, event: &Event, mut envelope: serde_json::Value) 
     if let Some(agent) = &event.agent_id {
         envelope["agent_id"] = serde_json::json!(agent);
     }
-    let var = |name: &str| std::env::var(name).ok();
+    let var = context::env_then_config();
     let mut ctx = context::Ctx::new(crate::cli::args::HookHostName::ClaudeCode, &var, cwd);
     ctx.neutral = true;
     let off = match kind {
@@ -406,7 +406,7 @@ pub fn exec(args: &HookArgs) -> Result<(), ActualError> {
     let raw = rules_brief::read_stdin();
     match args.host {
         Some(name) => {
-            let var = |name: &str| std::env::var(name).ok();
+            let var = context::env_then_config();
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let ctx = context::Ctx::new(name, &var, cwd);
             if let Some(reply) =
