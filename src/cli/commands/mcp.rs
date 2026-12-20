@@ -24,8 +24,14 @@
 //! `notifications/progress` every few seconds until it answers, so a client
 //! that resets its timeout on progress waits out a check that takes minutes.
 //!
+//! **The plugin's skills are its prompts.** They stay in the Actual plugin's
+//! repository; the server reads them from the copy of the plugin the CLI
+//! keeps for Codex (`<config dir>/codex-plugin/current`), so a client gets
+//! the skills of the plugin release installed on the machine, and none when
+//! there is no copy. `actual plugin update` brings the copy up to date.
+//!
 //! Scope: `initialize`, `ping`, `tools/list`, `tools/call`, cancellation,
-//! roots and progress.
+//! roots, progress, `prompts/list` and `prompts/get`.
 
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
@@ -39,7 +45,11 @@ use crate::cli::commands::hook;
 use crate::error::ActualError;
 
 pub fn exec() -> Result<(), ActualError> {
+    let skills = crate::config::paths::config_dir()
+        .map(|dir| super::auto_update::current_copy(&dir).join("skills"))
+        .ok();
     serve(
+        skills,
         std::io::stdin().lock(),
         protocol_output(),
         call,
@@ -152,9 +162,74 @@ fn error(out: &Output, id: &Value, code: i64, message: &str) {
     );
 }
 
+/// A skill of the plugin: its folder's name, the description its
+/// `SKILL.md` front matter gives, and the instructions after it.
+struct Skill {
+    name: String,
+    description: String,
+    body: String,
+}
+
+/// The skills under `dir`, by name; none when it can't be read.
+fn skills(dir: &std::path::Path) -> Vec<Skill> {
+    #[derive(serde::Deserialize)]
+    struct Front {
+        description: Option<String>,
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut skills: Vec<Skill> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            let text = std::fs::read_to_string(entry.path().join("SKILL.md")).ok()?;
+            let rest = text.strip_prefix("---\n")?;
+            let end = rest.find("\n---")?;
+            let front: Front = crate::yaml::from_str(&rest[..end]).ok()?;
+            let body = rest[end + 4..].trim_start_matches(['-', '\n']).to_string();
+            Some(Skill {
+                name,
+                description: front.description.unwrap_or_default().trim().to_string(),
+                body,
+            })
+        })
+        .collect();
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
+}
+
+fn prompt_list(dir: Option<&std::path::Path>) -> Value {
+    let prompts: Vec<Value> = dir
+        .map(skills)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|skill| json!({"name": skill.name, "description": skill.description}))
+        .collect();
+    json!({ "prompts": prompts })
+}
+
+/// A skill as one user message: its instructions, after where its other
+/// files are, which they name by relative path.
+fn prompt_get(dir: Option<&std::path::Path>, name: &str) -> Option<Value> {
+    let dir = dir?;
+    let skill = skills(dir).into_iter().find(|skill| skill.name == name)?;
+    let text = format!(
+        "Follow these instructions from the Actual plugin's {name} skill. Paths in them are relative to {}.\n\n{}",
+        dir.join(name).display(),
+        skill.body
+    );
+    Some(json!({
+        "description": skill.description,
+        "messages": [{"role": "user", "content": {"type": "text", "text": text}}]
+    }))
+}
+
 /// Serve newline-delimited JSON-RPC from `input` until it ends, then wait for
-/// the calls still running.
+/// the calls still running. The plugin's skills under `skills` are its
+/// prompts.
 pub(crate) fn serve<F>(
+    skills: Option<PathBuf>,
     input: impl BufRead,
     output: Box<dyn Write + Send>,
     call: F,
@@ -224,13 +299,21 @@ pub(crate) fn serve<F>(
                     &id,
                     json!({
                         "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                        "capabilities": {"tools": {}},
+                        "capabilities": {"tools": {}, "prompts": {}},
                         "serverInfo": {"name": "actual", "version": env!("CARGO_PKG_VERSION")}
                     }),
                 )
             }
             "ping" => reply(&out, &id, json!({})),
             "tools/list" => reply(&out, &id, json!({"tools": tools()})),
+            "prompts/list" => reply(&out, &id, prompt_list(skills.as_deref())),
+            "prompts/get" => {
+                let name = params["name"].as_str().unwrap_or_default();
+                match prompt_get(skills.as_deref(), name) {
+                    Some(prompt) => reply(&out, &id, prompt),
+                    None => error(&out, &id, -32602, &format!("Unknown prompt: {name}")),
+                }
+            }
             "tools/call" => {
                 let (out, call, cancelled) = (out.clone(), call.clone(), cancelled.clone());
                 let root = roots
@@ -345,6 +428,7 @@ mod tests {
         let lines = Lines::default();
         let start = Instant::now();
         serve(
+            None,
             input.as_bytes(),
             Box::new(lines.clone()),
             handler,
@@ -388,6 +472,7 @@ mod tests {
         .join("\n");
         let lines = Lines::default();
         serve(
+            None,
             input.as_bytes(),
             Box::new(lines.clone()),
             handler,
@@ -423,6 +508,63 @@ mod tests {
             .rposition(|m| m["method"] == "notifications/progress");
         let slow_answer = got.iter().position(|m| m["id"] == 4);
         assert!(last_progress < slow_answer, "no progress after the answer");
+    }
+
+    /// The plugin copy's skills are the prompts, with their descriptions
+    /// and instructions; a folder without a readable SKILL.md is none, and
+    /// with no copy there are none.
+    #[test]
+    fn test_the_plugins_skills_are_its_prompts() {
+        let copy = tempfile::tempdir().unwrap();
+        let skill = |name: &str, text: &str| {
+            std::fs::create_dir_all(copy.path().join(name)).unwrap();
+            std::fs::write(copy.path().join(name).join("SKILL.md"), text).unwrap();
+        };
+        skill("adr-draft", "---\nname: adr-draft\ndescription: >-\n  Draft an ADR\n  with the user.\n---\n\n# Draft\n\nRun scripts/x.sh.\n");
+        skill(
+            "actual",
+            "---\nname: actual\ndescription: The CLI companion.\n---\n# Actual\n",
+        );
+        skill("broken", "no front matter\n");
+        let input = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "prompts/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "prompts/get", "params": {"name": "adr-draft"}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "prompts/get", "params": {"name": "../actual"}}),
+        ]
+        .map(|m| m.to_string())
+        .join("\n");
+        let lines = Lines::default();
+        let handler = |_: &str, _: Value| Ok(String::new());
+        serve(
+            Some(copy.path().to_path_buf()),
+            input.as_bytes(),
+            Box::new(lines.clone()),
+            handler,
+            Duration::from_secs(60),
+        );
+        let got: Vec<Value> = lines
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert_eq!(
+            got[0]["result"]["prompts"],
+            json!([{"name": "actual", "description": "The CLI companion."},
+                   {"name": "adr-draft", "description": "Draft an ADR with the user."}])
+        );
+        let text = got[1]["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text.contains(&copy.path().join("adr-draft").display().to_string()),
+            "{text}"
+        );
+        assert!(text.ends_with("# Draft\n\nRun scripts/x.sh.\n"), "{text}");
+        assert!(!text.contains("name: adr-draft"), "no front matter");
+        assert_eq!(got[2]["error"]["code"], -32602);
+        assert_eq!(prompt_list(None), json!({"prompts": []}));
     }
 
     /// Every listed tool is a hook kind `actual hook` takes, and an unknown
