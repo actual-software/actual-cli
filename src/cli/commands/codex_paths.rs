@@ -45,6 +45,12 @@ const READ_ONLY_PROGRAMS: &[&str] = &[
     "rg", "sed", "tail", "tr", "uniq", "wc",
 ];
 
+/// Steps that read no file and write none (a redirection is already
+/// refused), so a read around them is still a read: agents put `; echo;`
+/// between two reads, as Amp's do, or end one with `|| true`. Their words
+/// are never candidate paths.
+const PRINT_ONLY_STEPS: &[&str] = &["echo", "printf", "true", ":", "pwd"];
+
 /// One shell word or operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
@@ -309,6 +315,9 @@ pub fn shell_read_paths(
             return Vec::new();
         };
         let program = program_name(program);
+        if PRINT_ONLY_STEPS.contains(&program) {
+            continue;
+        }
         if !READ_ONLY_PROGRAMS.contains(&program) {
             return Vec::new();
         }
@@ -417,6 +426,22 @@ mod tests {
         assert_eq!(reads("head -n 5 README.md | nl", r.path()), ["README.md"]);
         assert_eq!(reads("wc -l < docs/a.md", r.path()), ["docs/a.md"]);
         assert_eq!(reads("/bin/cat src/app.ts", r.path()), ["src/app.ts"]);
+        assert_eq!(
+            reads(
+                "head -c 600 src/app.ts; echo; jq -r '.x' docs/a.md",
+                r.path()
+            ),
+            ["src/app.ts", "docs/a.md"]
+        );
+        assert!(reads("echo src/app.ts", r.path()).is_empty());
+        assert_eq!(
+            reads(
+                "printf '%s\\n' ---; cat src/app.ts 2>/dev/null || true",
+                r.path()
+            ),
+            ["src/app.ts"]
+        );
+        assert!(reads("true; touch src/app.ts", r.path()).is_empty());
     }
 
     /// The compound read Phase 0 captured from a real Codex session: the `|`
