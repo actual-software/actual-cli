@@ -394,6 +394,32 @@ pub struct ModelsArgs {
     pub no_fetch: bool,
 }
 
+/// A hook kind: one tool of `actual mcp` and one `actual hook` argument.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookKind {
+    #[value(name = "before_tool")]
+    BeforeTool,
+    #[value(name = "after_tool")]
+    AfterTool,
+}
+
+/// A host whose own hook format `actual hook` reads and writes.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookHostName {
+    #[value(name = "claude-code")]
+    ClaudeCode,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct HookArgs {
+    /// The hook kind to answer
+    pub kind: HookKind,
+    /// Read this host's hook envelope and answer in its reply format, instead
+    /// of the neutral input and answer
+    #[arg(long)]
+    pub host: Option<HookHostName>,
+}
+
 /// Align coding agents with your architecture decisions
 #[derive(Parser, Debug)]
 #[command(name = "actual", version, about)]
@@ -497,6 +523,19 @@ pub enum Command {
     /// Internal: record a Claude Code or Codex SessionEnd envelope from stdin.
     #[command(name = "__session-ended", hide = true)]
     SessionEnded,
+
+    /// Answer one hook kind: its input on stdin, its answer on stdout.
+    ///
+    /// The command door to the same answers `actual mcp` gives. Hidden while
+    /// the hook surface is a spike.
+    #[command(hide = true)]
+    Hook(HookArgs),
+
+    /// Serve the hook kinds as tools of a local MCP server over stdio.
+    ///
+    /// Hidden while the hook surface is a spike.
+    #[command(hide = true)]
+    Mcp,
 
     /// Print the version, how this copy was installed, and how to upgrade it
     Version(VersionArgs),

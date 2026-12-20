@@ -209,6 +209,13 @@ fn role(command: &Command) -> Role {
         Command::PlanCheck(args) => hook(args.claude_hook, args.codex_hook, Reply::Deny),
         Command::ImplCheck(args) => hook(args.claude_hook, args.codex_hook, Reply::Notice),
         Command::PlanCheckOverride(args) => hook(args.claude_hook, false, Reply::Silent),
+        // Silent: the plugin's wrapper turns a refusal into a denied edit
+        // where the repository has rules.
+        Command::Hook(args) => hook(
+            args.host == Some(crate::cli::args::HookHostName::ClaudeCode),
+            false,
+            Reply::Silent,
+        ),
         Command::Session(session) => match &session.action {
             SessionAction::Summary(args) => hook(args.claude_hook, args.codex_hook, Reply::Silent),
         },
@@ -256,7 +263,10 @@ fn role(command: &Command) -> Role {
         | Command::TelemetryFlush
         | Command::SessionEnded
         | Command::UpdateCheck
-        | Command::RankPrompt => Role::Exempt,
+        | Command::RankPrompt
+        // Never gated: the gate reads stdin to its end, and stdin is the
+        // server's protocol.
+        | Command::Mcp => Role::Exempt,
         // A bug report is most needed when the install is out of step.
         Command::ReportBug(_) => Role::Exempt,
     }
