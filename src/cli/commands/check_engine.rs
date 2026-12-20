@@ -2316,10 +2316,23 @@ fn exec_override_impl(args: &PlanCheckOverrideArgs) -> Result<(), ActualError> {
         .rules_dir
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
-    validate_override_rules(&rules_dir, &args.rules)?;
     let session_id = args.session.as_deref().ok_or_else(|| {
         ActualError::ConfigError("--session is required unless --claude-hook is given".to_string())
     })?;
+    let picked;
+    let rules = if args.rules.is_empty() {
+        let (_, conflicts, _) = blocking_listing(None, session_id, &root, &rules_dir);
+        let stdin = std::io::stdin();
+        picked = pick_rules(&conflicts, &mut stdin.lock(), &mut std::io::stderr())?;
+        &picked
+    } else {
+        &args.rules
+    };
+    let args = &PlanCheckOverrideArgs {
+        rules: rules.clone(),
+        ..args.clone()
+    };
+    validate_override_rules(&rules_dir, &args.rules)?;
     let reason = args.reason.as_deref().filter(|r| !r.trim().is_empty());
     let reason_code = terminal_reason_code(args.reason_code, reason);
     let source = governance_session::OverrideSource::Terminal;
@@ -2365,6 +2378,68 @@ fn exec_override_impl(args: &PlanCheckOverrideArgs) -> Result<(), ActualError> {
             .line("will say so once.")
             .render(width)
     ))
+}
+
+/// Asks which of the rules blocking a session to override, for a terminal
+/// run without `--rule`: lists each, numbered, and reads the numbers, or
+/// `all`, from one line. A person reads the list, so the deny never has to
+/// hand the agent a ready `--rule` key.
+fn pick_rules(
+    blocking: &[conflict_copy::Conflict],
+    input: &mut dyn std::io::BufRead,
+    out: &mut dyn std::io::Write,
+) -> Result<Vec<String>, ActualError> {
+    let none = |why: &str| {
+        Err(ActualError::ConfigError(format!(
+            "{why} No override was recorded."
+        )))
+    };
+    if blocking.is_empty() {
+        return none(
+            "Nothing is blocking in this session here. Run this from the repository the denial \
+             came from, with the --session it names.",
+        );
+    }
+    let _ = writeln!(out, "Rules blocking this session:");
+    for (i, c) in blocking.iter().enumerate() {
+        let place = c
+            .location
+            .as_ref()
+            .map(|l| format!("  {}:{}", l.file, l.line))
+            .unwrap_or_default();
+        let _ = writeln!(out, "  {}. {} ({}){place}", i + 1, c.title, c.rule_id);
+        let statement = conflict_copy::display(&c.statement, 200);
+        if !statement.is_empty() {
+            let _ = writeln!(out, "     {statement}");
+        }
+    }
+    let _ = write!(
+        out,
+        "Override which? Numbers separated by spaces, or all (Enter cancels): "
+    );
+    let _ = out.flush();
+    let mut line = String::new();
+    let _ = input.read_line(&mut line);
+    let line = line.trim();
+    if line.is_empty() {
+        return none("Cancelled.");
+    }
+    if line.eq_ignore_ascii_case("all") {
+        return Ok(blocking.iter().map(|c| c.key.clone()).collect());
+    }
+    let mut keys = Vec::new();
+    for word in line.split([' ', ',']).filter(|w| !w.is_empty()) {
+        match word
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| blocking.get(n.wrapping_sub(1)))
+        {
+            Some(c) if !keys.contains(&c.key) => keys.push(c.key.clone()),
+            Some(_) => {}
+            None => return none(&format!("'{word}' isn't one of the numbers listed.")),
+        }
+    }
+    Ok(keys)
 }
 
 /// The deny reason: every conflicting rule id, the rule's own statement
@@ -4203,6 +4278,40 @@ fn truncate_line(text: &str, width: usize) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn test_check_override_without_rule_asks_which_blocking_rules() {
+        let rule = |n: usize| conflict_copy::Conflict {
+            key: format!("doc-{n}::R-00{n}"),
+            rule_id: format!("R-00{n}"),
+            title: format!("Decision {n}"),
+            statement: format!("statement {n}"),
+            ..Default::default()
+        };
+        let blocking = [rule(1), rule(2), rule(3)];
+        let pick = |typed: &str| {
+            let mut shown = Vec::new();
+            let got = pick_rules(&blocking, &mut typed.as_bytes(), &mut shown);
+            (
+                got.map_err(|e| e.to_string()),
+                String::from_utf8(shown).unwrap(),
+            )
+        };
+        let (got, shown) = pick("3, 1 3\n");
+        assert_eq!(got.unwrap(), ["doc-3::R-003", "doc-1::R-001"]);
+        assert!(shown.contains("  2. Decision 2 (R-002)"), "{shown}");
+        assert!(shown.contains("statement 2"), "{shown}");
+        assert_eq!(pick("ALL\n").0.unwrap().len(), 3);
+        for refused in ["\n", "4\n", "0\n", "1 x\n"] {
+            let err = pick(refused).0.unwrap_err();
+            assert!(
+                err.contains("No override was recorded"),
+                "{refused:?}: {err}"
+            );
+        }
+        let err = pick_rules(&[], &mut "1\n".as_bytes(), &mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("Nothing is blocking"), "{err}");
+    }
 
     fn render_json(outcome: &Outcome, kind: check::ArtifactKind) -> String {
         serde_json::to_string_pretty(&check_json(outcome, kind)).unwrap()
