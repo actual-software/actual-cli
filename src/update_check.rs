@@ -266,6 +266,7 @@ pub fn applies_to(command: &Command) -> bool {
     match command {
         Command::AdrBot(_)
         | Command::Status(_)
+        | Command::Doctor
         | Command::Auth(_)
         | Command::Login(_)
         | Command::Logout

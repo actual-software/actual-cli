@@ -41,6 +41,7 @@ pub fn run(cli: Cli) -> Result<(), ActualError> {
     match &cli.command {
         Command::AdrBot(args) => cli::commands::sync::exec(args),
         Command::Status(args) => cli::commands::status::exec(args),
+        Command::Doctor => cli::commands::doctor::exec(),
         Command::Auth(args) => cli::commands::auth::exec(args),
         Command::Login(args) => cli::commands::login::exec(args),
         Command::Logout => cli::commands::logout::exec(),

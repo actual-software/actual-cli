@@ -496,6 +496,10 @@ pub enum Command {
     AdrBot(SyncArgs),
     /// Check output file state
     Status(StatusArgs),
+    /// Check everything the CLI and the Actual plugin need, read-only: the
+    /// CLI and runners on the PATH, sign-in, environment, the plugin's
+    /// switches as this shell sees them, config, output files and git
+    Doctor,
     /// Check the coding-agent runner's auth, or mint a scoped access token
     Auth(AuthArgs),
     /// Ask the Advisor an org-scoped architecture question
@@ -1781,6 +1785,12 @@ pub struct SessionSummaryArgs {
     #[arg(long, value_name = "PATH")]
     pub repo: Option<std::path::PathBuf>,
 
+    /// In direct mode, find the repository and its rules folder from the
+    /// current directory as `actual hook --host <HOST>` does, and give no
+    /// line where its hooks are off or there are no rule files.
+    #[arg(long, value_name = "HOST", conflicts_with_all = ["repo", "rules_dir", "claude_hook", "codex_hook"])]
+    pub host: Option<HookHostName>,
+
     /// Rule directory, when it is not `<repo>/.actual/rules`.
     #[arg(long, value_name = "PATH")]
     pub rules_dir: Option<std::path::PathBuf>,
@@ -2420,7 +2430,7 @@ pub enum OverrideReasonCodeArg {
 /// made outside the agent's control, and [`crate::cli::commands::governance_session::record_override_ending`]
 /// writes a durable, append-only audit-log entry for every one, so an
 /// override is visible, never silent.
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 pub struct PlanCheckOverrideArgs {
     /// The session to override, as named in the deny message. One Claude
     /// Code conversation can govern more than one repository or monorepo
@@ -2510,6 +2520,31 @@ pub struct PlanCheckOverrideArgs {
     /// `/override all` with the same `--gate` records.
     #[arg(long, requires = "gate")]
     pub list_blocking: bool,
+
+    /// With `--claude-hook --gate`: answer one step of the override dialog a
+    /// denial raises. The envelope adds `deny`, the denial as the agent got
+    /// it, and `answers`, what the user chose or typed so far. Prints
+    /// `{"ask": {"header", "question", "options"}}` for the next question,
+    /// `{"deny": "..."}` for the denial the agent should read instead, or
+    /// `{"pass": true, "note": "..."}` once Keep recorded every blocking
+    /// rule, each with a `row` for the transcript when there is one. Prints
+    /// nothing when there is nothing to ask: the dialog is off, the denial
+    /// offers no override, or the gate blocks nothing.
+    #[arg(long, requires = "gate", conflicts_with = "list_blocking")]
+    pub dialog: bool,
+
+    /// With `--claude-hook`: find the repository and its rules folder from
+    /// the current directory as `actual hook --host <HOST>` does, and do
+    /// nothing where its hooks are off or there are no rule files.
+    #[arg(long, value_name = "HOST", requires = "claude_hook", conflicts_with_all = ["repo", "rules_dir"])]
+    pub host: Option<HookHostName>,
+
+    /// With `--claude-hook`: the host's own spelling of the override command,
+    /// such as `/actual:override`. A prompt may start with it, and replies
+    /// name it where they tell the user what to type. Unset, only the bare
+    /// `/override` is read and named.
+    #[arg(long, value_name = "COMMAND", requires = "claude_hook")]
+    pub override_command: Option<String>,
 
     /// Repository root to resolve the rules directory against. Defaults to
     /// the current directory — run this from the repo the denial came from,

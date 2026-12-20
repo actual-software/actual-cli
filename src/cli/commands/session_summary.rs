@@ -90,6 +90,9 @@ struct SummaryJson<'a> {
     /// show that round's outcome once, in the turn it ran.
     turn: u64,
     last_check: Option<LastCheck>,
+    /// The transcript row for `last_check` when it ran in this turn and its
+    /// outcome is worth a row (passed, fixed, let through), else `null`.
+    last_check_row: Option<String>,
     /// What plain output prints, or `null` when it prints nothing.
     line: Option<String>,
     /// Why the rule set couldn't be read, when it couldn't. X and Y are then 0.
@@ -183,7 +186,18 @@ fn direct_output(
     session_id: &str,
     args: &SessionSummaryArgs,
 ) -> Result<Option<String>, ActualError> {
-    let (root, rules_dir) = locate(args);
+    let located = match args.host {
+        Some(host) => crate::cli::commands::hook::governed_from(
+            host,
+            crate::cli::commands::sync::resolve_cwd(),
+        ),
+        None => Some(locate(args)),
+    };
+    // Where the host's hooks are off or nothing is governed there is no line,
+    // and `--json` says so in the same shape.
+    let Some((root, rules_dir)) = located else {
+        return Ok(args.json.then(|| r#"{"line": null}"#.to_string()));
+    };
     // A rule set that can't be read still shows the checks, and `--json` says
     // why (#1140).
     let (decisions, rules_error) = match rule_set_decisions(&root, &rules_dir) {
@@ -219,6 +233,11 @@ fn direct_output(
             exceptions: now.exceptions,
             exceptions_from_terminal: now.from_terminal,
             turn: session.turn,
+            last_check_row: session
+                .last_check
+                .as_ref()
+                .filter(|last| last.turn == session.turn)
+                .and_then(check_row),
             last_check: session.last_check.clone(),
             line: line(now),
             rules_error,
@@ -230,6 +249,54 @@ fn direct_output(
         eprintln!("{} {error}", theme::warning("warning:"));
     }
     Ok(line(now))
+}
+
+/// One transcript row as the plugins write it: a bar, the state in capitals
+/// padded to one width so a column of rows lines up, then what it came to.
+pub(crate) fn transcript_row(state: &str, detail: &str) -> String {
+    format!("\u{258c} {state:<11}  {detail}")
+}
+
+/// `1 rule`, `2 rules`.
+fn counted(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The row a check round gets once it settles: a pass, a fix, or the round
+/// limit letting the turn through. A block raises its own dialog instead.
+fn check_row(last: &LastCheck) -> Option<String> {
+    let (n, k) = (last.rules_total, last.rules_checked);
+    let rules = if k < n {
+        format!("{k} of {} checked", counted(n, "rule"))
+    } else {
+        format!("{} checked", counted(k, "rule"))
+    };
+    let what = if last.gate == "plan" {
+        "the plan follows"
+    } else {
+        "this turn's changes follow"
+    };
+    Some(match last.outcome {
+        governance_session::CheckOutcome::Passed => {
+            transcript_row("PASSED", &format!("{what} your ADRs \u{b7} {rules}"))
+        }
+        governance_session::CheckOutcome::Fixed => {
+            transcript_row("FIXED", &format!("{what} your ADRs now \u{b7} {rules}"))
+        }
+        governance_session::CheckOutcome::LetThrough => {
+            let adrs: Vec<String> = last.adrs.iter().map(|t| format!("\"{t}\"")).collect();
+            let adrs = if adrs.is_empty() {
+                "a decision".to_string()
+            } else {
+                adrs.join(", ")
+            };
+            transcript_row(
+                "LET THROUGH",
+                &format!("{adrs} still broken; won't block again this session"),
+            )
+        }
+        _ => return None,
+    })
 }
 
 /// The repository root and the rules directory, resolved the way `impl-check`
@@ -443,6 +510,7 @@ mod tests {
 
     fn hook_args(root: &Path) -> SessionSummaryArgs {
         SessionSummaryArgs {
+            host: None,
             claude_hook: true,
             codex_hook: false,
             session: None,
@@ -454,6 +522,7 @@ mod tests {
 
     fn direct_args(root: &Path) -> SessionSummaryArgs {
         SessionSummaryArgs {
+            host: None,
             claude_hook: false,
             codex_hook: false,
             session: Some("s1".to_string()),
@@ -463,6 +532,7 @@ mod tests {
 
     fn json_args(root: &Path) -> SessionSummaryArgs {
         SessionSummaryArgs {
+            host: None,
             json: true,
             ..direct_args(root)
         }
@@ -1325,6 +1395,7 @@ mod tests {
                     "exceptions_from_terminal": 0,
                     "turn": 0,
                     "last_check": null,
+                    "last_check_row": null,
                     "line": null
                 })
             );
@@ -1366,6 +1437,7 @@ mod tests {
                     "exceptions_from_terminal": 0,
                     "turn": 0,
                     "last_check": null,
+                    "last_check_row": null,
                     "line": "Actual AI: 1 of 2 ADRs added to context"
                 })
             );
@@ -1391,6 +1463,7 @@ mod tests {
                     "exceptions_from_terminal": 0,
                     "turn": 0,
                     "last_check": null,
+                    "last_check_row": null,
                     "line": "Actual AI: 1 of 2 ADRs added to context"
                 })
             );
@@ -1434,6 +1507,7 @@ mod tests {
                     "exceptions_from_terminal": 0,
                     "turn": 0,
                     "last_check": null,
+                    "last_check_row": null,
                     "line": line
                 })
             );
@@ -1467,9 +1541,27 @@ mod tests {
             );
             assert_eq!(report["checks"]["not_checked"], 2);
             assert_eq!(report["last_check"]["gate"], "plan");
+            // A check that couldn't run gets no row of its own.
+            assert_eq!(report["last_check_row"], serde_json::Value::Null);
             assert_eq!(
                 report["line"],
                 "Actual AI: couldn't read the rules · checks: 2 not checked"
+            );
+            governance_session::record_check(
+                "s1",
+                &rules_dir,
+                crate::rules::check::ArtifactKind::Diff,
+                governance_session::CheckOutcome::Passed,
+                Vec::new(),
+                (3, 5),
+            );
+            let report: serde_json::Value =
+                serde_json::from_str(&direct_output("s1", &args).unwrap().unwrap()).unwrap();
+            let row = report["last_check_row"].as_str().unwrap();
+            assert!(row.starts_with("\u{258c} PASSED"), "{row}");
+            assert!(
+                row.contains("this turn's changes follow your ADRs"),
+                "{row}"
             );
             let error = report["rules_error"].as_str().unwrap();
             assert!(error.contains("rules-is-a-file"), "{error}");

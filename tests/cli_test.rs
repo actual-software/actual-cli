@@ -2604,6 +2604,7 @@ fn test_session_summary_direct_mode_prints_the_current_counts() {
             "exceptions_from_terminal": 0,
             "turn": 0,
             "last_check": null,
+            "last_check_row": null,
             "line": "Actual AI: 0 of 1 ADR added to context"
         })
     );

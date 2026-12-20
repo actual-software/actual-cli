@@ -245,6 +245,7 @@ fn role(command: &Command) -> Role {
         },
         Command::AdrBot(_)
         | Command::Status(_)
+        | Command::Doctor
         | Command::Auth(_)
         | Command::Login(_)
         | Command::Logout
