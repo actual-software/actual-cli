@@ -689,6 +689,12 @@ fn has_checked_copy(copies: &Path) -> bool {
     })
 }
 
+/// The plugin copy Codex's hooks run, `<config dir>/codex-plugin/current`,
+/// which `actual mcp` serves the skills of.
+pub(crate) fn current_copy(config_dir: &Path) -> PathBuf {
+    config_dir.join(COPIES).join(CURRENT)
+}
+
 /// The text that marks a hook command as actual's, wherever the config
 /// directory is.
 fn owned_suffix() -> String {
