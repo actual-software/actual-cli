@@ -123,7 +123,7 @@ fn exec_summary(args: &SessionSummaryArgs) -> Result<(), ActualError> {
 /// as JSON and rejects plain text, and shows a `systemMessage` to the user
 /// without adding it to the model's context, which is what the band above
 /// Claude Code's prompt does.
-fn codex_reply(line: &str) -> String {
+pub(crate) fn codex_reply(line: &str) -> String {
     serde_json::json!({ "systemMessage": line }).to_string()
 }
 
@@ -138,7 +138,7 @@ fn emit(line: Option<String>) -> Result<(), ActualError> {
 
 /// The hook's line for one `Stop` envelope, or `None` for silence. Every
 /// failure is `None`, so nothing here can become a non-zero exit.
-fn hook_line(raw: &str, args: &SessionSummaryArgs) -> Option<String> {
+pub(crate) fn hook_line(raw: &str, args: &SessionSummaryArgs) -> Option<String> {
     let envelope: StopEnvelope = serde_json::from_str(raw).ok()?;
     let Some(session_id) = envelope.session_id.filter(|id| !id.is_empty()) else {
         // Not `?`: CodeQL reads that early return as the session id reaching `emit`.

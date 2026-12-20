@@ -151,6 +151,33 @@ pub(super) fn exec_refresh(args: &AdrRefreshArgs) -> Result<(), ActualError> {
     Ok(())
 }
 
+/// `adr refresh --json --root <root> --timeout-ms <ms>`, in this process: the
+/// report as JSON text, which `actual hook` reads for its news.
+pub(crate) fn report_json(root: &Path, timeout_ms: u64) -> Option<String> {
+    use clap::Parser as _;
+    let cli = crate::cli::args::Cli::try_parse_from([
+        "actual",
+        "adr",
+        "refresh",
+        "--json",
+        "--timeout-ms",
+        &timeout_ms.to_string(),
+    ])
+    .ok()?;
+    let crate::cli::args::Command::Adr(adr) = cli.command else {
+        return None;
+    };
+    let crate::cli::args::AdrAction::Refresh(mut args) = adr.action else {
+        return None;
+    };
+    args.root = Some(root.to_path_buf());
+    let report = refresh(root, &args, &today(), record_dir().as_deref());
+    if let Some(root) = &report.added_root {
+        repo::announced(root);
+    }
+    Some(json_text(&report))
+}
+
 /// Refresh `root`'s rule files and check its unnormalized list, keeping the
 /// record under `dir`. With no `dir`, or a record that can't be saved there,
 /// the report says so among its problems.

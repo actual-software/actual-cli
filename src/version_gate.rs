@@ -213,7 +213,7 @@ fn role(command: &Command) -> Role {
         // where the repository has rules.
         Command::Hook(args) => hook(
             args.host == Some(crate::cli::args::HookHostName::ClaudeCode),
-            false,
+            args.host == Some(crate::cli::args::HookHostName::Codex),
             Reply::Silent,
         ),
         Command::Session(session) => match &session.action {
