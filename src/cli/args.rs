@@ -2552,7 +2552,9 @@ pub enum PluginAction {
     /// Updates it in each coding agent that has it installed, or only in the
     /// one `--agent` names. The new version applies once you restart Claude
     /// Code. In Codex, run it once after installing the plugin, then start a
-    /// new thread and trust the Actual hooks.
+    /// new thread and trust the Actual hooks. Without the plugin in Codex,
+    /// and with no `--agent`, it also downloads the latest signed plugin
+    /// release, whose skills `actual mcp` serves.
     Update(PluginUpdateArgs),
     /// Print what the plugin's session start tells the coding agent
     ///

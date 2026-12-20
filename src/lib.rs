@@ -302,6 +302,11 @@ mod tests {
         let _g1 = EnvGuard::remove("ACTUAL_CONFIG");
         let _g2 = EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap());
         let _path = EnvGuard::set("PATH", "");
+        // No plugin release to keep for `actual mcp` either.
+        let _releases = EnvGuard::set(
+            crate::plugin_verify::RELEASES_OVERRIDE_ENV,
+            "http://127.0.0.1:9",
+        );
         let result = run(Cli::parse_from(["actual", "plugin", "update"]));
         assert_eq!(result.map_err(|e| e.exit_code()), Err(2));
         // Exercises the Command::Update arm: with update checks off it does
