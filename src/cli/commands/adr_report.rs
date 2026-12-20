@@ -308,8 +308,10 @@ pub(super) fn prepare(
         session.turn,
         diff_digest.get(..8).unwrap_or(diff_digest)
     );
-    let text = question(session_id, &token, root, rules_dir, &listed, ANSWER);
+    let cli = cli_word();
+    let text = question(&cli, session_id, &token, root, rules_dir, &listed, ANSWER);
     let text_on_block = question(
+        &cli,
         session_id,
         &token,
         root,
@@ -448,6 +450,7 @@ fn asked_adrs<'a>(
 
 /// The question's text: the ADRs, then the one command that answers it.
 fn question(
+    cli: &str,
     session_id: &str,
     token: &str,
     root: &Path,
@@ -460,7 +463,7 @@ fn question(
         .map(|(adr, label)| format!("- `{}`: {label}", adr.handle))
         .collect();
     let mut command = format!(
-        "actual rules report-use --claude-session {} --turn {} --repo {}",
+        "{cli} rules report-use --claude-session {} --turn {} --repo {}",
         shell_word(session_id),
         shell_word(token),
         shell_word(&root.to_string_lossy()),
@@ -494,6 +497,15 @@ pub(super) fn clean(text: &str, max: usize) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     folded.chars().take(max).collect()
+}
+
+/// How the agent's shell runs this CLI: by its full path. The agent's shell
+/// may lack the folder the plugin found it in: Codex runs escalated commands
+/// in a login shell, whose PATH can leave out `~/.local/bin`.
+pub(crate) fn cli_word() -> String {
+    std::env::current_exe()
+        .map(|me| shell_word(&me.to_string_lossy()))
+        .unwrap_or_else(|_| "actual".to_string())
 }
 
 /// `word` as one shell word: as is when every character is plain, else single-quoted.
@@ -1441,7 +1453,10 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
         }
         assert!(!text.contains("api-errors-002"));
         let repo = fx.repo.path().to_string_lossy();
-        let command = format!("actual rules report-use --claude-session s1 --turn 0-01234567 --repo {} --claim <adr>=<repo-relative-path>:<line>", shell_word(&repo));
+        // The command names the CLI by its full path, which runs in a shell
+        // without the CLI on PATH.
+        let me = std::env::current_exe().unwrap();
+        let command = format!("{} rules report-use --claude-session s1 --turn 0-01234567 --repo {} --claim <adr>=<repo-relative-path>:<line>", shell_word(&me.to_string_lossy()), shell_word(&repo));
         assert!(text.contains(&command));
         assert!(!text.contains("--rules-dir"));
         let errors = ask
@@ -1466,7 +1481,15 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
 
         // The repository's folder resolved, as macOS's /var is /private/var.
         let other_rules = fx.repo.path().join("other-rules");
-        let text = question("s1", "0-x", fx.repo.path(), &other_rules, &[], ANSWER);
+        let text = question(
+            "actual",
+            "s1",
+            "0-x",
+            fx.repo.path(),
+            &other_rules,
+            &[],
+            ANSWER,
+        );
         let resolved_other = fx.repo.path().canonicalize().unwrap().join("other-rules");
         assert!(text.contains(&format!(
             " --rules-dir {} --claim",
@@ -1475,14 +1498,22 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
         // A relative rules folder is printed absolute, so the agent's answer
         // reaches it from whatever folder the agent is in.
         let relative = Path::new("svc/.actual/rules");
-        let text = question("s1", "0-x", fx.repo.path(), relative, &[], ANSWER);
+        let text = question("actual", "s1", "0-x", fx.repo.path(), relative, &[], ANSWER);
         let absolute = std::env::current_dir().unwrap().join(relative);
         assert!(text.contains(&format!(
             " --rules-dir {} --claim",
             shell_word(&absolute.to_string_lossy())
         )));
         let roundabout = Path::new("svc/../svc/.actual/rules");
-        let text = question("s1", "0-x", fx.repo.path(), roundabout, &[], ANSWER);
+        let text = question(
+            "actual",
+            "s1",
+            "0-x",
+            fx.repo.path(),
+            roundabout,
+            &[],
+            ANSWER,
+        );
         assert!(text.contains(&format!(
             " --rules-dir {} --claim",
             shell_word(&absolute.to_string_lossy())
