@@ -170,8 +170,9 @@ checked false when nothing was checked.",
     Tool {
         kind: HookKind::AfterTool,
         description: "After a tool ran: the rules governing the files it read, as context. \
-Answers continue, with checked false when nothing was checked.",
-        fields: &["tool_kind", "files"],
+For a shell command, the files a plain read (cat, sed -n, head, grep, ...) names. Answers \
+continue, with checked false when nothing was checked.",
+        fields: &["tool_kind", "files", "command"],
         required: &["tool_kind"],
     },
     Tool {
@@ -282,9 +283,15 @@ pub fn answer(kind: HookKind, event: &Event) -> Answer {
             serde_json::json!({"hook_event_name": event_name, "tool_name": "ExitPlanMode",
                 "tool_input": {"plan": plan}})
         }
-        (HookKind::BeforeTool, Some(ToolKind::Shell)) => serde_json::json!({
-            "hook_event_name": "PreToolUse", "tool_name": "Bash",
-            "tool_input": {"command": event.command.as_deref().unwrap_or_default()}}),
+        (HookKind::BeforeTool | HookKind::AfterTool, Some(ToolKind::Shell)) => {
+            let event_name = if kind == HookKind::BeforeTool {
+                "PreToolUse"
+            } else {
+                "PostToolUse"
+            };
+            serde_json::json!({"hook_event_name": event_name, "tool_name": "Bash",
+                "tool_input": {"command": event.command.as_deref().unwrap_or_default()}})
+        }
         // A brief before a read or after an edit arrives too late or twice,
         // the other tool kinds name no file to brief, and only a plan asks
         // for approval.
@@ -494,6 +501,28 @@ mod tests {
             hook["hookSpecificOutput"]["additionalContext"],
             context.as_str()
         );
+
+        // A shell read names its file in the command.
+        std::fs::write(dir.path().join("src/api/users.rs"), "fn x() {}\n").unwrap();
+        let shell = answer_json(
+            HookKind::AfterTool,
+            json!({"session_id": "s-shell", "cwd": dir.path(), "tool_kind": "shell",
+                "command": "cd src && cat api/users.rs | head -5"}),
+        );
+        assert_eq!(shell.context.as_deref(), Some(context.as_str()));
+        assert!(
+            shell
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("api/users.rs")),
+            "{shell:?}"
+        );
+        let write = answer_json(
+            HookKind::AfterTool,
+            json!({"session_id": "s-shell2", "cwd": dir.path(), "tool_kind": "shell",
+                "command": "cat src/api/users.rs > copy.rs"}),
+        );
+        assert_eq!(write, Answer::proceed(None));
 
         let ungoverned = answer_json(HookKind::AfterTool, event(&dir, "read", "docs/notes.md"));
         assert_eq!(ungoverned, Answer::proceed(None));

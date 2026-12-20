@@ -45,7 +45,7 @@ pub(super) fn reply(
         },
         HookKind::AfterTool => match tool {
             "Read" if !codex => brief(ctx, raw, &envelope, true),
-            "Bash" if codex => brief(ctx, raw, &envelope, true),
+            "Bash" => brief(ctx, raw, &envelope, true),
             "request_user_input" if codex => gate_answer(ctx, raw),
             _ => None,
         },
@@ -351,8 +351,9 @@ fn turn_start(ctx: &Ctx, raw: &str) -> Option<String> {
 
 // ── Rule brief ───────────────────────────────────────────────────────────
 
-/// Whether the Claude Code mod (the plugin's `register.js`) briefs this event
-/// itself. After a read it marks the envelope; before an edit it sets
+/// Whether an older Claude Code mod (the plugin's `register.js`) briefs
+/// this event itself, so a newer CLI under an older plugin does not
+/// brief twice. After a read it marks the envelope; before an edit it sets
 /// `ACTUAL_SKILL_MOD_SESSION` to its session, which is compared rather than
 /// tested, since a `claude` started inside a session inherits it.
 pub(super) fn mod_briefs(read: bool, envelope: &Value, ctx: &Ctx) -> bool {
@@ -368,43 +369,60 @@ fn brief(ctx: &Ctx, raw: &str, envelope: &Value, read: bool) -> Option<String> {
     if ctx.brief_off(read) {
         return None;
     }
-    let codex = ctx.host == HookHostName::Codex;
-    if !codex && mod_briefs(read, envelope, ctx) {
+    if ctx.host == HookHostName::ClaudeCode && mod_briefs(read, envelope, ctx) {
         return None;
     }
     let root = ctx.repo_root();
     let dir = ctx.rules_dir(&root);
     let mut argv: Vec<String> = ["rules", "brief"].map(String::from).to_vec();
     argv.push(hook_flag(ctx));
-    if codex {
-        // Codex has no mod to keep the session's budget, so the CLI does.
-        let count = |name: &str| {
-            ctx.var(name)
-                .filter(|v| v.chars().all(|c| c.is_ascii_digit()))
-        };
-        let cap = count("ACTUAL_RULES_BRIEF_MAX_SESSION_CHARS").unwrap_or_else(|| "48000".into());
-        argv.extend(["--max-session-chars".into(), cap]);
-        for (var, flag) in [
-            ("ACTUAL_RULES_BRIEF_LIMIT", "--limit"),
-            (
-                "ACTUAL_RULES_BRIEF_RULES_PER_DECISION",
-                "--rules-per-decision",
-            ),
-            ("ACTUAL_RULES_BRIEF_MAX_CHARS", "--max-chars"),
-        ] {
-            if let Some(value) = count(var) {
-                argv.extend([flag.into(), value]);
-            }
+    // Each limit is its ACTUAL_* variable, else on Claude Code its /plugin
+    // row, else the command's own default; the session budget defaults to
+    // 48000 characters, about 2.5 times what an ordinary session uses.
+    let setting = |var: &str, row: &str, number: fn(&str) -> bool| {
+        ctx.var(var)
+            .or_else(|| ctx.var(row))
+            .map(|v| v.strip_suffix(".0").unwrap_or(&v).to_string())
+            .filter(|v| number(v))
+    };
+    let count = |v: &str| v.chars().all(|c| c.is_ascii_digit());
+    let cap = setting(
+        "ACTUAL_RULES_BRIEF_MAX_SESSION_CHARS",
+        "CLAUDE_PLUGIN_OPTION_MAXSESSIONCHARS",
+        count,
+    )
+    .unwrap_or_else(|| "48000".into());
+    argv.extend(["--max-session-chars".into(), cap]);
+    for (var, row, flag) in [
+        (
+            "ACTUAL_RULES_BRIEF_LIMIT",
+            "CLAUDE_PLUGIN_OPTION_LIMIT",
+            "--limit",
+        ),
+        (
+            "ACTUAL_RULES_BRIEF_RULES_PER_DECISION",
+            "CLAUDE_PLUGIN_OPTION_RULESPERDECISION",
+            "--rules-per-decision",
+        ),
+        (
+            "ACTUAL_RULES_BRIEF_MAX_CHARS",
+            "CLAUDE_PLUGIN_OPTION_MAXCHARS",
+            "--max-chars",
+        ),
+    ] {
+        if let Some(value) = setting(var, row, count) {
+            argv.extend([flag.into(), value]);
         }
-        if let Some(score) = ctx
-            .var("ACTUAL_RULES_BRIEF_MIN_SCORE")
-            .filter(|v| v.parse::<f64>().is_ok_and(|s| (0.0..=1.0).contains(&s)))
-        {
-            argv.extend(["--min-score".into(), score]);
-        }
-        if ctx.var("ACTUAL_RULES_BRIEF_NOTICE").as_deref() == Some("off") {
-            argv.push("--no-brief-notice".into());
-        }
+    }
+    if let Some(score) = setting(
+        "ACTUAL_RULES_BRIEF_MIN_SCORE",
+        "CLAUDE_PLUGIN_OPTION_MINSCORE",
+        |v| v.parse::<f64>().is_ok_and(|s| (0.0..=1.0).contains(&s)),
+    ) {
+        argv.extend(["--min-score".into(), score]);
+    }
+    if ctx.var("ACTUAL_RULES_BRIEF_NOTICE").as_deref() == Some("off") {
+        argv.push("--no-brief-notice".into());
     }
     argv.extend([
         "--repo".into(),
@@ -418,11 +436,7 @@ fn brief(ctx: &Ctx, raw: &str, envelope: &Value, read: bool) -> Option<String> {
     let RulesAction::Brief(args) = rules.action else {
         return None;
     };
-    if codex {
-        rules_brief::codex_hook_reply(raw, &args)
-    } else {
-        rules_brief::hook_reply(raw, &args)
-    }
+    rules_brief::tool_hook_reply(raw, &args, ctx.host == HookHostName::ClaudeCode)
 }
 
 // ── Plans ────────────────────────────────────────────────────────────────
