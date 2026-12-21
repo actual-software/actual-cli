@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::args::{HookArgs, HookKind};
-use crate::cli::commands::rules_brief;
+use crate::cli::commands::{check_engine, rules_brief};
 
 mod context;
 mod host;
@@ -249,6 +249,14 @@ pub fn answer(kind: HookKind, event: &Event) -> Delivery<Answer> {
             name(kind)
         )));
     }
+    // A folder that isn't there has no rules to find, which would read as
+    // nothing to check.
+    let cwd_given = event.cwd.as_deref().filter(|cwd| !cwd.is_empty());
+    if let Some(gone) = cwd_given.filter(|cwd| !std::path::Path::new(cwd).is_dir()) {
+        return Delivery::new(Answer::not_checked(format!(
+            "The working folder {gone} isn't a folder on this machine, so nothing was checked."
+        )));
+    }
     let envelope = match (kind, event.tool_kind) {
         (HookKind::BeforeTool, Some(ToolKind::Edit))
         | (HookKind::AfterTool, Some(ToolKind::Read)) => {
@@ -332,22 +340,13 @@ fn through_host(
         return Delivery::new(switched_off());
     }
     // A check that couldn't run says so only in a notice, which reads back as
-    // checked: the session's count of unchecked rounds tells them apart.
-    let unchecked = || {
-        let session = event.session_id.as_deref()?;
-        let rules_dir = ctx.rules_dir(&ctx.repo_root());
-        Some(
-            super::governance_session::load(session, &rules_dir)
-                .checks
-                .not_checked,
-        )
-    };
-    let before = unchecked();
+    // checked: the check engine tells them apart.
+    check_engine::take_unchecked();
     let delivery = match host::reply(kind, &ctx, &envelope.to_string(), None) {
         Some(delivery) => delivery.map(|reply| from_reply(Some(&reply))),
         None => Delivery::new(from_reply(None)),
     };
-    if before.is_some() && unchecked() > before {
+    if check_engine::take_unchecked() {
         return delivery.map(|answer| Answer {
             checked: false,
             reason: answer.reason.or_else(|| answer.notice.clone()),
@@ -617,6 +616,12 @@ mod tests {
             !delivered(HookKind::TurnEnd, json!({"cwd": "/"})).checked,
             "no session"
         );
+        let gone = delivered(
+            HookKind::TurnEnd,
+            json!({"session_id": "s", "cwd": "/no/such/folder"}),
+        );
+        assert!(!gone.checked, "{gone:?}");
+        assert!(gone.reason.unwrap().contains("/no/such/folder"));
         assert!(!delivered(HookKind::TurnStart, json!({"session_id": "s", "plan": 3})).checked);
         let plan = delivered(
             HookKind::BeforeTool,

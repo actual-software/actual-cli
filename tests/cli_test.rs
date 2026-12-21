@@ -5723,6 +5723,20 @@ fn test_neutral_hook_switched_off_is_not_a_failure() {
         on["reason"].as_str().unwrap().contains("couldn't check"),
         "{on}"
     );
+    // The same with a sessions folder that can't be written, so nothing on
+    // disk says the round was unchecked.
+    let sessions = fixture.config_dir.path().join("plan-check-sessions");
+    std::fs::remove_dir_all(&sessions).unwrap();
+    std::fs::write(&sessions, "not a folder").unwrap();
+    let unwritable = answer("turn_end", &[("PATH", "/usr/bin:/bin")]);
+    assert_eq!(unwritable["checked"], false, "{unwritable}");
+    assert!(
+        unwritable["reason"]
+            .as_str()
+            .unwrap()
+            .contains("couldn't check"),
+        "{unwritable}"
+    );
 }
 
 /// `actual doctor` never prints a token that `url.<base>.insteadOf` adds to
