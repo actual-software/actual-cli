@@ -253,7 +253,6 @@ fn stopping() -> bool {
 
 /// Stop every running command, as a cancel stops one, and start no more.
 /// Returns once they have ended, or after a few seconds if one won't.
-#[cfg(unix)]
 pub(super) fn stop_all() {
     let (state, ended) = &COMMANDS;
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());

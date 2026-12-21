@@ -10,8 +10,8 @@
 //! **Requests run concurrently.** Each `tools/call` gets its own thread, so a
 //! listing never waits behind a check that takes minutes. A `notifications/cancelled` stops the cancelled call's command,
 //! and with it the model call it made, and drops its answer, as the protocol
-//! asks. A signal that ends the server stops every running command the same
-//! way.
+//! asks. A signal that ends the server, or the end of its input, which
+//! means the client has gone, stops every running command the same way.
 //!
 //! **Stdout is the protocol.** Before serving, the server keeps the real
 //! stdout for itself and points file descriptor 1 at stderr, so a stray
@@ -304,8 +304,9 @@ pub(super) fn call_cancelled() -> bool {
     })
 }
 
-/// Serve newline-delimited JSON-RPC from `input` until it ends, then wait for
-/// the calls still running. The plugin's skills under `skills` are its
+/// Serve newline-delimited JSON-RPC from `input` until it ends, then stop the
+/// commands still running, since the client that would read their answers has
+/// gone, and wait for their calls. The plugin's skills under `skills` are its
 /// prompts.
 pub(crate) fn serve<F>(
     skills: Option<PathBuf>,
@@ -472,6 +473,7 @@ pub(crate) fn serve<F>(
             _ => error(&out, &id, -32601, "Method not found"),
         }
     }
+    read_only::stop_all();
     for worker in running {
         let _ = worker.join();
     }
