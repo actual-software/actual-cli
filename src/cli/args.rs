@@ -394,8 +394,7 @@ pub struct ModelsArgs {
     pub no_fetch: bool,
 }
 
-/// A hook kind: the `actual hook` argument, and, where it has a neutral
-/// form, a tool of `actual mcp` of the same name.
+/// A hook kind: the `actual hook` argument.
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookKind {
     #[value(name = "session_start")]
@@ -547,14 +546,15 @@ pub enum Command {
 
     /// Answer one hook kind: its input on stdin, its answer on stdout.
     ///
-    /// The command door to the same answers `actual mcp` gives. Hidden while
-    /// the hook surface is a spike.
+    /// The plugins' surface: each of their hooks runs it. Hidden until the
+    /// release that announces it.
     #[command(hide = true)]
     Hook(HookArgs),
 
-    /// Serve the hook kinds as tools of a local MCP server over stdio.
+    /// Serve the CLI's read-only commands as tools of a local MCP server over
+    /// stdio: checks, decisions, rules, briefs, stats and doctor.
     ///
-    /// Hidden while the hook surface is a spike.
+    /// Hidden until the release that announces it.
     #[command(hide = true)]
     Mcp,
 

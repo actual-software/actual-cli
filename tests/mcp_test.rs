@@ -1,6 +1,6 @@
-//! `actual mcp` over real stdio, against the binary: the tool list, one round
-//! trip per read-only tool, and that those tools write nothing. Ported from
-//! @pdej7's #1175.
+//! `actual mcp` over real stdio, against the binary: the tool list, round
+//! trips, and that no tool writes. The checks' and lists' tests are ported
+//! from @pdej7's #1175.
 
 #![cfg(unix)]
 
@@ -15,11 +15,20 @@ const RULE: &str = "# Sign With Asymmetric Keys: Token Signing\n\nThese rules ar
 
 const VERDICTS: &str = r#"{"type":"result","subtype":"success","is_error":false,"structured_output":{"verdicts":[{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-001","verdict":"followed","span":"sign_with_rs256","reason":"uses RS256"},{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-002","verdict":"not_applicable","span":"","reason":"no logging"}]}}"#;
 
-const READ_ONLY: [&str; 5] = [
+const SYNCED_RULE: &str = "---\nversion: 2\nname: use-postgres-0b6f\ndescription: Use Postgres\nmetadata:\n  actual:\n    adr_id: 0b6f1c2e-5d0a-4c7e-9d8e-3f1a2b4c5d6e\n    status: accepted\n  scope:\n    root: .\n    paths:\n      - db/**\n---\n\n# Use Postgres\n\n### Rules\n\n- **R-0B6F-001** MUST: Store data in Postgres.\n";
+
+const SYNCED_ADR: &str = "---\nversion: 2\nname: 0b6f1c2e-5d0a-4c7e-9d8e-3f1a2b4c5d6e-use-postgres\ndescription: Use Postgres\nmetadata:\n  actual:\n    adr_id: 0b6f1c2e-5d0a-4c7e-9d8e-3f1a2b4c5d6e\n    status: accepted\n  scope:\n    root: .\n    paths:\n      - db/**\n---\n\n# Use Postgres\n\n## Context\n\n- One database.\n\n## Policies\n\n- MUST: Store data in Postgres.\n";
+
+const TOOLS: [&str; 10] = [
     "impl_check",
     "plan_check",
     "rules_list",
     "adr_list",
+    "adr_show",
+    "adr_check",
+    "adr_discover",
+    "rules_brief",
+    "doctor",
     "stats",
 ];
 
@@ -212,18 +221,18 @@ fn changed(before: &Files, after: &Files) -> Vec<PathBuf> {
 }
 
 #[test]
-fn tools_list_says_which_tools_write() {
+fn tools_list_holds_only_read_only_tools() {
     let machine = Machine::new();
     let mut session = Session::start(&machine);
     let tools = session.request("tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().unwrap().clone();
-    assert_eq!(tools.len(), 12, "{tools:?}");
     let read_only: Vec<&str> = tools
         .iter()
         .filter(|tool| tool["annotations"]["readOnlyHint"] == true)
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(read_only, READ_ONLY);
+    assert_eq!(read_only.len(), tools.len(), "{tools:?}");
+    assert_eq!(read_only, TOOLS);
     assert!(tools
         .iter()
         .all(|tool| tool["annotations"]["destructiveHint"] == false));
@@ -246,15 +255,36 @@ fn tools_list_says_which_tools_write() {
     );
 }
 
-/// Each read-only tool, called the way a client would, leaves every file in
-/// the home, Actual's folder in it and the checkout, its git store included,
-/// as it was. A hook tool called the same way writes, so the snapshot does
-/// see writes.
+/// Each tool, called the way a client would, leaves every file in the home,
+/// Actual's folder in it and the checkout, its git store included, as it
+/// was. The same check run from a terminal does write, so the snapshot sees
+/// writes.
 #[test]
-fn the_read_only_tools_write_nothing() {
+fn no_tool_writes() {
     let machine = Machine::new();
     let repo = governed_repo();
     let dirs = [machine.home.path(), repo.path()];
+    // A decision file as Actual AI's sync writes it, committed, whose time
+    // then changes but not its content, as after a checkout or an editor's
+    // save: a `git status` over it would rewrite the index.
+    let decision = repo
+        .path()
+        .join("docs/adr/0b6f1c2e-5d0a-4c7e-9d8e-3f1a2b4c5d6e-use-postgres.md");
+    std::fs::create_dir_all(decision.parent().unwrap()).unwrap();
+    std::fs::write(&decision, SYNCED_ADR).unwrap();
+    std::fs::write(
+        repo.path().join(".actual/rules/use-postgres-0b6f.md"),
+        SYNCED_RULE,
+    )
+    .unwrap();
+    git(repo.path(), &["add", "docs", ".actual"]);
+    git(repo.path(), &["commit", "-q", "-m", "decision"]);
+    std::fs::File::options()
+        .write(true)
+        .open(&decision)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
     let mut session = Session::start(&machine);
     let before = snapshot(&dirs);
     let repo_arg = json!(repo.path());
@@ -267,10 +297,14 @@ fn the_read_only_tools_write_nothing() {
         ),
         ("rules_list", json!({"repo": repo_arg})),
         ("adr_list", json!({"repo": repo_arg})),
+        ("adr_check", json!({"repo": repo_arg})),
+        ("adr_discover", json!({"repo": repo_arg})),
+        ("rules_brief", json!({"repo": repo_arg, "file": "oauth.rs"})),
+        ("doctor", json!({"repo": repo_arg})),
         ("stats", json!({"repo": repo_arg, "since": "all"})),
     ] {
         let result = session.call(tool, arguments);
-        if tool.ends_with("_check") {
+        if matches!(tool, "impl_check" | "plan_check") {
             assert_eq!(
                 result["structuredContent"]["checked"], true,
                 "{tool}: {result}"
@@ -279,14 +313,18 @@ fn the_read_only_tools_write_nothing() {
     }
     assert_eq!(changed(&before, &snapshot(&dirs)), Vec::<PathBuf>::new());
 
-    session.call(
-        "turn_start",
-        json!({"session_id": "s-1", "cwd": repo_arg, "prompt": "hi"}),
-    );
+    let terminal = machine
+        .actual()
+        .current_dir(repo.path())
+        .args(["impl-check", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(terminal.status.success(), "{terminal:?}");
     assert_ne!(
         changed(&before, &snapshot(&dirs)),
         Vec::<PathBuf>::new(),
-        "a hook tool keeps the session's record"
+        "a check from a terminal keeps its records"
     );
 }
 
@@ -442,6 +480,16 @@ fn adr_list_round_trip_says_which_decisions_govern() {
         .as_str()
         .unwrap()
         .starts_with(".actual/rules/"));
+    let shown = session.call("adr_show", json!({"repo": repo.path(), "id": governing}));
+    assert_eq!(
+        shown["structuredContent"]["title"], "Use Postgres for storage",
+        "{shown}"
+    );
+    let missing = session.request(
+        "tools/call",
+        json!({"name": "adr_show", "arguments": {"repo": repo.path(), "id": "no-such-id"}}),
+    );
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
     let proposed = by_id(&draft);
     assert_eq!(proposed["status"], "draft");
     assert_eq!(proposed["governs"], false, "{proposed}");
