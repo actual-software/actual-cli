@@ -4,10 +4,8 @@
 //!
 //! Hosts name their hooks differently but share a handful of kinds. Each kind
 //! takes one neutral input and gives one neutral answer from one function.
-//! Two routes reach it. A host's plugin runs this command on each hook: that
-//! is the default and the only route the plugins use. `actual mcp` serves the
-//! same kinds as tools for clients without the plugin. Both read
-//! [`TOOLS`], so neither can offer a tool or an input the other lacks.
+//! A host's plugin runs this command on each hook. `actual mcp` doesn't serve
+//! these kinds: it offers the commands a person runs.
 //!
 //! **Neutral input:** the session, the working folder, a neutral tool kind
 //! (`plan`, `edit`, `read`, `shell`, `other`) and the files involved.
@@ -16,9 +14,9 @@
 //! for the model, and `checked: false` when nothing was checked. A caller that
 //! gets no answer, or one with `checked: false`, must never treat it as a pass.
 //!
-//! **Where a tool runs** is decided in [`answer`], behind both routes, so a
-//! tool that moves to Actual's cloud moves for the plugin and for MCP clients
-//! at once. Every tool runs locally today.
+//! **Where a kind runs** is decided in [`answer`], so a kind that moves to
+//! Actual's cloud moves for every plugin at once. Every kind runs locally
+//! today.
 //!
 //! **Host formats live here.** With `--host` this command reads the host's own
 //! envelope and answers in its reply format ([`host`]), so no plugin can turn
@@ -28,8 +26,8 @@
 //! repository without rules. That is what keeps each plugin a wrapper that
 //! only finds the CLI.
 //!
-//! **The neutral form** covers every kind, and `actual mcp` serves it. The
-//! rule brief answers in it directly; every other kind runs Claude Code's
+//! **The neutral form** covers every kind, for a host whose plugin can't
+//! translate replies, such as Amp's. The rule brief answers in it directly; every other kind runs Claude Code's
 //! hook in this process and reads its reply back ([`answer`]).
 
 use std::path::PathBuf;
@@ -85,8 +83,8 @@ pub enum ToolKind {
     Other,
 }
 
-/// The neutral input. Each kind reads the fields its schema lists
-/// ([`input_schema`]); a field no kind knows is refused, never ignored.
+/// The neutral input. Each kind reads the fields it needs, and requires those
+/// [`required`] names; a field no kind knows is refused, never ignored.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
@@ -200,147 +198,40 @@ impl Answer {
     }
 }
 
-/// One tool of the surface: the hook kind it answers, what an MCP client is
-/// told it does, and the fields its input takes beside `session_id`,
-/// `agent_id` and `cwd`.
-pub struct Tool {
-    pub kind: HookKind,
-    pub description: &'static str,
-    fields: &'static [&'static str],
-    required: &'static [&'static str],
-}
-
-/// Every tool, in the order `actual mcp` lists them.
-pub const TOOLS: &[Tool] = &[
-    Tool {
-        kind: HookKind::SessionStart,
-        description: "As a session starts, or after its context was compacted or cleared: \
-refreshes the repository's rule files and returns whether Actual governs it, as context. \
-Writes: the rule files under .actual/rules/, from docs/adr/ and, signed in, Actual AI.",
-        fields: &["source"],
-        required: &["session_id"],
-    },
-    Tool {
-        kind: HookKind::TurnStart,
-        description: "As each turn starts: records where the turn starts, so turn_end checks \
-the turn's own changes, and returns news about the rules as context. Writes: the session's \
-record in Actual's folder, and refreshes the rule files under .actual/rules/.",
-        fields: &["prompt"],
-        required: &["session_id"],
-    },
-    Tool {
-        kind: HookKind::BeforeTool,
-        description: "Before a tool runs. For an edit: the rules governing the files it is \
-about to change, as context. For a plan: checks it against the rules and answers allow or \
-deny. For a shell command: allows the agent's own `actual rules report-use` answer. Answers \
-checked false when nothing was checked. Writes: what the session was briefed; for a plan, the \
-check's outcome in the session's record and the local enforcement log, and telemetry unless it is off. \
-A plan is sent to the model Actual is configured to use. May refresh the rule files.",
-        fields: &["tool_kind", "files", "plan", "command"],
-        required: &["tool_kind"],
-    },
-    Tool {
-        kind: HookKind::AfterTool,
-        description: "After a tool ran: the rules governing the files it read, as context. \
-For a shell command, the files a plain read (cat, sed -n, head, grep, ...) names. Answers \
-continue, with checked false when nothing was checked. Writes: what the session was briefed, \
-and telemetry unless it is off. May refresh the rule files.",
-        fields: &["tool_kind", "files", "command"],
-        required: &["tool_kind"],
-    },
-    Tool {
-        kind: HookKind::TurnEnd,
-        description: "As a turn ends: checks the turn's changes against the rules. A deny \
-says what to fix before the turn ends. Takes minutes; send a progress token. Writes: the \
-check's outcome in the session's record and the local enforcement log, and telemetry unless \
-it is off, and refreshes the rule files. The diff is sent to the model Actual is configured to use.",
-        fields: &[],
-        required: &["session_id"],
-    },
-    Tool {
-        kind: HookKind::PermissionRequest,
-        description: "When the host would ask the person to approve a plan: allows it when \
-Actual runs unattended (ACTUAL_UNATTENDED=on), and otherwise leaves the question to them. \
-Writes: only the rule files under .actual/rules/, when it refreshes them.",
-        fields: &["tool_kind", "plan"],
-        required: &["session_id", "tool_kind"],
-    },
-    Tool {
-        kind: HookKind::SessionEnd,
-        description: "As a session ends: reports that it ended. Writes, only when telemetry \
-is on: that the session ended, in its record and as telemetry.",
-        fields: &["reason"],
-        required: &["session_id"],
-    },
-];
-
-impl Tool {
-    /// The tool's name, which is also the kind's `actual hook` argument.
-    pub fn name(&self) -> &'static str {
-        match self.kind {
-            HookKind::SessionStart => "session_start",
-            HookKind::TurnStart => "turn_start",
-            HookKind::BeforeTool => "before_tool",
-            HookKind::AfterTool => "after_tool",
-            HookKind::TurnEnd => "turn_end",
-            HookKind::PermissionRequest => "permission_request",
-            HookKind::SessionEnd => "session_end",
-        }
-    }
-
-    pub fn named(name: &str) -> Option<&'static Tool> {
-        TOOLS.iter().find(|tool| tool.name() == name)
-    }
-
-    fn of(kind: HookKind) -> &'static Tool {
-        TOOLS
-            .iter()
-            .find(|tool| tool.kind == kind)
-            .expect("every kind is a tool")
-    }
-
-    /// The tool's input as JSON schema.
-    pub fn input_schema(&self) -> serde_json::Value {
-        let all = serde_json::json!({
-            "session_id": {"type": "string"},
-            "agent_id": {"type": "string", "description": "Set when a subagent called the tool."},
-            "cwd": {"type": "string", "description": "The session's working folder. Defaults to the client's first root."},
-            "tool_kind": {"type": "string", "enum": ["plan", "edit", "read", "shell", "other"]},
-            "files": {"type": "array", "items": {"type": "string"}},
-            "plan": {"type": "string", "description": "The plan, for tool_kind plan."},
-            "command": {"type": "string", "description": "The command, for tool_kind shell."},
-            "prompt": {"type": "string"},
-            "source": {"type": "string", "enum": ["startup", "resume", "clear", "compact"]},
-            "reason": {"type": "string"}
-        });
-        let properties: serde_json::Map<String, serde_json::Value> =
-            ["session_id", "agent_id", "cwd"]
-                .iter()
-                .chain(self.fields)
-                .map(|field| (field.to_string(), all[field].clone()))
-                .collect();
-        serde_json::json!({
-            "type": "object",
-            "properties": properties,
-            "required": self.required,
-            "additionalProperties": false
-        })
+/// The kind's `actual hook` argument.
+fn name(kind: HookKind) -> &'static str {
+    match kind {
+        HookKind::SessionStart => "session_start",
+        HookKind::TurnStart => "turn_start",
+        HookKind::BeforeTool => "before_tool",
+        HookKind::AfterTool => "after_tool",
+        HookKind::TurnEnd => "turn_end",
+        HookKind::PermissionRequest => "permission_request",
+        HookKind::SessionEnd => "session_end",
     }
 }
 
-/// The one function behind both routes. The rule brief answers here; every
+/// The fields a kind's neutral input can't do without.
+fn required(kind: HookKind) -> &'static [&'static str] {
+    match kind {
+        HookKind::BeforeTool | HookKind::AfterTool => &["tool_kind"],
+        HookKind::PermissionRequest => &["session_id", "tool_kind"],
+        _ => &["session_id"],
+    }
+}
+
+/// The one function behind the neutral form. The rule brief answers here; every
 /// other kind runs Claude Code's hook in this process ([`host`]) and reads
 /// its reply back into the neutral answer, so the two can't disagree.
 pub fn answer(kind: HookKind, event: &Event) -> Delivery<Answer> {
-    let tool = Tool::of(kind);
-    if let Some(missing) = tool.required.iter().find(|field| match **field {
+    if let Some(missing) = required(kind).iter().find(|field| match **field {
         "session_id" => event.session_id.as_deref().unwrap_or_default().is_empty(),
         "tool_kind" => event.tool_kind.is_none(),
         _ => false,
     }) {
         return Delivery::new(Answer::not_checked(format!(
             "{} needs {missing}, so nothing was checked.",
-            tool.name()
+            name(kind)
         )));
     }
     let envelope = match (kind, event.tool_kind) {

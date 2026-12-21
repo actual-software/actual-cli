@@ -1,14 +1,20 @@
-//! `actual mcp`'s read-only tools, from @pdej7's #1175: a check of a diff or
-//! a plan, the rule files, the decisions and the enforcement stats, for a
-//! client that wants answers without governing a session.
+//! `actual mcp`'s tools: the commands a person runs to check a diff or a
+//! plan, read the decisions and rules, brief a file, see how enforcement
+//! went and check the machine's setup. The checks, `rules_list`, `adr_list`
+//! and `stats` and their tests come from @pdej7's #1175.
 //!
-//! **They write nothing.** `impl_check`, `plan_check` and `stats` run this
-//! same binary with `--json`, so a tool answers exactly as the command does,
-//! with every record that command would keep switched off: the enforcement
-//! log, the scope-index cache, telemetry and the update check. Git objects
-//! the diff needs land in a throwaway store read alongside the repository's.
-//! `rules_list` and `adr_list` only read files. The model a check asks may
-//! keep its own record of the request; that is the runner's, not Actual's.
+//! **They write nothing.** Most run this same binary, with `--json` where
+//! the command has it, so a tool answers exactly as the command does, with
+//! every record that command would keep switched off: the enforcement log,
+//! the scope-index cache, telemetry and the update check. Git objects the
+//! diff needs land in a throwaway store read alongside the repository's.
+//! `rules_list` and `adr_list` only read files. Two writes stay outside
+//! Actual's control: the model a check asks may keep its own record of the
+//! request, and signed in, a command renews an expired Actual AI sign-in.
+//!
+//! **Left out on purpose:** anything that overrides a rule or makes a
+//! decision govern (`check-override`, `adr create`, `publish`, `accept`,
+//! `adr refresh`), which stay with a person.
 //!
 //! **`not_checked` is never a pass.** A check that couldn't run exits 0 from
 //! the CLI, like a pass. Each check's result carries `checked` and `passed`,
@@ -82,6 +88,60 @@ now. Writes nothing.",
         open_world: false,
     },
     ReadTool {
+        name: "adr_show",
+        title: "Show a decision",
+        description: "Shows one decision with its policies, as `actual adr show --json` does: \
+from its file under docs/adr/ signed out, from Actual AI signed in. Writes nothing; signed in, \
+it may renew your stored Actual AI sign-in.",
+        args: &[("id", "The decision's id, as adr_list gives it.")],
+        required: &["id"],
+        open_world: true,
+    },
+    ReadTool {
+        name: "adr_check",
+        title: "Check the decision files",
+        description: "Checks the decision files under docs/adr/ with Actual AI's save rules and \
+lists likely duplicates, as `actual adr check --json` does; signed in, it also compares them with \
+the repository's decisions in Actual AI. Writes nothing; signed in, it may renew your stored \
+Actual AI sign-in.",
+        args: &[],
+        required: &[],
+        open_world: true,
+    },
+    ReadTool {
+        name: "adr_discover",
+        title: "Find the ADRs",
+        description: "Sorts every ADR under docs/adr/ by state (synced by Actual AI, managed by \
+the CLI, stale, or not yet normalized) and lists files elsewhere that read as ADRs, as `actual \
+adr discover --json` does. Writes nothing; signed in, it may renew your stored Actual AI \
+sign-in.",
+        args: &[],
+        required: &[],
+        open_world: true,
+    },
+    ReadTool {
+        name: "rules_brief",
+        title: "Brief a file's rules",
+        description: "The rules that govern one file of the repository, as `actual rules brief \
+--file` prints them: what to follow before changing it. Writes nothing.",
+        args: &[(
+            "file",
+            "The file, relative to the repository, such as src/api/users.ts.",
+        )],
+        required: &["file"],
+        open_world: false,
+    },
+    ReadTool {
+        name: "doctor",
+        title: "Check the setup",
+        description: "Checks this machine's setup for Actual, as `actual doctor` does: the CLI, \
+the runners and their sign-in, the environment variables, the config file and the plugin's \
+switches. Writes nothing; signed in, it may renew your stored Actual AI sign-in.",
+        args: &[],
+        required: &[],
+        open_world: true,
+    },
+    ReadTool {
         name: "stats",
         title: "How enforcement went",
         description: "Reports how enforcement went in the repository, as `actual stats --json` \
@@ -143,9 +203,8 @@ impl ReadTool {
         })
     }
 
-    /// The tool's result, or what it couldn't do as a tool error. `cwd` is
-    /// the folder the server fills in from the client's roots, which stands
-    /// in for `repo`.
+    /// The tool's result, or what it couldn't do as a tool error. The server
+    /// fills in `repo` from the client's first root when the call names none.
     pub fn run(&self, arguments: &Value) -> Result<Value, String> {
         let empty = Map::new();
         let arguments = match arguments {
@@ -153,10 +212,10 @@ impl ReadTool {
             Value::Object(arguments) => arguments,
             _ => return Err("arguments must be an object".into()),
         };
-        if let Some(extra) = arguments.keys().find(|key| {
-            !matches!(key.as_str(), "repo" | "cwd")
-                && !self.args.iter().any(|(name, _)| name == key)
-        }) {
+        if let Some(extra) = arguments
+            .keys()
+            .find(|key| key.as_str() != "repo" && !self.args.iter().any(|(name, _)| name == key))
+        {
             let mut takes: Vec<&str> = vec!["repo"];
             takes.extend(self.args.iter().map(|(name, _)| *name));
             return Err(format!(
@@ -171,18 +230,54 @@ impl ReadTool {
             "plan_check" => plan_check(&repo, required_str(arguments, "plan")?),
             "rules_list" => rules_list(&repo),
             "adr_list" => adr_list(&repo),
+            "adr_show" => {
+                let id = required_str(arguments, "id")?;
+                if id.is_empty()
+                    || id.starts_with('-')
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                {
+                    return Err(format!(
+                        "id must be a decision's id from adr_list; got `{id}`"
+                    ));
+                }
+                command(&repo, &["adr", "show", id, "--json"])
+            }
+            "adr_check" => command(
+                &repo,
+                &["adr", "check", "--root", path_arg(&repo)?, "--json"],
+            ),
+            "adr_discover" => command(
+                &repo,
+                &["adr", "discover", "--root", path_arg(&repo)?, "--json"],
+            ),
+            "rules_brief" => {
+                let file = required_str(arguments, "file")?;
+                let path = Path::new(file);
+                if path.is_absolute()
+                    || file.starts_with('-')
+                    || path.components().any(|c| c == Component::ParentDir)
+                {
+                    return Err(format!(
+                        "file must be a path inside the repository, relative to it; got `{file}`"
+                    ));
+                }
+                command(
+                    &repo,
+                    &["rules", "brief", "--repo", path_arg(&repo)?, "--file", file],
+                )
+            }
+            "doctor" => command(&repo, &["doctor"]),
             _ => stats(&repo, optional_str(arguments, "since")?),
         }
     }
 }
 
-/// The checkout `repo` (else `cwd`) names: an absolute path with no `..` to
+/// The checkout `repo` names: an absolute path with no `..` to
 /// a directory, whose `.actual/rules`, when present, is inside it.
 fn repo(arguments: &Map<String, Value>) -> Result<PathBuf, String> {
-    let given = match optional_str(arguments, "repo")? {
-        Some(repo) => repo,
-        None => optional_str(arguments, "cwd")?.ok_or("`repo` is required")?,
-    };
+    let given = required_str(arguments, "repo")?;
     let path = Path::new(given);
     if !path.is_absolute() {
         return Err(format!("repo must be an absolute path, not `{given}`"));
@@ -255,6 +350,22 @@ fn stats(repo: &Path, since: Option<&str>) -> Result<Value, String> {
     ))
 }
 
+/// A command's report: its JSON, or its text when it prints text. A
+/// command that prints nothing failed, and says why on stderr.
+fn command(repo: &Path, args: &[&str]) -> Result<Value, String> {
+    let run = run(repo, args, None)?;
+    if run.stdout.trim().is_empty() {
+        return Err(run.failure(&args[..args.len().min(2)].join(" ")));
+    }
+    Ok(match run.json() {
+        Some(report) => tool_result(
+            serde_json::to_string_pretty(&report).unwrap_or_default(),
+            report,
+        ),
+        None => json!({"content": [{"type": "text", "text": run.stdout}]}),
+    })
+}
+
 /// What a command printed and how it exited.
 struct Run {
     code: i32,
@@ -286,11 +397,23 @@ impl Run {
 /// Run this binary with `args` in `repo`, `stdin` on its standard input (or
 /// /dev/null), with its records off, and stop it after [`COMMAND_TIMEOUT`].
 fn run(repo: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Run, String> {
+    // `doctor` writes nothing on its own, and reports the switches it finds,
+    // so it runs with the person's own.
+    let records = if args[0] == "doctor" {
+        &[][..]
+    } else {
+        &NO_RECORDS[..]
+    };
     let exe = std::env::current_exe().map_err(|e| format!("couldn't find actual: {e}"))?;
     let objects =
         tempfile::tempdir().map_err(|e| format!("couldn't make a scratch folder: {e}"))?;
     let mut command = Command::new(exe);
-    command.args(args).envs(NO_RECORDS).current_dir(repo);
+    command
+        .args(args)
+        .envs(records.iter().copied())
+        // No `git status` may refresh the index, which is a write.
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .current_dir(repo);
     // Git stores what the diff adds, the empty blob each new file stands
     // for, in the scratch store, and reads the repository's own. An object
     // git would write but finds already stored it touches instead, in the

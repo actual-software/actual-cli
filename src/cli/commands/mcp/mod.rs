@@ -1,14 +1,14 @@
-//! `actual mcp`: the CLI as a local MCP server over stdio, for clients that
-//! don't have the Actual plugin.
+//! `actual mcp`: the CLI as a local MCP server over stdio, for an agent or
+//! app that wants to run what a person runs with the CLI: check a diff or a
+//! plan, list and read the decisions and rules, brief a file, see how
+//! enforcement went, check the machine's setup.
 //!
-//! The plugins call `actual hook <kind>` directly. This server lists the same
-//! tools from [`hook::TOOLS`] and answers each with the same function, in the
-//! neutral input and answer, which is also what a remote Actual MCP would
-//! serve. Host reply formats are a hook concern and stay out of it.
+//! The plugins' hooks don't come through here: they run `actual hook <kind>`.
+//! Every tool here only reads, and says so (`readOnlyHint`); none overrides
+//! a rule or makes a decision govern, which stay with a person ([`read_only`]).
 //!
 //! **Requests run concurrently.** Each `tools/call` gets its own thread, so a
-//! rule brief with a two-second budget never waits behind a check that takes
-//! minutes. A `notifications/cancelled` drops the cancelled call's answer, as
+//! listing never waits behind a check that takes minutes. A `notifications/cancelled` drops the cancelled call's answer, as
 //! the protocol asks.
 //!
 //! **Stdout is the protocol.** Before serving, the server keeps the real
@@ -18,7 +18,7 @@
 //!
 //! **Roots stand in for the working folder.** When the client offers roots,
 //! the server asks for them once initialized and again when they change, and
-//! a call that names no `cwd` runs in the first one.
+//! a call that names no `repo` runs in the first one.
 //!
 //! **Long calls report progress.** A call that sends a progress token gets a
 //! `notifications/progress` every few seconds until it answers, so a client
@@ -41,7 +41,6 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::cli::commands::hook;
 use crate::error::ActualError;
 
 pub fn exec() -> Result<(), ActualError> {
@@ -81,8 +80,6 @@ fn protocol_output() -> Box<dyn Write + Send> {
 
 /// One tool call: the neutral answer as JSON text, or an error the client
 /// reads as a failed call.
-/// What the answer's briefs record waits in the delivery until the reply is
-/// sent.
 mod read_only;
 use read_only::ReadTool;
 
@@ -93,27 +90,15 @@ pub(crate) enum Failure {
     Tool(String),
 }
 
-fn call(name: &str, arguments: Value) -> Result<hook::Delivery<Value>, Failure> {
-    if let Some(tool) = ReadTool::named(name) {
-        return tool
-            .run(&arguments)
-            .map(hook::Delivery::new)
-            .map_err(Failure::Tool);
-    }
-    let tool = hook::Tool::named(name).ok_or_else(|| {
+fn call(name: &str, arguments: Value) -> Result<Value, Failure> {
+    let tool = ReadTool::named(name).ok_or_else(|| {
         Failure::Unknown(format!(
-            "Unknown tool: {name}. actual mcp has no tool that creates, publishes, accepts, \
-             updates or deletes a decision, or overrides a rule: a person does those with the \
-             actual CLI."
+            "Unknown tool: {name}. actual mcp only reads: it has no tool that creates, \
+             publishes, accepts, updates or deletes a decision, or overrides a rule. A person \
+             does those with the actual CLI."
         ))
     })?;
-    let answer = hook::answer_json(tool.kind, arguments);
-    Ok(answer.map(|answer| text(&serde_json::to_string(&answer).expect("answers serialize"))))
-}
-
-/// A tool result of one text.
-fn text(text: &str) -> Value {
-    json!({"content": [{"type": "text", "text": text}]})
+    tool.run(&arguments).map_err(Failure::Tool)
 }
 
 /// How often a call with a progress token says it is still running.
@@ -122,32 +107,21 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 /// The id prefix of this server's own `roots/list` requests.
 const ROOTS_REQUEST: &str = "actual-roots-";
 
-/// Every tool: the hook kinds, which keep a session's governance and so
-/// write, then the read-only tools. Each says in its description what it
-/// writes, so a person can turn off the ones they don't want in their client.
+/// Every tool, each marked read-only, with what it reads in its description.
 fn tools() -> Value {
-    let hooks = hook::TOOLS.iter().map(|tool| {
-        json!({
-            "name": tool.name(),
-            "description": tool.description,
-            "inputSchema": tool.input_schema(),
-            // Every hook kind can refresh the rule files from Actual AI or
-            // report telemetry, and the checks ask the configured model.
-            "annotations": {"readOnlyHint": false, "destructiveHint": false,
-                "idempotentHint": false, "openWorldHint": true},
+    read_only::TOOLS
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "title": tool.title,
+                "description": tool.description,
+                "inputSchema": tool.input_schema(),
+                "annotations": {"readOnlyHint": true, "destructiveHint": false,
+                    "idempotentHint": true, "openWorldHint": tool.open_world},
+            })
         })
-    });
-    let reads = read_only::TOOLS.iter().map(|tool| {
-        json!({
-            "name": tool.name,
-            "title": tool.title,
-            "description": tool.description,
-            "inputSchema": tool.input_schema(),
-            "annotations": {"readOnlyHint": true, "destructiveHint": false,
-                "idempotentHint": true, "openWorldHint": tool.open_world},
-        })
-    });
-    hooks.chain(reads).collect()
+        .collect()
 }
 
 /// The local folders of a `roots/list` result: its `file://` URIs, decoded.
@@ -281,7 +255,7 @@ pub(crate) fn serve<F>(
     call: F,
     progress_every: Duration,
 ) where
-    F: Fn(&str, Value) -> Result<hook::Delivery<Value>, Failure> + Send + Sync + 'static,
+    F: Fn(&str, Value) -> Result<Value, Failure> + Send + Sync + 'static,
 {
     let out: Output = Arc::new(Mutex::new(output));
     let call = Arc::new(call);
@@ -372,7 +346,7 @@ pub(crate) fn serve<F>(
                     let mut arguments = params.get("arguments").cloned().unwrap_or(json!({}));
                     if let (Some(fields), Some(root)) = (arguments.as_object_mut(), root) {
                         fields
-                            .entry("cwd")
+                            .entry("repo")
                             .or_insert_with(|| json!(root.display().to_string()));
                     }
                     let token = params["_meta"].get("progressToken").cloned();
@@ -407,29 +381,20 @@ pub(crate) fn serve<F>(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&id.to_string());
-                    // A cancelled call is never answered, so its briefs
-                    // aren't recorded either; nor are those of an answer
-                    // that couldn't be written.
-                    let answered = |result: Value| {
-                        let message = json!({"jsonrpc": "2.0", "id": id, "result": result});
-                        if !was_cancelled && send(&out, message) {
-                            Ok(())
-                        } else {
-                            Err(())
+                    // A cancelled call is never answered.
+                    if was_cancelled {
+                        return;
+                    }
+                    let result = match outcome {
+                        Ok(result) => result,
+                        Err(Failure::Tool(text)) => {
+                            json!({"content": [{"type": "text", "text": text}], "isError": true})
                         }
-                    };
-                    let _ = match outcome {
-                        Ok(delivery) => delivery.deliver(|result| answered(result.clone())),
-                        Err(Failure::Tool(text)) => answered(
-                            json!({"content": [{"type": "text", "text": text}], "isError": true}),
-                        ),
                         Err(Failure::Unknown(message)) => {
-                            if !was_cancelled {
-                                error(&out, &id, -32602, &message);
-                            }
-                            Ok(())
+                            return error(&out, &id, -32602, &message);
                         }
                     };
+                    send(&out, json!({"jsonrpc": "2.0", "id": id, "result": result}));
                 }));
             }
             _ => error(&out, &id, -32601, "Method not found"),
@@ -443,6 +408,11 @@ pub(crate) fn serve<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tool result of one text.
+    fn text(text: &str) -> Value {
+        json!({"content": [{"type": "text", "text": text}]})
+    }
     use std::time::{Duration, Instant};
 
     /// A writer the test can read back, which records when each line landed.
@@ -477,7 +447,7 @@ mod tests {
             if name == "slow" {
                 std::thread::sleep(slow);
             }
-            Ok(hook::Delivery::new(text(name)))
+            Ok(text(name))
         };
         let input = [
             request(1, "slow"),
@@ -515,9 +485,7 @@ mod tests {
             if name == "slow" {
                 std::thread::sleep(Duration::from_millis(400));
             }
-            Ok(hook::Delivery::new(text(
-                arguments["cwd"].as_str().unwrap_or("none"),
-            )))
+            Ok(text(arguments["repo"].as_str().unwrap_or("none")))
         };
         let input = [
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -528,7 +496,7 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": {"name": "fast", "arguments": {}}}),
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                "params": {"name": "fast", "arguments": {"cwd": "/mine"}}}),
+                "params": {"name": "fast", "arguments": {"repo": "/mine"}}}),
             json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": {"name": "slow", "arguments": {}, "_meta": {"progressToken": "t"}}}),
         ]
@@ -598,7 +566,7 @@ mod tests {
         .map(|m| m.to_string())
         .join("\n");
         let lines = Lines::default();
-        let handler = |_: &str, _: Value| Ok(hook::Delivery::new(text("")));
+        let handler = |_: &str, _: Value| Ok(text(""));
         serve(
             Some(copy.path().to_path_buf()),
             input.as_bytes(),
@@ -647,107 +615,77 @@ mod tests {
         "set",
     ];
 
-    /// The hook kinds come first, each one `actual hook` takes and marked as
-    /// writing; then the five read-only tools, marked read-only and named as
-    /// nothing that writes. Every description says what the tool writes.
+    /// Every tool is marked read-only, is named as nothing that writes, and
+    /// says in its description that it writes nothing; only those that ask a
+    /// model or Actual AI are open-world.
     #[test]
-    fn test_every_tool_says_whether_it_writes() {
-        use clap::ValueEnum;
+    fn test_every_tool_reads_and_says_so() {
         let tools = tools();
         let tools = tools.as_array().unwrap();
-        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(
-            names[7..],
-            [
-                "impl_check",
-                "plan_check",
-                "rules_list",
-                "adr_list",
-                "stats"
-            ]
-        );
-        for (i, tool) in tools.iter().enumerate() {
+        for tool in tools {
             let name = tool["name"].as_str().unwrap();
-            let read_only = i >= 7;
-            let annotations = &tool["annotations"];
-            assert_eq!(annotations["readOnlyHint"], read_only, "{name}");
-            assert_eq!(annotations["destructiveHint"], false, "{name}");
+            assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
+            assert_eq!(tool["annotations"]["destructiveHint"], false, "{name}");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{name}");
-            let description = tool["description"].as_str().unwrap();
-            if read_only {
-                assert!(
-                    description.ends_with("Writes nothing.")
-                        || description.contains("Writes nothing:"),
-                    "{name}"
-                );
-                assert!(
-                    WRITING_WORDS.iter().all(|word| !name.contains(word)),
-                    "{name} sounds like a tool that writes"
-                );
-            } else {
-                assert!(
-                    crate::cli::args::HookKind::from_str(name, false).is_ok(),
-                    "{name}"
-                );
-                assert!(description.contains("Writes"), "{name}");
-                assert_eq!(annotations["openWorldHint"], true, "{name}");
-            }
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Writes nothing"),
+                "{name}"
+            );
+            assert!(
+                WRITING_WORDS.iter().all(|word| !name.contains(word)),
+                "{name} sounds like a tool that writes"
+            );
         }
-        let open: Vec<&str> = tools[7..]
+        let closed: Vec<&str> = tools
             .iter()
-            .filter(|t| t["annotations"]["openWorldHint"] == true)
+            .filter(|t| t["annotations"]["openWorldHint"] == false)
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            open,
-            ["impl_check", "plan_check"],
-            "only the checks ask a model"
-        );
+        assert_eq!(closed, ["rules_list", "adr_list", "rules_brief", "stats"]);
     }
 
-    /// A tool that writes is a protocol error, a write-shaped argument on a
-    /// read-only tool a tool error, and unreadable hook input is never a pass.
+    /// A tool that writes, a hook kind included, is a protocol error; a
+    /// write-shaped argument or a path outside the repository is a tool error.
     #[test]
-    fn test_writes_are_refused_and_failures_are_not_passes() {
+    fn test_writes_and_hooks_are_refused() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["adr_publish", "adr_create", "check_override", "rules_write"] {
+        for name in [
+            "adr_publish",
+            "adr_create",
+            "check_override",
+            "rules_write",
+            "turn_end",
+            "before_tool",
+        ] {
             match call(name, json!({"repo": dir.path()})) {
                 Err(Failure::Unknown(message)) => {
-                    assert!(message.contains("a person does those"), "{message}")
+                    assert!(message.contains("only reads"), "{message}")
                 }
                 _ => panic!("{name} was not refused"),
             }
         }
-        match call(
+        let refused = |name: &str, arguments: Value, says: &str| match call(name, arguments) {
+            Err(Failure::Tool(message)) => assert!(message.contains(says), "{message}"),
+            _ => panic!("{name} took what it should refuse"),
+        };
+        refused(
             "adr_list",
             json!({"repo": dir.path(), "status": "accepted"}),
-        ) {
-            Err(Failure::Tool(message)) => {
-                assert!(message.contains("takes no argument `status`"), "{message}")
-            }
-            _ => panic!("a write-shaped argument was taken"),
-        }
-        match call("rules_list", json!({"repo": "relative/path"})) {
-            Err(Failure::Tool(message)) => assert!(message.contains("absolute"), "{message}"),
-            _ => panic!("a relative repo was taken"),
-        }
-        let answer = |name: &str, arguments: Value| -> Value {
-            let Ok(delivery) = call(name, arguments) else {
-                panic!("{name} failed")
-            };
-            serde_json::from_str(delivery.reply["content"][0]["text"].as_str().unwrap()).unwrap()
-        };
-        assert_eq!(
-            answer(
-                "after_tool",
-                json!({"tool_kind": "read", "host": "claude-code"})
-            )["checked"],
-            false,
-            "a hook-only field is refused, not ignored"
+            "takes no argument `status`",
         );
-        assert_eq!(
-            answer("before_tool", json!({"tool_kind": "plan"}))["checked"],
-            false
+        refused("rules_list", json!({"repo": "relative/path"}), "absolute");
+        refused(
+            "rules_brief",
+            json!({"repo": dir.path(), "file": "../outside.rs"}),
+            "inside the repository",
+        );
+        refused(
+            "adr_show",
+            json!({"repo": dir.path(), "id": "--json"}),
+            "a decision's id",
         );
     }
 }
