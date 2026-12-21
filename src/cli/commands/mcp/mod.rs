@@ -83,10 +83,37 @@ fn protocol_output() -> Box<dyn Write + Send> {
 /// reads as a failed call.
 /// What the answer's briefs record waits in the delivery until the reply is
 /// sent.
-fn call(name: &str, arguments: Value) -> Result<hook::Delivery<String>, String> {
-    let tool = hook::Tool::named(name).ok_or_else(|| format!("Unknown tool: {name}"))?;
+mod read_only;
+use read_only::ReadTool;
+
+/// Why a call has no result: a tool this server doesn't have, which is a
+/// protocol error, or one that couldn't answer, which is a tool error.
+pub(crate) enum Failure {
+    Unknown(String),
+    Tool(String),
+}
+
+fn call(name: &str, arguments: Value) -> Result<hook::Delivery<Value>, Failure> {
+    if let Some(tool) = ReadTool::named(name) {
+        return tool
+            .run(&arguments)
+            .map(hook::Delivery::new)
+            .map_err(Failure::Tool);
+    }
+    let tool = hook::Tool::named(name).ok_or_else(|| {
+        Failure::Unknown(format!(
+            "Unknown tool: {name}. actual mcp has no tool that creates, publishes, accepts, \
+             updates or deletes a decision, or overrides a rule: a person does those with the \
+             actual CLI."
+        ))
+    })?;
     let answer = hook::answer_json(tool.kind, arguments);
-    Ok(answer.map(|answer| serde_json::to_string(&answer).expect("answers serialize")))
+    Ok(answer.map(|answer| text(&serde_json::to_string(&answer).expect("answers serialize"))))
+}
+
+/// A tool result of one text.
+fn text(text: &str) -> Value {
+    json!({"content": [{"type": "text", "text": text}]})
 }
 
 /// How often a call with a progress token says it is still running.
@@ -95,17 +122,32 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 /// The id prefix of this server's own `roots/list` requests.
 const ROOTS_REQUEST: &str = "actual-roots-";
 
+/// Every tool: the hook kinds, which keep a session's governance and so
+/// write, then the read-only tools. Each says in its description what it
+/// writes, so a person can turn off the ones they don't want in their client.
 fn tools() -> Value {
-    hook::TOOLS
-        .iter()
-        .map(|tool| {
-            json!({
-                "name": tool.name(),
-                "description": tool.description,
-                "inputSchema": tool.input_schema(),
-            })
+    let hooks = hook::TOOLS.iter().map(|tool| {
+        json!({
+            "name": tool.name(),
+            "description": tool.description,
+            "inputSchema": tool.input_schema(),
+            // Every hook kind can refresh the rule files from Actual AI or
+            // report telemetry, and the checks ask the configured model.
+            "annotations": {"readOnlyHint": false, "destructiveHint": false,
+                "idempotentHint": false, "openWorldHint": true},
         })
-        .collect()
+    });
+    let reads = read_only::TOOLS.iter().map(|tool| {
+        json!({
+            "name": tool.name,
+            "title": tool.title,
+            "description": tool.description,
+            "inputSchema": tool.input_schema(),
+            "annotations": {"readOnlyHint": true, "destructiveHint": false,
+                "idempotentHint": true, "openWorldHint": tool.open_world},
+        })
+    });
+    hooks.chain(reads).collect()
 }
 
 /// The local folders of a `roots/list` result: its `file://` URIs, decoded.
@@ -239,7 +281,7 @@ pub(crate) fn serve<F>(
     call: F,
     progress_every: Duration,
 ) where
-    F: Fn(&str, Value) -> Result<hook::Delivery<String>, String> + Send + Sync + 'static,
+    F: Fn(&str, Value) -> Result<hook::Delivery<Value>, Failure> + Send + Sync + 'static,
 {
     let out: Output = Arc::new(Mutex::new(output));
     let call = Arc::new(call);
@@ -354,7 +396,9 @@ pub(crate) fn serve<F>(
                                 }
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                break Err("Actual stopped before it answered.".to_string())
+                                break Err(Failure::Tool(
+                                    "Actual stopped before it answered.".to_string(),
+                                ))
                             }
                         }
                     };
@@ -375,12 +419,16 @@ pub(crate) fn serve<F>(
                         }
                     };
                     let _ = match outcome {
-                        Ok(delivery) => delivery.deliver(|text| {
-                            answered(json!({"content": [{"type": "text", "text": text}]}))
-                        }),
-                        Err(text) => answered(
+                        Ok(delivery) => delivery.deliver(|result| answered(result.clone())),
+                        Err(Failure::Tool(text)) => answered(
                             json!({"content": [{"type": "text", "text": text}], "isError": true}),
                         ),
+                        Err(Failure::Unknown(message)) => {
+                            if !was_cancelled {
+                                error(&out, &id, -32602, &message);
+                            }
+                            Ok(())
+                        }
                     };
                 }));
             }
@@ -429,7 +477,7 @@ mod tests {
             if name == "slow" {
                 std::thread::sleep(slow);
             }
-            Ok(hook::Delivery::new(name.to_string()))
+            Ok(hook::Delivery::new(text(name)))
         };
         let input = [
             request(1, "slow"),
@@ -467,9 +515,9 @@ mod tests {
             if name == "slow" {
                 std::thread::sleep(Duration::from_millis(400));
             }
-            Ok(hook::Delivery::new(
-                arguments["cwd"].as_str().unwrap_or("none").to_string(),
-            ))
+            Ok(hook::Delivery::new(text(
+                arguments["cwd"].as_str().unwrap_or("none"),
+            )))
         };
         let input = [
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -550,7 +598,7 @@ mod tests {
         .map(|m| m.to_string())
         .join("\n");
         let lines = Lines::default();
-        let handler = |_: &str, _: Value| Ok(hook::Delivery::new(String::new()));
+        let handler = |_: &str, _: Value| Ok(hook::Delivery::new(text("")));
         serve(
             Some(copy.path().to_path_buf()),
             input.as_bytes(),
@@ -583,38 +631,123 @@ mod tests {
         assert_eq!(prompt_list(None), json!({"prompts": []}));
     }
 
-    /// Every listed tool is a hook kind `actual hook` takes, and an unknown
-    /// tool or unreadable input is never a pass.
+    /// The words a tool that writes would carry in its name.
+    const WRITING_WORDS: [&str; 12] = [
+        "create",
+        "publish",
+        "accept",
+        "update",
+        "delete",
+        "write",
+        "override",
+        "reject",
+        "normalize",
+        "refresh",
+        "push",
+        "set",
+    ];
+
+    /// The hook kinds come first, each one `actual hook` takes and marked as
+    /// writing; then the five read-only tools, marked read-only and named as
+    /// nothing that writes. Every description says what the tool writes.
     #[test]
-    fn test_tools_are_hook_kinds_and_failures_are_not_passes() {
+    fn test_every_tool_says_whether_it_writes() {
         use clap::ValueEnum;
-        for tool in tools().as_array().unwrap() {
-            let name = tool["name"].as_str().unwrap();
-            assert!(
-                crate::cli::args::HookKind::from_str(name, false).is_ok(),
-                "{name}"
-            );
-        }
-        assert!(call("impl_check", json!({})).is_err());
-        let host: Value = serde_json::from_str(
-            &call(
-                "after_tool",
-                json!({"tool_kind": "read", "host": "claude-code"}),
-            )
-            .unwrap()
-            .reply,
-        )
-        .unwrap();
+        let tools = tools();
+        let tools = tools.as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
-            host["checked"], false,
+            names[7..],
+            [
+                "impl_check",
+                "plan_check",
+                "rules_list",
+                "adr_list",
+                "stats"
+            ]
+        );
+        for (i, tool) in tools.iter().enumerate() {
+            let name = tool["name"].as_str().unwrap();
+            let read_only = i >= 7;
+            let annotations = &tool["annotations"];
+            assert_eq!(annotations["readOnlyHint"], read_only, "{name}");
+            assert_eq!(annotations["destructiveHint"], false, "{name}");
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{name}");
+            let description = tool["description"].as_str().unwrap();
+            if read_only {
+                assert!(
+                    description.ends_with("Writes nothing.")
+                        || description.contains("Writes nothing:"),
+                    "{name}"
+                );
+                assert!(
+                    WRITING_WORDS.iter().all(|word| !name.contains(word)),
+                    "{name} sounds like a tool that writes"
+                );
+            } else {
+                assert!(
+                    crate::cli::args::HookKind::from_str(name, false).is_ok(),
+                    "{name}"
+                );
+                assert!(description.contains("Writes"), "{name}");
+                assert_eq!(annotations["openWorldHint"], true, "{name}");
+            }
+        }
+        let open: Vec<&str> = tools[7..]
+            .iter()
+            .filter(|t| t["annotations"]["openWorldHint"] == true)
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            open,
+            ["impl_check", "plan_check"],
+            "only the checks ask a model"
+        );
+    }
+
+    /// A tool that writes is a protocol error, a write-shaped argument on a
+    /// read-only tool a tool error, and unreadable hook input is never a pass.
+    #[test]
+    fn test_writes_are_refused_and_failures_are_not_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["adr_publish", "adr_create", "check_override", "rules_write"] {
+            match call(name, json!({"repo": dir.path()})) {
+                Err(Failure::Unknown(message)) => {
+                    assert!(message.contains("a person does those"), "{message}")
+                }
+                _ => panic!("{name} was not refused"),
+            }
+        }
+        match call(
+            "adr_list",
+            json!({"repo": dir.path(), "status": "accepted"}),
+        ) {
+            Err(Failure::Tool(message)) => {
+                assert!(message.contains("takes no argument `status`"), "{message}")
+            }
+            _ => panic!("a write-shaped argument was taken"),
+        }
+        match call("rules_list", json!({"repo": "relative/path"})) {
+            Err(Failure::Tool(message)) => assert!(message.contains("absolute"), "{message}"),
+            _ => panic!("a relative repo was taken"),
+        }
+        let answer = |name: &str, arguments: Value| -> Value {
+            let Ok(delivery) = call(name, arguments) else {
+                panic!("{name} failed")
+            };
+            serde_json::from_str(delivery.reply["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(
+            answer(
+                "after_tool",
+                json!({"tool_kind": "read", "host": "claude-code"})
+            )["checked"],
+            false,
             "a hook-only field is refused, not ignored"
         );
-        let plan: Value = serde_json::from_str(
-            &call("before_tool", json!({"tool_kind": "plan"}))
-                .unwrap()
-                .reply,
-        )
-        .unwrap();
-        assert_eq!(plan["checked"], false);
+        assert_eq!(
+            answer("before_tool", json!({"tool_kind": "plan"}))["checked"],
+            false
+        );
     }
 }
