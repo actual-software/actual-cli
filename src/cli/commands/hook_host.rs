@@ -40,6 +40,13 @@ pub const CLAUDE_CODE_MARKERS: [&str; 2] = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOIN
 /// CLI 0.167.0). A Codex hook runs without them.
 pub const CODEX_SHELL_MARKERS: [&str; 2] = ["CODEX_THREAD_ID", "CODEX_SESSION_ID"];
 
+/// A variable Amp sets on the commands its shell tool runs, and not in a
+/// terminal a person opens.
+pub const AMP_SHELL_MARKERS: [&str; 1] = ["AMP_CURRENT_THREAD_ID"];
+
+/// A variable Cursor sets on the commands its agent runs.
+pub const CURSOR_AGENT_MARKERS: [&str; 1] = ["CURSOR_AGENT"];
+
 /// The coding agent this run was started under, from the
 /// variables the agents set on what they start, checked in this order:
 /// `codex` for the plugin's Codex hooks (`ACTUAL_HOOK_HOST=codex`),
@@ -55,7 +62,7 @@ pub fn agent_host(var: impl Fn(&str) -> Option<String>) -> &'static str {
         "claude-code"
     } else if set(&CODEX_SHELL_MARKERS) {
         "codex"
-    } else if set(&["CURSOR_AGENT"]) {
+    } else if set(&CURSOR_AGENT_MARKERS) {
         "cursor"
     } else {
         "other"

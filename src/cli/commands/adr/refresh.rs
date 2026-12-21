@@ -151,6 +151,33 @@ pub(super) fn exec_refresh(args: &AdrRefreshArgs) -> Result<(), ActualError> {
     Ok(())
 }
 
+/// `adr refresh --json --root <root> --timeout-ms <ms>`, in this process: the
+/// report as JSON text, which `actual hook` reads for its news.
+pub(crate) fn report_json(root: &Path, timeout_ms: u64) -> Option<String> {
+    use clap::Parser as _;
+    let cli = crate::cli::args::Cli::try_parse_from([
+        "actual",
+        "adr",
+        "refresh",
+        "--json",
+        "--timeout-ms",
+        &timeout_ms.to_string(),
+    ])
+    .ok()?;
+    let crate::cli::args::Command::Adr(adr) = cli.command else {
+        return None;
+    };
+    let crate::cli::args::AdrAction::Refresh(mut args) = adr.action else {
+        return None;
+    };
+    args.root = Some(root.to_path_buf());
+    let report = refresh(root, &args, &today(), record_dir().as_deref());
+    if let Some(root) = &report.added_root {
+        repo::announced(root);
+    }
+    Some(json_text(&report))
+}
+
 /// Refresh `root`'s rule files and check its unnormalized list, keeping the
 /// record under `dir`. With no `dir`, or a record that can't be saved there,
 /// the report says so among its problems.
@@ -1702,6 +1729,44 @@ mod tests {
         );
         let json = json_text(&fixed);
         assert!(json.contains("\"mode\": \"signed-out\""), "{json}");
+    }
+
+    /// A checkout that pulls an edited doc with its old rule file, or whose
+    /// record took that file as it stood, still has the file rewritten:
+    /// `actual adr discover` calls it stale, and the two must agree.
+    #[test]
+    fn a_rule_file_written_from_an_older_doc_is_rewritten_with_a_fresh_record() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = signed_out(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let doc = |policy: &str| decision_file(ID, "accepted", "Use Postgres", policy);
+        write(root, "docs/adr/a.md", &doc("MUST: Use Postgres."));
+        let rule = root
+            .join(RULES_DIR)
+            .join(rule_file_name(ID, "Use Postgres"));
+        let elsewhere = config.path().join("other");
+        refresh(root, &args(None), TODAY, Some(&elsewhere));
+        let old = std::fs::read_to_string(&rule).unwrap();
+
+        write(root, "docs/adr/a.md", &doc("MUST: Use Postgres 17."));
+        let records = config.path().join(DIR_NAME);
+        let fresh = refresh(root, &args(None), TODAY, Some(&records));
+        assert_eq!(fresh.rewritten.len(), 1, "{fresh:?}");
+        assert!(std::fs::read_to_string(&rule)
+            .unwrap()
+            .contains("Postgres 17"));
+
+        // A record that already took the old file as it stood.
+        std::fs::write(&rule, &old).unwrap();
+        let again = refresh(root, &args(None), TODAY, Some(&records));
+        assert_eq!(again.rewritten.len(), 1, "{again:?}");
+        let quiet = refresh(root, &args(None), TODAY, Some(&records));
+        assert!(
+            quiet.written.is_empty() && quiet.rewritten.is_empty(),
+            "{quiet:?}"
+        );
     }
 
     #[test]
