@@ -433,6 +433,70 @@ fn cancelled_checks_stop_their_model_calls() {
     assert_eq!(judges().len(), 2, "the waiting check never asked the model");
 }
 
+/// A signal that ends the server ends its checks too: they run in groups of
+/// their own, so it wouldn't reach them otherwise.
+#[test]
+fn a_signal_stops_the_running_checks() {
+    use std::time::{Duration, Instant};
+    for (name, code) in [("TERM", 143), ("INT", 130), ("HUP", 129)] {
+        let pids = tempfile::tempdir().unwrap();
+        let machine = Machine::judging(&format!(
+            "touch \"{}/$$\"; exec sleep 300",
+            pids.path().display()
+        ));
+        let repo = governed_repo();
+        std::fs::write(
+            repo.path().join("oauth.rs"),
+            "fn sign() { sign_with_rs256(); }\n",
+        )
+        .unwrap();
+        let mut session = Session::start(&machine);
+        session.send(&json!({"jsonrpc": "2.0", "id": 101, "method": "tools/call",
+            "params": {"name": "impl_check", "arguments": {"repo": repo.path()}}}));
+        let judge = || {
+            let entry = std::fs::read_dir(pids.path()).unwrap().next()?;
+            Some(entry.unwrap().file_name().into_string().unwrap())
+        };
+        let started = Instant::now();
+        while judge().is_none() && started.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let judge = judge().expect("the check asks the judge");
+        let signal = |signal: &str, pid: &str| {
+            Command::new("kill")
+                .args([signal, pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(signal(&format!("-{name}"), &session.child.id().to_string()));
+        assert_eq!(session.child.wait().unwrap().code(), Some(code), "{name}");
+        let stopping = Instant::now();
+        while signal("-0", &judge) && stopping.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let outlived = signal("-0", &judge);
+        if outlived {
+            signal("-9", &judge);
+        }
+        assert!(!outlived, "{name}: the judge outlived the server");
+    }
+}
+
+/// A line that isn't UTF-8 is a parse error, and the server goes on.
+#[test]
+fn a_line_that_is_not_utf8_is_a_parse_error() {
+    let mut session = Session::start(&Machine::new());
+    session.stdin.write_all(b"\xff\xfe\n").unwrap();
+    let mut line = String::new();
+    session.stdout.read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["error"]["code"], -32700, "{reply}");
+    let pong = session.request("ping", json!({}));
+    assert_eq!(pong["result"], json!({}), "{pong}");
+}
+
 #[test]
 fn plan_check_round_trip() {
     let machine = Machine::new();

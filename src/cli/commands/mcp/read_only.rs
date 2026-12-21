@@ -220,6 +220,47 @@ impl Drop for CheckTurn {
     }
 }
 
+/// The commands running now and whether the server is stopping, with a signal
+/// each time a command ends.
+static COMMANDS: (Mutex<(usize, bool)>, Condvar) = (Mutex::new((0, false)), Condvar::new());
+
+/// A command's place among those the server waits for before it stops.
+struct Running;
+
+impl Running {
+    /// `None` once the server is stopping, so nothing new starts.
+    fn start() -> Option<Running> {
+        let mut state = COMMANDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.1 {
+            return None;
+        }
+        state.0 += 1;
+        Some(Running)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        COMMANDS.0.lock().unwrap_or_else(|e| e.into_inner()).0 -= 1;
+        COMMANDS.1.notify_all();
+    }
+}
+
+/// True once the server is stopping.
+fn stopping() -> bool {
+    COMMANDS.0.lock().unwrap_or_else(|e| e.into_inner()).1
+}
+
+/// Stop every running command, as a cancel stops one, and start no more.
+/// Returns once they have ended, or after a few seconds if one won't.
+#[cfg(unix)]
+pub(super) fn stop_all() {
+    let (state, ended) = &COMMANDS;
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    state.1 = true;
+    let _ = ended.wait_timeout_while(state, Duration::from_secs(5), |state| state.0 > 0);
+}
+
 /// Stop `child` and everything it started, such as the model it asked.
 fn stop(child: &mut Child) {
     #[cfg(unix)]
@@ -450,13 +491,15 @@ impl Run {
 
 /// Run this binary with `args` in `repo`, `stdin` on its standard input (or
 /// /dev/null), with its records off. Stop it, and what it started, after
-/// [`COMMAND_TIMEOUT`] or once the client cancels the call.
+/// [`COMMAND_TIMEOUT`], or once the client cancels the call or the server is
+/// told to stop.
 fn run(repo: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Run, String> {
     let _turn = if matches!(args[0], "impl-check" | "plan-check") {
         Some(CheckTurn::take().ok_or_else(|| "cancelled".to_string())?)
     } else {
         None
     };
+    let _running = Running::start().ok_or_else(|| "cancelled".to_string())?;
     // `doctor` writes nothing on its own, and reports the switches it finds,
     // so it runs with the person's own, except that the version gate in
     // front of it only reads its cache.
@@ -520,7 +563,7 @@ fn run(repo: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Run, String
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if super::call_cancelled() => {
+            Ok(None) if super::call_cancelled() || stopping() => {
                 stop(&mut child);
                 return Err("cancelled".to_string());
             }
