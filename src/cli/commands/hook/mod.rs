@@ -215,14 +215,16 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         kind: HookKind::SessionStart,
         description: "As a session starts, or after its context was compacted or cleared: \
-refreshes the repository's rule files and returns whether Actual governs it, as context.",
+refreshes the repository's rule files and returns whether Actual governs it, as context. \
+Writes: the rule files under .actual/rules/, from docs/adr/ and, signed in, Actual AI.",
         fields: &["source"],
         required: &["session_id"],
     },
     Tool {
         kind: HookKind::TurnStart,
         description: "As each turn starts: records where the turn starts, so turn_end checks \
-the turn's own changes, and returns news about the rules as context.",
+the turn's own changes, and returns news about the rules as context. Writes: the session's \
+record in Actual's folder, and refreshes the rule files under .actual/rules/.",
         fields: &["prompt"],
         required: &["session_id"],
     },
@@ -231,7 +233,9 @@ the turn's own changes, and returns news about the rules as context.",
         description: "Before a tool runs. For an edit: the rules governing the files it is \
 about to change, as context. For a plan: checks it against the rules and answers allow or \
 deny. For a shell command: allows the agent's own `actual rules report-use` answer. Answers \
-checked false when nothing was checked.",
+checked false when nothing was checked. Writes: what the session was briefed; for a plan, the \
+check's outcome in the session's record and the local enforcement log, and telemetry unless it is off. \
+A plan is sent to the model Actual is configured to use. May refresh the rule files.",
         fields: &["tool_kind", "files", "plan", "command"],
         required: &["tool_kind"],
     },
@@ -239,27 +243,32 @@ checked false when nothing was checked.",
         kind: HookKind::AfterTool,
         description: "After a tool ran: the rules governing the files it read, as context. \
 For a shell command, the files a plain read (cat, sed -n, head, grep, ...) names. Answers \
-continue, with checked false when nothing was checked.",
+continue, with checked false when nothing was checked. Writes: what the session was briefed, \
+and telemetry unless it is off. May refresh the rule files.",
         fields: &["tool_kind", "files", "command"],
         required: &["tool_kind"],
     },
     Tool {
         kind: HookKind::TurnEnd,
         description: "As a turn ends: checks the turn's changes against the rules. A deny \
-says what to fix before the turn ends. Takes minutes; send a progress token.",
+says what to fix before the turn ends. Takes minutes; send a progress token. Writes: the \
+check's outcome in the session's record and the local enforcement log, and telemetry unless \
+it is off, and refreshes the rule files. The diff is sent to the model Actual is configured to use.",
         fields: &[],
         required: &["session_id"],
     },
     Tool {
         kind: HookKind::PermissionRequest,
         description: "When the host would ask the person to approve a plan: allows it when \
-Actual runs unattended (ACTUAL_UNATTENDED=on), and otherwise leaves the question to them.",
+Actual runs unattended (ACTUAL_UNATTENDED=on), and otherwise leaves the question to them. \
+Writes: only the rule files under .actual/rules/, when it refreshes them.",
         fields: &["tool_kind", "plan"],
         required: &["session_id", "tool_kind"],
     },
     Tool {
         kind: HookKind::SessionEnd,
-        description: "As a session ends: records that it ended, for the person's own stats.",
+        description: "As a session ends: reports that it ended. Writes, only when telemetry \
+is on: that the session ended, in its record and as telemetry.",
         fields: &["reason"],
         required: &["session_id"],
     },

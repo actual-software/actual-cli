@@ -1,0 +1,463 @@
+//! `actual mcp` over real stdio, against the binary: the tool list, one round
+//! trip per read-only tool, and that those tools write nothing. Ported from
+//! @pdej7's #1175.
+
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use serde_json::{json, Value};
+
+const RULE: &str = "# Sign With Asymmetric Keys: Token Signing\n\nThese rules are ALWAYS ACTIVE for OAuth token signing in `services/auth/oauth/`.\n\n### Rules\n\n- **R-A-001** MUST: sign with RS256.\n- **R-A-002** MUST NOT: log the raw signing key.\n";
+
+const VERDICTS: &str = r#"{"type":"result","subtype":"success","is_error":false,"structured_output":{"verdicts":[{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-001","verdict":"followed","span":"sign_with_rs256","reason":"uses RS256"},{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-002","verdict":"not_applicable","span":"","reason":"no logging"}]}}"#;
+
+const READ_ONLY: [&str; 5] = [
+    "impl_check",
+    "plan_check",
+    "rules_list",
+    "adr_list",
+    "stats",
+];
+
+type Files = BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)>;
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// A scratch machine: a home, Actual's folder in it, and the fake judge as
+/// the Claude runner. Telemetry and the update check stay as a person has
+/// them, so a test sees whatever the tools would write.
+struct Machine {
+    home: tempfile::TempDir,
+}
+
+impl Machine {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join(".actualai/actual");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("config.yaml"), "runner: claude-cli\n").unwrap();
+        let fake = home.path().join("fake-claude.sh");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"auth\" ]; then printf '%s' '{{\"loggedIn\":true}}'; exit 0; fi\nprintf '%s' '{VERDICTS}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self { home }
+    }
+
+    /// `actual` with nothing from this shell but `PATH`, so an agent's
+    /// variables or a real sign-in can't change what it does.
+    fn actual(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_actual"));
+        command
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", self.home.path())
+            .env(
+                "ACTUAL_CONFIG_DIR",
+                self.home.path().join(".actualai/actual"),
+            )
+            .env("CLAUDE_BINARY", self.home.path().join("fake-claude.sh"));
+        command
+    }
+}
+
+struct Session {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Session {
+    fn start(machine: &Machine) -> Self {
+        let mut child = machine
+            .actual()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut session = Self {
+            child,
+            stdin,
+            stdout,
+            next_id: 1,
+        };
+        let init = session.request(
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "test", "version": "0"}}),
+        );
+        assert_eq!(init["result"]["serverInfo"]["name"], "actual", "{init}");
+        session.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        session
+    }
+
+    fn send(&mut self, message: &Value) {
+        writeln!(self.stdin, "{message}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            let mut line = String::new();
+            self.stdout.read_line(&mut line).unwrap();
+            let reply: Value =
+                serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
+            if reply["id"] == id {
+                return reply;
+            }
+        }
+    }
+
+    /// Call `tool`, expecting a result that isn't a tool error.
+    fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        let reply = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
+        let result = reply["result"].clone();
+        assert!(result.get("isError").is_none(), "{tool}: {reply}");
+        assert!(result["content"][0]["text"].is_string(), "{tool}: {reply}");
+        result
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A checkout with one committed rule file, a change it governs and a new
+/// empty file, which a diff that includes it makes git store as an object.
+fn governed_repo() -> tempfile::TempDir {
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    std::fs::write(repo.path().join("oauth.rs"), "fn sign() {}\n").unwrap();
+    let rules = repo.path().join(".actual/rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), RULE).unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "baseline"]);
+    std::fs::write(
+        repo.path().join("oauth.rs"),
+        "fn sign() { sign_with_rs256(); }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.path().join("keys.rs"), "").unwrap();
+    // The repository already holds that empty blob, as most do: git touches
+    // an object it would write again, even in another store it reads.
+    git(repo.path(), &["hash-object", "-w", "keys.rs"]);
+    repo
+}
+
+/// Every file under `dirs`, with its bytes and modification time.
+fn snapshot(dirs: &[&Path]) -> Files {
+    fn walk(dir: &Path, into: &mut Files) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                walk(&path, into);
+            } else {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                into.insert(path, (bytes, meta.modified().unwrap()));
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    for dir in dirs {
+        walk(dir, &mut files);
+    }
+    files
+}
+
+/// The files added, changed or removed between two snapshots.
+fn changed(before: &Files, after: &Files) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = after
+        .iter()
+        .filter(|(path, now)| before.get(*path) != Some(*now))
+        .map(|(path, _)| path.clone())
+        .collect();
+    paths.extend(
+        before
+            .keys()
+            .filter(|path| !after.contains_key(*path))
+            .cloned(),
+    );
+    paths
+}
+
+#[test]
+fn tools_list_says_which_tools_write() {
+    let machine = Machine::new();
+    let mut session = Session::start(&machine);
+    let tools = session.request("tools/list", json!({}));
+    let tools = tools["result"]["tools"].as_array().unwrap().clone();
+    assert_eq!(tools.len(), 12, "{tools:?}");
+    let read_only: Vec<&str> = tools
+        .iter()
+        .filter(|tool| tool["annotations"]["readOnlyHint"] == true)
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(read_only, READ_ONLY);
+    assert!(tools
+        .iter()
+        .all(|tool| tool["annotations"]["destructiveHint"] == false));
+
+    // A write-shaped call is refused, and nothing is written.
+    let repo = governed_repo();
+    let reply = session.request(
+        "tools/call",
+        json!({"name": "adr_publish", "arguments": {"repo": repo.path()}}),
+    );
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(status.stdout).unwrap(),
+        " M oauth.rs\n?? keys.rs\n"
+    );
+}
+
+/// Each read-only tool, called the way a client would, leaves every file in
+/// the home, Actual's folder in it and the checkout, its git store included,
+/// as it was. A hook tool called the same way writes, so the snapshot does
+/// see writes.
+#[test]
+fn the_read_only_tools_write_nothing() {
+    let machine = Machine::new();
+    let repo = governed_repo();
+    let dirs = [machine.home.path(), repo.path()];
+    let mut session = Session::start(&machine);
+    let before = snapshot(&dirs);
+    let repo_arg = json!(repo.path());
+    for (tool, arguments) in [
+        ("impl_check", json!({"repo": repo_arg})),
+        ("impl_check", json!({"repo": repo_arg, "base": "HEAD"})),
+        (
+            "plan_check",
+            json!({"repo": repo_arg, "plan": "Sign every OAuth token with RS256."}),
+        ),
+        ("rules_list", json!({"repo": repo_arg})),
+        ("adr_list", json!({"repo": repo_arg})),
+        ("stats", json!({"repo": repo_arg, "since": "all"})),
+    ] {
+        let result = session.call(tool, arguments);
+        if tool.ends_with("_check") {
+            assert_eq!(
+                result["structuredContent"]["checked"], true,
+                "{tool}: {result}"
+            );
+        }
+    }
+    assert_eq!(changed(&before, &snapshot(&dirs)), Vec::<PathBuf>::new());
+
+    session.call(
+        "turn_start",
+        json!({"session_id": "s-1", "cwd": repo_arg, "prompt": "hi"}),
+    );
+    assert_ne!(
+        changed(&before, &snapshot(&dirs)),
+        Vec::<PathBuf>::new(),
+        "a hook tool keeps the session's record"
+    );
+}
+
+#[test]
+fn impl_check_round_trip() {
+    let machine = Machine::new();
+    let repo = governed_repo();
+    let mut session = Session::start(&machine);
+    let result = session.call("impl_check", json!({"repo": repo.path()}));
+    let report = &result["structuredContent"];
+    assert_eq!(report["status"], "conforming", "{result}");
+    assert_eq!(report["checked"], true);
+    assert_eq!(report["passed"], true);
+
+    // Nothing changed since HEAD: the check doesn't run, and that is not a
+    // pass.
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "change"]);
+    let result = session.call("impl_check", json!({"repo": repo.path()}));
+    let report = &result["structuredContent"];
+    assert_eq!(report["status"], "not_checked", "{result}");
+    assert_eq!(report["checked"], false);
+    assert_eq!(report["passed"], false);
+    assert!(result["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("NOT CHECKED"));
+
+    // Since the first commit, the committed change is checked again.
+    let result = session.call("impl_check", json!({"repo": repo.path(), "base": "HEAD~1"}));
+    assert_eq!(
+        result["structuredContent"]["status"], "conforming",
+        "{result}"
+    );
+
+    // A base that isn't a revision is refused as a tool error.
+    let reply = session.request(
+        "tools/call",
+        json!({"name": "impl_check", "arguments": {"repo": repo.path(), "base": "--output=x"}}),
+    );
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+}
+
+#[test]
+fn plan_check_round_trip() {
+    let machine = Machine::new();
+    let repo = governed_repo();
+    let mut session = Session::start(&machine);
+    let result = session.call(
+        "plan_check",
+        json!({"repo": repo.path(), "plan": "Sign every OAuth access token with RS256 in services/auth/oauth/."}),
+    );
+    let report = &result["structuredContent"];
+    assert_eq!(report["status"], "conforming", "{result}");
+    assert_eq!(report["passed"], true);
+}
+
+#[test]
+fn rules_list_round_trip_says_which_files_are_committed() {
+    let machine = Machine::new();
+    let repo = governed_repo();
+    std::fs::write(
+        repo.path().join(".actual/rules/new-unreviewed.md"),
+        "# Use Redis\n\n### Rules\n\n- **R-B-001** MUST: cache sessions in Redis.\n",
+    )
+    .unwrap();
+    let mut session = Session::start(&machine);
+    let result = session.call("rules_list", json!({"repo": repo.path()}));
+    let listed = &result["structuredContent"];
+    assert_eq!(listed["git"], true);
+    let committed: Vec<(String, Value)> = listed["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|doc| {
+            (
+                doc["path"].as_str().unwrap().to_string(),
+                doc["committed"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        committed,
+        [
+            (
+                ".actual/rules/cross-cutting-token-signing-1c57.md".to_string(),
+                json!(true)
+            ),
+            (".actual/rules/new-unreviewed.md".to_string(), json!(false)),
+        ],
+        "{listed}"
+    );
+    assert!(result["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("2 rule files, 1 of them not committed."));
+}
+
+#[test]
+fn adr_list_round_trip_says_which_decisions_govern() {
+    let machine = Machine::new();
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    let create = |title: &str, policy: &str| -> String {
+        let output = machine
+            .actual()
+            .current_dir(repo.path())
+            .args(["adr", "create", title, "--policy", policy, "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let created: Value = serde_json::from_slice(&output.stdout).unwrap();
+        created["adr_id"].as_str().unwrap().to_string()
+    };
+    let governing = create("Use Postgres for storage", "MUST: Store data in Postgres.");
+    // A decision whose header a person sets back to draft governs nothing:
+    // the refresh removes its rule file.
+    let draft = create("Use Redis for sessions", "MUST: Use Redis.");
+    let doc = std::fs::read_dir(repo.path().join("docs/adr"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().contains(&draft))
+        .unwrap();
+    let text = std::fs::read_to_string(&doc).unwrap();
+    assert!(text.contains("status: accepted"), "{text}");
+    std::fs::write(&doc, text.replacen("status: accepted", "status: draft", 1)).unwrap();
+    let refreshed = machine
+        .actual()
+        .current_dir(repo.path())
+        .args(["adr", "refresh"])
+        .output()
+        .unwrap();
+    assert!(refreshed.status.success(), "{refreshed:?}");
+
+    let mut session = Session::start(&machine);
+    let result = session.call("adr_list", json!({"repo": repo.path()}));
+    let listed = &result["structuredContent"];
+    assert_eq!(listed["total"], 2, "{listed}");
+    let by_id = |id: &str| {
+        listed["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == id)
+            .unwrap_or_else(|| panic!("{id} not listed: {listed}"))
+            .clone()
+    };
+    let accepted = by_id(&governing);
+    assert_eq!(accepted["title"], "Use Postgres for storage");
+    assert_eq!(accepted["status"], "accepted");
+    assert_eq!(accepted["governs"], true, "{accepted}");
+    assert!(accepted["rule_file"]
+        .as_str()
+        .unwrap()
+        .starts_with(".actual/rules/"));
+    let proposed = by_id(&draft);
+    assert_eq!(proposed["status"], "draft");
+    assert_eq!(proposed["governs"], false, "{proposed}");
+    assert_eq!(proposed["rule_file"], Value::Null);
+}
+
+#[test]
+fn stats_round_trip() {
+    let machine = Machine::new();
+    let repo = governed_repo();
+    let mut session = Session::start(&machine);
+    let result = session.call("stats", json!({"repo": repo.path(), "since": "all"}));
+    assert!(result["structuredContent"].is_object(), "{result}");
+    let reply = session.request(
+        "tools/call",
+        json!({"name": "stats", "arguments": {"repo": repo.path(), "since": "forever"}}),
+    );
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+}
