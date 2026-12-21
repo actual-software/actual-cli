@@ -3289,6 +3289,11 @@ pub(crate) fn captured(run: impl FnOnce()) -> Option<String> {
     lines.into_iter().last()
 }
 
+/// True inside [`captured`], that is, when `actual hook` runs this round.
+pub(crate) fn capturing() -> bool {
+    CAPTURED.with(|cell| cell.borrow().is_some())
+}
+
 /// Which runner judged a round, worded for its reply (see
 /// [`conflict_copy::checked_with`]).
 struct Judge {
