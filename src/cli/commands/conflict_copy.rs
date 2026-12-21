@@ -708,6 +708,7 @@ pub(super) fn let_through(
     host: HookHost,
     conflicts: &[Conflict],
     tries: Option<u32>,
+    session_id: &str,
 ) -> String {
     let it = if conflicts.len() == 1 { "it" } else { "them" };
     let ids: Vec<String> = conflicts
@@ -716,9 +717,10 @@ pub(super) fn let_through(
         .collect();
     let mut lines = vec![match host {
         // Also the neutral answer, which any agent shows.
-        HookHost::Claude => "Keep what's still broken by running `actual check-override` in a \
-             terminal, or ask your agent to fix it."
-            .to_string(),
+        HookHost::Claude => format!(
+            "Keep what's still broken by running `actual check-override --session {session_id}` \
+             in a terminal, in this repository, or ask your agent to fix it."
+        ),
         HookHost::Codex => format!(
             "Keep what's still broken: reply `actual override {} accepted`. Or ask Codex to fix it.",
             if ids.len() == 1 { ids[0].as_str() } else { "all" }
@@ -730,7 +732,7 @@ pub(super) fn let_through(
             plural(tries as usize, "try", "tries")
         ),
         None => {
-            format!("This turn didn't change {it}, so Actual didn't send the agent back again.")
+            format!("This turn didn't change {it}, so Actual didn't send your agent back again.")
         }
     });
     // Decisions broken at the same places share one line.
@@ -1221,10 +1223,11 @@ mod tests {
                 ArtifactKind::Diff,
                 HookHost::Claude,
                 std::slice::from_ref(&c),
-                Some(3)
+                Some(3),
+                "s-1"
             ),
-            "Keep what's still broken by running `actual check-override` in a terminal, \
-             or ask your agent to fix it.\n\
+            "Keep what's still broken by running `actual check-override --session s-1` in a \
+             terminal, in this repository, or ask your agent to fix it.\n\
              Actual stopped blocking it after 3 tries.\n\
              Still broken in src/a.ts:2: \"API calls go through the shared http client\"."
         );
@@ -1232,7 +1235,8 @@ mod tests {
             ArtifactKind::Diff,
             HookHost::Codex,
             std::slice::from_ref(&c),
-            Some(1)
+            Some(1),
+            "s-1"
         )
         .starts_with(
             "Keep what's still broken: reply `actual override R-A-001 accepted`. \
@@ -1246,10 +1250,16 @@ mod tests {
         b2.rule_id = "R-B-002".to_string();
         let mut d = conflict("dup", "R-D-001", "Name the plugin by its marketplace");
         d.location = c.location.clone();
-        let text = let_through(ArtifactKind::Diff, HookHost::Claude, &[c, b, b2, d], None);
+        let text = let_through(
+            ArtifactKind::Diff,
+            HookHost::Claude,
+            &[c, b, b2, d],
+            None,
+            "s-1",
+        );
         assert!(
             text.ends_with(
-                "This turn didn't change them, so Actual didn't send the agent back again.\n\
+                "This turn didn't change them, so Actual didn't send your agent back again.\n\
                  Still broken in src/a.ts:2: \"API calls go through the shared http client\", \
                  \"Name the plugin by its marketplace\"."
             ),
