@@ -191,6 +191,17 @@ pub enum ActualError {
     /// the web app's own rules, and sent nothing.
     #[error("{0}")]
     AdrNotAllowed(String),
+    /// An accept or reject named a change that isn't the one waiting for
+    /// review any more: Actual AI answered 409 `version_changed`, or the read
+    /// shows a newer change. `open` is the change waiting now, and `action`
+    /// the verb to run again.
+    #[error("This change was updated after you read it; review {open} and {action} again.")]
+    AdrVersionChanged { open: String, action: &'static str },
+    /// An update named the decision's policies in an order that isn't
+    /// theirs any more: Actual AI answered 409 `order_changed` and saved
+    /// nothing.
+    #[error("This decision's policies were reordered after you read it, so nothing was saved. Run `actual adr show` on it, then update again.")]
+    AdrOrderChanged,
     /// `actual adr create` needs a connected repository and couldn't tell
     /// which one from the working tree.
     #[error("{0}")]
@@ -334,6 +345,8 @@ impl ActualError {
             | Self::AdrPublishUnconfirmed(_)
             | Self::AdrNotFound(_)
             | Self::AdrNotAllowed(_)
+            | Self::AdrVersionChanged { .. }
+            | Self::AdrOrderChanged
             | Self::AdrNotSaved(_) => 3,
             Self::IoError(_) => 5,
             _ => 1,

@@ -180,6 +180,39 @@ pub fn fetch(base: &str, version: &str) -> Result<Release, Outcome> {
     })
 }
 
+/// Where the latest release's files are: GitHub's `releases/latest/download`
+/// beside [`RELEASES_URL`], or `<base>/latest` under an override.
+fn latest_url(base: &str) -> String {
+    match base.strip_suffix("/download") {
+        Some(releases) => format!("{releases}/latest/download"),
+        None => format!("{base}/latest"),
+    }
+}
+
+/// The latest plugin release's version, as its `SHA256SUMS` names its
+/// archive. Not checked here: [`fetch`] checks that version's signed release,
+/// so a page that names another version can only name another signed
+/// release, and the caller refuses an older one.
+pub fn latest_version(base: &str) -> Result<String, Outcome> {
+    let sums = download(
+        &latest_url(base),
+        SUMS_FILE,
+        SMALL_FILE_LIMIT,
+        SMALL_FILE_TIMEOUT,
+    )?;
+    let text = String::from_utf8(sums).map_err(|_| Outcome::Refused)?;
+    text.lines()
+        .find_map(|line| {
+            line.split_whitespace()
+                .nth(1)?
+                .strip_prefix("actual-plugin-v")?
+                .strip_suffix(".tar.gz")
+                .filter(|version| semver::Version::parse(version).is_ok())
+                .map(str::to_string)
+        })
+        .ok_or(Outcome::Refused)
+}
+
 /// The plugin keys built into actual, or under test the throwaway key
 /// [`test_release::serve`] signed with on this thread.
 fn keys() -> Result<Vec<release_verify::ReleaseKey>, String> {
@@ -823,6 +856,10 @@ pub(crate) mod test_release {
         let mut server = mockito::Server::new();
         let at = |file: &str| format!("/v{version}/{file}");
         let mocks = vec![
+            server
+                .mock("GET", "/latest/SHA256SUMS")
+                .with_body(&sums)
+                .create(),
             server
                 .mock("GET", at("SHA256SUMS").as_str())
                 .with_body(&sums)

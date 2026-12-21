@@ -142,6 +142,8 @@ struct CodexEnvelope {
 #[serde(default)]
 struct CodexToolInput {
     command: Option<String>,
+    /// Claude Code's `Read`, `Edit` and `Write`, through [`tool_hook_reply`].
+    file_path: Option<String>,
 }
 
 /// What the session is told, once, when its brief budget runs out: the text
@@ -196,7 +198,7 @@ pub fn exec(args: &RulesBriefArgs) -> Result<(), ActualError> {
 /// emptied: a subagent's `agent_id` clears its memory, never the parent's,
 /// and only the main agent's reset starts the session budget over.
 /// Silent whatever happens.
-fn session_start(raw: &str, args: &RulesBriefArgs) {
+pub(crate) fn session_start(raw: &str, args: &RulesBriefArgs) {
     let Ok(envelope) = serde_json::from_str::<HookEnvelope>(raw) else {
         return;
     };
@@ -325,8 +327,10 @@ struct PendingDelivery {
     pending: PendingBriefState,
 }
 
+/// What a brief records for its session (what was briefed and the budget it
+/// spent), held until its reply is written: [`Self::commit`] records it.
 #[derive(Default)]
-struct PendingBriefState {
+pub(crate) struct PendingBriefState {
     session: Option<PendingSession>,
 }
 
@@ -422,7 +426,7 @@ impl PendingBriefState {
         s.ledger.as_mut()
     }
 
-    fn commit(self) {
+    pub(crate) fn commit(self) {
         let Some(s) = self.session else {
             return;
         };
@@ -555,6 +559,24 @@ fn stdin_is_char_device() -> bool {
     }
 }
 
+/// Claude Code's reply for one envelope, with its session state recorded.
+#[cfg(test)]
+pub(crate) fn hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
+    hook_delivery(raw, args).map(|delivery| {
+        delivery.pending.commit();
+        delivery.line
+    })
+}
+
+/// Codex's reply for one envelope, with its session state recorded.
+#[cfg(test)]
+fn codex_hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
+    codex_hook_delivery(raw, args).map(|delivery| {
+        delivery.pending.commit();
+        delivery.line
+    })
+}
+
 /// The hook's reply for one envelope, or `None` for silence.
 ///
 /// Every failure path returns `None`, so a caller cannot turn a malformed
@@ -608,16 +630,8 @@ fn hook_delivery(raw: &str, args: &RulesBriefArgs) -> Option<PendingDelivery> {
     })
 }
 
-#[cfg(test)]
-fn hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
-    hook_delivery(raw, args).map(|delivery| {
-        delivery.pending.commit();
-        delivery.line
-    })
-}
-
 /// The `additionalContext` reply naming `event`.
-fn context_reply(event: String, context: String) -> String {
+pub(crate) fn context_reply(event: String, context: String) -> String {
     notice_reply(event, context, None)
 }
 
@@ -679,20 +693,44 @@ fn counted(n: usize, singular: &str) -> String {
 /// The Codex hook's reply for one envelope, or `None` for silence. Like
 /// [`hook_delivery`], every failure is silence.
 fn codex_hook_delivery(raw: &str, args: &RulesBriefArgs) -> Option<PendingDelivery> {
+    tool_hook_delivery(raw, args, false)
+}
+
+/// [`tool_hook_delivery`]'s reply for `actual hook`, which writes it itself
+/// and records what the brief holds only once it has.
+pub(crate) fn tool_hook_reply(
+    raw: &str,
+    args: &RulesBriefArgs,
+    claude: bool,
+) -> Option<(String, PendingBriefState)> {
+    tool_hook_delivery(raw, args, claude).map(|delivery| (delivery.line, delivery.pending))
+}
+
+/// The brief for one tool call on either host, with the user's line beside
+/// it: `apply_patch` and the shell's reads on Codex; `Read`, `Edit`, `Write`
+/// and the shell's reads on Claude Code. Every failure is silence.
+fn tool_hook_delivery(raw: &str, args: &RulesBriefArgs, claude: bool) -> Option<PendingDelivery> {
     let envelope: CodexEnvelope = serde_json::from_str(raw).ok()?;
     let event = envelope.hook_event_name?;
     let tool = envelope.tool_name?;
-    let command = envelope.tool_input?.command?;
+    let input = envelope.tool_input?;
     let cwd = envelope_root(envelope.cwd);
+    let root = repo_root(args, || cwd.clone());
     let files = match (event.as_str(), tool.as_str()) {
         ("PostToolUse", "Bash") => {
+            let command = input.command?;
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            super::codex_paths::shell_read_paths(&command, &cwd, home.as_deref())
+            let also: &[&Path] = if claude { &[&cwd, &root] } else { &[] };
+            super::codex_paths::shell_read_paths(&command, &cwd, home.as_deref(), also)
         }
-        ("PreToolUse", "apply_patch") => super::codex_paths::patch_paths(&command, &cwd),
+        ("PreToolUse", "apply_patch") if !claude => {
+            super::codex_paths::patch_paths(&input.command?, &cwd)
+        }
+        ("PostToolUse", "Read") | ("PreToolUse", "Edit" | "Write") if claude => {
+            vec![PathBuf::from(input.file_path?)]
+        }
         _ => return None,
     };
-    let root = repo_root(args, || cwd.clone());
     let session_id = envelope.session_id.filter(|id| !id.is_empty());
     // A subagent starts with only the prompt it was spawned with, so its
     // context holds none of its parent's briefs: it gets a memory of its own,
@@ -741,14 +779,6 @@ fn codex_hook_delivery(raw: &str, args: &RulesBriefArgs) -> Option<PendingDelive
     })
 }
 
-#[cfg(test)]
-fn codex_hook_reply(raw: &str, args: &RulesBriefArgs) -> Option<String> {
-    codex_hook_delivery(raw, args).map(|delivery| {
-        delivery.pending.commit();
-        delivery.line
-    })
-}
-
 /// [`EXHAUSTED_NOTICE`], the first time this session's budget turns a brief
 /// away, and `None` after that. A cap of 0 means briefing is off, which is a
 /// choice rather than an exhausted budget, so it says nothing.
@@ -774,6 +804,54 @@ fn budget_notice(
     }
     ledger.mark_budget_spent = true;
     Some(EXHAUSTED_NOTICE.to_string())
+}
+
+/// The brief for one file in `root`, with the defaults `rules brief` has when
+/// run as Claude Code's hook: no session budget, which the Claude Code mod
+/// keeps. `rules_dir` defaults to the conventional one. `actual hook` and
+/// `actual mcp` call this, so both doors brief exactly what the command does.
+/// Logs the reason for a silence to stderr, as hook mode does. What it
+/// records for the session waits in `pending` until the reply is written.
+pub(crate) fn brief_file(
+    root: &Path,
+    rules_dir: Option<PathBuf>,
+    file: &str,
+    session_id: Option<&str>,
+    agent_id: Option<&str>,
+    pending: &mut PendingBriefState,
+) -> Option<String> {
+    #[cfg(feature = "telemetry")]
+    if let Some(id) = session_id.filter(|id| !id.is_empty()) {
+        crate::telemetry::debug::use_session(id);
+    }
+    let args = RulesBriefArgs {
+        claude_hook: false,
+        claude_session_start: false,
+        codex_hook: false,
+        codex_session_start: false,
+        file: None,
+        repo: Some(root.to_path_buf()),
+        rules_dir,
+        limit: 2,
+        rules_per_decision: 8,
+        max_chars: crate::rules::brief::DEFAULT_MAX_CHARS,
+        min_score: None,
+        max_session_chars: None,
+        no_brief_notice: false,
+    };
+    let session = session_id
+        .filter(|id| !id.is_empty())
+        .map(|session_id| SessionIdentity {
+            session_id,
+            agent_id: agent_id.filter(|id| !id.is_empty()),
+        });
+    match brief_for_pending(root, file, &args, session, pending) {
+        Ok(brief) => Some(brief),
+        Err(reason) => report(
+            reason,
+            &relative_to_root(root, file).unwrap_or_else(|| file.to_string()),
+        ),
+    }
 }
 
 /// Who is being briefed, for the once-per-session memory.
@@ -3514,6 +3592,7 @@ mod tests {
         let buckets = [
             "inactive",
             "excluded_path",
+            "excluded_language",
             "no_match",
             "below_floor",
             "capped",

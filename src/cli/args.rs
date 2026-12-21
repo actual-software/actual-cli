@@ -394,6 +394,48 @@ pub struct ModelsArgs {
     pub no_fetch: bool,
 }
 
+/// A hook kind: the `actual hook` argument.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookKind {
+    #[value(name = "session_start")]
+    SessionStart,
+    #[value(name = "turn_start")]
+    TurnStart,
+    #[value(name = "before_tool")]
+    BeforeTool,
+    #[value(name = "after_tool")]
+    AfterTool,
+    #[value(name = "turn_end")]
+    TurnEnd,
+    #[value(name = "permission_request")]
+    PermissionRequest,
+    #[value(name = "session_end")]
+    SessionEnd,
+}
+
+/// A host whose own hook format `actual hook` reads and writes.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookHostName {
+    #[value(name = "claude-code")]
+    ClaudeCode,
+    #[value(name = "codex")]
+    Codex,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct HookArgs {
+    /// The hook kind to answer
+    pub kind: HookKind,
+    /// Read this host's hook envelope and answer in its reply format, instead
+    /// of the neutral input and answer
+    #[arg(long)]
+    pub host: Option<HookHostName>,
+    /// How the host shows the override command to the user, such as
+    /// `/actual:override`. Replies name the bare `/override` without it.
+    #[arg(long, value_name = "COMMAND")]
+    pub override_command: Option<String>,
+}
+
 /// Align coding agents with your architecture decisions
 #[derive(Parser, Debug)]
 #[command(name = "actual", version, about)]
@@ -453,6 +495,10 @@ pub enum Command {
     AdrBot(SyncArgs),
     /// Check output file state
     Status(StatusArgs),
+    /// Check everything the CLI and the Actual plugin need, read-only: the
+    /// CLI and runners on the PATH, sign-in, environment, the plugin's
+    /// switches as this shell sees them, config, output files and git
+    Doctor,
     /// Check the coding-agent runner's auth, or mint a scoped access token
     Auth(AuthArgs),
     /// Ask the Advisor an org-scoped architecture question
@@ -497,6 +543,15 @@ pub enum Command {
     /// Internal: record a Claude Code or Codex SessionEnd envelope from stdin.
     #[command(name = "__session-ended", hide = true)]
     SessionEnded,
+
+    /// Answer one hook kind: its input on stdin, its answer on stdout.
+    ///
+    /// The plugins' surface: each of their hooks runs it.
+    Hook(HookArgs),
+
+    /// Serve the CLI's read-only commands as tools of a local MCP server over
+    /// stdio: checks, decisions, rules, briefs, stats and doctor.
+    Mcp,
 
     /// Print the version, how this copy was installed, and how to upgrade it
     Version(VersionArgs),
@@ -978,6 +1033,10 @@ pub enum AdrAction {
     Restore(AdrIdArgs),
 
     /// Accept a suggestion in Actual AI
+    #[command(mut_arg("id", |id| id.help(
+        "The suggestion's id, as `actual adr list` prints it. When a change to a rule waits for review, \
+         the change's id, which `actual adr show` prints as \"Open change\""
+    )))]
     Accept(AdrIdArgs),
 
     /// Reject a suggestion in Actual AI, with a reason
@@ -1421,6 +1480,12 @@ pub struct AdrRefreshArgs {
     #[arg(long, hide = true)]
     pub full: bool,
 
+    /// Rewrite every rule file that differs from its decision, whoever wrote
+    /// it, and list the files rewritten. Without it, a rule file is
+    /// rewritten only when its decision changed.
+    #[arg(long)]
+    pub rewrite: bool,
+
     #[command(flatten)]
     pub api: AdrApiOptions,
 }
@@ -1428,7 +1493,9 @@ pub struct AdrRefreshArgs {
 /// Arguments for `adr reject`
 #[derive(Parser, Debug)]
 pub struct AdrRejectArgs {
-    /// The suggestion's id, as `actual adr list` prints it.
+    /// The suggestion's id, as `actual adr list` prints it. When a change to
+    /// a rule waits for review, the change's id, which `actual adr show`
+    /// prints as "Open change".
     #[arg(value_name = "ID")]
     pub id: String,
 
@@ -1603,17 +1670,16 @@ pub struct RulesBriefArgs {
     /// in one session, counted across every agent in it. The first brief that
     /// would cross the line is dropped whole and replaced, once, by a note
     /// saying briefing has stopped; 0 turns briefing off. Hook modes only,
-    /// and only with a `session_id`; unset means no cap. Deliberately not
-    /// read from `ACTUAL_RULES_BRIEF_MAX_SESSION_CHARS`: on Claude Code the
-    /// actual-cli mod enforces that cap itself, and a second one here would
-    /// add a second exhaustion note. The Codex hook forwards it as this flag.
+    /// and only with a `session_id`; unset means no cap. `actual hook` sets it
+    /// from `ACTUAL_RULES_BRIEF_MAX_SESSION_CHARS`, else 48000.
     #[arg(long, value_name = "CHARS")]
     pub max_session_chars: Option<usize>,
 
-    /// Under `--codex-hook`, leave out the one-line `systemMessage` that tells
-    /// the user which files were briefed and how many ADRs and rules the
-    /// brief carried. The brief itself is unchanged.
-    #[arg(long, requires = "codex_hook")]
+    /// Under `--codex-hook`, and under `actual hook` on either host, leave out
+    /// the one-line `systemMessage` that tells the user which files were
+    /// briefed and how many ADRs and rules the brief carried. The brief itself
+    /// is unchanged.
+    #[arg(long)]
     pub no_brief_notice: bool,
 }
 
@@ -1714,6 +1780,12 @@ pub struct SessionSummaryArgs {
     #[arg(long, value_name = "PATH")]
     pub repo: Option<std::path::PathBuf>,
 
+    /// In direct mode, find the repository and its rules folder from the
+    /// current directory as `actual hook --host <HOST>` does, and give no
+    /// line where its hooks are off or there are no rule files.
+    #[arg(long, value_name = "HOST", conflicts_with_all = ["repo", "rules_dir", "claude_hook", "codex_hook"])]
+    pub host: Option<HookHostName>,
+
     /// Rule directory, when it is not `<repo>/.actual/rules`.
     #[arg(long, value_name = "PATH")]
     pub rules_dir: Option<std::path::PathBuf>,
@@ -1773,6 +1845,12 @@ pub struct RulesSelectArgs {
     ///
     /// Omitting it narrows the query to the path signal alone, which is rarely
     /// what you want from this command — see `--file`.
+    ///
+    /// As in `plan-check`, a rule file that declares languages is left out
+    /// when neither a `Languages:` line in the plan nor the language of a file
+    /// it or `--file` names is one of them. `--json` reports the `languages`;
+    /// when the plan has no `Languages:` line and the only files named are
+    /// JSON, YAML, TOML or Markdown, they're empty and nothing is left out.
     ///
     /// A blank plan beside a `--file` is accepted, as it was when the plan was
     /// required and `""` was the only path-only form. A blank plan with no
@@ -1957,6 +2035,14 @@ why nothing was judged."
 pub struct PlanCheckArgs {
     /// The plan to check. Omit to read from `--plan-file` or stdin. Ignored
     /// under `--claude-hook`, which resolves the plan from the hook envelope.
+    ///
+    /// A rule file that declares languages is checked only against a plan
+    /// that touches one of them: a language a line such as
+    /// `Languages: [typescript, sql]` in the plan names, or the language of a
+    /// file it names, by extension: a path with a folder, such as
+    /// `db/x.sql`, or a file name on its own in backticks. Named JSON, YAML,
+    /// TOML and Markdown files alone, with no `Languages:` line, leave every
+    /// rule file in.
     #[arg(value_name = "PLAN")]
     pub plan: Vec<String>,
 
@@ -2043,10 +2129,10 @@ pub struct PlanCheckArgs {
     )]
     pub max_rules: u64,
 
-    /// Print, as JSON, what the conformance judge would be handed — every
-    /// stage-1 candidate with its stage-2 score, the selected documents and
-    /// the rules gathered from them — and stop before the judge. Direct mode
-    /// only.
+    /// Print, as JSON, what the conformance judge would be handed — the
+    /// plan's languages, every stage-1 candidate with its stage-2 score, the
+    /// selected documents and the rules gathered from them — and stop before
+    /// the judge. Direct mode only.
     #[arg(long, conflicts_with_all = ["claude_hook", "codex_hook"])]
     pub selection_only: bool,
 
@@ -2060,8 +2146,9 @@ pub struct PlanCheckArgs {
     #[arg(long)]
     pub model: Option<String>,
 
-    /// Print the result as JSON instead of a panel. Ignored under
-    /// `--claude-hook`, which always emits the hook's own JSON contract.
+    /// Print the result as JSON instead of a panel, with the plan's
+    /// `languages` and where they came from. Ignored under `--claude-hook`,
+    /// which always emits the hook's own JSON contract.
     #[arg(long)]
     pub json: bool,
 
@@ -2139,6 +2226,11 @@ pub struct ImplCheckArgs {
     /// `HEAD`). Ignored under `--codex-hook` for the same reason.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["claude_hook", "codex_hook"])]
     pub diff_file: Option<std::path::PathBuf>,
+
+    /// Check the working tree's changes since this branch, tag or commit
+    /// instead of since `HEAD`, such as `main` to check a whole branch.
+    #[arg(long, value_name = "REV", conflicts_with_all = ["diff_file", "claude_hook", "codex_hook"])]
+    pub base: Option<String>,
 
     /// Repository root to resolve rules, paths, and the working-tree diff
     /// against. Defaults to the current directory.
@@ -2338,7 +2430,7 @@ pub enum OverrideReasonCodeArg {
 /// made outside the agent's control, and [`crate::cli::commands::governance_session::record_override_ending`]
 /// writes a durable, append-only audit-log entry for every one, so an
 /// override is visible, never silent.
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 pub struct PlanCheckOverrideArgs {
     /// The session to override, as named in the deny message. One Claude
     /// Code conversation can govern more than one repository or monorepo
@@ -2354,14 +2446,13 @@ pub struct PlanCheckOverrideArgs {
     )]
     pub session: Option<String>,
 
-    /// A rule to override, as `<doc-slug>::<rule-id>` (also as printed in the
-    /// deny message's suggested override command). Repeatable — one override
-    /// call can clear several rules at once, each recorded as its own
-    /// audit-log entry.
+    /// A rule to override, as `<doc-slug>::<rule-id>`. Repeatable — one
+    /// override call can clear several rules at once, each recorded as its
+    /// own audit-log entry. Without it, the command lists the rules blocking
+    /// the session and asks which to override.
     #[arg(
         long = "rule",
         value_name = "DOC_SLUG::RULE_ID",
-        required_unless_present = "claude_hook",
         num_args = 1..,
         value_parser = parse_rule_key
     )]
@@ -2429,6 +2520,31 @@ pub struct PlanCheckOverrideArgs {
     #[arg(long, requires = "gate")]
     pub list_blocking: bool,
 
+    /// With `--claude-hook --gate`: answer one step of the override dialog a
+    /// denial raises. The envelope adds `deny`, the denial as the agent got
+    /// it, and `answers`, what the user chose or typed so far. Prints
+    /// `{"ask": {"header", "question", "options"}}` for the next question,
+    /// `{"deny": "..."}` for the denial the agent should read instead, or
+    /// `{"pass": true, "note": "..."}` once Keep recorded every blocking
+    /// rule, each with a `row` for the transcript when there is one. Prints
+    /// nothing when there is nothing to ask: the dialog is off, the denial
+    /// offers no override, or the gate blocks nothing.
+    #[arg(long, requires = "gate", conflicts_with = "list_blocking")]
+    pub dialog: bool,
+
+    /// With `--claude-hook`: find the repository and its rules folder from
+    /// the current directory as `actual hook --host <HOST>` does, and do
+    /// nothing where its hooks are off or there are no rule files.
+    #[arg(long, value_name = "HOST", requires = "claude_hook", conflicts_with_all = ["repo", "rules_dir"])]
+    pub host: Option<HookHostName>,
+
+    /// With `--claude-hook`: the host's own spelling of the override command,
+    /// such as `/actual:override`. A prompt may start with it, and replies
+    /// name it where they tell the user what to type. Unset, only the bare
+    /// `/override` is read and named.
+    #[arg(long, value_name = "COMMAND", requires = "claude_hook")]
+    pub override_command: Option<String>,
+
     /// Repository root to resolve the rules directory against. Defaults to
     /// the current directory — run this from the repo the denial came from,
     /// same as `plan-check` itself.
@@ -2469,7 +2585,9 @@ pub enum PluginAction {
     /// Updates it in each coding agent that has it installed, or only in the
     /// one `--agent` names. The new version applies once you restart Claude
     /// Code. In Codex, run it once after installing the plugin, then start a
-    /// new thread and trust the Actual hooks.
+    /// new thread and trust the Actual hooks. Without the plugin in Codex,
+    /// and with no `--agent`, it also downloads the latest signed plugin
+    /// release, whose skills `actual mcp` serves.
     Update(PluginUpdateArgs),
     /// Print what the plugin's session start tells the coding agent
     ///

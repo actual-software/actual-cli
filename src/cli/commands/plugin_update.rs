@@ -185,7 +185,33 @@ fn update(
             })
             .collect(),
     };
+    // Without Codex's copy of the plugin, actual keeps its own from the
+    // signed release, so `actual mcp` serves the skills; Codex's copy is it
+    // otherwise. A plugin Actual turned off in Codex keeps its copy as it is.
+    let skills_due = args.agent.is_none() && codex_off.is_none();
+    let skills = |out: &mut dyn Write, err: &mut dyn Write| -> std::io::Result<bool> {
+        match auto_update::skills_copy(&setup.dir, &setup.releases, std::time::SystemTime::now()) {
+            Ok(Some(version)) => {
+                writeln!(
+                    out,
+                    "Got the skills of the Actual plugin {version} for actual mcp."
+                )?;
+                Ok(true)
+            }
+            Ok(None) => Ok(true),
+            Err(why) => {
+                writeln!(
+                    err,
+                    "Couldn't get the Actual plugin's skills for actual mcp: {why}."
+                )?;
+                Ok(false)
+            }
+        }
+    };
     if agents.is_empty() && codex_off.is_none() {
+        if skills_due && skills(out, err)? {
+            return Ok(());
+        }
         let found = [PluginAgent::Claude, PluginAgent::Codex]
             .into_iter()
             .any(|agent| find(agent_name(agent), &setup.path).is_some());
@@ -240,6 +266,9 @@ fn update(
             }
             failed |= outcome.fails(agent);
         }
+    }
+    if skills_due && !codex_on {
+        skills(out, err)?;
     }
     if let Some(record) = codex_off.filter(|_| !codex_on) {
         writeln!(err, "{}", plugin_verify::still_off(&record.installed))?;
@@ -1001,6 +1030,7 @@ esac
         let fake = Fake::new();
         let _config = EnvGuard::set("ACTUAL_CONFIG_DIR", fake.home.path().to_str().unwrap());
         let _path = EnvGuard::set("PATH", "");
+        let _releases = EnvGuard::set(plugin_verify::RELEASES_OVERRIDE_ENV, "http://127.0.0.1:9");
         let update = PluginArgs {
             action: PluginAction::Update(PluginUpdateArgs {
                 agent: None,
@@ -1008,6 +1038,50 @@ esac
             }),
         };
         assert_eq!(exec(&update).unwrap_err().exit_code(), 2);
+    }
+
+    /// Without Codex's copy, actual keeps one from the signed release for
+    /// `actual mcp`'s skills: also with no agent at all, only once per
+    /// release, and never one that doesn't check out.
+    #[test]
+    fn without_codex_the_signed_release_becomes_the_skills_copy() {
+        use crate::plugin_verify::test_release;
+        let mut fake = Fake::new();
+        let files = test_release::plugin_files("3.7.12");
+        let skill = auto_update::current_copy(fake.home.path()).join("skills/actual/SKILL.md");
+
+        // A release that doesn't match its signed digest leaves no copy.
+        let bad = test_release::serve_with(
+            "3.7.12",
+            b"other",
+            test_release::archive("3.7.12", &files),
+            "v3.7.12",
+            false,
+        );
+        fake.releases = bad.url();
+        let (result, out) = fake.run(None);
+        assert!(result.is_err() && out.is_empty(), "{result:?} {out}");
+        assert!(fake
+            .err
+            .borrow()
+            .contains("doesn't match what Actual signed"));
+        assert!(!skill.exists());
+
+        let served = test_release::serve("3.7.12", test_release::archive("3.7.12", &files));
+        fake.releases = served.url();
+        let (result, out) = fake.run(None);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            out,
+            "Got the skills of the Actual plugin 3.7.12 for actual mcp.\n"
+        );
+        assert_eq!(std::fs::read(&skill).unwrap(), b"line one\nline two\n");
+
+        // With Claude Code's plugin and no Codex: up to date, so nothing new.
+        let list = r#"[{"id":"actual@actual-ai","version":"3.7.12","installPath":"/nowhere"}]"#;
+        fake.tool("claude", list, None, None);
+        let (_, out) = fake.run(None);
+        assert!(!out.contains("skills"), "{out}");
     }
 
     #[test]

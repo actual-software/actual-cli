@@ -47,7 +47,7 @@ use crate::adr::refresh::{
     self as core, Applied, ChangedSince, CloudRule, ConnectedRepo, FullReadFailures, Governing,
     Origin, Planner, Record, RuleSource, Unnormalized, Unresolved, RECORD_FORMAT,
 };
-use crate::api::adr_types::Decision;
+use crate::api::adr_types::{Decision, WebLevel};
 use crate::api::{resolve_api_url, ActualApiClient};
 use crate::auth::refresh::{needs_refresh, turned_down};
 use crate::auth::store::{self, StoredCredentials};
@@ -101,6 +101,9 @@ pub(super) struct Report {
     pub(super) written: Vec<String>,
     pub(super) rewritten: Vec<String>,
     pub(super) removed: Vec<String>,
+    /// The rule files of rows merged into one rule, removed now that the
+    /// rule's own file holds their policies.
+    pub(super) merged: Vec<String>,
     /// Signed in, whether `.actual/rules/` was left as it is because Actual
     /// AI couldn't be read in time.
     pub(super) kept: bool,
@@ -148,6 +151,33 @@ pub(super) fn exec_refresh(args: &AdrRefreshArgs) -> Result<(), ActualError> {
     Ok(())
 }
 
+/// `adr refresh --json --root <root> --timeout-ms <ms>`, in this process: the
+/// report as JSON text, which `actual hook` reads for its news.
+pub(crate) fn report_json(root: &Path, timeout_ms: u64) -> Option<String> {
+    use clap::Parser as _;
+    let cli = crate::cli::args::Cli::try_parse_from([
+        "actual",
+        "adr",
+        "refresh",
+        "--json",
+        "--timeout-ms",
+        &timeout_ms.to_string(),
+    ])
+    .ok()?;
+    let crate::cli::args::Command::Adr(adr) = cli.command else {
+        return None;
+    };
+    let crate::cli::args::AdrAction::Refresh(mut args) = adr.action else {
+        return None;
+    };
+    args.root = Some(root.to_path_buf());
+    let report = refresh(root, &args, &today(), record_dir().as_deref());
+    if let Some(root) = &report.added_root {
+        repo::announced(root);
+    }
+    Some(json_text(&report))
+}
+
 /// Refresh `root`'s rule files and check its unnormalized list, keeping the
 /// record under `dir`. With no `dir`, or a record that can't be saved there,
 /// the report says so among its problems.
@@ -183,7 +213,13 @@ pub(super) fn refresh(
     let (mode, plan, mut governing) = match store::load() {
         Ok(None) => (
             Mode::SignedOut,
-            Some(core::plan_from_docs(root, &scan, &on_disk, &record)),
+            Some(core::plan_from_docs(
+                root,
+                &scan,
+                &on_disk,
+                &record,
+                args.rewrite,
+            )),
             Some(Governing {
                 origin: Origin::DocsAdr,
                 any: scan.decisions.iter().any(|doc| doc.governs),
@@ -211,7 +247,8 @@ pub(super) fn refresh(
                 unresolved: unresolved.as_ref(),
                 changed_since: record.changed_since.as_ref(),
                 failures: record.full_read_failures.as_ref(),
-                full: args.full,
+                // A rewrite reads every decision, to rewrite every file.
+                full: args.full || args.rewrite,
                 missing: record.rules.iter().any(|(id, entry)| {
                     entry.origin == Origin::ActualAi && !on_disk.contains_key(id)
                 }),
@@ -219,8 +256,14 @@ pub(super) fn refresh(
             match read_cloud(root, &creds, &args.api, args.timeout_ms, cached, &said) {
                 Ok(read) => {
                     let sources = rule_sources(&read.decisions);
-                    let plan =
-                        core::plan_from_cloud(root, &sources, &on_disk, &record, read.complete);
+                    let plan = core::plan_from_cloud(
+                        root,
+                        &sources,
+                        &on_disk,
+                        &record,
+                        read.complete,
+                        args.rewrite,
+                    );
                     since = match (read.as_of, read.complete) {
                         (Some(as_of), false) => Since::Advanced {
                             repo_id: read.connected.repo_id.clone(),
@@ -237,7 +280,7 @@ pub(super) fn refresh(
                         origin: Origin::ActualAi,
                         any: sources
                             .iter()
-                            .any(|(_, rule)| matches!(rule, CloudRule::Governs(_))),
+                            .any(|(_, rule)| matches!(rule, CloudRule::Governs { .. })),
                     });
                     if read.complete {
                         create_all = Some(super::batch::unsent_paths(
@@ -311,7 +354,13 @@ pub(super) fn refresh(
                     repo_learned = true;
                     (
                         Mode::SignedIn,
-                        Some(core::plan_from_docs(root, &scan, &on_disk, &record)),
+                        Some(core::plan_from_docs(
+                            root,
+                            &scan,
+                            &on_disk,
+                            &record,
+                            args.rewrite,
+                        )),
                         governing,
                     )
                 }
@@ -508,6 +557,7 @@ pub(super) fn refresh(
             (next, scan.unnormalized.len(), legacy, elsewhere)
         }),
         no_repo.as_deref(),
+        args.rewrite,
     );
     let message = match (lead.is_empty(), message) {
         (true, message) => message,
@@ -522,6 +572,7 @@ pub(super) fn refresh(
         written: applied.written,
         rewritten: applied.rewritten,
         removed: applied.removed,
+        merged: applied.merged,
         kept,
         unnormalized: scan.unnormalized,
         unnormalized_changed,
@@ -1127,7 +1178,10 @@ fn rule_sources(decisions: &[Decision]) -> Vec<(String, CloudRule)> {
         .iter()
         .map(|decision| {
             let rule = match decision.state.as_str() {
-                "active" => CloudRule::Governs(rule_source(decision)),
+                "active" => CloudRule::Governs {
+                    source: rule_source(decision),
+                    merged: decision.merged_ids.clone(),
+                },
                 "updated" => CloudRule::Pending,
                 _ => CloudRule::Retired,
             };
@@ -1152,13 +1206,25 @@ fn rule_source(decision: &Decision) -> RuleSource {
             .as_ref()
             .map(|scope| scope.paths.clone())
             .unwrap_or_default(),
+        // A waiver switches another rule's policy off; it is no rule to follow,
+        // so the file leaves it out, as Actual AI's rule files do.
         policies: decision
             .policies
             .iter()
-            .map(|policy| Policy {
-                level: policy.level,
-                statement: policy.statement.clone(),
+            .filter_map(|policy| {
+                Some(Policy {
+                    level: policy.level.picked()?,
+                    statement: policy.statement.clone(),
+                })
             })
+            .collect(),
+        // Stored IDs only when every policy has one, so a stored ID and a
+        // numbered one never meet in one file.
+        policy_ids: decision
+            .policies
+            .iter()
+            .filter(|policy| policy.level != WebLevel::Waived)
+            .map(|policy| policy.policy_id.clone())
             .collect(),
         doc: None,
     }
@@ -1248,6 +1314,7 @@ fn message(
     create_all: Option<&[String]>,
     recommend: Option<(&str, usize, usize, usize)>,
     no_repo: Option<&str>,
+    rewrite: bool,
 ) -> Option<String> {
     let mut lines = Vec::new();
     if applied.changed() > 0 {
@@ -1274,6 +1341,26 @@ fn message(
             } else {
                 "files"
             }
+        ));
+    }
+    if rewrite {
+        lines.extend(
+            applied
+                .rewritten
+                .iter()
+                .map(|path| format!("  rewrote {path}")),
+        );
+    }
+    if !applied.merged.is_empty() {
+        let count = applied.merged.len();
+        let ids = match applied.merged_changed_ids {
+            0 => "policy IDs are unchanged".to_string(),
+            1 => "1 policy ID changed, so use the ID its rule file lists now".to_string(),
+            n => format!("{n} policy IDs changed, so use the IDs their rule files list now"),
+        };
+        lines.push(format!(
+            "Merged {count} rule {} into one per rule; {ids}.",
+            if count == 1 { "file" } else { "files" }
         ));
     }
     match unnormalized {
@@ -1551,6 +1638,7 @@ mod tests {
             root: None,
             timeout_ms: 5_000,
             full: false,
+            rewrite: false,
             api: AdrApiOptions {
                 api_url: server.map(mockito::Server::url),
                 json: true,
@@ -1641,6 +1729,44 @@ mod tests {
         );
         let json = json_text(&fixed);
         assert!(json.contains("\"mode\": \"signed-out\""), "{json}");
+    }
+
+    /// A checkout that pulls an edited doc with its old rule file, or whose
+    /// record took that file as it stood, still has the file rewritten:
+    /// `actual adr discover` calls it stale, and the two must agree.
+    #[test]
+    fn a_rule_file_written_from_an_older_doc_is_rewritten_with_a_fresh_record() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = signed_out(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let doc = |policy: &str| decision_file(ID, "accepted", "Use Postgres", policy);
+        write(root, "docs/adr/a.md", &doc("MUST: Use Postgres."));
+        let rule = root
+            .join(RULES_DIR)
+            .join(rule_file_name(ID, "Use Postgres"));
+        let elsewhere = config.path().join("other");
+        refresh(root, &args(None), TODAY, Some(&elsewhere));
+        let old = std::fs::read_to_string(&rule).unwrap();
+
+        write(root, "docs/adr/a.md", &doc("MUST: Use Postgres 17."));
+        let records = config.path().join(DIR_NAME);
+        let fresh = refresh(root, &args(None), TODAY, Some(&records));
+        assert_eq!(fresh.rewritten.len(), 1, "{fresh:?}");
+        assert!(std::fs::read_to_string(&rule)
+            .unwrap()
+            .contains("Postgres 17"));
+
+        // A record that already took the old file as it stood.
+        std::fs::write(&rule, &old).unwrap();
+        let again = refresh(root, &args(None), TODAY, Some(&records));
+        assert_eq!(again.rewritten.len(), 1, "{again:?}");
+        let quiet = refresh(root, &args(None), TODAY, Some(&records));
+        assert!(
+            quiet.written.is_empty() && quiet.rewritten.is_empty(),
+            "{quiet:?}"
+        );
     }
 
     #[test]
@@ -2471,6 +2597,212 @@ mod tests {
         assert_eq!(rule_files_by_id(root).len(), 1);
     }
 
+    /// A server answering the repository lookup and every decision read
+    /// with `adrs`.
+    fn decisions_server(adrs: &str) -> mockito::ServerGuard {
+        let mut server = mockito::Server::new();
+        server
+            .mock("GET", "/v1/connected-repos")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(CONNECTED)
+            .create();
+        server
+            .mock("GET", "/v1/gcp/product/decisions")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(format!(r#"{{"adrs":[{adrs}],"suggestions":[]}}"#))
+            .create();
+        server
+    }
+
+    #[test]
+    fn refresh_keeps_every_rule_file_and_rewrite_rewrites_the_stale_ones() {
+        const SYNCED_ID: &str = "d1d1d1d1-0000-4000-8000-000000000001";
+        const CLI_ID: &str = "d2d2d2d2-0000-4000-8000-000000000002";
+        const EDITED_ID: &str = "d3d3d3d3-0000-4000-8000-000000000003";
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, Some("git@github.com:actual-software/actual-cli.git"));
+        // The sync's file: the same header, a body a model wrote.
+        let synced = format!(
+            "---\nversion: 2\nmetadata:\n  actual:\n    adr_id: {SYNCED_ID}\n    status: accepted\n---\n# Keep one store\n\nThe model's wording.\n"
+        );
+        let synced_path = write(root, ".actual/rules/keep-one-store.md", &synced);
+        let decision = |id: &str, title: &str, statement: &str| {
+            format!(
+                r#"{{"id":"{id}","title":"{title}","status":"accepted","policyRules":[
+                    {{"id":"r1","adrId":"{id}","level":"MUST","statement":"{statement}"}}]}}"#
+            )
+        };
+        let server = decisions_server(
+            &[
+                decision(SYNCED_ID, "Keep one store", "Store data in Postgres."),
+                decision(CLI_ID, "Cache reads", "Cache every read."),
+                decision(EDITED_ID, "Log as JSON", "Log as JSON."),
+            ]
+            .join(","),
+        );
+        let records = config.path().join(DIR_NAME);
+        let first = refresh(root, &args(Some(&server)), TODAY, Some(&records));
+        assert!(first.problems.is_empty(), "{first:?}");
+        assert_eq!(first.written.len(), 2, "{first:?}");
+        let cli_path = root
+            .join(RULES_DIR)
+            .join(rule_file_name(CLI_ID, "Cache reads"));
+        let edited_path = root
+            .join(RULES_DIR)
+            .join(rule_file_name(EDITED_ID, "Log as JSON"));
+        let cli_text = std::fs::read_to_string(&cli_path).unwrap();
+        let edited = format!(
+            "{}- Hand-written: also log the request id.\n",
+            std::fs::read_to_string(&edited_path).unwrap()
+        );
+        std::fs::write(&edited_path, &edited).unwrap();
+        let unchanged = || {
+            assert_eq!(std::fs::read_to_string(&synced_path).unwrap(), synced);
+            assert_eq!(std::fs::read_to_string(&cli_path).unwrap(), cli_text);
+            assert_eq!(std::fs::read_to_string(&edited_path).unwrap(), edited);
+        };
+
+        // Plain refresh keeps all three: none of their decisions changed.
+        let plain = refresh(root, &args(Some(&server)), TODAY, Some(&records));
+        assert!(
+            plain.written.is_empty() && plain.rewritten.is_empty() && plain.removed.is_empty(),
+            "{plain:?}"
+        );
+        unchanged();
+
+        // --rewrite rewrites the two that differ from their decisions and
+        // lists them; the CLI's own file already matches.
+        let mut rewrite = args(Some(&server));
+        rewrite.rewrite = true;
+        let report = refresh(root, &rewrite, TODAY, Some(&records));
+        let edited_rel = format!("{RULES_DIR}/{}", rule_file_name(EDITED_ID, "Log as JSON"));
+        assert_eq!(
+            report.rewritten,
+            [
+                ".actual/rules/keep-one-store.md".to_string(),
+                edited_rel.clone()
+            ],
+            "{report:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&cli_path).unwrap(), cli_text);
+        let synced_now = std::fs::read_to_string(&synced_path).unwrap();
+        assert!(
+            synced_now.contains("- **R-D1D1D1D1-001** MUST: Store data in Postgres.\n")
+                && synced_now.contains("\nname: keep-one-store\n"),
+            "{synced_now}"
+        );
+        assert!(!std::fs::read_to_string(&edited_path)
+            .unwrap()
+            .contains("Hand-written"));
+        let message = report.message.unwrap();
+        assert!(
+            message.contains("rewrote 2 rule files.\n  rewrote .actual/rules/keep-one-store.md\n")
+                && message.ends_with(&format!("  rewrote {edited_rel}")),
+            "{message}"
+        );
+        let again = refresh(root, &rewrite, TODAY, Some(&records));
+        assert!(again.rewritten.is_empty(), "{again:?}");
+    }
+
+    #[test]
+    fn refresh_removes_the_files_of_rows_merged_into_one_rule_and_nothing_else() {
+        const RULE: &str = "abcdef01-0000-4000-8000-000000000000";
+        const MEMBER_A: &str = "aaaaaaaa-1111-4111-8111-111111111111";
+        const MEMBER_B: &str = "bbbbbbbb-2222-4222-8222-222222222222";
+        const GROUP_ROW: &str = "cccccccc-3333-4333-8333-333333333333";
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tempdir().unwrap();
+        let _guards = sign_in(config.path());
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        git_repo(root, Some("git@github.com:actual-software/actual-cli.git"));
+        let header_only = |id: &str| {
+            format!("---\nversion: 2\nmetadata:\n  actual:\n    adr_id: {id}\n    status: accepted\n---\n# Old\n")
+        };
+        // A's one policy ID is the rule's; B prints the rule's and two it no
+        // longer has.
+        let with_rules =
+            |id: &str, rules: &str| format!("{}\n### Rules\n\n{rules}", header_only(id));
+        let a = write(
+            root,
+            ".actual/rules/page-a.md",
+            &with_rules(MEMBER_A, "- **R-AAAAAAAA-001** MUST: Page every read.\n"),
+        );
+        let b = write(
+            root,
+            ".actual/rules/page-b.md",
+            &with_rules(
+                MEMBER_B,
+                "- **R-BBBBBBBB-001** MAY: Cache a page.\n- **R-BBBBBBBB-002** MUST: Log a page.\n- **R-BBBBBBBB-003** MAY: Trace a page.\n",
+            ),
+        );
+        // Not the merged rule's: an AI group read without stored policy IDs
+        // (today's API), another rule's file, and a file with no header.
+        let kept = [
+            (
+                write(root, ".actual/rules/group-row.md", &header_only(GROUP_ROW)),
+                header_only(GROUP_ROW),
+            ),
+            (
+                write(root, ".actual/rules/other.md", &header_only(OTHER)),
+                header_only(OTHER),
+            ),
+            (
+                write(root, ".actual/rules/notes.md", "# Notes\n"),
+                "# Notes\n".to_string(),
+            ),
+        ];
+        let server = decisions_server(&format!(
+            r#"{{"id":"{RULE}","title":"Page reads","status":"accepted",
+                "memberAdrIds":["{MEMBER_A}","{MEMBER_B}"],"policyRules":[
+                {{"id":"R-AAAAAAAA-001","adrId":"{MEMBER_A}","policyId":"R-AAAAAAAA-001","level":"MUST","statement":"Page every read."}},
+                {{"id":"R-BBBBBBBB-001","adrId":"{MEMBER_B}","policyId":"R-BBBBBBBB-001","level":"MAY","statement":"Cache a page."}}]}},
+              {{"id":"group-1","title":"Log reads","status":"accepted","candidateGroupId":"group-1",
+                "kind":"group","memberAdrIds":["{GROUP_ROW}"],"policyRules":[
+                {{"id":"R-1","adrId":"{GROUP_ROW}","level":"MUST","statement":"Log every read."}}]}}"#
+        ));
+        let records = config.path().join(DIR_NAME);
+        let report = refresh(root, &args(Some(&server)), TODAY, Some(&records));
+        assert!(report.problems.is_empty(), "{report:?}");
+        let rule_name = rule_file_name(RULE, "Page reads");
+        assert_eq!(
+            report.written,
+            [
+                format!("{RULES_DIR}/{rule_name}"),
+                format!("{RULES_DIR}/{}", rule_file_name("group-1", "Log reads")),
+            ]
+        );
+        assert_eq!(
+            report.merged,
+            [".actual/rules/page-a.md", ".actual/rules/page-b.md"]
+        );
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert!(!a.exists() && !b.exists());
+        for (path, text) in &kept {
+            assert_eq!(&std::fs::read_to_string(path).unwrap(), text);
+        }
+        let rule = std::fs::read_to_string(root.join(RULES_DIR).join(&rule_name)).unwrap();
+        assert!(
+            rule.contains("- **R-AAAAAAAA-001** MUST: Page every read.\n- **R-BBBBBBBB-001** MAY: Cache a page.\n"),
+            "{rule}"
+        );
+        assert!(report
+            .message
+            .unwrap()
+            .ends_with("\nMerged 2 rule files into one per rule; 2 policy IDs changed, so use the IDs their rule files list now."),);
+        let again = refresh(root, &args(Some(&server)), TODAY, Some(&records));
+        assert!(
+            again.merged.is_empty() && again.written.is_empty() && again.message.is_none(),
+            "{again:?}"
+        );
+    }
+
     #[test]
     fn signed_in_refresh_lists_the_files_create_all_would_send_when_that_list_changes() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -2569,6 +2901,7 @@ mod tests {
             Some(&paths),
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -3599,6 +3932,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         assert!(
@@ -3626,6 +3960,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         assert!(
@@ -3650,6 +3985,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         assert!(
@@ -3680,6 +4016,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -3702,6 +4039,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(

@@ -73,8 +73,12 @@ pub enum LifecycleAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DecisionPolicy {
     pub id: String,
-    pub level: RuleLevel,
+    pub level: WebLevel,
     pub statement: String,
+    /// The ID its rule file prints, such as `R-0B6F2A1E-001`, when Actual AI
+    /// stores one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<String>,
 }
 
 /// Where a decision applies: `root` `.` is the whole repository, and empty
@@ -112,6 +116,15 @@ pub struct Decision {
     pub category: Option<DecisionCategory>,
     /// For an `updated` decision, the active decision it would change.
     pub base_adr_id: Option<String>,
+    /// The ID of the change waiting for review, which `accept` and `reject`
+    /// take.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_version_id: Option<String>,
+    /// The IDs of the rows merged into this decision, whose old rule files a
+    /// refresh removes. Set only for a decision whose policies carry their
+    /// stored IDs, so the one rule file keeps every policy's ID.
+    #[serde(skip)]
+    pub merged_ids: Vec<String>,
 }
 
 /// One page of `actual adr list`.
@@ -197,6 +210,48 @@ pub struct WebDecision {
     /// The first of `member_adr_ids`.
     #[serde(default)]
     pub primary_adr_id: Option<String>,
+    /// The rule's own ID, when `id` names its change waiting for review
+    /// instead. An API that stores one row per rule sends it.
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    /// The ID of the rule's change waiting for review, the one accept and
+    /// reject take. An API that stores one row per rule sends it.
+    #[serde(default)]
+    pub open_version_id: Option<String>,
+    /// The rule's version that governs, which an update sends back as its
+    /// base so a change saved in between is refused instead of overwritten.
+    /// An API that stores one row per rule sends it.
+    #[serde(default)]
+    pub current_version_no: Option<i64>,
+}
+
+/// A policy's level as the decisions read sends it: a level people pick, or
+/// `WAIVED`, which switches another rule's wider policy off where both apply.
+/// Nobody picks `WAIVED`: Actual AI sends it only on a stored override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebLevel {
+    #[serde(rename = "WAIVED")]
+    Waived,
+    #[serde(untagged)]
+    Level(RuleLevel),
+}
+
+impl WebLevel {
+    /// The spelling `show` and `list` print.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Waived => "WAIVED",
+            Self::Level(level) => level.as_str(),
+        }
+    }
+
+    /// The level people pick, or `None` for a waiver.
+    pub fn picked(self) -> Option<RuleLevel> {
+        match self {
+            Self::Waived => None,
+            Self::Level(level) => Some(level),
+        }
+    }
 }
 
 /// One policy of a [`WebDecision`]: `adr_id` is the row that holds it and
@@ -206,8 +261,12 @@ pub struct WebDecision {
 pub struct WebPolicyRule {
     pub id: String,
     pub adr_id: String,
-    pub level: RuleLevel,
+    pub level: WebLevel,
     pub statement: String,
+    /// The stored ID the policy's rule file prints. An API that stores one
+    /// row per rule sends it.
+    #[serde(default)]
+    pub policy_id: Option<String>,
 }
 
 /// A decision's scope as the routes read and write it: the repository
@@ -320,6 +379,11 @@ pub struct GroupUpdateRequest {
     pub organization_id: String,
     pub group_id: String,
     pub content: GroupContent,
+    /// The rule's stored policy IDs in the order the update read them, so a
+    /// reorder saved in between is refused instead of editing the wrong
+    /// policy. Sent only when every policy read carried its stored ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_order: Option<Vec<String>>,
 }
 
 /// The content of a [`GroupUpdateRequest`].
@@ -329,16 +393,26 @@ pub struct GroupContent {
     #[serde(flatten)]
     pub fields: DecisionFields,
     pub policy_rules: Vec<PolicyRuleEdit>,
+    /// The `currentVersionNo` the update read, its base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_version_no: Option<i64>,
 }
 
-/// One policy of a [`GroupContent`]. The route matches policies to the row's
-/// old ones by position.
+/// One policy of a [`GroupContent`]. The route matches a policy by its
+/// stored `policy_id` when it has one, and otherwise to the row's old ones by
+/// position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyRuleEdit {
     pub adr_id: String,
     pub statement: String,
-    pub level: RuleLevel,
+    /// None for a waiver, which keeps its level: the routes take only the
+    /// levels people pick.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<RuleLevel>,
+    /// The stored ID of the policy this one keeps; none for a new policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<String>,
 }
 
 /// `POST adr-group-policies-save`, the web app's edit of an AI-grouped
@@ -368,7 +442,9 @@ pub struct GroupPolicyEdit {
     pub adr_id: String,
     pub policy_rule_id: String,
     pub statement: String,
-    pub level: RuleLevel,
+    /// None for a waiver, as in [`PolicyRuleEdit`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<RuleLevel>,
 }
 
 /// A removed policy of an AI-grouped decision.
@@ -405,6 +481,13 @@ pub struct AdrErrorBody {
     pub query_errors: Option<SchemaErrors>,
     #[serde(default, rename = "pathParameterErrors")]
     pub path_errors: Option<SchemaErrors>,
+    /// With `version_changed`, the change waiting for review now. Actual AI
+    /// sends it under both spellings, so each has its own field: an alias
+    /// would refuse the body as a duplicate.
+    #[serde(default)]
+    pub open_version_id: Option<String>,
+    #[serde(default, rename = "openVersionId")]
+    pub open_version_id_camel: Option<String>,
 }
 
 /// The issues one part of a refused request had.
@@ -491,7 +574,10 @@ mod tests {
         assert_eq!(decision.kind.as_deref(), Some("single"));
         assert_eq!(decision.schema_version, Some(2));
         assert_eq!(decision.policy_rules[0].adr_id, decision.id);
-        assert_eq!(decision.policy_rules[0].level, RuleLevel::ShouldNot);
+        assert_eq!(
+            decision.policy_rules[0].level,
+            WebLevel::Level(RuleLevel::ShouldNot)
+        );
         let scope = decision.scope.as_ref().unwrap();
         assert_eq!(scope.languages.as_deref(), Some(&["rust".to_string()][..]));
         assert_eq!(
@@ -588,9 +674,12 @@ mod tests {
                 policy_rules: vec![PolicyRuleEdit {
                     adr_id: "a".into(),
                     statement: "s".into(),
-                    level: RuleLevel::Should,
+                    level: Some(RuleLevel::Should),
+                    policy_id: None,
                 }],
+                current_version_no: None,
             },
+            policy_order: None,
         };
         assert_eq!(
             serde_json::to_value(&update).unwrap(),
@@ -614,7 +703,7 @@ mod tests {
                     adr_id: "a".into(),
                     policy_rule_id: "R-1".into(),
                     statement: "s".into(),
-                    level: RuleLevel::Must,
+                    level: Some(RuleLevel::Must),
                 }],
                 removes: vec![GroupPolicyRef {
                     adr_id: "b".into(),

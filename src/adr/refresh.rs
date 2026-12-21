@@ -15,6 +15,13 @@
 //! decision changed. A rule file the record doesn't know is recorded as it
 //! stands.
 //!
+//! `actual adr refresh --rewrite` rewrites every rule file that differs from
+//! its decision, since a file the sync wrote can't be told from one a CLI
+//! wrote. A decision whose policies carry the IDs Actual AI stores prints
+//! them; one merged from several rows also removes the rule files that still
+//! name those rows, since its own file holds their policies under the same
+//! IDs.
+//!
 //! A rule file written from a decision file under `docs/adr/` records that
 //! file as its source ([`crate::adr::provenance`]), as `actual adr new` and
 //! `actual adr normalize` write one, so `actual adr discover` reads the pair
@@ -35,7 +42,7 @@ use crate::adr::header::{description_for, render_header, AdrHeader, REPOSITORY_R
 use crate::adr::names::rule_file_name;
 use crate::adr::pair::rule_spelling;
 use crate::adr::provenance::{digest, Source};
-use crate::adr::rule_body::{render_rule_body, rule_id_prefix, scope_line};
+use crate::adr::rule_body::{policy_rule_id, render_rule_body, rule_id_prefix, scope_line};
 use crate::adr::save_check::check_markdown;
 
 /// The header version a normalized decision file carries.
@@ -61,16 +68,27 @@ pub struct RuleSource {
     /// Globs relative to `scope_root`; a `!` prefix excludes.
     pub scope_paths: Vec<String>,
     pub policies: Vec<Policy>,
+    /// The ID Actual AI stores for each policy, in order, which the rule file
+    /// prints; `None` to number them from `adr_id` ([`policy_rule_id`]).
+    pub policy_ids: Option<Vec<String>>,
     /// The decision file's path from the repository root, for a decision
     /// read from `docs/adr/`; `None` for one from Actual AI.
     pub doc: Option<String>,
 }
 
 /// What a decision read from Actual AI asks of the rule file naming it.
+// One per decision read, in a list that is planned and dropped, so boxing
+// the large variant saves nothing worth the indirection.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudRule {
-    /// Active: the rule file says this.
-    Governs(RuleSource),
+    /// Active: the rule file says `source`, and the rule files of the rows
+    /// `merged` into the decision go, since its one file holds their
+    /// policies under the same IDs.
+    Governs {
+        source: RuleSource,
+        merged: Vec<String>,
+    },
     /// A draft, a suggestion or archived: the rule file goes.
     Retired,
     /// Updated: a change a person accepts or rejects in Actual AI. The sync
@@ -100,15 +118,25 @@ pub fn render_rule_file(source: &RuleSource, name: Option<&str>) -> (String, Str
             .as_deref()
             .map(|path| Source::local(path, source_digest(source))),
     });
-    let rules: Vec<(&str, &str)> = source
-        .policies
+    let ids = source.policy_ids.clone().unwrap_or_else(|| {
+        (1..=source.policies.len())
+            .map(|n| policy_rule_id(&source.adr_id, n))
+            .collect()
+    });
+    let rules: Vec<(&str, &str, &str)> = ids
         .iter()
-        .map(|policy| (rule_spelling(policy.level), policy.statement.as_str()))
+        .zip(&source.policies)
+        .map(|(id, policy)| {
+            (
+                id.as_str(),
+                rule_spelling(policy.level),
+                policy.statement.as_str(),
+            )
+        })
         .collect();
     let body = render_rule_body(
         &source.title,
         &scope_line(&source.scope_root, &source.scope_paths),
-        &rule_id_prefix(&source.adr_id),
         &rules,
     );
     (name, format!("{header}\n{body}"))
@@ -150,13 +178,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
-}
-
-/// The id a rule file gives policy `n` (from 1) of decision `adr_id`, such as
-/// `R-0B6F2A1E-001`. A decision file stores no policy ids, so the signed-out
-/// commands name a policy by this one.
-pub fn policy_rule_id(adr_id: &str, n: usize) -> String {
-    format!("{}-{n:03}", rule_id_prefix(adr_id))
 }
 
 // ── the record ─────────────────────────────────────────────────────────────
@@ -462,6 +483,7 @@ pub fn read_normalized(
                 .unwrap_or_else(|| REPOSITORY_ROOT.to_string()),
             scope_paths: meta.paths.clone(),
             policies: doc.policies,
+            policy_ids: None,
             doc: None,
         }),
         Ok(_) => Err(reasons),
@@ -495,6 +517,9 @@ pub enum Change {
     Rewrite { path: PathBuf, text: String },
     /// A rule file whose decision no longer governs.
     Remove { path: PathBuf },
+    /// The rule file of a row merged into a decision that has its own file,
+    /// with how many of its policy IDs that file doesn't print.
+    Merged { path: PathBuf, changed_ids: usize },
 }
 
 /// What a refresh does: each change with the decision it is for, and the
@@ -512,7 +537,18 @@ pub struct Planner<'a> {
     root: &'a Path,
     on_disk: &'a BTreeMap<String, PathBuf>,
     record: &'a Record,
+    /// Rewrite every rule file that says anything but what its decision
+    /// would write, whoever wrote it (`actual adr refresh --rewrite`).
+    pub rewrite: bool,
     pub plan: Plan,
+}
+
+/// Whether the file at `path` says anything but what `source` writes under
+/// that name.
+fn differs(root: &Path, path: &Path, source: &RuleSource) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    std::fs::read_to_string(root.join(path))
+        .map_or(true, |text| text != render_rule_file(source, name).1)
 }
 
 /// Whether the file at `path` is, byte for byte, what a CLI whose rule ids
@@ -525,12 +561,24 @@ fn written_with_four_hex_ids(root: &Path, path: &Path, source: &RuleSource) -> b
     old != new && std::fs::read_to_string(root.join(path)).is_ok_and(|text| text == old)
 }
 
+/// Whether the rule file at `path` records, as this CLI writes it, the
+/// digest of a doc that no longer matches `source`: the doc changed after
+/// the file was written, and the record took the file as it stood, as on a
+/// checkout that pulled both. `actual adr discover` calls this stale.
+fn stale_local_digest(root: &Path, path: &Path, source: &RuleSource) -> bool {
+    files::read_decision_file(&root.join(path))
+        .ok()
+        .and_then(|file| file.source)
+        .is_some_and(|recorded| recorded.is_local() && recorded.digest != source_digest(source))
+}
+
 impl<'a> Planner<'a> {
     pub fn new(root: &'a Path, on_disk: &'a BTreeMap<String, PathBuf>, record: &'a Record) -> Self {
         Self {
             root,
             on_disk,
             record,
+            rewrite: false,
             plan: Plan::default(),
         }
     }
@@ -541,7 +589,9 @@ impl<'a> Planner<'a> {
     /// whenever `changed` says the caller just changed the decision; one
     /// whose file the record doesn't know is recorded as the file stands,
     /// unless it is the text a CLI wrote with four-digit rule ids, which is
-    /// rewritten once. A
+    /// rewritten once, or [`Self::rewrite`] is set and it differs. A file
+    /// this CLI wrote from a doc that has changed since is rewritten either
+    /// way. A
     /// decision that doesn't govern loses the rule file naming it.
     pub fn decision(
         &mut self,
@@ -587,7 +637,10 @@ impl<'a> Planner<'a> {
                     || (known.is_some_and(|entry| entry.fingerprint != fingerprint)
                         && !width_only)
                     || ((known.is_none() || width_only)
-                        && written_with_four_hex_ids(self.root, path, source)) =>
+                        && written_with_four_hex_ids(self.root, path, source))
+                    || (self.rewrite && differs(self.root, path, source))
+                    || (origin == Origin::DocsAdr
+                        && stale_local_digest(self.root, path, source)) =>
             {
                 let name = path.file_name().and_then(|name| name.to_str());
                 let (_, text) = render_rule_file(source, name);
@@ -663,8 +716,10 @@ pub fn plan_from_docs(
     scan: &DocScan,
     on_disk: &BTreeMap<String, PathBuf>,
     record: &Record,
+    rewrite: bool,
 ) -> Plan {
     let mut planner = Planner::new(root, on_disk, record);
+    planner.rewrite = rewrite;
     for doc in &scan.decisions {
         planner.decision(
             &doc.source.adr_id,
@@ -704,27 +759,34 @@ pub fn plan_from_docs(
 
 /// The plan that brings `.actual/rules/` in step with the repository's
 /// decisions in Actual AI: each decision's id with what it asks of its rule
-/// file. A decision listed twice counts once.
+/// file. A decision listed twice counts once. `rewrite` rewrites every rule
+/// file that differs from its decision.
 ///
 /// `complete` says `decisions` is every decision of the repository, so a
 /// rule file the record wrote from Actual AI for a decision not among them
 /// goes. A changed-since read isn't complete: a decision it leaves out only
 /// didn't change, and keeps its rule file.
+///
+/// A governing decision's merged rows lose the rule files naming them, after
+/// its own file's change, so a failed write keeps them. A row that is itself
+/// a listed decision, or whose file is the decision's own, keeps its file.
 pub fn plan_from_cloud(
     root: &Path,
     decisions: &[(String, CloudRule)],
     on_disk: &BTreeMap<String, PathBuf>,
     record: &Record,
     complete: bool,
+    rewrite: bool,
 ) -> Plan {
     let mut planner = Planner::new(root, on_disk, record);
+    planner.rewrite = rewrite;
     let mut listed = HashSet::new();
     for (id, rule) in decisions {
         if !listed.insert(id.as_str()) {
             continue;
         }
         match rule {
-            CloudRule::Governs(source) => {
+            CloudRule::Governs { source, .. } => {
                 planner.decision(id, Some(source), Origin::ActualAi, false)
             }
             CloudRule::Retired => planner.decision(id, None, Origin::ActualAi, false),
@@ -738,9 +800,45 @@ pub fn plan_from_cloud(
             }
         }
     }
+    let mut merged = HashSet::new();
+    for (id, rule) in decisions {
+        let CloudRule::Governs {
+            source,
+            merged: rows,
+        } = rule
+        else {
+            continue;
+        };
+        let own = on_disk.get(id).cloned().unwrap_or_else(|| {
+            root.join(RULES_DIR)
+                .join(rule_file_name(&source.adr_id, &source.title))
+        });
+        for row in rows {
+            if listed.contains(row.as_str()) || !merged.insert(row.as_str()) {
+                continue;
+            }
+            if let Some(path) = on_disk.get(row).filter(|path| **path != own) {
+                let kept = source.policy_ids.as_deref().unwrap_or_default();
+                let changed_ids = policy_ids_in(path)
+                    .iter()
+                    .filter(|id| !kept.contains(id))
+                    .count();
+                planner.plan.changes.push((
+                    id.clone(),
+                    Change::Merged {
+                        path: path.clone(),
+                        changed_ids,
+                    },
+                ));
+            }
+            if record.rules.contains_key(row) {
+                planner.plan.drop.push(row.clone());
+            }
+        }
+    }
     if complete {
         for id in record.rules.keys() {
-            if !listed.contains(id.as_str()) {
+            if !listed.contains(id.as_str()) && !merged.contains(id.as_str()) {
                 planner.gone(id, Origin::ActualAi);
             }
         }
@@ -757,6 +855,11 @@ pub struct Applied {
     pub written: Vec<String>,
     pub rewritten: Vec<String>,
     pub removed: Vec<String>,
+    /// The rule files of rows merged into one decision's file, removed.
+    pub merged: Vec<String>,
+    /// How many policy IDs those files printed that the decisions' own
+    /// files don't.
+    pub merged_changed_ids: usize,
     /// Each change that failed, with the reason.
     pub problems: Vec<String>,
     /// Why the record of these changes couldn't be saved, when it couldn't:
@@ -774,11 +877,14 @@ impl Applied {
 
 /// Make the plan's changes. Returns what happened, and the plan's record
 /// edits less those of any decision whose change failed, so the next
-/// refresh tries it again.
+/// refresh tries it again. A decision's later changes wait for a failed one.
 pub fn apply(root: &Path, plan: Plan) -> (Applied, BTreeMap<String, Entry>, Vec<String>) {
     let mut applied = Applied::default();
     let mut failed = HashSet::new();
     for (id, change) in &plan.changes {
+        if failed.contains(id) {
+            continue;
+        }
         let (path, result, done) = match change {
             Change::Write { path, text } => {
                 (path, files::write_atomic(path, text), &mut applied.written)
@@ -789,6 +895,13 @@ pub fn apply(root: &Path, plan: Plan) -> (Applied, BTreeMap<String, Entry>, Vec<
                 &mut applied.rewritten,
             ),
             Change::Remove { path } => (path, remove(path), &mut applied.removed),
+            Change::Merged { path, changed_ids } => {
+                let result = remove(path);
+                if result.is_ok() {
+                    applied.merged_changed_ids += changed_ids;
+                }
+                (path, result, &mut applied.merged)
+            }
         };
         match result {
             Ok(()) => done.push(relative(root, path)),
@@ -811,6 +924,15 @@ pub fn apply(root: &Path, plan: Plan) -> (Applied, BTreeMap<String, Entry>, Vec<
         .filter(|id| !failed.contains(id))
         .collect();
     (applied, set, drop)
+}
+
+/// The policy IDs the rule file at `path` prints; none when it can't be read.
+fn policy_ids_in(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| crate::rules::parse::parse_rule_document(path, &text).ok())
+        .map(|doc| doc.rules.into_iter().map(|rule| rule.id).collect())
+        .unwrap_or_default()
 }
 
 /// Remove `path`; one already gone counts as removed.
@@ -851,6 +973,7 @@ mod tests {
                 level: RuleLevel::MustNot,
                 statement: statement.to_string(),
             }],
+            policy_ids: None,
             doc: None,
         }
     }
@@ -893,6 +1016,34 @@ mod tests {
             fingerprint(&src),
             fingerprint(&source("Use Postgres", "Add a cache."))
         );
+    }
+
+    #[test]
+    fn a_rule_file_prints_stored_policy_ids_and_numbers_them_without() {
+        let mut src = source("Use Postgres", "Add a second database.");
+        src.policies.push(Policy {
+            level: RuleLevel::Must,
+            statement: "Back up nightly.".to_string(),
+        });
+        let ids = |text: &str| -> Vec<String> {
+            let path = PathBuf::from(RULES_DIR).join("r.md");
+            let doc = parse_rule_document(&path, text).unwrap();
+            doc.rules.iter().map(|rule| rule.id.clone()).collect()
+        };
+        let numbered = render_rule_file(&src, None).1;
+        assert_eq!(ids(&numbered), ["R-0B6F7E2A-001", "R-0B6F7E2A-002"]);
+        // Stored IDs print as they are, whatever the decision's own id.
+        let stored = RuleSource {
+            policy_ids: Some(vec!["R-LM-001".to_string(), "R-AAAAAAAA-007".to_string()]),
+            ..src.clone()
+        };
+        let text = render_rule_file(&stored, None).1;
+        assert_eq!(ids(&text), ["R-LM-001", "R-AAAAAAAA-007"]);
+        assert!(
+            text.contains("- **R-AAAAAAAA-007** MUST: Back up nightly.\n"),
+            "{text}"
+        );
+        assert_ne!(fingerprint(&src), fingerprint(&stored));
     }
 
     #[test]
@@ -1089,7 +1240,7 @@ mod tests {
 
     fn run(root: &Path, record: &mut Record) -> Applied {
         let scan = scan_docs(root, TODAY);
-        let plan = plan_from_docs(root, &scan, &on_disk(root), record);
+        let plan = plan_from_docs(root, &scan, &on_disk(root), record, false);
         let (applied, set, drop) = apply(root, plan);
         record.apply_edits(&set, &drop);
         applied
@@ -1372,7 +1523,13 @@ mod tests {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
         let active = source("Use Postgres", "Add a second database.");
-        let decisions = vec![(ID.to_string(), CloudRule::Governs(active.clone()))];
+        let decisions = vec![(
+            ID.to_string(),
+            CloudRule::Governs {
+                source: active.clone(),
+                merged: Vec::new(),
+            },
+        )];
         let (name, eight) = render_rule_file(&active, None);
         let four = four_hex_ids(&active, &eight);
         assert!(four.contains("**R-0B6F-001**") && eight.contains("**R-0B6F7E2A-001**"));
@@ -1393,14 +1550,14 @@ mod tests {
                 path: None,
             },
         );
-        let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record, true);
+        let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record, true, false);
         let (applied, set, drop) = apply(root, plan);
         record.apply_edits(&set, &drop);
         assert!(applied.rewritten.is_empty(), "{applied:?}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), sync_text);
         assert_eq!(record.rules[ID].fingerprint, fingerprint(&active));
         assert!(
-            plan_from_cloud(root, &decisions, &on_disk(root), &record, true)
+            plan_from_cloud(root, &decisions, &on_disk(root), &record, true, false)
                 .changes
                 .is_empty()
         );
@@ -1409,13 +1566,13 @@ mod tests {
         // (a fresh clone): renamed once.
         std::fs::write(&path, &four).unwrap();
         let mut record = Record::default();
-        let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record, true);
+        let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record, true, false);
         let (applied, set, drop) = apply(root, plan);
         record.apply_edits(&set, &drop);
         assert_eq!(applied.rewritten.len(), 1);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), eight);
         assert!(
-            plan_from_cloud(root, &decisions, &on_disk(root), &record, true)
+            plan_from_cloud(root, &decisions, &on_disk(root), &record, true, false)
                 .changes
                 .is_empty()
         );
@@ -1427,13 +1584,19 @@ mod tests {
         let root = tmp.path();
         let mut bare = source("Use Postgres", "Add a second database.");
         bare.policies.clear();
-        let decisions = vec![(ID.to_string(), CloudRule::Governs(bare.clone()))];
+        let decisions = vec![(
+            ID.to_string(),
+            CloudRule::Governs {
+                source: bare.clone(),
+                merged: Vec::new(),
+            },
+        )];
         let (name, text) = render_rule_file(&bare, None);
         assert!(!text.contains("**R-"));
         write(root, &format!("{RULES_DIR}/{name}"), &text);
         let mut record = Record::default();
         for _ in 0..3 {
-            let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record, true);
+            let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record, true, false);
             let (applied, set, drop) = apply(root, plan);
             record.apply_edits(&set, &drop);
             assert!(applied.rewritten.is_empty(), "{applied:?}");
@@ -1447,7 +1610,13 @@ mod tests {
         let active = source("Use Postgres", "Add a second database.");
         let mut record = Record::default();
         let decisions = vec![
-            (ID.to_string(), CloudRule::Governs(active.clone())),
+            (
+                ID.to_string(),
+                CloudRule::Governs {
+                    source: active.clone(),
+                    merged: Vec::new(),
+                },
+            ),
             ("archived-1".to_string(), CloudRule::Retired),
         ];
         let archived_rule = write(
@@ -1455,7 +1624,7 @@ mod tests {
             ".actual/rules/archived.md",
             "---\nversion: 2\nmetadata:\n  actual:\n    adr_id: archived-1\n---\n# T\n",
         );
-        let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record, true);
+        let plan = plan_from_cloud(root, &decisions, &on_disk(root), &record, true, false);
         let (applied, set, drop) = apply(root, plan);
         record.apply_edits(&set, &drop);
         assert_eq!(applied.written.len(), 1);
@@ -1465,18 +1634,30 @@ mod tests {
 
         // Unchanged: nothing. Listed twice: once.
         let twice = vec![
-            (ID.to_string(), CloudRule::Governs(active.clone())),
-            (ID.to_string(), CloudRule::Governs(active.clone())),
+            (
+                ID.to_string(),
+                CloudRule::Governs {
+                    source: active.clone(),
+                    merged: Vec::new(),
+                },
+            ),
+            (
+                ID.to_string(),
+                CloudRule::Governs {
+                    source: active.clone(),
+                    merged: Vec::new(),
+                },
+            ),
         ];
-        let plan = plan_from_cloud(root, &twice, &on_disk(root), &record, true);
+        let plan = plan_from_cloud(root, &twice, &on_disk(root), &record, true, false);
         assert!(plan.changes.is_empty() && plan.set.is_empty());
 
         // Left out of a changed-since read, it only didn't change: it stays.
-        let plan = plan_from_cloud(root, &[], &on_disk(root), &record, false);
+        let plan = plan_from_cloud(root, &[], &on_disk(root), &record, false, false);
         assert_eq!(plan, Plan::default());
 
         // Gone from the list: the file the refresh wrote goes too.
-        let plan = plan_from_cloud(root, &[], &on_disk(root), &record, true);
+        let plan = plan_from_cloud(root, &[], &on_disk(root), &record, true, false);
         let (applied, set, drop) = apply(root, plan);
         record.apply_edits(&set, &drop);
         assert_eq!(applied.removed.len(), 1);
@@ -1493,7 +1674,7 @@ mod tests {
         // A file from the sync, which the record doesn't know: none is
         // written, removed or recorded.
         let mut record = Record::default();
-        let plan = plan_from_cloud(root, &pending(), &on_disk(root), &record, true);
+        let plan = plan_from_cloud(root, &pending(), &on_disk(root), &record, true, false);
         assert_eq!(plan, Plan::default());
         // One the refresh followed while its decision was active: still
         // listed, so it isn't gone either.
@@ -1505,14 +1686,14 @@ mod tests {
                 path: None,
             },
         );
-        let plan = plan_from_cloud(root, &pending(), &on_disk(root), &record, true);
+        let plan = plan_from_cloud(root, &pending(), &on_disk(root), &record, true, false);
         assert_eq!(plan, Plan::default());
         let (applied, ..) = apply(root, plan);
         assert_eq!(applied.changed(), 0);
         assert_eq!(std::fs::read_to_string(&rule).unwrap(), synced);
         // With no rule file, none is written.
         std::fs::remove_file(&rule).unwrap();
-        let plan = plan_from_cloud(root, &pending(), &on_disk(root), &record, true);
+        let plan = plan_from_cloud(root, &pending(), &on_disk(root), &record, true, false);
         assert!(plan.changes.is_empty(), "{:?}", plan.changes);
     }
 
@@ -1534,10 +1715,17 @@ mod tests {
         );
         let plan = plan_from_cloud(
             root,
-            &[(ID.to_string(), CloudRule::Governs(active.clone()))],
+            &[(
+                ID.to_string(),
+                CloudRule::Governs {
+                    source: active.clone(),
+                    merged: Vec::new(),
+                },
+            )],
             &on_disk(root),
             &record,
             true,
+            false,
         );
         assert!(plan.changes.is_empty(), "{:?}", plan.changes);
         assert_eq!(plan.set[ID].origin, Origin::ActualAi);
@@ -1557,10 +1745,17 @@ mod tests {
         std::fs::write(root.join(RULES_DIR), "").unwrap();
         let plan = plan_from_cloud(
             root,
-            &[(ID.to_string(), CloudRule::Governs(source("T", "Do it.")))],
+            &[(
+                ID.to_string(),
+                CloudRule::Governs {
+                    source: source("T", "Do it."),
+                    merged: Vec::new(),
+                },
+            )],
             &BTreeMap::new(),
             &Record::default(),
             true,
+            false,
         );
         let (applied, set, drop) = apply(root, plan);
         assert_eq!(applied.problems.len(), 1, "{applied:?}");
@@ -1608,7 +1803,13 @@ mod tests {
         // Written while signed in; signed out, with no file under docs/adr/.
         let mut record = Record::default();
         record.rules.insert(ID.to_string(), entry(Origin::ActualAi));
-        let plan = plan_from_docs(root, &scan_docs(root, TODAY), &on_disk(root), &record);
+        let plan = plan_from_docs(
+            root,
+            &scan_docs(root, TODAY),
+            &on_disk(root),
+            &record,
+            false,
+        );
         assert!(
             plan.changes.is_empty() && plan.drop.is_empty(),
             "{:?}",
@@ -1616,7 +1817,7 @@ mod tests {
         );
         // Written from docs/adr/; signed in, with Actual AI listing nothing.
         record.rules.insert(ID.to_string(), entry(Origin::DocsAdr));
-        let plan = plan_from_cloud(root, &[], &on_disk(root), &record, true);
+        let plan = plan_from_cloud(root, &[], &on_disk(root), &record, true, false);
         assert!(
             plan.changes.is_empty() && plan.drop.is_empty(),
             "{:?}",

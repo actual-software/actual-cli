@@ -188,6 +188,11 @@ pub struct LoopState {
     /// The latest judge's bounded, display-safe explanation per blocking rule.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub reasons: BTreeMap<String, String>,
+    /// The latest round denied a diff its turn hadn't changed since it
+    /// started, so the agent was told the conflicts weren't its own. Reset
+    /// every judged round.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub denied_unchanged: bool,
 }
 
 /// Where a conflict is: a changed file and the new-side line the judge's
@@ -409,6 +414,7 @@ impl LoopState {
     /// outcome, where nothing was judged.
     pub fn begin_round(&mut self) {
         self.rounds += 1;
+        self.denied_unchanged = false;
         self.blocking.clear();
         self.locations.clear();
         self.reasons.clear();

@@ -38,6 +38,9 @@ use sha2::{Digest, Sha256};
 
 use crate::rules::scope::index::{ScopeIndex, INDEX_FORMAT_VERSION};
 
+/// Set to `off`, nothing is written to the cache; it is still read.
+pub const OFF_SWITCH: &str = "ACTUAL_SCOPE_CACHE";
+
 /// Subdirectory of the config directory holding cached indexes.
 pub const CACHE_DIR_NAME: &str = "scope-index";
 
@@ -89,6 +92,9 @@ pub fn load(rules_dir: &Path, root: &Path, content_digest: &str) -> Option<Scope
 /// Write `index` to the cache. Best-effort: failure is silent, and costs only a
 /// rebuild next time.
 pub fn store(rules_dir: &Path, root: &Path, index: &ScopeIndex) {
+    if std::env::var(OFF_SWITCH).is_ok_and(|value| value.trim().eq_ignore_ascii_case("off")) {
+        return;
+    }
     let Some(path) = cache_path(rules_dir, root) else {
         return;
     };

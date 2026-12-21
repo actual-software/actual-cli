@@ -26,13 +26,13 @@ use crate::adr::files::{self, split_header, write_atomic, DecisionFile, DECISION
 use crate::adr::header::{description_for, render_header, AdrHeader, REPOSITORY_ROOT};
 use crate::adr::names::decision_doc_file_name;
 use crate::adr::refresh::{
-    fingerprint, in_drafts, is_decision_candidate, policy_rule_id, read_normalized, relative,
-    Applied, RuleSource,
+    fingerprint, in_drafts, is_decision_candidate, read_normalized, relative, Applied, RuleSource,
 };
+use crate::adr::rule_body::policy_rule_id;
 use crate::adr::save_check::check_document;
 use crate::adr::workflow::DecisionEdit;
 use crate::api::adr_types::{
-    Decision, DecisionList, DecisionPolicy, DecisionScope, DecisionState, LifecycleAction,
+    Decision, DecisionList, DecisionPolicy, DecisionScope, DecisionState, LifecycleAction, WebLevel,
 };
 use crate::cli::args::{AdrAction, AdrIdArgs, AdrListArgs, AdrShowArgs, AdrUpdateArgs};
 use crate::cli::commands::sync::resolve_cwd;
@@ -193,8 +193,9 @@ fn view(file: &DecisionFile) -> Decision {
             .enumerate()
             .map(|(i, policy)| DecisionPolicy {
                 id: policy_rule_id(id, i + 1),
-                level: policy.level,
+                level: WebLevel::Level(policy.level),
                 statement: policy.statement.clone(),
+                policy_id: None,
             })
             .collect(),
         scope: Some(DecisionScope {
@@ -203,6 +204,8 @@ fn view(file: &DecisionFile) -> Decision {
         }),
         category: None,
         base_adr_id: None,
+        open_version_id: None,
+        merged_ids: Vec::new(),
     }
 }
 
@@ -220,6 +223,24 @@ struct FileDecisionList {
     decisions: Vec<FileDecision>,
     total: u64,
     next_offset: Option<u64>,
+}
+
+/// Every decision file under `docs/adr/` in the checkout at `root`, as
+/// `list --json` shows each one, leaving out `docs/adr/drafts/` as `list`
+/// does. Not paged: `actual mcp`'s `adr_list` returns them all.
+pub(super) fn file_decisions(root: &Path) -> Vec<serde_json::Value> {
+    files::discover(root)
+        .decisions
+        .iter()
+        .filter(|file| !in_drafts(Path::new(&relative(root, &file.path))))
+        .map(|file| {
+            serde_json::to_value(FileDecision {
+                decision: view(file),
+                file: relative(root, &file.path),
+            })
+            .unwrap_or_default()
+        })
+        .collect()
 }
 
 fn run_list(args: &AdrListArgs, root: &Path) -> Result<String, ActualError> {
@@ -337,6 +358,7 @@ fn rule_source(root: &Path, file: &DecisionFile, doc: &ContextFile) -> RuleSourc
         scope_root: meta.root.unwrap_or_else(|| REPOSITORY_ROOT.to_string()),
         scope_paths: meta.paths,
         policies: doc.policies.clone(),
+        policy_ids: None,
         doc: Some(discovery::relative(root, &file.path)),
     }
 }

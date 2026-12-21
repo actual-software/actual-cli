@@ -18,8 +18,9 @@ use crate::api::adr_types::{
     Decision, DecisionFields, DecisionList, DecisionPolicy, DecisionScope, DecisionState,
     DecisionWrite, DecisionsResponse, GroupContent, GroupPoliciesInput, GroupPoliciesSaveRequest,
     GroupPolicyAdd, GroupPolicyEdit, GroupPolicyRef, GroupUpdateRequest, LifecycleAction,
-    PolicyRuleEdit, WebDecision, WebPolicyRule, WebScope,
+    PolicyRuleEdit, WebDecision, WebLevel, WebPolicyRule, WebScope,
 };
+use crate::error::{sanitize_server_text, ActualError};
 use crate::rules::types::RuleLevel;
 
 /// A decision from the list read, with the web app's list it is in.
@@ -73,8 +74,9 @@ pub fn view(listed: &Listed) -> Decision {
     let policies = if decision.policy_rules.is_empty() {
         let unleveled = |(index, statement): (usize, &String)| DecisionPolicy {
             id: format!("{}:unleveled-{index}", decision.id),
-            level: RuleLevel::Must,
+            level: WebLevel::Level(RuleLevel::Must),
             statement: statement.clone(),
+            policy_id: None,
         };
         decision
             .policies
@@ -87,6 +89,7 @@ pub fn view(listed: &Listed) -> Decision {
             id: policy_id(rule),
             level: rule.level,
             statement: rule.statement.clone(),
+            policy_id: rule.policy_id.clone(),
         };
         decision.policy_rules.iter().map(leveled).collect()
     };
@@ -112,7 +115,35 @@ pub fn view(listed: &Listed) -> Decision {
         }),
         category: decision.category.clone(),
         base_adr_id: decision.base_adr_id.clone(),
+        open_version_id: decision.open_version_id.clone(),
+        merged_ids: merged_ids(decision),
     }
+}
+
+/// The ids of the rows merged into `decision` that a rule file may still
+/// name, other than its own: its members and the rows its policies came
+/// from. None unless every policy carries its stored ID, which only an API
+/// that keeps one row per rule sends, so the one rule file keeps every ID.
+fn merged_ids(decision: &WebDecision) -> Vec<String> {
+    let stored = !decision.policy_rules.is_empty()
+        && decision
+            .policy_rules
+            .iter()
+            .all(|rule| rule.policy_id.is_some());
+    if !stored {
+        return Vec::new();
+    }
+    let mut ids: Vec<String> = Vec::new();
+    let rows = decision
+        .member_adr_ids
+        .iter()
+        .chain(decision.policy_rules.iter().map(|rule| &rule.adr_id));
+    for id in rows {
+        if *id != decision.id && !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    ids
 }
 
 /// `limit` decisions from `offset`, with the total and the next page's
@@ -132,16 +163,57 @@ pub fn page(decisions: Vec<Decision>, limit: u32, offset: u64) -> DecisionList {
     }
 }
 
-/// The decision whose id is `id`, else the AI-grouped one holding a row with
-/// that id.
+/// The decision whose id is `id`, else the one holding a row or an earlier
+/// version with that id (an accepted rule keeps the IDs it had while it was
+/// suggested), or whose rule ID it is.
 pub fn find<'a>(rows: &'a [Listed], id: &str) -> Option<&'a Listed> {
     rows.iter().find(|row| row.decision.id == id).or_else(|| {
         rows.iter().find(|row| {
-            row.decision
-                .member_adr_ids
-                .iter()
-                .any(|member| member == id)
+            row.decision.rule_id.as_deref() == Some(id)
+                || row
+                    .decision
+                    .member_adr_ids
+                    .iter()
+                    .any(|member| member == id)
         })
+    })
+}
+
+/// Whether the read came from an API that keeps one row per rule, whose
+/// accept and reject take a change's ID and refuse a change that isn't the
+/// one waiting for review.
+pub fn keeps_versions(rows: &[Listed]) -> bool {
+    rows.iter().any(|row| {
+        let decision = &row.decision;
+        decision.rule_id.is_some()
+            || decision.open_version_id.is_some()
+            || decision
+                .policy_rules
+                .iter()
+                .any(|rule| rule.policy_id.is_some())
+    })
+}
+
+/// Why an accept or reject (`verb`) of `id`, found as `listed`, isn't sent:
+/// the decision has a change waiting for review and `id` isn't that change.
+/// A rule ID is refused because the change may have been updated since it
+/// was read, so the review names the change; an earlier change's ID is
+/// refused as Actual AI refuses it.
+pub fn review_refusal(listed: &Listed, id: &str, verb: &'static str) -> Option<ActualError> {
+    let decision = &listed.decision;
+    let open = decision.open_version_id.as_deref()?;
+    if open == id {
+        return None;
+    }
+    let rule = decision.id == id || decision.rule_id.as_deref() == Some(id);
+    let (id, open) = (sanitize_server_text(id), sanitize_server_text(open));
+    Some(if rule {
+        ActualError::AdrNotAllowed(format!(
+            "{id} is a rule with a change waiting for review, and {verb} takes the change's ID: \
+             review it with `actual adr show {open}`, then run `actual adr {verb} {open}`."
+        ))
+    } else {
+        ActualError::AdrVersionChanged { open, action: verb }
     })
 }
 
@@ -184,9 +256,15 @@ pub fn lifecycle_write(
         route,
         body: json!({ "organization_id": org_id, "adr_id": row_id(decision) }),
     };
+    // The change waiting for review, by the ID Actual AI gave it, so a change
+    // updated since the read is refused rather than accepted.
+    let suggestion_id = decision
+        .open_version_id
+        .as_deref()
+        .unwrap_or(row_id(decision));
     let suggestion = |route| DecisionWrite {
         route,
-        body: json!({ "organization_id": org_id, "suggestion_id": row_id(decision) }),
+        body: json!({ "organization_id": org_id, "suggestion_id": suggestion_id }),
     };
     let group_action = |action: &str| DecisionWrite {
         route: "adr-group-action",
@@ -249,6 +327,24 @@ pub fn lifecycle_write(
     }
 }
 
+/// The accept or reject of change `version_id`, a change the read doesn't
+/// hold, sent as it is so Actual AI decides whether it's still the one
+/// waiting for review.
+pub fn version_review_write(
+    version_id: &str,
+    action: LifecycleAction,
+    org_id: &str,
+) -> DecisionWrite {
+    DecisionWrite {
+        route: if action == LifecycleAction::Reject {
+            "adr-reject"
+        } else {
+            "adr-accept"
+        },
+        body: json!({ "organization_id": org_id, "suggestion_id": version_id }),
+    }
+}
+
 /// The write that publishes the draft whose row is `adr_id`.
 pub fn publish_write(adr_id: &str, org_id: &str) -> DecisionWrite {
     DecisionWrite {
@@ -304,11 +400,18 @@ pub struct DecisionEdit {
 struct NextPolicy<'a> {
     rule: Option<&'a WebPolicyRule>,
     statement: String,
-    level: RuleLevel,
+    /// `None` for a waiver, which keeps its level.
+    level: Option<RuleLevel>,
 }
 
 fn not_a_policy(id: &str) -> String {
     format!("Policy {id} is not a policy of this decision.")
+}
+
+fn waiver_level(id: &str) -> String {
+    format!(
+        "Policy {id} switches off another decision's policy here, so it has no level to change. Change it in Actual AI."
+    )
 }
 
 /// The policy list `edit` leaves, from the decision's `rules`.
@@ -327,11 +430,15 @@ fn next_policies<'a>(
         .map(|rule| NextPolicy {
             rule: Some(rule),
             statement: rule.statement.clone(),
-            level: rule.level,
+            level: rule.level.picked(),
         })
         .collect();
     for change in &edit.levels {
-        next[position(&change.id)?].level = change.level;
+        let entry = &mut next[position(&change.id)?];
+        if entry.level.is_none() {
+            return Err(waiver_level(&change.id));
+        }
+        entry.level = Some(change.level);
     }
     if let Some(policies) = &edit.policies {
         let mut seen = HashSet::new();
@@ -341,6 +448,9 @@ fn next_policies<'a>(
                 None => None,
                 Some(id) => {
                     let rule = &rules[position(id)?];
+                    if rule.level == WebLevel::Waived {
+                        return Err(waiver_level(id));
+                    }
                     if !seen.insert(id.as_str()) {
                         return Err(format!("Policy {id} is listed twice."));
                     }
@@ -350,7 +460,7 @@ fn next_policies<'a>(
             next.push(NextPolicy {
                 rule,
                 statement: js_trim(&policy.statement).to_string(),
-                level: policy.level,
+                level: Some(policy.level),
             });
         }
     }
@@ -438,12 +548,15 @@ pub fn edit_write(
                 policy_rule_id: rule.id.clone(),
             })
             .collect();
+        // A new policy always has the level the edit gave it.
         let adds = next
             .iter()
             .filter(|entry| entry.rule.is_none())
-            .map(|entry| GroupPolicyAdd {
-                statement: entry.statement.clone(),
-                level: entry.level,
+            .filter_map(|entry| {
+                Some(GroupPolicyAdd {
+                    statement: entry.statement.clone(),
+                    level: entry.level?,
+                })
             })
             .collect();
         let request = GroupPoliciesSaveRequest {
@@ -465,8 +578,15 @@ pub fn edit_write(
                 adr_id: entry.rule.map_or(member, |rule| &rule.adr_id).to_string(),
                 statement: entry.statement.clone(),
                 level: entry.level,
+                policy_id: entry.rule.and_then(|rule| rule.policy_id.clone()),
             })
             .collect();
+        // The order read, when every policy carries its stored ID: the server
+        // refuses the save if someone reordered them in between.
+        let policy_order = rules
+            .iter()
+            .map(|rule| rule.policy_id.clone())
+            .collect::<Option<Vec<String>>>();
         let request = GroupUpdateRequest {
             organization_id: org_id.to_string(),
             group_id: decision
@@ -476,7 +596,9 @@ pub fn edit_write(
             content: GroupContent {
                 fields,
                 policy_rules,
+                current_version_no: decision.current_version_no,
             },
+            policy_order,
         };
         ("adr-group-update", serde_json::to_value(request))
     };
@@ -502,8 +624,9 @@ mod tests {
         WebPolicyRule {
             id: id.to_string(),
             adr_id: adr_id.to_string(),
-            level,
+            level: WebLevel::Level(level),
             statement: statement.to_string(),
+            policy_id: None,
         }
     }
 
@@ -621,7 +744,10 @@ mod tests {
         assert_eq!(decision.status, "accepted");
         assert_eq!(decision.repo_unique_id.as_deref(), Some("repo"));
         assert_eq!(decision.policies[1].id, format!("{ROW}:r2"));
-        assert_eq!(decision.policies[1].level, RuleLevel::Should);
+        assert_eq!(
+            decision.policies[1].level,
+            WebLevel::Level(RuleLevel::Should)
+        );
         assert_eq!(decision.scope.unwrap().paths, ["src/**"]);
 
         let grouped = view(&listed_as(group("suggested"), DecisionState::Suggested));
@@ -642,7 +768,7 @@ mod tests {
             ("single", "Untitled")
         );
         assert_eq!(bare.policies[0].id, "d:unleveled-0");
-        assert_eq!(bare.policies[0].level, RuleLevel::Must);
+        assert_eq!(bare.policies[0].level, WebLevel::Level(RuleLevel::Must));
         assert_eq!(bare.scope, None);
     }
 
@@ -904,6 +1030,90 @@ mod tests {
                 {"adrId": ROW, "statement": "Back up nightly.", "level": "SHOULD"}
             ])
         );
+    }
+
+    #[test]
+    fn an_edit_of_a_rule_with_stored_ids_names_its_base_and_the_order_it_read() {
+        let mut stored = single("accepted");
+        stored.current_version_no = Some(4);
+        stored.policy_rules[0].policy_id = Some("R-LM-001".to_string());
+        stored.policy_rules[1].policy_id = Some("R-0B6F2A1E-007".to_string());
+        let edit = DecisionEdit {
+            policies: Some(vec![
+                PolicyEdit {
+                    id: None,
+                    level: RuleLevel::Should,
+                    statement: "Back up nightly.".to_string(),
+                },
+                PolicyEdit {
+                    id: Some(format!("{ROW}:r2")),
+                    level: RuleLevel::Must,
+                    statement: "Use schemas.".to_string(),
+                },
+            ]),
+            ..DecisionEdit::default()
+        };
+        let sent = edit_of(stored, &edit);
+        assert_eq!(sent.route, "adr-group-update");
+        assert_eq!(sent.body["content"]["currentVersionNo"], 4);
+        assert_eq!(
+            sent.body["content"]["policyRules"],
+            json!([
+                {"adrId": ROW, "statement": "Back up nightly.", "level": "SHOULD"},
+                {"adrId": ROW, "statement": "Use schemas.", "level": "MUST", "policyId": "R-0B6F2A1E-007"}
+            ])
+        );
+        // The order as read, not as edited: it is the server's check that no
+        // one reordered in between.
+        assert_eq!(
+            sent.body["policy_order"],
+            json!(["R-LM-001", "R-0B6F2A1E-007"])
+        );
+
+        // A rule only some of whose policies carry a stored ID sends no order.
+        let mut partial = single("accepted");
+        partial.policy_rules[1].policy_id = Some("R-0B6F2A1E-007".to_string());
+        let sent = edit_of(partial, &DecisionEdit::default());
+        assert!(sent.body.get("policy_order").is_none(), "{}", sent.body);
+        assert!(sent.body["content"].get("currentVersionNo").is_none());
+    }
+
+    #[test]
+    fn a_waiver_is_read_kept_without_a_level_on_save_and_its_level_never_changes() {
+        // As the decisions read sends a waiver: a level nobody picks.
+        let mut decision = single("accepted");
+        decision.policy_rules[1] = serde_json::from_value(json!({
+            "id": "R-0B6F2A1E-002", "adrId": ROW, "policyId": "R-0B6F2A1E-002",
+            "level": "WAIVED", "statement": "Services may share the audit schema."
+        }))
+        .unwrap();
+        decision.policy_rules[0].policy_id = Some("R-0B6F2A1E-001".to_string());
+        let shown = view(&listed_as(decision.clone(), DecisionState::Active));
+        assert_eq!(shown.policies[1].level.as_str(), "WAIVED");
+
+        let edit = DecisionEdit {
+            title: Some("Use Postgres everywhere".to_string()),
+            ..DecisionEdit::default()
+        };
+        let sent = edit_of(decision.clone(), &edit);
+        assert_eq!(
+            sent.body["content"]["policyRules"][1],
+            json!({"adrId": ROW, "statement": "Services may share the audit schema.", "policyId": "R-0B6F2A1E-002"})
+        );
+        assert_eq!(
+            sent.body["policy_order"],
+            json!(["R-0B6F2A1E-001", "R-0B6F2A1E-002"])
+        );
+
+        let relevel = DecisionEdit {
+            levels: vec![LevelEdit {
+                id: format!("{ROW}:R-0B6F2A1E-002"),
+                level: RuleLevel::Must,
+            }],
+            ..DecisionEdit::default()
+        };
+        let refused = edit_write(&listed_as(decision, DecisionState::Active), &relevel, ORG);
+        assert!(refused.unwrap_err().contains("has no level to change"));
     }
 
     #[test]
