@@ -2199,6 +2199,8 @@ fn record_override_prompt(
     prompt: &str,
 ) -> Option<String> {
     let session_id = session_id.to_string();
+    // Only the override events read it.
+    #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
     let root = root.to_path_buf();
     let rules_dir = rules_dir.to_path_buf();
     let parsed = parse_override_prompt(prompt)?;
