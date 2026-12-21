@@ -900,6 +900,78 @@ fn test_plan_check_direct_mode_errors_when_stdin_exceeds_the_size_limit() {
         .stderr(predicate::str::contains("exceeds"));
 }
 
+/// `--json` carries the context estimate for the files the plan names, and
+/// `--context-window` adds `over_window` there and a split line to the panel,
+/// without changing the exit code. No rules and no runner: the estimate needs
+/// neither.
+#[test]
+fn test_plan_check_reports_the_context_estimate_and_flags_a_small_window() {
+    let repo = tempfile::tempdir().unwrap();
+    let billing = repo.path().join("services/billing");
+    std::fs::create_dir_all(&billing).unwrap();
+    std::fs::write(billing.join("invoice.rs"), "x".repeat(2620)).unwrap();
+    let plan = "Change services/billing/invoice.rs and services/billing/missing.rs.";
+    let config = tempfile::tempdir().unwrap();
+    let run = |extra: &[&str]| {
+        let mut command = cmd();
+        command
+            .args(["plan-check", "--repo", repo.path().to_str().unwrap()])
+            .args(extra)
+            .arg(plan)
+            .env("ACTUAL_CONFIG_DIR", config.path())
+            .env_remove("ACTUAL_CONFIG");
+        command.assert().success()
+    };
+
+    let output = run(&["--json"]).get_output().stdout.clone();
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let estimate = &report["context_estimate"];
+    assert_eq!(estimate["files"], 1);
+    assert_eq!(estimate["missing_files"], 1);
+    assert_eq!(estimate["file_chars"], 2620);
+    assert_eq!(estimate["estimated_tokens"], 1000);
+    assert_eq!(estimate["by_folder"][0]["folder"], "services/billing");
+    assert_eq!(estimate["partial"], false);
+    assert!(estimate.get("over_window").is_none());
+
+    let output = run(&["--json", "--context-window", "1000"])
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["context_estimate"]["over_window"], true);
+
+    run(&["--context-window", "1000"]).stdout(predicate::str::contains(
+        "Consider splitting it at services/billing (about 1.0k).",
+    ));
+    run(&["--context-window", "200000"]).stdout(predicate::str::contains("Context:").not());
+    run(&[]).stdout(predicate::str::contains("Context:").not());
+}
+
+/// `--context-window` belongs to direct mode's panel and `--json`: clap
+/// refuses it beside either hook or `--selection-only`.
+#[test]
+fn test_plan_check_refuses_context_window_outside_direct_mode() {
+    let repo = tempfile::tempdir().unwrap();
+    for mode in ["--claude-hook", "--codex-hook", "--selection-only"] {
+        cmd()
+            .args([
+                "plan-check",
+                "--repo",
+                repo.path().to_str().unwrap(),
+                "--context-window",
+                "1000",
+                mode,
+                "Add a caching layer.",
+            ])
+            .write_stdin("")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--context-window"))
+            .stderr(predicate::str::contains("cannot be used with"));
+    }
+}
+
 // ── plan-check: the real telemetry dispatcher, driven to a verdict ────────
 //
 // `dispatch_governance_events` (in `cli::commands::check_engine`) is `cfg(all(feature = "telemetry",
@@ -1069,6 +1141,48 @@ fn test_plan_check_verdict_survives_a_refused_telemetry_endpoint() {
         ));
 
     assert!(fixture.config_dir.path().join("telemetry-id").is_file());
+}
+
+/// A plan the judge finds in conflict still exits 1 when its estimate passes
+/// `--context-window`, with the same verdict as without the flag: the split
+/// line is printed beside the verdict, never instead of it.
+#[cfg(unix)]
+#[test]
+fn test_plan_check_context_window_never_changes_a_conflicting_verdict() {
+    let fixture = GovernedPlanCheck::new("http://127.0.0.1:1");
+    fixture.judge_finds_r_a_001_violated();
+    let oauth = fixture.repo.path().join("services/auth/oauth");
+    std::fs::create_dir_all(&oauth).unwrap();
+    std::fs::write(oauth.join("token.ts"), "x".repeat(26_200)).unwrap();
+
+    let without = fixture
+        .cmd()
+        .arg("in services/auth/oauth/token.ts")
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let with = fixture
+        .cmd()
+        .args([
+            "in services/auth/oauth/token.ts",
+            "--context-window",
+            "1000",
+        ])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "Consider splitting it at services/auth/oauth",
+        ))
+        .get_output()
+        .stdout
+        .clone();
+    let without = String::from_utf8(without).unwrap();
+    let with = String::from_utf8(with).unwrap();
+    assert!(without.contains("R-A-001"), "{without}");
+    assert!(!without.contains("Context:"), "{without}");
+    assert!(with.starts_with(without.trim_end()), "{with}");
 }
 
 /// An endpoint that takes every connection and never answers, keeping the

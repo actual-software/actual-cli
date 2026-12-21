@@ -2177,6 +2177,20 @@ pub struct PlanCheckArgs {
         value_parser = parse_max_rounds
     )]
     pub max_rounds: u32,
+
+    /// The agent's context window, in tokens. When the files the plan names
+    /// and the rules that govern them come to more than half of it, by an
+    /// estimate from their character counts, the panel adds a line naming
+    /// the largest folders as places to split the plan, and `--json`'s
+    /// `context_estimate` adds `"over_window": true`. Never changes the
+    /// verdict or the exit code. Direct mode only.
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        conflicts_with_all = ["claude_hook", "codex_hook", "selection_only"],
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub context_window: Option<u64>,
 }
 
 /// Default for [`PlanCheckArgs::max_rounds`].

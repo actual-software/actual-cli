@@ -4497,6 +4497,7 @@ pub(crate) mod tests {
             strict: false,
             rebuild: false,
             max_rounds: DEFAULT_MAX_ROUNDS,
+            context_window: None,
         }
     }
 
@@ -5393,6 +5394,7 @@ pub(crate) mod tests {
             strict: false,
             rebuild: true,
             max_rounds: 3,
+            context_window: None,
         };
         let claude = args.check_knobs().for_host(HookHost::Claude);
         assert_eq!(claude.default_runners, rules_rank::DEFAULT_RUNNERS);

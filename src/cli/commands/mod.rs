@@ -27,6 +27,7 @@ mod codex_rollout;
 #[deny(clippy::print_stdout)]
 pub mod config;
 mod conflict_copy;
+mod context_estimate;
 pub mod create_token;
 pub mod doctor;
 pub mod enforcement_log;
