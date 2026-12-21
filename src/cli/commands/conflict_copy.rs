@@ -37,6 +37,9 @@ const QUOTE_MAX: usize = 240;
 /// many more there are, so its choices stay on screen.
 const DIALOG_MAX_DECISIONS: usize = 3;
 const DIALOG_MAX_RULES: usize = 6;
+/// Longest dialog question. Claude Code refuses a question of more than about
+/// 2,000 characters and shows no dialog at all.
+const DIALOG_QUESTION_MAX: usize = 1800;
 
 /// `text` on one line, without control characters, at most `max` characters
 /// (an ellipsis marks a cut).
@@ -432,13 +435,14 @@ fn headline(kind: ArtifactKind, groups: &[Vec<&Conflict>]) -> String {
     };
     let object = match groups {
         [one] => format!("an architecture decision: {}", decision_name(one)),
+        _ if earlier => format!("{} architecture decisions", groups.len()),
         _ => format!("{} architecture decisions:", groups.len()),
     };
     let tail = if earlier {
         if groups.len() == 1 {
             ". This turn didn't change it."
         } else {
-            " This turn didn't change them."
+            ". This turn didn't change them."
         }
     } else if groups.len() == 1 {
         "."
@@ -513,13 +517,33 @@ pub(super) fn body(kind: ArtifactKind, conflicts: &[Conflict]) -> String {
 /// The question the plugin's dialog asks: the decisions and rules, where, a
 /// link and a one-line explanation, and "What should happen?". Never the quoted
 /// code. At most [`DIALOG_MAX_DECISIONS`] decisions and
-/// [`DIALOG_MAX_RULES`] rules, then how many more.
+/// [`DIALOG_MAX_RULES`] rules, then how many more, and at most
+/// [`DIALOG_QUESTION_MAX`] characters: the explanations go first, then rules
+/// from the end.
 pub(super) fn dialog_question(kind: ArtifactKind, conflicts: &[Conflict]) -> String {
+    let mut question = dialog_question_with(kind, conflicts, true, DIALOG_MAX_RULES);
+    let mut max_rules = DIALOG_MAX_RULES;
+    while question.chars().count() > DIALOG_QUESTION_MAX {
+        question = dialog_question_with(kind, conflicts, false, max_rules);
+        if max_rules == 1 {
+            break;
+        }
+        max_rules -= 1;
+    }
+    question
+}
+
+fn dialog_question_with(
+    kind: ArtifactKind,
+    conflicts: &[Conflict],
+    reasons: bool,
+    max_rules: usize,
+) -> String {
     let groups = by_decision(conflicts);
     let mut lines = vec![headline(kind, &groups)];
     let mut shown = 0;
     for group in groups.iter().take(DIALOG_MAX_DECISIONS) {
-        if shown == DIALOG_MAX_RULES {
+        if shown == max_rules {
             break;
         }
         let indent = if groups.len() == 1 {
@@ -528,7 +552,7 @@ pub(super) fn dialog_question(kind: ArtifactKind, conflicts: &[Conflict]) -> Str
             lines.push(decision_name(group));
             "  "
         };
-        for conflict in group.iter().take(DIALOG_MAX_RULES - shown) {
+        for conflict in group.iter().take(max_rules - shown) {
             let at = conflict
                 .location
                 .as_ref()
@@ -539,7 +563,7 @@ pub(super) fn dialog_question(kind: ArtifactKind, conflicts: &[Conflict]) -> Str
                 rule_line(conflict, DIALOG_STATEMENT_MAX)
             ));
             let reason = display_whole(&conflict.reason);
-            if !reason.is_empty() {
+            if reasons && !reason.is_empty() {
                 lines.push(format!("{indent}    Why: {reason}"));
             }
             shown += 1;
@@ -673,50 +697,67 @@ pub(super) fn not_checked(kind: ArtifactKind, host: HookHost, cause: &NotChecked
     format!("Actual couldn't check {what} against your ADRs: {why}. Nothing was blocked. {step}")
 }
 
-/// What the user reads when the round limit lets a turn end over conflicts:
-/// what is still broken, and how to fix or keep it.
+/// What the user reads when a turn ends over conflicts without the agent
+/// being sent back: how to keep or fix them first, so a host that cuts the
+/// text short still shows it, then why the agent wasn't sent back, then what
+/// is still broken, one line per place. `tries` is the round limit that let
+/// it through, or `None` when an earlier turn left the conflicts and this
+/// one, already told, didn't change them.
 pub(super) fn let_through(
     kind: ArtifactKind,
     host: HookHost,
     conflicts: &[Conflict],
-    tries: u32,
+    tries: Option<u32>,
+    session_id: &str,
 ) -> String {
-    let mut lines: Vec<String> = by_decision(conflicts)
-        .iter()
-        .map(|group| {
-            let mut places: Vec<String> = group
-                .iter()
-                .filter_map(|c| c.location.as_ref().map(place))
-                .collect();
-            places.dedup();
-            let at = match (kind, places.is_empty()) {
-                (ArtifactKind::Plan, _) => " in the plan".to_string(),
-                (ArtifactKind::Diff, true) => String::new(),
-                (ArtifactKind::Diff, false) => format!(" in {}", places.join(", ")),
-            };
-            format!("{} is still broken{at}.", decision_name(group))
-        })
-        .collect();
     let it = if conflicts.len() == 1 { "it" } else { "them" };
     let ids: Vec<String> = conflicts
         .iter()
         .map(|c| display(&c.rule_id, TITLE_MAX))
         .collect();
-    lines.push(match host {
+    let mut lines = vec![match host {
+        // Also the neutral answer, which any agent shows.
         HookHost::Claude => format!(
-            "Actual stopped blocking {it} after {}. Ask Claude to fix {it}, or keep {it} by \
-             running `actual check-override` in a terminal.",
+            "Keep what's still broken by running `actual check-override --session {session_id}` \
+             in a terminal, in this repository, or ask your agent to fix it."
+        ),
+        HookHost::Codex => format!(
+            "Keep what's still broken: reply `actual override {} accepted`. Or ask Codex to fix it.",
+            if ids.len() == 1 { ids[0].as_str() } else { "all" }
+        ),
+    }];
+    lines.push(match tries {
+        Some(tries) => format!(
+            "Actual stopped blocking {it} after {}.",
             plural(tries as usize, "try", "tries")
         ),
-        HookHost::Codex => {
-            format!(
-            "Actual stopped blocking {it} after {}. Ask Codex to fix {it}, or keep {it}: reply \
-             `actual override {} accepted`.",
-            plural(tries as usize, "try", "tries"),
-            if ids.len() == 1 { ids[0].as_str() } else { "all" }
-        )
+        None => {
+            format!("This turn didn't change {it}, so Actual didn't send your agent back again.")
         }
     });
+    // Decisions broken at the same places share one line.
+    let mut by_place: Vec<(String, Vec<String>)> = Vec::new();
+    for group in by_decision(conflicts) {
+        let mut places: Vec<String> = group
+            .iter()
+            .filter_map(|c| c.location.as_ref().map(place))
+            .collect();
+        places.dedup();
+        let at = match (kind, places.is_empty()) {
+            (ArtifactKind::Plan, _) => " in the plan".to_string(),
+            (ArtifactKind::Diff, true) => String::new(),
+            (ArtifactKind::Diff, false) => format!(" in {}", places.join(", ")),
+        };
+        let name = decision_name(&group);
+        match by_place.iter_mut().find(|(a, _)| *a == at) {
+            Some((_, names)) if names.contains(&name) => {}
+            Some((_, names)) => names.push(name),
+            None => by_place.push((at, vec![name])),
+        }
+    }
+    for (at, names) in by_place {
+        lines.push(format!("Still broken{at}: {}.", names.join(", ")));
+    }
     lines.join("\n")
 }
 
@@ -885,6 +926,27 @@ mod tests {
             question.contains("…and 2 more rules\nWhat should happen?"),
             "{question}"
         );
+    }
+
+    /// Claude Code shows no dialog for a question over about 2,000
+    /// characters: long explanations are dropped before any rule is.
+    #[test]
+    fn test_dialog_question_fits_claude_codes_limit() {
+        let many: Vec<Conflict> = (0..6)
+            .map(|i| Conflict {
+                reason: "The judge explains at length. ".repeat(12),
+                ..conflict(&format!("d{}", i / 3), &format!("R-{i}"), "D")
+            })
+            .collect();
+        let question = dialog_question(ArtifactKind::Diff, &many);
+        assert!(
+            question.chars().count() <= DIALOG_QUESTION_MAX,
+            "{question}"
+        );
+        assert_eq!(question.matches("✗").count(), 6, "{question}");
+        assert!(!question.contains("Why:"), "{question}");
+        let one = dialog_question(ArtifactKind::Diff, &many[..1]);
+        assert!(one.contains("Why: The judge explains"), "{one}");
     }
 
     /// A pass that judged every rule names no count; one that judged some
@@ -1161,14 +1223,48 @@ mod tests {
                 ArtifactKind::Diff,
                 HookHost::Claude,
                 std::slice::from_ref(&c),
-                3
+                Some(3),
+                "s-1"
             ),
-            "\"API calls go through the shared http client\" is still broken in src/a.ts:2.\n\
-             Actual stopped blocking it after 3 tries. Ask Claude to fix it, or keep it by \
-             running `actual check-override` in a terminal."
+            "Keep what's still broken by running `actual check-override --session s-1` in a \
+             terminal, in this repository, or ask your agent to fix it.\n\
+             Actual stopped blocking it after 3 tries.\n\
+             Still broken in src/a.ts:2: \"API calls go through the shared http client\"."
         );
-        assert!(let_through(ArtifactKind::Diff, HookHost::Codex, &[c], 1)
-            .ends_with("after 1 try. Ask Codex to fix it, or keep it: reply `actual override R-A-001 accepted`."));
+        assert!(let_through(
+            ArtifactKind::Diff,
+            HookHost::Codex,
+            std::slice::from_ref(&c),
+            Some(1),
+            "s-1"
+        )
+        .starts_with(
+            "Keep what's still broken: reply `actual override R-A-001 accepted`. \
+                     Or ask Codex to fix it.\nActual stopped blocking it after 1 try."
+        ));
+        // Two decisions broken at one place, one of them under two rules and
+        // a second, shared title, read as one line naming each title once.
+        let mut b = conflict("other", "R-B-001", "Name the plugin by its marketplace");
+        b.location = c.location.clone();
+        let mut b2 = b.clone();
+        b2.rule_id = "R-B-002".to_string();
+        let mut d = conflict("dup", "R-D-001", "Name the plugin by its marketplace");
+        d.location = c.location.clone();
+        let text = let_through(
+            ArtifactKind::Diff,
+            HookHost::Claude,
+            &[c, b, b2, d],
+            None,
+            "s-1",
+        );
+        assert!(
+            text.ends_with(
+                "This turn didn't change them, so Actual didn't send your agent back again.\n\
+                 Still broken in src/a.ts:2: \"API calls go through the shared http client\", \
+                 \"Name the plugin by its marketplace\"."
+            ),
+            "{text}"
+        );
     }
 
     /// A conflict every one of whose places an earlier turn left reads as
@@ -1306,7 +1402,7 @@ mod tests {
         b.location = Some(at("src/b.ts"));
         let body = body(ArtifactKind::Diff, &[a, b]);
         assert!(
-            body.starts_with("src/a.ts, src/b.ts, from an earlier turn, still break 2 architecture decisions: This turn didn't change them."),
+            body.starts_with("src/a.ts, src/b.ts, from an earlier turn, still break 2 architecture decisions. This turn didn't change them."),
             "{body}"
         );
     }

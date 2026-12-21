@@ -177,6 +177,10 @@ pub struct Config {
     /// Update check settings. See [`crate::update_check`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_check: Option<UpdateCheckConfig>,
+
+    /// The plugins' switches, for every host. See [`HooksConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<HooksConfig>,
 }
 
 /// Validate the score floor shared by CLI flags, config mutation and config
@@ -220,6 +224,7 @@ impl Default for Config {
             rules_min_score: None,
             rules_min_score_by_repo: None,
             update_check: None,
+            hooks: None,
         }
     }
 }
@@ -231,6 +236,55 @@ pub struct UpdateCheckConfig {
     /// (default: true, opt-out).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+}
+
+/// The switches `actual hook` honours in every host, including hosts with no
+/// settings form. An `ACTUAL_*` variable wins either way; otherwise `false`
+/// here, like a plugin's own setting saved as off, switches a check off, and
+/// `unattended: true` turns unattended mode on.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct HooksConfig {
+    /// Every hook (`ACTUAL_HOOKS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// The plan check (`ACTUAL_PLAN_CHECK`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_check: Option<bool>,
+    /// The check of each turn's changes (`ACTUAL_IMPL_CHECK`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impl_check: Option<bool>,
+    /// Briefing the rules on files read (`ACTUAL_RULES_BRIEF_READS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_reads: Option<bool>,
+    /// Briefing the rules on files written (`ACTUAL_RULES_BRIEF_WRITES`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_writes: Option<bool>,
+    /// Approve plans for an agent nobody is watching (`ACTUAL_UNATTENDED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattended: Option<bool>,
+}
+
+impl HooksConfig {
+    /// The value the `ACTUAL_*` variable `name` takes from this config, as
+    /// `actual hook` reads it, or `None` when the config leaves it alone.
+    pub fn as_var(&self, name: &str) -> Option<&'static str> {
+        let (value, turns_on) = match name {
+            "ACTUAL_HOOKS" => (self.enabled, false),
+            "ACTUAL_PLAN_CHECK" => (self.plan_check, false),
+            "ACTUAL_IMPL_CHECK" => (self.impl_check, false),
+            "ACTUAL_RULES_BRIEF_READS" => (self.brief_reads, false),
+            "ACTUAL_RULES_BRIEF_WRITES" => (self.brief_writes, false),
+            "ACTUAL_UNATTENDED" => (self.unattended, true),
+            _ => return None,
+        };
+        // A switch that is on by default only turns off here, so a plugin
+        // setting saved as off still counts; unattended mode only turns on.
+        match (value?, turns_on) {
+            (false, false) => Some("off"),
+            (true, true) => Some("on"),
+            _ => None,
+        }
+    }
 }
 
 /// A repository scope remembered for the `actual advisor` command, stored per
@@ -402,6 +456,11 @@ mod tests {
             rules_min_score_by_repo: Some(HashMap::from([("repo-key".to_string(), 2.0)])),
             update_check: Some(UpdateCheckConfig {
                 enabled: Some(false),
+            }),
+            hooks: Some(HooksConfig {
+                impl_check: Some(false),
+                unattended: Some(true),
+                ..HooksConfig::default()
             }),
         };
 

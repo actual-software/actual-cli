@@ -413,6 +413,8 @@ fn resolve_direct_diff(args: &ImplCheckArgs, root: &Path) -> Result<Diff, Actual
     let diff = if let Some(path) = &args.diff_file {
         let file = std::fs::File::open(path).map_err(ActualError::IoError)?;
         read_diff(file, &path.display().to_string())?
+    } else if let Some(base) = &args.base {
+        working_tree_diff_from(root, base)?
     } else if stdin_is_explicit_diff_source() {
         read_diff(std::io::stdin(), "stdin")?
     } else {
@@ -1113,6 +1115,9 @@ const GIT_REPOSITORY_VARIABLES: &[&str] = &[
     "GIT_COMMON_DIR",
 ];
 
+/// Names a scratch git object store for the diff's writes; see [`git_command`].
+pub(crate) const SCRATCH_OBJECTS: &str = "ACTUAL_GIT_OBJECT_DIRECTORY";
+
 /// `--no-pager` and `color.ui=never` keep the captured text free of a pager
 /// and ANSI escapes even when the user's config says `color.ui=always`.
 /// (`--no-ext-diff` is a `diff` option, so it lives on the `diff` call.)
@@ -1129,6 +1134,12 @@ fn git_command(root: &Path, index: Option<&Path>) -> std::process::Command {
         .stderr(std::process::Stdio::piped());
     for name in GIT_REPOSITORY_VARIABLES {
         cmd.env_remove(name);
+    }
+    // A store whose `info/alternates` names the repository's own: what the
+    // diff writes, a new file's empty blob, lands there instead, so `actual
+    // mcp`'s read-only check leaves the repository as it was.
+    if let Some(store) = std::env::var_os(SCRATCH_OBJECTS) {
+        cmd.env("GIT_OBJECT_DIRECTORY", store);
     }
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
@@ -1171,6 +1182,14 @@ fn exec_hook(args: &ImplCheckArgs, host: HookHost) -> Result<(), ActualError> {
 #[cfg(test)]
 fn exec_hook_with(args: &ImplCheckArgs, host: HookHost, raw: &str) {
     exec_hook_checked(args, host, raw).unwrap();
+}
+
+/// The reply hook mode gives `raw` for `host`, without printing it.
+pub(crate) fn hook_reply(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Option<String> {
+    // Captured, the reply is never written, so the check can't fail on it.
+    check_engine::captured(|| {
+        let _ = exec_hook_checked(args, host, raw);
+    })
 }
 
 /// Run the `--claude-hook` path against an already-read payload.
@@ -2008,6 +2027,7 @@ mod tests {
     fn base_args() -> ImplCheckArgs {
         ImplCheckArgs {
             diff_file: None,
+            base: None,
             repo: None,
             rules_dir: None,
             claude_hook: false,

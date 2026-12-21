@@ -119,7 +119,7 @@ fn read_state(session_id: &str) -> State {
 }
 
 #[cfg(feature = "telemetry")]
-pub(super) fn report(raw: &str) {
+pub(crate) fn report(raw: &str) {
     use crate::telemetry::otlp;
 
     let Ok(envelope) = serde_json::from_str::<Envelope>(raw) else {
