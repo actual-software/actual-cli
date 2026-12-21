@@ -88,6 +88,12 @@ define_config_keys! {
     (MaxTurns,              "max_turns"),
     (RulesMinScore,         "rules_min_score"),
     (UpdateCheckEnabled,    "update_check.enabled"),
+    (HooksEnabled, "hooks.enabled"),
+    (HooksPlanCheck, "hooks.plan_check"),
+    (HooksImplCheck, "hooks.impl_check"),
+    (HooksBriefReads, "hooks.brief_reads"),
+    (HooksBriefWrites, "hooks.brief_writes"),
+    (HooksUnattended, "hooks.unattended"),
 }
 
 /// Get a config value by dotpath, returning its string representation.
@@ -191,6 +197,42 @@ pub fn get(config: &Config, path: &str) -> Result<String, ActualError> {
             .update_check
             .as_ref()
             .and_then(|u| u.enabled)
+            .map(|v| v.to_string())
+            .ok_or_else(|| ActualError::ConfigError(format!("config key not set: {path}"))),
+        ConfigKey::HooksEnabled => config
+            .hooks
+            .as_ref()
+            .and_then(|h| h.enabled)
+            .map(|v| v.to_string())
+            .ok_or_else(|| ActualError::ConfigError(format!("config key not set: {path}"))),
+        ConfigKey::HooksPlanCheck => config
+            .hooks
+            .as_ref()
+            .and_then(|h| h.plan_check)
+            .map(|v| v.to_string())
+            .ok_or_else(|| ActualError::ConfigError(format!("config key not set: {path}"))),
+        ConfigKey::HooksImplCheck => config
+            .hooks
+            .as_ref()
+            .and_then(|h| h.impl_check)
+            .map(|v| v.to_string())
+            .ok_or_else(|| ActualError::ConfigError(format!("config key not set: {path}"))),
+        ConfigKey::HooksBriefReads => config
+            .hooks
+            .as_ref()
+            .and_then(|h| h.brief_reads)
+            .map(|v| v.to_string())
+            .ok_or_else(|| ActualError::ConfigError(format!("config key not set: {path}"))),
+        ConfigKey::HooksBriefWrites => config
+            .hooks
+            .as_ref()
+            .and_then(|h| h.brief_writes)
+            .map(|v| v.to_string())
+            .ok_or_else(|| ActualError::ConfigError(format!("config key not set: {path}"))),
+        ConfigKey::HooksUnattended => config
+            .hooks
+            .as_ref()
+            .and_then(|h| h.unattended)
             .map(|v| v.to_string())
             .ok_or_else(|| ActualError::ConfigError(format!("config key not set: {path}"))),
     }
@@ -401,6 +443,28 @@ pub fn set(config: &mut Config, path: &str, value: &str) -> Result<Option<String
                     });
                 }
             }
+        }
+        ConfigKey::HooksEnabled
+        | ConfigKey::HooksPlanCheck
+        | ConfigKey::HooksImplCheck
+        | ConfigKey::HooksBriefReads
+        | ConfigKey::HooksBriefWrites
+        | ConfigKey::HooksUnattended => {
+            let on = value.parse::<bool>().map_err(|_| {
+                ActualError::ConfigError(format!(
+                    "invalid value for {path}: expected bool, got \"{value}\""
+                ))
+            })?;
+            let hooks = config.hooks.get_or_insert_with(Default::default);
+            let slot = match key {
+                ConfigKey::HooksEnabled => &mut hooks.enabled,
+                ConfigKey::HooksPlanCheck => &mut hooks.plan_check,
+                ConfigKey::HooksImplCheck => &mut hooks.impl_check,
+                ConfigKey::HooksBriefReads => &mut hooks.brief_reads,
+                ConfigKey::HooksBriefWrites => &mut hooks.brief_writes,
+                _ => &mut hooks.unattended,
+            };
+            *slot = Some(on);
         }
     }
     Ok(None)
@@ -1170,6 +1234,12 @@ mod tests {
             ("max_turns", "10"),
             ("rules_min_score", "1.5"),
             ("update_check.enabled", "false"),
+            ("hooks.enabled", "false"),
+            ("hooks.plan_check", "false"),
+            ("hooks.impl_check", "true"),
+            ("hooks.brief_reads", "false"),
+            ("hooks.brief_writes", "true"),
+            ("hooks.unattended", "true"),
         ];
 
         // Sanity-check: valid_values must cover every variant in ConfigKey::ALL.

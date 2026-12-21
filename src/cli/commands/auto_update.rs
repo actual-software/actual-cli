@@ -689,6 +689,49 @@ fn has_checked_copy(copies: &Path) -> bool {
     })
 }
 
+/// The plugin copy Codex's hooks run, `<config dir>/codex-plugin/current`,
+/// which `actual mcp` serves the skills of.
+pub(crate) fn current_copy(config_dir: &Path) -> PathBuf {
+    config_dir.join(COPIES).join(CURRENT)
+}
+
+/// For a machine whose Codex doesn't have the plugin: make the plugin copy
+/// [`current_copy`] names from the latest signed release, so `actual mcp`
+/// can serve its skills. Returns the version it got, or `None` when the copy
+/// is already that release or newer. Leaves `current` as it was on any
+/// failure.
+pub(crate) fn skills_copy(
+    dir: &Path,
+    releases: &str,
+    now: SystemTime,
+) -> Result<Option<String>, String> {
+    let why = |outcome: Outcome| match outcome {
+        Outcome::Unchecked => format!("couldn't download it from {}", plugin_verify::HOSTS),
+        Outcome::Intercepted => {
+            "the connection to GitHub was intercepted, so its download couldn't be trusted"
+                .to_string()
+        }
+        Outcome::UnknownKey => {
+            "it's signed with a key this actual doesn't know; run \"actual self-update\""
+                .to_string()
+        }
+        _ => "its release doesn't match what Actual signed".to_string(),
+    };
+    let version = plugin_verify::latest_version(releases).map_err(why)?;
+    let copies = dir.join(COPIES);
+    let newest = semver::Version::parse(&version).map_err(|e| e.to_string())?;
+    let have = running_version(&copies)
+        .and_then(|v| semver::Version::parse(v.split('+').next().unwrap_or_default()).ok());
+    if have.is_some_and(|have| have >= newest) {
+        return Ok(None);
+    }
+    let release = plugin_verify::fetch(releases, &version).map_err(why)?;
+    let name = format!("{version}+{}", &release.sums_digest[..8]);
+    let fill = |staging: &Path| plugin_verify::write_tree(&release, &version, staging);
+    install_copy(&copies, &name, MARKER, fill, now).map_err(|e| e.to_string())?;
+    Ok(Some(version))
+}
+
 /// The text that marks a hook command as actual's, wherever the config
 /// directory is.
 fn owned_suffix() -> String {

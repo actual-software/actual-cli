@@ -1381,7 +1381,7 @@ fn test_plan_check_override_refuses_without_a_terminal() {
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("interactively"));
+        .stderr(predicate::str::contains("separate terminal window"));
 }
 
 /// `check-override` is the new primary name (AK-755 step 3); the test above
@@ -1401,7 +1401,7 @@ fn test_check_override_refuses_without_a_terminal() {
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("interactively"));
+        .stderr(predicate::str::contains("separate terminal window"));
 }
 
 // ── check-override --claude-hook: the in-session override ──────────────────
@@ -2156,7 +2156,7 @@ fn test_check_override_is_gated_the_same_way_for_a_session_impl_check_denied() {
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("interactively"));
+        .stderr(predicate::str::contains("separate terminal window"));
 }
 
 // ── scope telemetry spool (APR-004) ────────────────────────────────────────
@@ -2604,6 +2604,7 @@ fn test_session_summary_direct_mode_prints_the_current_counts() {
             "exceptions_from_terminal": 0,
             "turn": 0,
             "last_check": null,
+            "last_check_row": null,
             "line": "Actual AI: 0 of 1 ADR added to context"
         })
     );
@@ -5578,73 +5579,191 @@ fn test_unwritable_stdout_rules_and_brief_record_after_write() {
         }
     }
 
-    // Both `/dev/full` and a closed pipe on `rules brief --claude-hook` must
-    // exit 5 AND not mark the decision as already briefed, so a second run
-    // with working stdout delivers it.
-    for (idx, full_disk) in [false, true].into_iter().enumerate() {
-        let envelope = serde_json::json!({
-            "session_id": format!("sess-unwritable-brief-{idx}"),
-            "cwd": repo_str,
-            "hook_event_name": "PostToolUse",
-            "tool_name": "Read",
-            "tool_input": { "file_path": file_str }
-        })
-        .to_string();
+    // Both `/dev/full` and a closed pipe must exit 5 AND not mark the
+    // decision as already briefed, so a second run with working stdout
+    // delivers it: `rules brief --claude-hook`, and `actual hook` for a host
+    // and in the neutral form.
+    let routes: [&[&str]; 3] = [
+        &["rules", "brief", "--claude-hook", "--repo", repo_str],
+        &["hook", "after_tool", "--host", "claude-code"],
+        &["hook", "after_tool"],
+    ];
+    for (route, argv) in routes.iter().enumerate() {
+        for (idx, full_disk) in [false, true].into_iter().enumerate() {
+            let session = format!("sess-unwritable-brief-{route}-{idx}");
+            let envelope = if argv.len() == 2 {
+                serde_json::json!({"session_id": session, "cwd": repo_str,
+                    "tool_kind": "read", "files": [file_str]})
+            } else {
+                serde_json::json!({"session_id": session, "cwd": repo_str,
+                    "hook_event_name": "PostToolUse", "tool_name": "Read",
+                    "tool_input": {"file_path": file_str}})
+            }
+            .to_string();
+            let run = |stdout: Stdio| {
+                let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
+                    .args(*argv)
+                    .current_dir(fixture.repo.path())
+                    .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
+                    .env("ACTUAL_NO_TELEMETRY", "1")
+                    .env("ACTUAL_NO_UPDATE_CHECK", "1")
+                    .stdin(Stdio::piped())
+                    .stdout(stdout)
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(envelope.as_bytes())
+                    .unwrap();
+                child.wait_with_output().unwrap()
+            };
+            let case = format!("{argv:?} full_disk={full_disk}");
 
-        let mut first = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
-            .args(["rules", "brief", "--claude-hook", "--repo", repo_str])
-            .current_dir(fixture.repo.path())
-            .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
-            .env("ACTUAL_NO_TELEMETRY", "1")
-            .stdin(Stdio::piped())
-            .stdout(unwritable_stdout(full_disk))
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        first
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(envelope.as_bytes())
-            .unwrap();
-        let first_out = first.wait_with_output().unwrap();
-        let first_stderr = String::from_utf8_lossy(&first_out.stderr);
-        assert_eq!(
-            first_out.status.code(),
-            Some(5),
-            "full_disk={full_disk}: {first_stderr}"
-        );
-        assert!(
-            !first_stderr.contains("panicked"),
-            "full_disk={full_disk}: {first_stderr}"
-        );
+            let first = run(unwritable_stdout(full_disk));
+            let first_stderr = String::from_utf8_lossy(&first.stderr);
+            assert_eq!(first.status.code(), Some(5), "{case}: {first_stderr}");
+            assert!(!first_stderr.contains("panicked"), "{case}: {first_stderr}");
 
-        let mut second = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"))
-            .args(["rules", "brief", "--claude-hook", "--repo", repo_str])
-            .current_dir(fixture.repo.path())
-            .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
-            .env("ACTUAL_NO_TELEMETRY", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        second
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(envelope.as_bytes())
-            .unwrap();
-        let second_out = second.wait_with_output().unwrap();
-        let second_stdout = String::from_utf8_lossy(&second_out.stdout);
-        let second_stderr = String::from_utf8_lossy(&second_out.stderr);
-        assert!(
-            second_out.status.success(),
-            "second run failed (full_disk={full_disk}): {second_stderr}"
-        );
-        assert!(
-            second_stdout.contains("R-A-001"),
-            "expected brief after unwritable stdout (full_disk={full_disk}), got stdout={second_stdout:?} stderr={second_stderr:?}"
-        );
+            let second = run(Stdio::piped());
+            let second_stdout = String::from_utf8_lossy(&second.stdout);
+            let second_stderr = String::from_utf8_lossy(&second.stderr);
+            assert!(second.status.success(), "{case}: {second_stderr}");
+            assert!(
+                second_stdout.contains("R-A-001"),
+                "expected brief after unwritable stdout ({case}), got stdout={second_stdout:?} stderr={second_stderr:?}"
+            );
+        }
     }
+}
+
+/// A neutral host tells a check the person switched off from one that
+/// couldn't run: both are unchecked, only the first is `off`.
+#[test]
+fn test_neutral_hook_switched_off_is_not_a_failure() {
+    let fixture = GovernedPlanCheck::new("http://127.0.0.1:1");
+    let repo = fixture.repo.path().to_str().unwrap();
+    let file = fixture.repo.path().join("src/auth/tokens.rs");
+    let file_str = file.to_str().unwrap().to_string();
+    let answer = |kind: &str, env: &[(&str, &str)]| -> serde_json::Value {
+        let tool = match kind {
+            "before_tool" => serde_json::json!({"tool_kind": "edit", "files": [file_str]}),
+            "after_tool" => serde_json::json!({"tool_kind": "read", "files": [file_str]}),
+            _ => serde_json::json!({}),
+        };
+        let mut input = serde_json::json!({"session_id": "s-off", "cwd": repo});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(tool.as_object().unwrap().clone());
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("actual"));
+        cmd.args(["hook", kind])
+            .current_dir(fixture.repo.path())
+            .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
+            .env("ACTUAL_NO_TELEMETRY", "1")
+            .env("ACTUAL_NO_UPDATE_CHECK", "1")
+            .write_stdin(input.to_string());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    for kind in ["turn_start", "before_tool", "after_tool", "turn_end"] {
+        let off = answer(kind, &[("ACTUAL_HOOKS", "off")]);
+        assert_eq!(off["checked"], false, "{kind}: {off}");
+        assert_eq!(off["off"], true, "{kind}: {off}");
+    }
+    let impl_off = answer("turn_end", &[("ACTUAL_IMPL_CHECK", "off")]);
+    assert_eq!(impl_off["off"], true, "{impl_off}");
+    // Briefing switched off is no check to miss: the read just isn't briefed.
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "pub fn sign() {}\n").unwrap();
+    let unbriefed = answer("after_tool", &[("ACTUAL_RULES_BRIEF_READS", "off")]);
+    assert_eq!(unbriefed["checked"], true, "{unbriefed}");
+    assert!(unbriefed.get("context").is_none(), "{unbriefed}");
+    let briefed = answer("after_tool", &[]);
+    assert!(
+        briefed["context"]
+            .as_str()
+            .is_some_and(|c| c.contains("R-A-001")),
+        "{briefed}"
+    );
+    // On, with no runner to judge a changed file: unchecked, and not `off`,
+    // though the host's own reply only says so in a notice.
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.email=a@b",
+            "-c",
+            "user.name=a",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(fixture.repo.path())
+            .status()
+            .unwrap()
+            .success());
+    }
+    answer("turn_start", &[]);
+    std::fs::write(&file, "pub fn sign() { todo!() }\n").unwrap();
+    let on = answer("turn_end", &[("PATH", "/usr/bin:/bin")]);
+    assert_eq!(on["checked"], false, "{on}");
+    assert!(on.get("off").is_none(), "{on}");
+    assert!(
+        on["reason"].as_str().unwrap().contains("couldn't check"),
+        "{on}"
+    );
+}
+
+/// `actual doctor` never prints a token that `url.<base>.insteadOf` adds to
+/// a clean origin, as CI often configures (actual-plugin#237).
+#[test]
+fn test_doctor_hides_a_token_insteadof_adds_to_origin() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let gitconfig = home.path().join(".gitconfig");
+    std::fs::write(
+        &gitconfig,
+        "[url \"https://x-access-token:ghp_CI999@github.com/\"]\n\tinsteadOf = https://github.com/\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "https://github.com/acme/app.git"],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let output = cmd()
+        .arg("doctor")
+        .current_dir(repo.path())
+        .env("HOME", home.path())
+        .env("ACTUAL_CONFIG_DIR", home.path().join(".actualai/actual"))
+        .env("GIT_CONFIG_GLOBAL", &gitconfig)
+        .env("ACTUAL_NO_TELEMETRY", "1")
+        .env("ACTUAL_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(
+        text.contains("Origin: https://***@github.com/acme/app.git"),
+        "{text}"
+    );
+    assert!(!text.contains("ghp_CI999") && !text.contains("x-access-token"));
 }
