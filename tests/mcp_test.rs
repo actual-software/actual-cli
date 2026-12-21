@@ -96,7 +96,7 @@ impl Machine {
 
 struct Session {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
 }
@@ -111,7 +111,7 @@ impl Session {
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
-        let stdin = child.stdin.take().unwrap();
+        let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let mut session = Self {
             child,
@@ -130,8 +130,9 @@ impl Session {
     }
 
     fn send(&mut self, message: &Value) {
-        writeln!(self.stdin, "{message}").unwrap();
-        self.stdin.flush().unwrap();
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{message}").unwrap();
+        stdin.flush().unwrap();
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
@@ -434,11 +435,12 @@ fn cancelled_checks_stop_their_model_calls() {
 }
 
 /// A signal that ends the server ends its checks too: they run in groups of
-/// their own, so it wouldn't reach them otherwise.
+/// their own, so it wouldn't reach them otherwise. So does the end of its
+/// input, which means the client has gone.
 #[test]
-fn a_signal_stops_the_running_checks() {
+fn stopping_the_server_stops_the_running_checks() {
     use std::time::{Duration, Instant};
-    for (name, code) in [("TERM", 143), ("INT", 130), ("HUP", 129)] {
+    for (name, code) in [("TERM", 143), ("INT", 130), ("HUP", 129), ("EOF", 0)] {
         let pids = tempfile::tempdir().unwrap();
         let machine = Machine::judging(&format!(
             "touch \"{}/$$\"; exec sleep 300",
@@ -470,7 +472,11 @@ fn a_signal_stops_the_running_checks() {
                 .unwrap()
                 .success()
         };
-        assert!(signal(&format!("-{name}"), &session.child.id().to_string()));
+        if name == "EOF" {
+            drop(session.stdin.take());
+        } else {
+            assert!(signal(&format!("-{name}"), &session.child.id().to_string()));
+        }
         assert_eq!(session.child.wait().unwrap().code(), Some(code), "{name}");
         let stopping = Instant::now();
         while signal("-0", &judge) && stopping.elapsed() < Duration::from_secs(5) {
@@ -488,7 +494,12 @@ fn a_signal_stops_the_running_checks() {
 #[test]
 fn a_line_that_is_not_utf8_is_a_parse_error() {
     let mut session = Session::start(&Machine::new());
-    session.stdin.write_all(b"\xff\xfe\n").unwrap();
+    session
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"\xff\xfe\n")
+        .unwrap();
     let mut line = String::new();
     session.stdout.read_line(&mut line).unwrap();
     let reply: Value = serde_json::from_str(&line).unwrap();
