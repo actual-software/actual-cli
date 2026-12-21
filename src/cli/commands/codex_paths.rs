@@ -45,6 +45,12 @@ const READ_ONLY_PROGRAMS: &[&str] = &[
     "rg", "sed", "tail", "tr", "uniq", "wc",
 ];
 
+/// Steps that read no file and write none (a redirection is already
+/// refused), so a read around them is still a read: agents put `; echo;`
+/// between two reads, as Amp's do, or end one with `|| true`. Their words
+/// are never candidate paths.
+const PRINT_ONLY_STEPS: &[&str] = &["echo", "printf", "true", ":", "pwd"];
+
 /// One shell word or operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
@@ -260,7 +266,18 @@ fn resolve_word(word: &str, base: &Path, home: Option<&Path>) -> Option<PathBuf>
 /// The files a read-only shell command reads, resolved against `cwd` (and
 /// any leading `cd` chain), keeping at most [`MAX_READ_PATHS`] that exist.
 /// Empty for any command that is not plainly a read.
-pub fn shell_read_paths(command: &str, cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+///
+/// A relative word that names no file from the command's own base is tried
+/// against each of `also` in turn. Claude Code reports the `cwd` the shell
+/// ended in, so a leading `cd` is already applied to it, and agents often
+/// write a path from the repository root whatever the shell's directory: the
+/// existing file settles which base was meant.
+pub fn shell_read_paths(
+    command: &str,
+    cwd: &Path,
+    home: Option<&Path>,
+    also: &[&Path],
+) -> Vec<PathBuf> {
     let tokens = tokenize(command);
     if tokens.contains(&Token::Unsafe) {
         return Vec::new();
@@ -298,6 +315,9 @@ pub fn shell_read_paths(command: &str, cwd: &Path, home: Option<&Path>) -> Vec<P
             return Vec::new();
         };
         let program = program_name(program);
+        if PRINT_ONLY_STEPS.contains(&program) {
+            continue;
+        }
         if !READ_ONLY_PROGRAMS.contains(&program) {
             return Vec::new();
         }
@@ -312,10 +332,16 @@ pub fn shell_read_paths(command: &str, cwd: &Path, home: Option<&Path>) -> Vec<P
             if word.starts_with('-') || !looks_like_file(word) {
                 continue;
             }
-            if let Some(path) = resolve_word(word, &base, home) {
-                if !candidates.contains(&path) {
-                    candidates.push(path);
+            let Some(mut path) = resolve_word(word, &base, home) else {
+                continue;
+            };
+            if !path.is_file() && !word.starts_with("~/") && Path::new(word).is_relative() {
+                if let Some(found) = also.iter().map(|b| b.join(word)).find(|p| p.is_file()) {
+                    path = found;
                 }
+            }
+            if !candidates.contains(&path) {
+                candidates.push(path);
             }
         }
     }
@@ -386,7 +412,7 @@ mod tests {
     }
 
     fn reads(command: &str, cwd: &Path) -> Vec<String> {
-        shell_read_paths(command, cwd, Some(Path::new("/home/me")))
+        shell_read_paths(command, cwd, Some(Path::new("/home/me")), &[])
             .into_iter()
             .map(|p| p.strip_prefix(cwd).unwrap_or(&p).display().to_string())
             .collect()
@@ -400,6 +426,22 @@ mod tests {
         assert_eq!(reads("head -n 5 README.md | nl", r.path()), ["README.md"]);
         assert_eq!(reads("wc -l < docs/a.md", r.path()), ["docs/a.md"]);
         assert_eq!(reads("/bin/cat src/app.ts", r.path()), ["src/app.ts"]);
+        assert_eq!(
+            reads(
+                "head -c 600 src/app.ts; echo; jq -r '.x' docs/a.md",
+                r.path()
+            ),
+            ["src/app.ts", "docs/a.md"]
+        );
+        assert!(reads("echo src/app.ts", r.path()).is_empty());
+        assert_eq!(
+            reads(
+                "printf '%s\\n' ---; cat src/app.ts 2>/dev/null || true",
+                r.path()
+            ),
+            ["src/app.ts"]
+        );
+        assert!(reads("true; touch src/app.ts", r.path()).is_empty());
     }
 
     /// The compound read Phase 0 captured from a real Codex session: the `|`
@@ -445,23 +487,41 @@ mod tests {
         assert_eq!(reads(&absolute, Path::new("/elsewhere")).len(), 1);
     }
 
+    /// Claude Code reports the folder the shell ended in, so `cd src` is
+    /// already applied to `cwd`; a path written from the repository root
+    /// resolves from it too. A file under the command's own base still wins.
+    #[test]
+    fn test_fallback_bases_find_what_the_command_base_does_not() {
+        let r = repo();
+        let src = r.path().join("src");
+        let also: &[&Path] = &[&src, r.path()];
+        let found = |command: &str| shell_read_paths(command, &src, None, also);
+        assert_eq!(found("cd src && cat app.ts"), [src.join("app.ts")]);
+        assert_eq!(found("cat src/db.ts"), [r.path().join("src/db.ts")]);
+        assert_eq!(found("cat web/page.tsx"), [src.join("web/page.tsx")]);
+        assert!(shell_read_paths("cd src && cat app.ts", &src, None, &[]).is_empty());
+    }
+
     #[test]
     fn test_ambiguous_or_broken_cd_reads_nothing() {
         let r = repo();
         assert!(reads("cat src/app.ts && cd src && cat db.ts", r.path()).is_empty());
         assert!(reads("cd && cat src/app.ts", r.path()).is_empty());
-        assert!(shell_read_paths("cd ~/x && cat a.ts", r.path(), None).is_empty());
+        assert!(shell_read_paths("cd ~/x && cat a.ts", r.path(), None, &[]).is_empty());
     }
 
     #[test]
     fn test_home_and_absolute_paths() {
         let r = repo();
         let home = r.path();
-        let found = shell_read_paths("cat ~/src/app.ts", Path::new("/"), Some(home));
+        let found = shell_read_paths("cat ~/src/app.ts", Path::new("/"), Some(home), &[]);
         assert_eq!(found, [home.join("src/app.ts")]);
-        assert!(shell_read_paths("cat ~/src/app.ts", Path::new("/"), None).is_empty());
+        assert!(shell_read_paths("cat ~/src/app.ts", Path::new("/"), None, &[]).is_empty());
         let absolute = format!("cat {}", r.path().join("src/db.ts").display());
-        assert_eq!(shell_read_paths(&absolute, Path::new("/"), None).len(), 1);
+        assert_eq!(
+            shell_read_paths(&absolute, Path::new("/"), None, &[]).len(),
+            1
+        );
     }
 
     /// Anything that is not plainly a read briefs nothing.

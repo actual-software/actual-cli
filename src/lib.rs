@@ -41,6 +41,7 @@ pub fn run(cli: Cli) -> Result<(), ActualError> {
     match &cli.command {
         Command::AdrBot(args) => cli::commands::sync::exec(args),
         Command::Status(args) => cli::commands::status::exec(args),
+        Command::Doctor => cli::commands::doctor::exec(),
         Command::Auth(args) => cli::commands::auth::exec(args),
         Command::Login(args) => cli::commands::login::exec(args),
         Command::Logout => cli::commands::logout::exec(),
@@ -63,6 +64,8 @@ pub fn run(cli: Cli) -> Result<(), ActualError> {
         Command::TelemetryFlush => cli::commands::telemetry_flush::exec(),
         Command::RankPrompt => cli::commands::task_rank::exec_rank_prompt(),
         Command::SessionEnded => cli::commands::session_end::exec(),
+        Command::Hook(args) => cli::commands::hook::exec(args),
+        Command::Mcp => cli::commands::mcp::exec(),
         Command::Version(args) => cli::commands::version::exec(args),
         Command::SelfUpdate(args) => cli::commands::self_update::exec(args),
         Command::Plugin(args) => cli::commands::plugin_update::exec(args),
@@ -300,6 +303,11 @@ mod tests {
         let _g1 = EnvGuard::remove("ACTUAL_CONFIG");
         let _g2 = EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap());
         let _path = EnvGuard::set("PATH", "");
+        // No plugin release to keep for `actual mcp` either.
+        let _releases = EnvGuard::set(
+            crate::plugin_verify::RELEASES_OVERRIDE_ENV,
+            "http://127.0.0.1:9",
+        );
         let result = run(Cli::parse_from(["actual", "plugin", "update"]));
         assert_eq!(result.map_err(|e| e.exit_code()), Err(2));
         // Exercises the Command::Update arm: with update checks off it does
