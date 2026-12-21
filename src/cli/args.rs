@@ -1788,7 +1788,9 @@ pub struct RulesSelectArgs {
     ///
     /// As in `plan-check`, a rule file that declares languages is left out
     /// when neither a `Languages:` line in the plan nor the language of a file
-    /// it or `--file` names is one of them. `--json` reports the `languages`.
+    /// it or `--file` names is one of them. `--json` reports the `languages`;
+    /// when the plan has no `Languages:` line and the only files named are
+    /// JSON, YAML, TOML or Markdown, they're empty and nothing is left out.
     ///
     /// A blank plan beside a `--file` is accepted, as it was when the plan was
     /// required and `""` was the only path-only form. A blank plan with no
@@ -1977,7 +1979,10 @@ pub struct PlanCheckArgs {
     /// A rule file that declares languages is checked only against a plan
     /// that touches one of them: a language a line such as
     /// `Languages: [typescript, sql]` in the plan names, or the language of a
-    /// file it names, by extension.
+    /// file it names, by extension: a path with a folder, such as
+    /// `db/x.sql`, or a file name on its own in backticks. Named JSON, YAML,
+    /// TOML and Markdown files alone, with no `Languages:` line, leave every
+    /// rule file in.
     #[arg(value_name = "PLAN")]
     pub plan: Vec<String>,
 
