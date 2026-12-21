@@ -1381,7 +1381,7 @@ fn test_plan_check_override_refuses_without_a_terminal() {
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("interactively"));
+        .stderr(predicate::str::contains("separate terminal window"));
 }
 
 /// `check-override` is the new primary name (AK-755 step 3); the test above
@@ -1401,7 +1401,7 @@ fn test_check_override_refuses_without_a_terminal() {
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("interactively"));
+        .stderr(predicate::str::contains("separate terminal window"));
 }
 
 // ── check-override --claude-hook: the in-session override ──────────────────
@@ -2156,7 +2156,7 @@ fn test_check_override_is_gated_the_same_way_for_a_session_impl_check_denied() {
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("interactively"));
+        .stderr(predicate::str::contains("separate terminal window"));
 }
 
 // ── scope telemetry spool (APR-004) ────────────────────────────────────────
@@ -5637,4 +5637,90 @@ fn test_unwritable_stdout_rules_and_brief_record_after_write() {
             );
         }
     }
+}
+
+/// A neutral host tells a check the person switched off from one that
+/// couldn't run: both are unchecked, only the first is `off`.
+#[test]
+fn test_neutral_hook_switched_off_is_not_a_failure() {
+    let fixture = GovernedPlanCheck::new("http://127.0.0.1:1");
+    let repo = fixture.repo.path().to_str().unwrap();
+    let file = fixture.repo.path().join("src/auth/tokens.rs");
+    let file_str = file.to_str().unwrap().to_string();
+    let answer = |kind: &str, env: &[(&str, &str)]| -> serde_json::Value {
+        let tool = match kind {
+            "before_tool" => serde_json::json!({"tool_kind": "edit", "files": [file_str]}),
+            "after_tool" => serde_json::json!({"tool_kind": "read", "files": [file_str]}),
+            _ => serde_json::json!({}),
+        };
+        let mut input = serde_json::json!({"session_id": "s-off", "cwd": repo});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(tool.as_object().unwrap().clone());
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("actual"));
+        cmd.args(["hook", kind])
+            .current_dir(fixture.repo.path())
+            .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
+            .env("ACTUAL_NO_TELEMETRY", "1")
+            .env("ACTUAL_NO_UPDATE_CHECK", "1")
+            .write_stdin(input.to_string());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    for kind in ["turn_start", "before_tool", "after_tool", "turn_end"] {
+        let off = answer(kind, &[("ACTUAL_HOOKS", "off")]);
+        assert_eq!(off["checked"], false, "{kind}: {off}");
+        assert_eq!(off["off"], true, "{kind}: {off}");
+    }
+    let impl_off = answer("turn_end", &[("ACTUAL_IMPL_CHECK", "off")]);
+    assert_eq!(impl_off["off"], true, "{impl_off}");
+    // Briefing switched off is no check to miss: the read just isn't briefed.
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "pub fn sign() {}\n").unwrap();
+    let unbriefed = answer("after_tool", &[("ACTUAL_RULES_BRIEF_READS", "off")]);
+    assert_eq!(unbriefed["checked"], true, "{unbriefed}");
+    assert!(unbriefed.get("context").is_none(), "{unbriefed}");
+    let briefed = answer("after_tool", &[]);
+    assert!(
+        briefed["context"]
+            .as_str()
+            .is_some_and(|c| c.contains("R-A-001")),
+        "{briefed}"
+    );
+    // On, with no runner to judge a changed file: unchecked, and not `off`,
+    // though the host's own reply only says so in a notice.
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.email=a@b",
+            "-c",
+            "user.name=a",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(fixture.repo.path())
+            .status()
+            .unwrap()
+            .success());
+    }
+    answer("turn_start", &[]);
+    std::fs::write(&file, "pub fn sign() { todo!() }\n").unwrap();
+    let on = answer("turn_end", &[("PATH", "/usr/bin:/bin")]);
+    assert_eq!(on["checked"], false, "{on}");
+    assert!(on.get("off").is_none(), "{on}");
+    assert!(
+        on["reason"].as_str().unwrap().contains("couldn't check"),
+        "{on}"
+    );
 }

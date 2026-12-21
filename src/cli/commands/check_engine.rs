@@ -1641,12 +1641,16 @@ pub(super) fn send_hook_governance_events(
 ///
 /// Codex's own markers count too. Every command Codex's shell tool runs
 /// carries `CODEX_THREAD_ID` and `CODEX_SESSION_ID` (observed on Codex CLI
-/// 0.167.0), so an agent in Codex is refused the same way.
+/// 0.167.0), so an agent in Codex is refused the same way, and so is one in
+/// Amp, whose shell tool sets `AMP_CURRENT_THREAD_ID`.
 fn running_under_agent_host() -> bool {
-    use crate::cli::commands::hook_host::{CLAUDE_CODE_MARKERS, CODEX_SHELL_MARKERS};
+    use crate::cli::commands::hook_host::{
+        AMP_SHELL_MARKERS, CLAUDE_CODE_MARKERS, CODEX_SHELL_MARKERS,
+    };
     CLAUDE_CODE_MARKERS
         .iter()
         .chain(&CODEX_SHELL_MARKERS)
+        .chain(&AMP_SHELL_MARKERS)
         .any(|name| std::env::var_os(name).is_some())
 }
 
@@ -1737,16 +1741,8 @@ pub fn exec_override(args: &PlanCheckOverrideArgs) -> Result<(), ActualError> {
 
 fn not_interactive() -> ActualError {
     ActualError::NotInteractive(
-        "check-override must be run interactively, from an ordinary terminal — not through a \
-         script, an agent's tool call, or a terminal Claude Code itself launched. It records a \
-         human decision to override plan- or implementation-stage governance, and this \
-         invocation was refused because it looks like an agent's own shell rather than a \
-         human's: either no terminal is attached, or this process's environment carries Claude \
-         Code's own CLAUDECODE / CLAUDE_CODE_ENTRYPOINT markers or Codex's CODEX_THREAD_ID / \
-         CODEX_SESSION_ID. If you are a human seeing this from inside an agent's integrated \
-         terminal (or a similar wrapper), run the command from a separate, plain terminal \
-         window instead. This is a real but not airtight check, \
-         not a cryptographic guarantee of human origin — see `actual check-override --help`."
+        "Run this in a separate terminal window, not inside your agent or a terminal it \
+         opened. Nothing was overridden."
             .to_string(),
     )
 }
@@ -3848,7 +3844,8 @@ fn finish_verdicts(
                     .map(|c| governance_session::key(&c.doc_slug, &c.rule_id))
                     .collect();
                 let tries = (!unchanged_again).then_some(run.max_rounds);
-                let mut message = conflict_copy::let_through(kind, run.host, &conflicts, tries);
+                let mut message =
+                    conflict_copy::let_through(kind, run.host, &conflicts, tries, session_id);
                 if let Some(checked) = checked_line {
                     message = format!("{message}\n{checked}");
                 }
@@ -7156,7 +7153,7 @@ pub(crate) mod tests {
         );
         assert!(
             again.contains(
-                "This turn didn't change it, so Actual didn't send the agent back again."
+                "This turn didn't change it, so Actual didn't send your agent back again."
             ),
             "{again}"
         );
@@ -8247,7 +8244,11 @@ pub(crate) mod tests {
         let _g2 = EnvGuard::remove("CLAUDE_CODE_ENTRYPOINT");
         let _g3 = EnvGuard::remove("CODEX_THREAD_ID");
         let _g4 = EnvGuard::remove("CODEX_SESSION_ID");
+        let _g5 = EnvGuard::remove("AMP_CURRENT_THREAD_ID");
         assert!(!running_under_agent_host());
+        // An agent's shell in Amp is refused too.
+        let _amp = EnvGuard::set("AMP_CURRENT_THREAD_ID", "T-1");
+        assert!(running_under_agent_host());
     }
 
     /// An agent's shell in Codex is refused too.

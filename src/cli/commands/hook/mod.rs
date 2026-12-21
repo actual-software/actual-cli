@@ -137,6 +137,10 @@ pub struct Answer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
     pub checked: bool,
+    /// Not checked because the person switched Actual off here, which is
+    /// their choice rather than a failure to report.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
 }
 
 /// A reply, and what the briefs in it record for their session (what was
@@ -184,6 +188,7 @@ impl Answer {
             context,
             notice: None,
             checked: true,
+            off: false,
         }
     }
 
@@ -194,7 +199,17 @@ impl Answer {
             context: None,
             notice: None,
             checked: false,
+            off: false,
         }
+    }
+}
+
+/// The answer while the person has switched Actual off here: unchecked, by
+/// their choice rather than a failure.
+fn switched_off() -> Answer {
+    Answer {
+        off: true,
+        ..Answer::not_checked("Actual is switched off here, so nothing was checked.")
     }
 }
 
@@ -236,7 +251,18 @@ pub fn answer(kind: HookKind, event: &Event) -> Delivery<Answer> {
     }
     let envelope = match (kind, event.tool_kind) {
         (HookKind::BeforeTool, Some(ToolKind::Edit))
-        | (HookKind::AfterTool, Some(ToolKind::Read)) => return brief(event).map(Answer::proceed),
+        | (HookKind::AfterTool, Some(ToolKind::Read)) => {
+            let var = context::env_then_config();
+            let ctx =
+                context::Ctx::new(crate::cli::args::HookHostName::ClaudeCode, &var, cwd(event));
+            if ctx.hooks_off() {
+                return Delivery::new(switched_off());
+            }
+            if ctx.brief_off(kind == HookKind::AfterTool) {
+                return Delivery::new(Answer::proceed(None));
+            }
+            return brief(event).map(Answer::proceed);
+        }
         (HookKind::BeforeTool | HookKind::PermissionRequest, Some(ToolKind::Plan)) => {
             let Some(plan) = event.plan.as_deref().filter(|plan| !plan.trim().is_empty()) else {
                 return Delivery::new(Answer::not_checked(
@@ -303,14 +329,32 @@ fn through_host(
         _ => ctx.hooks_off(),
     };
     if off {
-        return Delivery::new(Answer::not_checked(
-            "Actual is switched off here, so nothing was checked.",
-        ));
+        return Delivery::new(switched_off());
     }
-    match host::reply(kind, &ctx, &envelope.to_string(), None) {
+    // A check that couldn't run says so only in a notice, which reads back as
+    // checked: the session's count of unchecked rounds tells them apart.
+    let unchecked = || {
+        let session = event.session_id.as_deref()?;
+        let rules_dir = ctx.rules_dir(&ctx.repo_root());
+        Some(
+            super::governance_session::load(session, &rules_dir)
+                .checks
+                .not_checked,
+        )
+    };
+    let before = unchecked();
+    let delivery = match host::reply(kind, &ctx, &envelope.to_string(), None) {
         Some(delivery) => delivery.map(|reply| from_reply(Some(&reply))),
         None => Delivery::new(from_reply(None)),
+    };
+    if before.is_some() && unchecked() > before {
+        return delivery.map(|answer| Answer {
+            checked: false,
+            reason: answer.reason.or_else(|| answer.notice.clone()),
+            ..answer
+        });
     }
+    delivery
 }
 
 /// A Claude Code hook reply as the neutral answer. Silence is a pass: the
@@ -339,6 +383,7 @@ fn from_reply(reply: Option<&str>) -> Answer {
         context: text(&output["additionalContext"]),
         notice: text(&value["systemMessage"]),
         checked: true,
+        off: false,
     }
 }
 

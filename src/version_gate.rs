@@ -78,6 +78,11 @@ pub enum Verdict {
 }
 
 /// The gate's verdict on this run.
+/// Set by `actual mcp` on the commands behind its read-only tools: the gate
+/// then reads the minimum from the cache and never asks the registry, which
+/// would write the cache.
+pub(crate) const CACHE_ONLY_ENV: &str = "ACTUAL_VERSION_GATE_CACHE_ONLY";
+
 pub fn check(command: &Command) -> Verdict {
     let role = role(command);
     if role == Role::Exempt {
@@ -97,7 +102,7 @@ pub fn check(command: &Command) -> Verdict {
                 CURRENT_VERSION,
                 Utc::now(),
                 update_check::GATE_TIMEOUT,
-                RELEASE_BUILD,
+                RELEASE_BUILD && std::env::var_os(CACHE_ONLY_ENV).is_none(),
             )
         },
     )

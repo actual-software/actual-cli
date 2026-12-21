@@ -153,10 +153,14 @@ Writes nothing.",
     },
 ];
 
+/// The version gate in front of every command only reads its cache.
+const GATE_CACHE_ONLY: (&str, &str) = (crate::version_gate::CACHE_ONLY_ENV, "1");
+
 /// What a check's command keeps, switched off, so a read-only tool writes
 /// nothing in Actual's folder.
-const NO_RECORDS: [(&str, &str); 4] = [
+const NO_RECORDS: [(&str, &str); 5] = [
     (crate::cli::commands::enforcement_log::OFF_SWITCH, "off"),
+    GATE_CACHE_ONLY,
     (crate::rules::scope::cache::OFF_SWITCH, "off"),
     ("ACTUAL_NO_TELEMETRY", "1"),
     (crate::update_check::OPT_OUT_ENV, "1"),
@@ -398,9 +402,10 @@ impl Run {
 /// /dev/null), with its records off, and stop it after [`COMMAND_TIMEOUT`].
 fn run(repo: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Run, String> {
     // `doctor` writes nothing on its own, and reports the switches it finds,
-    // so it runs with the person's own.
+    // so it runs with the person's own, except that the version gate in
+    // front of it only reads its cache.
     let records = if args[0] == "doctor" {
-        &[][..]
+        std::slice::from_ref(&GATE_CACHE_ONLY)
     } else {
         &NO_RECORDS[..]
     };
