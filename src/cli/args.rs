@@ -2232,6 +2232,11 @@ pub struct ImplCheckArgs {
     #[arg(long, value_name = "PATH", conflicts_with_all = ["claude_hook", "codex_hook"])]
     pub diff_file: Option<std::path::PathBuf>,
 
+    /// Check the working tree's changes since this branch, tag or commit
+    /// instead of since `HEAD`, such as `main` to check a whole branch.
+    #[arg(long, value_name = "REV", conflicts_with_all = ["diff_file", "claude_hook", "codex_hook"])]
+    pub base: Option<String>,
+
     /// Repository root to resolve rules, paths, and the working-tree diff
     /// against. Defaults to the current directory.
     #[arg(long, value_name = "PATH")]
