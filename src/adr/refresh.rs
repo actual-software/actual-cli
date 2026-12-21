@@ -561,6 +561,17 @@ fn written_with_four_hex_ids(root: &Path, path: &Path, source: &RuleSource) -> b
     old != new && std::fs::read_to_string(root.join(path)).is_ok_and(|text| text == old)
 }
 
+/// Whether the rule file at `path` records, as this CLI writes it, the
+/// digest of a doc that no longer matches `source`: the doc changed after
+/// the file was written, and the record took the file as it stood, as on a
+/// checkout that pulled both. `actual adr discover` calls this stale.
+fn stale_local_digest(root: &Path, path: &Path, source: &RuleSource) -> bool {
+    files::read_decision_file(&root.join(path))
+        .ok()
+        .and_then(|file| file.source)
+        .is_some_and(|recorded| recorded.is_local() && recorded.digest != source_digest(source))
+}
+
 impl<'a> Planner<'a> {
     pub fn new(root: &'a Path, on_disk: &'a BTreeMap<String, PathBuf>, record: &'a Record) -> Self {
         Self {
@@ -578,7 +589,9 @@ impl<'a> Planner<'a> {
     /// whenever `changed` says the caller just changed the decision; one
     /// whose file the record doesn't know is recorded as the file stands,
     /// unless it is the text a CLI wrote with four-digit rule ids, which is
-    /// rewritten once, or [`Self::rewrite`] is set and it differs. A
+    /// rewritten once, or [`Self::rewrite`] is set and it differs. A file
+    /// this CLI wrote from a doc that has changed since is rewritten either
+    /// way. A
     /// decision that doesn't govern loses the rule file naming it.
     pub fn decision(
         &mut self,
@@ -625,7 +638,9 @@ impl<'a> Planner<'a> {
                         && !width_only)
                     || ((known.is_none() || width_only)
                         && written_with_four_hex_ids(self.root, path, source))
-                    || (self.rewrite && differs(self.root, path, source)) =>
+                    || (self.rewrite && differs(self.root, path, source))
+                    || (origin == Origin::DocsAdr
+                        && stale_local_digest(self.root, path, source)) =>
             {
                 let name = path.file_name().and_then(|name| name.to_str());
                 let (_, text) = render_rule_file(source, name);
