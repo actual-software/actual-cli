@@ -351,7 +351,7 @@ impl Query {
     /// those of the files it names, with any given by [`Self::with_paths`].
     /// Call it after those paths are set, as `rules select` does for `--file`.
     pub fn with_plan_languages(mut self) -> Self {
-        self.languages = PlanLanguages::of(&self.text, &self.all_paths());
+        self.languages = PlanLanguages::of(&self.text, &self.paths);
         self
     }
 

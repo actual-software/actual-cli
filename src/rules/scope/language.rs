@@ -9,13 +9,18 @@
 //!   plan with a line such as `Languages: [typescript, sql]`, naming the
 //!   languages of the files it will create or edit by file extension, from
 //!   [`NAMES`]. [`stated`] reads it.
-//! * **The files the plan names**, by extension ([`of_path`]), with or
-//!   without a directory.
+//! * **The files the plan names**, by extension ([`of_path`]): paths with a
+//!   directory, and a file name on its own in inline code, such as
+//!   `` `schema.sql` ``. A word in prose such as Next.js, a pair of names such
+//!   as React/Next.js, and a call in a code block such as `resp.json()` are
+//!   not files.
 //!
 //! The stated line adds to the files' languages and never removes one, so a
 //! plan that names `db/migrations/001.sql` is a SQL plan whatever its line
-//! says. When neither source gives a language, or the plan's last
-//! `Languages:` line can't be read, nothing is filtered.
+//! says. Configuration and documentation files (json, yaml, toml, markdown)
+//! add their language but never narrow on their own: a plan that names only
+//! `tsconfig.json` keeps every rule. When neither source gives a language, or
+//! the plan's last `Languages:` line can't be read, nothing is filtered.
 //!
 //! Matching is by file extension, as for a diff, so a single `index.html` with
 //! inline CSS and JavaScript is `html` only: a rule for `css` or `javascript`
@@ -177,23 +182,99 @@ fn list_names(list: &str) -> Option<Vec<String>> {
     readable.then_some(names)
 }
 
-/// The files a plan names, as words with an extension, with or without a
-/// directory: `db/migrations/002_x.sql`, `` `schema.sql` `` or `index.html`.
+/// The files a plan's text names: a path with a directory in prose or on a
+/// line of its own in a code block, such as `db/x.sql`, `src/**/*.ts` or
+/// `src/invoice.ts:120`, and a file name standing alone in inline code, such
+/// as `` `schema.sql` ``. A word with a dot in prose is as often a product
+/// name, such as Next.js, as a file, and code is as often a call, such as
+/// `resp.json()`, or an import, so neither counts; nor does a pair of names in
+/// prose such as React/Next.js.
 fn named_files(plan: &str) -> impl Iterator<Item = &str> {
-    plan.split(|c: char| c.is_whitespace() || "`'\"()[]{},;:<>*".contains(c))
-        .map(|word| word.trim_end_matches(['.', '!', '?']))
+    const SPLIT: &str = "`'\"()[]<>;";
+    const END: &[char] = &['.', ',', ':', '!', '?'];
+    let alone = plan
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::trim)
+        .filter(|code| !code.contains(|c: char| c.is_whitespace() || SPLIT.contains(c)));
+    // Inside a code block, only a line that is one word, such as a file in a
+    // list or tree, can name a file.
+    let mut fenced = false;
+    let prose = plan.lines().map(move |line| {
+        let fence = line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~");
+        fenced ^= fence;
+        match (fence, fenced) {
+            (true, _) => "",
+            (false, false) => line,
+            (false, true) => {
+                let entry = line
+                    .trim()
+                    .trim_start_matches(|c: char| "│├└─-+* ".contains(c));
+                if entry.contains(char::is_whitespace) {
+                    ""
+                } else {
+                    entry
+                }
+            }
+        }
+    });
+    let with_directory = prose
+        .flat_map(|line| line.split(|c: char| c.is_whitespace() || SPLIT.contains(c)))
+        .map(|word| word.trim_end_matches(END))
+        .filter(|word| word.contains(['/', '\\']) && !is_name_pair(word));
+    alone
+        .chain(with_directory)
+        .map(|word| without_line_number(word.trim_end_matches(END)))
         .filter(|word| word.contains('.') && !word.contains("://"))
 }
+
+/// `path` without a trailing `:120` or `:120:7`.
+fn without_line_number(path: &str) -> &str {
+    let mut path = path;
+    for _ in 0..2 {
+        match path.rsplit_once(':') {
+            Some((head, line)) if !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) => {
+                path = head
+            }
+            _ => break,
+        }
+    }
+    path
+}
+
+/// Whether a word reads as two names joined by a slash, such as
+/// React/Next.js or Express/Node.js: one directory, both parts capitalized,
+/// ending in `.js`. `Controllers/HomeController.cs` is a path.
+fn is_name_pair(path: &str) -> bool {
+    if !path.ends_with(".js") {
+        return false;
+    }
+    let mut parts = path.split('/');
+    let capitalized = |part: Option<&str>| part.is_some_and(|p| p.starts_with(char::is_uppercase));
+    capitalized(parts.next()) && capitalized(parts.next()) && parts.next().is_none()
+}
+
+/// Languages of configuration and documentation files. A plan that names only
+/// such files, such as `package.json` or `README.md`, usually changes code in
+/// a language it doesn't name, so these never narrow a plan's languages on
+/// their own; they join when something else does. HTML, CSS and Dockerfiles
+/// still narrow: a plan for one `index.html` is an HTML plan.
+const CONFIG_AND_DOCS: &[&str] = &["json", "yaml", "toml", "markdown"];
 
 /// A plan's languages and where each came from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PlanLanguages {
-    /// Every language the plan touches, sorted: the stated ones and the ones
-    /// the plan's paths give. Empty means unknown, and nothing is filtered.
+    /// The languages decisions are filtered by, sorted: the stated ones and
+    /// the ones the plan's files give. Empty means unknown, and every
+    /// decision is checked: also when the files give only configuration or
+    /// documentation languages and the plan states none.
     pub languages: Vec<&'static str>,
     /// What the plan's `Languages:` line named, as the plan ordered them.
     pub stated: Vec<&'static str>,
-    /// What the files the plan names give, sorted.
+    /// Every language the files the plan names give, sorted, including
+    /// configuration and documentation ones that didn't narrow. Empty when
+    /// the line can't be read.
     pub from_paths: Vec<&'static str>,
     /// The plan's last `Languages:` line couldn't be read, so its languages
     /// are unknown and nothing is filtered.
@@ -202,8 +283,8 @@ pub struct PlanLanguages {
 }
 
 impl PlanLanguages {
-    /// The languages of a plan with this text that names these paths, as
-    /// well as any file it names in its text.
+    /// The languages of a plan with this text, given these paths outright,
+    /// such as with `--file`, as well as any file it names in its text.
     pub fn of(plan: &str, paths: &[String]) -> Self {
         let Some(stated) = stated(plan) else {
             return Self {
@@ -217,11 +298,15 @@ impl PlanLanguages {
             .chain(named_files(plan))
             .filter_map(of_path)
             .collect();
-        let languages: BTreeSet<&'static str> = stated
-            .iter()
-            .copied()
-            .chain(from_paths.iter().copied())
-            .collect();
+        let narrows = !stated.is_empty()
+            || from_paths
+                .iter()
+                .any(|language| !CONFIG_AND_DOCS.contains(language));
+        let languages: BTreeSet<&'static str> = if narrows {
+            stated.iter().chain(&from_paths).copied().collect()
+        } else {
+            BTreeSet::new()
+        };
         Self {
             languages: languages.into_iter().collect(),
             stated,
@@ -247,6 +332,7 @@ impl PlanLanguages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::scope::index::Query;
 
     #[test]
     fn test_stated_reads_the_line_in_the_shapes_agents_write() {
@@ -328,7 +414,7 @@ mod tests {
         assert_eq!(langs.from_paths, vec!["python", "sql"]);
     }
 
-    /// A file named without a directory counts too, so the line can't drop
+    /// A file name on its own in inline code counts, so the line can't drop
     /// its language either; and a line that can't be read filters nothing.
     #[test]
     fn test_a_bare_file_name_counts_and_an_unreadable_line_filters_nothing() {
@@ -366,6 +452,135 @@ mod tests {
         assert!(page.rules_out(&owned(&["css"])));
         assert!(page.rules_out(&owned(&["javascript"])));
         assert!(!page.rules_out(&owned(&["html"])));
+    }
+
+    /// The languages plan review filters a plan's decisions by, read the way
+    /// `plan-check` and `rules select` read them: product names, pairs of
+    /// names and calls in code are not files; a plan whose only files are
+    /// configuration or documentation filters nothing but still reports them;
+    /// those join a plan that names code; and a stated `yaml` narrows.
+    #[test]
+    fn test_what_a_plans_text_gives_as_its_languages() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "Update the invoice handler in our Next.js app to validate input.",
+                &[],
+                &[],
+            ),
+            (
+                "Port it from Express.js on Node.js to the Vue.js page.",
+                &[],
+                &[],
+            ),
+            ("Move our React/Next.js app to the app router.", &[], &[]),
+            ("Hit the ` key, then deploy our Next.js app.", &[], &[]),
+            (
+                "Fix the query:\n\n```python\ndb.execute(self.sql)\nreturn resp.json()\n```\n",
+                &[],
+                &[],
+            ),
+            ("Add migration 002_paid_at.sql.", &[], &[]),
+            (
+                "Turn on strict in `tsconfig.json` and fix the invoice handler.",
+                &[],
+                &["json"],
+            ),
+            (
+                "Bump zod in `package.json` and note it in `README.md`.",
+                &[],
+                &["json", "markdown"],
+            ),
+            (
+                "Pin the actions in .github/workflows/ci.yml.",
+                &[],
+                &["yaml"],
+            ),
+            (
+                "Edit src/app.ts and .github/workflows/ci.yml.",
+                &["typescript", "yaml"],
+                &["typescript", "yaml"],
+            ),
+            ("Add migration `002_paid_at.sql`.", &["sql"], &["sql"]),
+            (
+                "Edit db/x.sql for invoices.\n\nLanguages: [python]",
+                &["python", "sql"],
+                &["sql"],
+            ),
+            ("Pin the actions.\n\nLanguages: [yaml]", &["yaml"], &[]),
+            (
+                "Add a migration.\r\n\r\nLanguages: [sql]\r\n",
+                &["sql"],
+                &[],
+            ),
+            (
+                "Bump it to v0.25.0, e.g. for zod, reading .env.local.",
+                &[],
+                &[],
+            ),
+            (
+                "Edit Controllers/HomeController.cs.\n\nLanguages: [typescript]",
+                &["csharp", "typescript"],
+                &["csharp"],
+            ),
+            (
+                "Fix `apps/web/src/invoice.ts:120`.\n\nLanguages: [sql]",
+                &["sql", "typescript"],
+                &["typescript"],
+            ),
+            (
+                "Fix db/x.sql and apps/web/src/invoice.ts:120:7.",
+                &["sql", "typescript"],
+                &["sql", "typescript"],
+            ),
+            (
+                "Rename the handlers in src/**/*.ts and db/x.sql.",
+                &["sql", "typescript"],
+                &["sql", "typescript"],
+            ),
+            (
+                "Rename them in `src/components/{Button,Card}.tsx`.\n\nLanguages: [sql]",
+                &["sql", "typescript"],
+                &["typescript"],
+            ),
+            (
+                "Use the helper:\n\n```ts\nimport { money } from \"./lib/money.js\";\n```\n",
+                &[],
+                &[],
+            ),
+            (
+                "Files:\n\n```\n├── apps/web/src/invoice.ts\ndb/x.sql\n```\n\nLanguages: [sql]",
+                &["sql", "typescript"],
+                &["sql", "typescript"],
+            ),
+            (
+                "Fix the handler in `Pages/Index.js`.",
+                &["javascript"],
+                &["javascript"],
+            ),
+            // A framework in inline code still reads as a file.
+            ("Upgrade `Next.js` to 15.", &["javascript"], &["javascript"]),
+        ];
+        for (plan, languages, from_paths) in cases {
+            let got = Query::for_plan(*plan).languages;
+            assert_eq!(&got.languages, languages, "{plan}");
+            assert_eq!(&got.from_paths, from_paths, "{plan}");
+        }
+        let typescript = vec!["typescript".to_string()];
+        let config = Query::for_plan("Edit `tsconfig.json`.").languages;
+        assert!(!config.rules_out(&typescript));
+        let stated = PlanLanguages::of("Languages: [yaml]", &[]);
+        assert!(stated.rules_out(&typescript));
+        // A path given outright counts whatever its shape.
+        let given = Query::new("Languages: [sql]")
+            .with_paths(vec![
+                "Controllers/HomeController.cs".into(),
+                "React/Next.js".into(),
+            ])
+            .with_plan_languages();
+        assert_eq!(
+            given.languages.languages,
+            vec!["csharp", "javascript", "sql"]
+        );
     }
 
     #[test]
