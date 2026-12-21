@@ -414,7 +414,7 @@ fn resolve_direct_diff(args: &ImplCheckArgs, root: &Path) -> Result<Diff, Actual
         let file = std::fs::File::open(path).map_err(ActualError::IoError)?;
         read_diff(file, &path.display().to_string())?
     } else if let Some(base) = &args.base {
-        working_tree_diff_from(root, base)?
+        working_tree_diff_from(root, &branch_start(root, base)?)?
     } else if stdin_is_explicit_diff_source() {
         read_diff(std::io::stdin(), "stdin")?
     } else {
@@ -1073,6 +1073,53 @@ fn head_is_unborn(root: &Path) -> Result<bool, ActualError> {
         status(&["rev-parse", "-q", "--verify", "HEAD"])?.code() == Some(1)
             && status(&["symbolic-ref", "-q", "HEAD"])?.success(),
     )
+}
+
+/// The commit `--base <base>` diffs against: where `HEAD`'s history parted
+/// from `base`, as `git diff base...` finds it. A base branch that has moved on
+/// since would otherwise read as this branch undoing its newer commits. A
+/// commit `HEAD` already holds, such as `HEAD~3`, is its own start.
+///
+/// `base` has to name a commit, so a mistyped one is an error here rather than
+/// whatever git makes of it.
+fn branch_start(root: &Path, base: &str) -> Result<String, ActualError> {
+    let id = |args: &[&str]| -> Result<Option<String>, ActualError> {
+        let output = git_command(root, None)
+            .args(args)
+            .output()
+            .map_err(ActualError::IoError)?;
+        let id = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        Ok((output.status.success() && is_object_id(&id)).then_some(id))
+    };
+    let commit = format!("{base}^{{commit}}");
+    let Some(tip) = id(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        &commit,
+    ])?
+    else {
+        return Err(ActualError::ConfigError(format!(
+            "--base `{base}` is not a branch, tag or commit in {}",
+            root.display()
+        )));
+    };
+    // With no commit on this branch yet, there is no shared history to find.
+    if head_is_unborn(root)? {
+        return Ok(tip);
+    }
+    id(&["merge-base", &tip, "HEAD"])?.ok_or_else(|| {
+        ActualError::ConfigError(format!(
+            "--base `{base}` shares no commit with HEAD in {}. In a shallow clone, fetch more \
+             history first, such as with `git fetch --unshallow`",
+            root.display()
+        ))
+    })
 }
 
 /// The empty tree's id in the repository's object format (SHA-1 or SHA-256).
@@ -3279,6 +3326,66 @@ mod tests {
         let diff = working_tree_diff_from(repo.path(), &base).unwrap().text;
         assert!(diff.contains("+++ b/service.rs"), "{diff}");
         assert!(!diff.contains(".actual/rules"), "{diff}");
+    }
+
+    /// The base branch's newer commits aren't this branch's doing, so
+    /// `--base` leaves them out, and a commit in this branch's own history is
+    /// still diffed against as it is.
+    #[test]
+    fn test_base_leaves_out_what_the_base_branch_gained_since() {
+        let repo = git_repo_with_baseline();
+        let path = repo.path();
+        run_git(path, &["branch", "-M", "trunk"]);
+        run_git(path, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(path.join("mine.rs"), "fn mine() {}\n").unwrap();
+        run_git(path, &["add", "."]);
+        run_git(path, &["commit", "-q", "-m", "mine"]);
+        run_git(path, &["checkout", "-q", "trunk"]);
+        std::fs::write(path.join("theirs.rs"), "fn theirs() {}\n").unwrap();
+        run_git(path, &["add", "."]);
+        run_git(path, &["commit", "-q", "-m", "theirs"]);
+        run_git(path, &["checkout", "-q", "feature"]);
+        std::fs::write(path.join("unsaved.rs"), "fn unsaved() {}\n").unwrap();
+
+        for (base, mine) in [("trunk", true), ("HEAD~1", true), ("HEAD", false)] {
+            let args = ImplCheckArgs {
+                base: Some(base.to_string()),
+                ..base_args()
+            };
+            let diff = resolve_direct_diff(&args, path).unwrap().text;
+            assert_eq!(diff.contains("+fn mine() {}"), mine, "{base}: {diff}");
+            assert!(diff.contains("+fn unsaved() {}"), "{base}: {diff}");
+            assert!(!diff.contains("theirs"), "{base}: {diff}");
+        }
+    }
+
+    /// A base that names no commit, or shares no history with this branch, is
+    /// an error and never an empty diff.
+    #[test]
+    fn test_base_must_name_a_commit_this_branch_shares_history_with() {
+        let repo = git_repo_with_baseline();
+        let path = repo.path();
+        let blob = git_stdout(path, &["rev-parse", "HEAD:service.rs"]);
+        let error = |base: &str| {
+            let args = ImplCheckArgs {
+                base: Some(base.to_string()),
+                ..base_args()
+            };
+            resolve_direct_diff(&args, path)
+                .map(|diff| diff.text)
+                .unwrap_err()
+                .to_string()
+        };
+        for base in ["--cached", "", "no-such-branch", blob.trim()] {
+            let error = error(base);
+            assert!(error.contains("is not a branch, tag or commit"), "{error}");
+        }
+
+        let branch = git_stdout(path, &["symbolic-ref", "--short", "HEAD"]);
+        run_git(path, &["checkout", "-q", "--orphan", "island"]);
+        run_git(path, &["commit", "-q", "-m", "island"]);
+        let error = error(branch.trim());
+        assert!(error.contains("shares no commit with HEAD"), "{error}");
     }
 
     #[test]
