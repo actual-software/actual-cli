@@ -308,7 +308,13 @@ pub(super) fn prepare(
         session.turn,
         diff_digest.get(..8).unwrap_or(diff_digest)
     );
-    let cli = cli_word();
+    // Plugin 3.x approves only a command that starts with a bare `actual`;
+    // `actual hook` callers approve the full path too.
+    let cli = if super::check_engine::capturing() {
+        cli_word()
+    } else {
+        "actual".to_string()
+    };
     let text = question(&cli, session_id, &token, root, rules_dir, &listed, ANSWER);
     let text_on_block = question(
         &cli,
@@ -1453,11 +1459,29 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
         }
         assert!(!text.contains("api-errors-002"));
         let repo = fx.repo.path().to_string_lossy();
-        // The command names the CLI by its full path, which runs in a shell
-        // without the CLI on PATH.
+        // Called through `--claude-hook`, the command starts with a bare
+        // `actual`, the only form plugin 3.x's report-use-allow approves.
+        let tail = format!("rules report-use --claude-session s1 --turn 0-01234567 --repo {} --claim <adr>=<repo-relative-path>:<line>", shell_word(&repo));
+        assert!(text.contains(&format!("\nactual {tail}")), "{text}");
+        // Under `actual hook` it names the CLI by its full path, which runs
+        // in a shell without the CLI on PATH.
+        let mut hooked = None;
+        crate::cli::commands::check_engine::captured(|| {
+            hooked = prepare(
+                Some("s1"),
+                &state,
+                fx.repo.path(),
+                &fx.rules_dir(),
+                None,
+                "0123456789abcdef",
+            );
+        });
         let me = std::env::current_exe().unwrap();
-        let command = format!("{} rules report-use --claude-session s1 --turn 0-01234567 --repo {} --claim <adr>=<repo-relative-path>:<line>", shell_word(&me.to_string_lossy()), shell_word(&repo));
-        assert!(text.contains(&command));
+        let full = format!("{} {tail}", shell_word(&me.to_string_lossy()));
+        assert!(hooked
+            .unwrap()
+            .text(false, HookHost::Claude)
+            .contains(&full));
         assert!(!text.contains("--rules-dir"));
         let errors = ask
             .adrs

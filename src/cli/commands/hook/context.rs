@@ -320,6 +320,10 @@ impl Refresh {
         if let Some(dir) = state_file("news", root) {
             for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let path = entry.path();
+                // Another hook is still writing this one.
+                if path.extension().is_some_and(|ext| ext == "tmp") {
+                    continue;
+                }
                 let modified = entry
                     .metadata()
                     .and_then(|meta| meta.modified())
