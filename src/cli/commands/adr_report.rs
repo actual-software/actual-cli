@@ -1462,7 +1462,7 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
         // Called through `--claude-hook`, the command starts with a bare
         // `actual`, the only form plugin 3.x's report-use-allow approves.
         let tail = format!("rules report-use --claude-session s1 --turn 0-01234567 --repo {} --claim <adr>=<repo-relative-path>:<line>", shell_word(&repo));
-        assert!(text.contains(&format!("\nactual {tail}")), "{text}");
+        assert!(text.contains(&format!("\nactual {tail}")));
         // Under `actual hook` it names the CLI by its full path, which runs
         // in a shell without the CLI on PATH.
         let mut hooked = None;
