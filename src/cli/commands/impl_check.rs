@@ -1365,8 +1365,13 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
         .is_some_and(|id| !id.is_empty());
     if host == HookHost::Codex && envelope.is_picker_answer() {
         if !from_subagent {
-            if let Some(reply) = codex_answer(args, &envelope) {
-                return emit(reply);
+            if let Some((reply, rules_dir)) = codex_answer(args, &envelope) {
+                return check_engine::emit_to_agent(
+                    reply,
+                    envelope.session_id.as_deref(),
+                    &rules_dir,
+                    ArtifactKind::Diff,
+                );
             }
         }
         return Ok(());
@@ -1378,8 +1383,13 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
         record_turn_start(args, &envelope);
         start_prompt_rank(args, host, &envelope);
         if host == HookHost::Codex {
-            if let Some(reply) = codex_turn_start_reply(args, &envelope) {
-                return emit(reply);
+            if let Some((reply, rules_dir)) = codex_turn_start_reply(args, &envelope) {
+                return check_engine::emit_to_agent(
+                    reply,
+                    envelope.session_id.as_deref(),
+                    &rules_dir,
+                    ArtifactKind::Diff,
+                );
             }
         }
         return Ok(());
@@ -1483,7 +1493,7 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
         &session,
         &text_digest,
     ) {
-        return emit(reply);
+        return check_engine::emit_to_agent(reply, session_id, &rules_dir, ArtifactKind::Diff);
     }
 
     #[cfg(feature = "telemetry")]
@@ -1577,20 +1587,23 @@ fn codex_facts(envelope: &HookEnvelope) -> codex_rollout::TurnFacts {
 /// The user's answer to a picker a gate asked the agent to show, from a
 /// Codex `PostToolUse` on `request_user_input` (see
 /// `check_engine::codex_answer_reply`).
-fn codex_answer(args: &ImplCheckArgs, envelope: &HookEnvelope) -> Option<String> {
+/// The rules directory comes back beside the reply, so the caller can count
+/// the reply under it once it is printed.
+fn codex_answer(args: &ImplCheckArgs, envelope: &HookEnvelope) -> Option<(String, PathBuf)> {
     let session_id = envelope.session_id.as_deref().filter(|id| !id.is_empty())?;
     let root = repo_root(args.repo.as_ref());
     let rules_dir = args
         .rules_dir
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
-    check_engine::codex_answer_reply(
+    let reply = check_engine::codex_answer_reply(
         session_id,
         envelope.tool_input.as_ref(),
         envelope.tool_response.as_ref(),
         &root,
         &rules_dir,
-    )
+    )?;
+    Some((reply, rules_dir))
 }
 
 /// What a Codex `UserPromptSubmit` answers once the turn start is recorded:
@@ -1598,14 +1611,24 @@ fn codex_answer(args: &ImplCheckArgs, envelope: &HookEnvelope) -> Option<String>
 /// turn on (see `check_engine::codex_prompt_reply`). Claude Code's turn start
 /// answers nothing: its plugin's mod handles overrides and asks the user
 /// itself.
-fn codex_turn_start_reply(args: &ImplCheckArgs, envelope: &HookEnvelope) -> Option<String> {
+/// The rules directory comes back beside the reply, as from [`codex_answer`].
+fn codex_turn_start_reply(
+    args: &ImplCheckArgs,
+    envelope: &HookEnvelope,
+) -> Option<(String, PathBuf)> {
     let session_id = envelope.session_id.as_deref().filter(|id| !id.is_empty())?;
     let root = repo_root(args.repo.as_ref());
     let rules_dir = args
         .rules_dir
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
-    check_engine::codex_prompt_reply(session_id, envelope.prompt.as_deref(), &root, &rules_dir)
+    let reply = check_engine::codex_prompt_reply(
+        session_id,
+        envelope.prompt.as_deref(),
+        &root,
+        &rules_dir,
+    )?;
+    Some((reply, rules_dir))
 }
 
 /// A `UserPromptSubmit` envelope: record `HEAD` as the commit this turn
@@ -7128,6 +7151,61 @@ mod tests {
         let mut args = base_args();
         args.repo = Some(repo.path().to_path_buf());
         exec_hook_with(&args, HookHost::Codex, &codex_stop(repo.path(), "default"));
+    }
+
+    /// A Codex turn start that hands the agent the conflicts the last turn
+    /// stopped on puts them in its context, so they count toward the session's
+    /// record, under the diff gate that printed them.
+    #[test]
+    fn test_codex_a_turn_start_reply_counts_toward_context_as_impl_check() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let _codex: Vec<EnvGuard> = ["CODEX_THREAD_ID", "CODEX_SESSION_ID"]
+            .into_iter()
+            .map(EnvGuard::remove)
+            .collect();
+        let repo = git_repo_with_baseline();
+        let rules = crate::rules::rules_dir(repo.path());
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(
+            rules.join("doc.md"),
+            "# Sign With Asymmetric Keys: Token Signing\n\nThese rules are ALWAYS ACTIVE for OAuth token signing in `services/auth/oauth/`.\n\n### Rules\n\n- **R-A-001** MUST: sign with RS256.\n",
+        )
+        .unwrap();
+        let mut args = turn_start_args(repo.path());
+        args.claude_hook = false;
+        args.codex_hook = true;
+        governance_session::update("sess-ctx", &rules, |s| {
+            s.diff
+                .record_denial(&governance_session::key("doc", "R-A-001"));
+            s.diff.pending = Some(governance_session::Pending::new(
+                "CONFLICT R-A-001".to_string(),
+            ));
+        });
+        let prompt = serde_json::json!({
+            "session_id": "sess-ctx",
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "keep going",
+        })
+        .to_string();
+
+        check_engine::tests::EMITTED.with(|cell| cell.borrow_mut().clear());
+        exec_hook_with(&args, HookHost::Codex, &prompt);
+        let emitted = check_engine::tests::EMITTED.with(|cell| cell.take());
+
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        let chars = check_engine::agent_chars(&emitted[0]);
+        assert!(chars > 0, "{}", emitted[0]);
+        let recorded = crate::cli::commands::brief_ledger::load(
+            &crate::cli::commands::brief_ledger::ledger_dir().unwrap(),
+            &crate::cli::commands::brief_ledger::LedgerKey {
+                session_id: "sess-ctx",
+                rules_dir: &crate::cli::commands::rules_brief::resolve(&rules),
+            },
+        );
+        assert_eq!(recorded.context_chars.impl_check, chars);
+        assert_eq!(recorded.context_chars.plan_check, 0);
     }
 
     /// A Codex subagent's prompt arrives under the root session's id with its
