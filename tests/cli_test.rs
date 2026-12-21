@@ -5724,3 +5724,46 @@ fn test_neutral_hook_switched_off_is_not_a_failure() {
         "{on}"
     );
 }
+
+/// `actual doctor` never prints a token that `url.<base>.insteadOf` adds to
+/// a clean origin, as CI often configures (actual-plugin#237).
+#[test]
+fn test_doctor_hides_a_token_insteadof_adds_to_origin() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let gitconfig = home.path().join(".gitconfig");
+    std::fs::write(
+        &gitconfig,
+        "[url \"https://x-access-token:ghp_CI999@github.com/\"]\n\tinsteadOf = https://github.com/\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "https://github.com/acme/app.git"],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let output = cmd()
+        .arg("doctor")
+        .current_dir(repo.path())
+        .env("HOME", home.path())
+        .env("ACTUAL_CONFIG_DIR", home.path().join(".actualai/actual"))
+        .env("GIT_CONFIG_GLOBAL", &gitconfig)
+        .env("ACTUAL_NO_TELEMETRY", "1")
+        .env("ACTUAL_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(
+        text.contains("Origin: https://***@github.com/acme/app.git"),
+        "{text}"
+    );
+    assert!(!text.contains("ghp_CI999") && !text.contains("x-access-token"));
+}
