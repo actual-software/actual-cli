@@ -2228,7 +2228,9 @@ pub struct ImplCheckArgs {
     pub diff_file: Option<std::path::PathBuf>,
 
     /// Check the working tree's changes since this branch, tag or commit
-    /// instead of since `HEAD`, such as `main` to check a whole branch.
+    /// instead of since `HEAD`, such as `main` to check a whole branch. The
+    /// changes start where this branch parted from it, so what it has gained
+    /// since is left out.
     #[arg(long, value_name = "REV", conflicts_with_all = ["diff_file", "claude_hook", "codex_hook"])]
     pub base: Option<String>,
 

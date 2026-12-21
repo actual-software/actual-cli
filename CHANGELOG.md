@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `actual impl-check --base <REV>` checks the working tree's changes since a branch, tag or commit instead of since `HEAD`, such as `--base main` for a whole branch. The changes start where your branch parted from it, so commits `main` has gained since aren't read as your branch undoing them. A `REV` that isn't a commit is an error. See [impl-check](https://docs.actual.ai/cli/impl-check)
+
 ## [0.26.0] - 2026-12-21
 
 ### Added
