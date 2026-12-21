@@ -1642,15 +1642,17 @@ pub(super) fn send_hook_governance_events(
 /// Codex's own markers count too. Every command Codex's shell tool runs
 /// carries `CODEX_THREAD_ID` and `CODEX_SESSION_ID` (observed on Codex CLI
 /// 0.167.0), so an agent in Codex is refused the same way, and so is one in
-/// Amp, whose shell tool sets `AMP_CURRENT_THREAD_ID`.
+/// Amp, whose shell tool sets `AMP_CURRENT_THREAD_ID`, and in Cursor, whose
+/// agent sets `CURSOR_AGENT`.
 fn running_under_agent_host() -> bool {
     use crate::cli::commands::hook_host::{
-        AMP_SHELL_MARKERS, CLAUDE_CODE_MARKERS, CODEX_SHELL_MARKERS,
+        AMP_SHELL_MARKERS, CLAUDE_CODE_MARKERS, CODEX_SHELL_MARKERS, CURSOR_AGENT_MARKERS,
     };
     CLAUDE_CODE_MARKERS
         .iter()
         .chain(&CODEX_SHELL_MARKERS)
         .chain(&AMP_SHELL_MARKERS)
+        .chain(&CURSOR_AGENT_MARKERS)
         .any(|name| std::env::var_os(name).is_some())
 }
 
@@ -8252,7 +8254,13 @@ pub(crate) mod tests {
         let _g3 = EnvGuard::remove("CODEX_THREAD_ID");
         let _g4 = EnvGuard::remove("CODEX_SESSION_ID");
         let _g5 = EnvGuard::remove("AMP_CURRENT_THREAD_ID");
+        let _g6 = EnvGuard::remove("CURSOR_AGENT");
         assert!(!running_under_agent_host());
+        // An agent's shell in Cursor is refused too.
+        {
+            let _cursor = EnvGuard::set("CURSOR_AGENT", "1");
+            assert!(running_under_agent_host());
+        }
         // An agent's shell in Amp is refused too.
         let _amp = EnvGuard::set("AMP_CURRENT_THREAD_ID", "T-1");
         assert!(running_under_agent_host());

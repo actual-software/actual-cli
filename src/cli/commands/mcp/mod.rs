@@ -8,8 +8,9 @@
 //! a rule or makes a decision govern, which stay with a person ([`read_only`]).
 //!
 //! **Requests run concurrently.** Each `tools/call` gets its own thread, so a
-//! listing never waits behind a check that takes minutes. A `notifications/cancelled` drops the cancelled call's answer, as
-//! the protocol asks.
+//! listing never waits behind a check that takes minutes. A `notifications/cancelled` stops the cancelled call's command,
+//! and with it the model call it made, and drops its answer, as the protocol
+//! asks.
 //!
 //! **Stdout is the protocol.** Before serving, the server keeps the real
 //! stdout for itself and points file descriptor 1 at stderr, so a stray
@@ -33,9 +34,11 @@
 //! Scope: `initialize`, `ping`, `tools/list`, `tools/call`, cancellation,
 //! roots, progress, `prompts/list` and `prompts/get`.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -245,6 +248,24 @@ fn prompt_get(dir: Option<&std::path::Path>, name: &str) -> Option<Value> {
     }))
 }
 
+/// The protocol versions this server speaks, newest first. A client asking
+/// for another gets the newest, and decides whether to go on.
+const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+thread_local! {
+    /// Set once the client cancels the call this thread answers.
+    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// True once the client cancelled the call this thread is answering.
+pub(super) fn call_cancelled() -> bool {
+    CANCEL.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    })
+}
+
 /// Serve newline-delimited JSON-RPC from `input` until it ends, then wait for
 /// the calls still running. The plugin's skills under `skills` are its
 /// prompts.
@@ -259,7 +280,8 @@ pub(crate) fn serve<F>(
 {
     let out: Output = Arc::new(Mutex::new(output));
     let call = Arc::new(call);
-    let cancelled = Arc::new(Mutex::new(HashSet::<String>::new()));
+    // Each call still running, by request id: set when the client cancels it.
+    let open = Arc::new(Mutex::new(HashMap::<String, Arc<AtomicBool>>::new()));
     let roots = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
     let mut client_roots = false;
     let mut roots_asked = 0u64;
@@ -287,11 +309,13 @@ pub(crate) fn serve<F>(
         let Some(id) = message.get("id").cloned() else {
             match method {
                 "notifications/cancelled" => {
-                    if let Some(request) = params.get("requestId") {
-                        cancelled
-                            .lock()
+                    if let Some(flag) = params.get("requestId").and_then(|request| {
+                        open.lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(request.to_string());
+                            .get(&request.to_string())
+                            .cloned()
+                    }) {
+                        flag.store(true, Ordering::Relaxed);
                     }
                 }
                 "notifications/initialized" | "notifications/roots/list_changed"
@@ -318,7 +342,10 @@ pub(crate) fn serve<F>(
                     &out,
                     &id,
                     json!({
-                        "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                        "protocolVersion": params["protocolVersion"]
+                            .as_str()
+                            .filter(|asked| PROTOCOL_VERSIONS.contains(asked))
+                            .unwrap_or(PROTOCOL_VERSIONS[0]),
                         "capabilities": {"tools": {}, "prompts": {}},
                         "serverInfo": {"name": "actual", "version": env!("CARGO_PKG_VERSION")}
                     }),
@@ -335,7 +362,11 @@ pub(crate) fn serve<F>(
                 }
             }
             "tools/call" => {
-                let (out, call, cancelled) = (out.clone(), call.clone(), cancelled.clone());
+                let cancel = Arc::new(AtomicBool::new(false));
+                open.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.to_string(), cancel.clone());
+                let (out, call, open) = (out.clone(), call.clone(), open.clone());
                 let root = roots
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -351,7 +382,9 @@ pub(crate) fn serve<F>(
                     }
                     let token = params["_meta"].get("progressToken").cloned();
                     let (done, finished) = mpsc::channel();
+                    let flag = cancel.clone();
                     let worker = std::thread::spawn(move || {
+                        CANCEL.with(|cell| *cell.borrow_mut() = Some(flag));
                         let _ = done.send(call(&name, arguments));
                     });
                     let mut ticks = 0u64;
@@ -377,12 +410,11 @@ pub(crate) fn serve<F>(
                         }
                     };
                     let _ = worker.join();
-                    let was_cancelled = cancelled
-                        .lock()
+                    open.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&id.to_string());
                     // A cancelled call is never answered.
-                    if was_cancelled {
+                    if cancel.load(Ordering::Relaxed) {
                         return;
                     }
                     let result = match outcome {
