@@ -22,7 +22,8 @@
 
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -181,6 +182,55 @@ const MAX_PLAN_BYTES: usize = 512 * 1024;
 /// How long a check may run before it is stopped. It asks a model, so this
 /// is generous.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How many checks, which each ask a model, run at once; more wait their
+/// turn, so a busy client doesn't spend the person's quota all at once.
+const MAX_CHECKS: usize = 2;
+
+/// The checks running now, and a signal each time one ends.
+static CHECKS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// A check's turn to run; dropping it lets the next one go.
+struct CheckTurn;
+
+impl CheckTurn {
+    /// Wait for a turn, or `None` once the client cancels the call.
+    fn take() -> Option<CheckTurn> {
+        let (running, ended) = &CHECKS;
+        let mut running = running.lock().unwrap_or_else(|e| e.into_inner());
+        while *running >= MAX_CHECKS {
+            if super::call_cancelled() {
+                return None;
+            }
+            running = ended
+                .wait_timeout(running, Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *running += 1;
+        Some(CheckTurn)
+    }
+}
+
+impl Drop for CheckTurn {
+    fn drop(&mut self) {
+        let (running, ended) = &CHECKS;
+        *running.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        ended.notify_one();
+    }
+}
+
+/// Stop `child` and everything it started, such as the model it asked.
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: kill(2) only sends a signal. The child isn't reaped yet, so
+        // its group, which it leads, is still its own.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 impl ReadTool {
     pub fn named(name: &str) -> Option<&'static ReadTool> {
@@ -399,8 +449,14 @@ impl Run {
 }
 
 /// Run this binary with `args` in `repo`, `stdin` on its standard input (or
-/// /dev/null), with its records off, and stop it after [`COMMAND_TIMEOUT`].
+/// /dev/null), with its records off. Stop it, and what it started, after
+/// [`COMMAND_TIMEOUT`] or once the client cancels the call.
 fn run(repo: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Run, String> {
+    let _turn = if matches!(args[0], "impl-check" | "plan-check") {
+        Some(CheckTurn::take().ok_or_else(|| "cancelled".to_string())?)
+    } else {
+        None
+    };
     // `doctor` writes nothing on its own, and reports the switches it finds,
     // so it runs with the person's own, except that the version gate in
     // front of it only reads its cache.
@@ -438,14 +494,18 @@ fn run(repo: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Run, String
             objects.path(),
         );
     }
-    let mut child = command
+    command
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Its own group, so stopping it reaches the model it asks too.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command
         .spawn()
         .map_err(|e| format!("couldn't run actual {}: {e}", args[0]))?;
     let writer = stdin.and_then(|bytes| {
@@ -460,12 +520,15 @@ fn run(repo: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Run, String
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
+            Ok(None) if super::call_cancelled() => {
+                stop(&mut child);
+                return Err("cancelled".to_string());
+            }
             Ok(None) if started.elapsed() < COMMAND_TIMEOUT => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 return Err(format!(
                     "actual {} took longer than {} seconds and was stopped",
                     args[0],

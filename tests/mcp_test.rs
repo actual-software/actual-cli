@@ -54,6 +54,12 @@ struct Machine {
 
 impl Machine {
     fn new() -> Self {
+        Self::judging(&format!("printf '%s' '{VERDICTS}'"))
+    }
+
+    /// A machine whose fake judge runs `judge` after answering the sign-in
+    /// question.
+    fn judging(judge: &str) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let config = home.path().join(".actualai/actual");
@@ -63,7 +69,7 @@ impl Machine {
         std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = \"auth\" ]; then printf '%s' '{{\"loggedIn\":true}}'; exit 0; fi\nprintf '%s' '{VERDICTS}'\n"
+                "#!/bin/sh\nif [ \"$1\" = \"auth\" ]; then printf '%s' '{{\"loggedIn\":true}}'; exit 0; fi\n{judge}\n"
             ),
         )
         .unwrap();
@@ -366,6 +372,65 @@ fn impl_check_round_trip() {
         json!({"name": "impl_check", "arguments": {"repo": repo.path(), "base": "--output=x"}}),
     );
     assert_eq!(reply["result"]["isError"], true, "{reply}");
+}
+
+/// At most two checks ask a model at once, and a cancelled check stops,
+/// with the model call it made, whether it was running or waiting its turn.
+#[test]
+fn cancelled_checks_stop_their_model_calls() {
+    let pids = tempfile::tempdir().unwrap();
+    let pid_file = pids.path().join("pids");
+    let machine = Machine::judging(&format!(
+        "echo $$ >> '{}'\nexec sleep 300",
+        pid_file.display()
+    ));
+    let repo = governed_repo();
+    let mut session = Session::start(&machine);
+    let judges = || -> Vec<String> {
+        std::fs::read_to_string(&pid_file)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    let alive = |pid: &str| {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    for id in [101, 102, 103] {
+        session.send(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "impl_check", "arguments": {"repo": repo.path()}}}));
+    }
+    let started = std::time::Instant::now();
+    while judges().len() < 2 && started.elapsed() < std::time::Duration::from_secs(60) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let running = judges();
+    assert_eq!(running.len(), 2, "{running:?}");
+    for id in [101, 102, 103] {
+        session.send(
+            &json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": id}}),
+        );
+    }
+    let stopping = std::time::Instant::now();
+    while running.iter().any(|pid| alive(pid))
+        && stopping.elapsed() < std::time::Duration::from_secs(10)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    for pid in &running {
+        assert!(!alive(pid), "judge {pid} still runs after the cancel");
+    }
+    // No cancelled call answers; the next reply is the ping's.
+    let pong = session.request("ping", json!({}));
+    assert_eq!(pong["result"], json!({}), "{pong}");
+    assert_eq!(judges().len(), 2, "the waiting check never asked the model");
 }
 
 #[test]
