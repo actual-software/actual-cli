@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `actual session summary` estimates what Actual added to the agents' context this session, briefs and check replies together, as "3 of 12 ADRs added to context · Actual added about 1.6k tokens". The figure is an estimate at 2.62 characters per token, and `--json` adds a `context` object with the characters from each source.
+- `rules brief --max-context-chars` caps briefs like `--max-session-chars`, but also counts the plan and end-of-turn checks' replies the agents read since the main agent's context last emptied. A check's reply is always delivered, never dropped; it only leaves less room, so briefing stops sooner. Unset, nothing changes, and `--max-session-chars` still counts briefs alone.
+
 ### Fixed
 - Plan checks and `actual rules select` no longer skip TypeScript decisions for a plan that mentions Next.js or names only `tsconfig.json`. A word with a dot in plain text, such as Next.js, Node.js or Vue.js, a pair of names such as React/Next.js, and a call inside inline code such as `resp.json()` are no longer read as files the plan names. A file counts when it has a folder, such as `db/x.sql` or `src/invoice.ts:120`, stands on its own in backticks, such as `` `schema.sql` ``, or is given with `--file`; `schema.sql` in plain text doesn't. A plan with no `Languages:` line whose only named files are JSON, YAML, TOML or Markdown, such as `package.json`, `README.md` or `.github/workflows/ci.yml`, leaves every decision in, as a plan that names no file does; those languages still count beside a code file or a `Languages:` line. In `--json`, `languages` is then empty while `from_paths` still lists them. Decisions written in Actual AI didn't declare languages yet, so their plan checks weren't affected. See [Decisions and rule files](https://docs.actual.ai/concepts/decisions-and-rule-files#languages)
 

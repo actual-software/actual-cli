@@ -30,6 +30,16 @@
 //! is covered, even when `--limit 0` or a budget too small for any rule
 //! briefed nothing there.
 //!
+//! **What it cost in context.** A clause of its own, second, estimates what
+//! Actual added to the agents' context this session, briefs and the gates'
+//! replies together: "3 of 12 ADRs added to context · Actual added about 1.6k
+//! tokens". It stands apart from the ADR count because it is not that count's
+//! cost alone, and it is left out until Actual added anything. The
+//! record counts characters ([`super::brief_ledger`]'s `context_chars`), and
+//! [`CHARS_PER_TOKEN`] turns them into tokens, so the figure is an estimate.
+//! `--json` gives the characters by source under `context`. The estimate never
+//! makes the hook speak: two lines that differ only in it count as the same.
+//!
 //! **Shown when it changes.** A plugin cannot speak once at the end of a
 //! session, so the hook speaks at the end of a response, when a decision was
 //! added or a gap found and the line differs from the one the user last saw.
@@ -57,11 +67,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::args::{SessionAction, SessionArgs, SessionSummaryArgs};
-use crate::cli::commands::brief_ledger::{self, BriefLedger, LedgerKey, Reported};
+use crate::cli::commands::brief_ledger::{self, BriefLedger, ContextChars, LedgerKey, Reported};
 use crate::cli::commands::governance_session::{self, CheckCounts, GovernanceSession, LastCheck};
 use crate::cli::commands::rules_brief;
 use crate::cli::ui::theme;
 use crate::error::ActualError;
+use crate::rules::brief::CHARS_PER_TOKEN;
 use crate::rules::scope;
 
 /// The one field this command reads from a `Stop` envelope. Every other
@@ -95,6 +106,32 @@ struct SummaryJson<'a> {
     /// Why the rule set couldn't be read, when it couldn't. X and Y are then 0.
     #[serde(skip_serializing_if = "Option::is_none")]
     rules_error: Option<String>,
+    /// What Actual added to the agents' context this session.
+    context: ContextJson,
+}
+
+/// `--json`'s `context`: characters by source, their total, and the token
+/// estimate the line shows.
+#[derive(Serialize)]
+struct ContextJson {
+    brief_chars: usize,
+    plan_check_chars: usize,
+    impl_check_chars: usize,
+    total_chars: usize,
+    /// `total_chars` over [`CHARS_PER_TOKEN`], rounded: an estimate.
+    estimated_tokens: usize,
+}
+
+impl ContextJson {
+    fn of(chars: &ContextChars) -> Self {
+        Self {
+            brief_chars: chars.brief,
+            plan_check_chars: chars.plan_check,
+            impl_check_chars: chars.impl_check,
+            total_chars: chars.total(),
+            estimated_tokens: estimated_tokens(chars.total()),
+        }
+    }
 }
 
 pub fn exec(args: &SessionArgs) -> Result<(), ActualError> {
@@ -222,6 +259,7 @@ fn direct_output(
             last_check: session.last_check.clone(),
             line: line(now),
             rules_error,
+            context: ContextJson::of(&recorded.context_chars),
         })
         .expect("session summary is serializable — this is a programmer error");
         return Ok(Some(json));
@@ -302,6 +340,7 @@ fn counts(
         exceptions,
         from_terminal,
         rules_unreadable: decisions.is_none(),
+        context_chars: recorded.context_chars.total(),
     }
 }
 
@@ -317,7 +356,12 @@ fn due(
     if now.added == 0 && now.gaps == 0 && checks_clause(now).is_none() {
         return None;
     }
-    let text = line(now)?;
+    // The estimate is left out of the comparison, and the record never
+    // stores it, so it never makes the line due.
+    let text = line(Reported {
+        context_chars: 0,
+        ..now
+    })?;
     (recorded.last_reported.and_then(line) != Some(text)).then_some(now)
 }
 
@@ -327,6 +371,7 @@ fn line(counts: Reported) -> Option<String> {
     if counts.rules_unreadable {
         let clauses: Vec<String> = [
             Some("couldn't read the rules".to_string()),
+            context_clause(counts),
             checks_clause(counts),
         ]
         .into_iter()
@@ -338,10 +383,18 @@ fn line(counts: Reported) -> Option<String> {
         return None;
     }
     let checks = checks_clause(counts);
+    let context = context_clause(counts);
     let clauses = match (counts.added, counts.gaps, counts.covered) {
-        (0, gaps, 0) if gaps > 0 && checks.is_none() => vec![Some(uncovered_clause(gaps))],
-        (_, 0, _) => vec![Some(added_clause(counts)), checks],
-        (_, gaps, _) => vec![Some(added_clause(counts)), checks, Some(gaps_clause(gaps))],
+        (0, gaps, 0) if gaps > 0 && checks.is_none() => {
+            vec![Some(uncovered_clause(gaps)), context]
+        }
+        (_, 0, _) => vec![Some(added_clause(counts)), context, checks],
+        (_, gaps, _) => vec![
+            Some(added_clause(counts)),
+            context,
+            checks,
+            Some(gaps_clause(gaps)),
+        ],
     };
     let clauses: Vec<String> = clauses.into_iter().flatten().collect();
     Some(format!("Actual AI: {}", clauses.join(" · ")))
@@ -385,6 +438,42 @@ fn added_clause(counts: Reported) -> String {
         "{} of {} {noun} added to context",
         counts.added, counts.available
     )
+}
+
+/// "Actual added about 1.6k tokens": everything Actual put in the agents'
+/// context, briefs and check replies together, so it stands apart from the
+/// ADR count rather than reading as that count's cost. `None` before Actual
+/// added anything.
+fn context_clause(counts: Reported) -> Option<String> {
+    (counts.context_chars > 0).then(|| {
+        format!(
+            "Actual added about {} tokens",
+            token_figure(estimated_tokens(counts.context_chars))
+        )
+    })
+}
+
+/// `chars` as tokens at [`CHARS_PER_TOKEN`], rounded to the nearest: an
+/// estimate, since Actual counts characters and never tokenizes.
+fn estimated_tokens(chars: usize) -> usize {
+    (chars as f64 / CHARS_PER_TOKEN).round() as usize
+}
+
+/// "420", "1.6k", "16k": short enough for the line, and no more precise than
+/// an estimate deserves. One decimal under 10k, whole thousands above, and
+/// "1k" rather than "1.0k".
+fn token_figure(tokens: usize) -> String {
+    if tokens < 1000 {
+        return tokens.to_string();
+    }
+    // In whole numbers, so a figure on a rounding edge is not at the mercy
+    // of floating point.
+    let tenths = (tokens + 50) / 100;
+    match (tenths < 100, tenths % 10) {
+        (true, 0) => format!("{}k", tenths / 10),
+        (true, tenth) => format!("{}.{tenth}k", tenths / 10),
+        (false, _) => format!("{}k", (tokens + 500) / 1000),
+    }
 }
 
 /// "2 areas with no ADR", or "1 area with no ADR".
@@ -557,6 +646,41 @@ mod tests {
         body();
     }
 
+    /// `--json`'s `context` for a session Actual added nothing to.
+    fn no_context() -> serde_json::Value {
+        serde_json::json!({
+            "brief_chars": 0,
+            "plan_check_chars": 0,
+            "impl_check_chars": 0,
+            "total_chars": 0,
+            "estimated_tokens": 0
+        })
+    }
+
+    /// Count `chars` of brief and of each gate's replies in session `s1`, as
+    /// `rules brief` and the gates do.
+    fn add_context(root: &Path, brief: usize, plan: usize, diff: usize) {
+        let dir = brief_ledger::ledger_dir().unwrap();
+        let rules_dir = key_dir(root);
+        let key = LedgerKey {
+            session_id: "s1",
+            rules_dir: &rules_dir,
+        };
+        brief_ledger::record_brief(&dir, &key, std::iter::empty(), brief, false, 0);
+        brief_ledger::record_check_message(
+            &dir,
+            &key,
+            crate::rules::check::ArtifactKind::Plan,
+            plan,
+        );
+        brief_ledger::record_check_message(
+            &dir,
+            &key,
+            crate::rules::check::ArtifactKind::Diff,
+            diff,
+        );
+    }
+
     // ── the line ─────────────────────────────────────────────────────────
 
     /// The line for a session that worked in no covered folder.
@@ -570,6 +694,7 @@ mod tests {
             exceptions: 0,
             from_terminal: 0,
             rules_unreadable: false,
+            context_chars: 0,
         })
     }
 
@@ -581,6 +706,79 @@ mod tests {
             reply,
             serde_json::json!({"systemMessage": "Actual AI: 1 of 2 ADRs added to context"})
         );
+    }
+
+    /// The estimate is its own clause, second, once Actual added anything to
+    /// context, at 2.62 characters a token, short enough for the line.
+    #[test]
+    fn test_the_added_clause_carries_the_token_estimate() {
+        let with = |context_chars: usize| {
+            line(Reported {
+                added: 3,
+                available: 12,
+                context_chars,
+                ..Reported::default()
+            })
+            .unwrap()
+        };
+        assert_eq!(with(0), "Actual AI: 3 of 12 ADRs added to context");
+        assert_eq!(
+            with(1100),
+            "Actual AI: 3 of 12 ADRs added to context · Actual added about 420 tokens"
+        );
+        assert_eq!(
+            with(4192),
+            "Actual AI: 3 of 12 ADRs added to context · Actual added about 1.6k tokens"
+        );
+        assert_eq!(
+            with(2620),
+            "Actual AI: 3 of 12 ADRs added to context · Actual added about 1k tokens"
+        );
+        assert_eq!(
+            with(52_400),
+            "Actual AI: 3 of 12 ADRs added to context · Actual added about 20k tokens"
+        );
+        // Second in every form, ahead of the checks and the gaps.
+        let mut counts = Reported {
+            added: 0,
+            available: 12,
+            gaps: 2,
+            context_chars: 2620,
+            ..Reported::default()
+        };
+        assert_eq!(
+            line(counts).unwrap(),
+            "Actual AI: no ADR covers the 2 areas you worked in · Actual added about 1k tokens"
+        );
+        counts.covered = 1;
+        counts.checks.passed = 1;
+        assert_eq!(
+            line(counts).unwrap(),
+            "Actual AI: 0 of 12 ADRs added to context · Actual added about 1k tokens · checks: 1 passed · 2 areas with no ADR"
+        );
+        counts.rules_unreadable = true;
+        assert_eq!(
+            line(counts).unwrap(),
+            "Actual AI: couldn't read the rules · Actual added about 1k tokens · checks: 1 passed"
+        );
+    }
+
+    #[test]
+    fn test_token_figures_round_to_what_an_estimate_deserves() {
+        assert_eq!(estimated_tokens(262), 100);
+        assert_eq!(estimated_tokens(0), 0);
+        for (tokens, figure) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1k"),
+            (1049, "1k"),
+            (1050, "1.1k"),
+            (9949, "9.9k"),
+            (9950, "10k"),
+            (123_456, "123k"),
+        ] {
+            assert_eq!(token_figure(tokens), figure, "{tokens}");
+        }
     }
 
     /// The gaps stand alone only when they are every area the session worked
@@ -632,6 +830,7 @@ mod tests {
                 exceptions: 0,
                 from_terminal: 0,
                 rules_unreadable: false,
+                context_chars: 0,
             };
             assert_eq!(line(counts).as_deref(), Some(expected), "{counts:?}");
         }
@@ -677,6 +876,7 @@ mod tests {
             exceptions: 1,
             from_terminal: 0,
             rules_unreadable: false,
+            context_chars: 0,
         };
         assert_eq!(
             line(all).as_deref(),
@@ -809,9 +1009,56 @@ mod tests {
                     exceptions: 0,
                     from_terminal: 0,
                     rules_unreadable: false,
+                    context_chars: 0,
                 })
             );
             assert_eq!(hook_line(&stop("s1"), &hook_args(root.path())), None);
+        });
+    }
+
+    /// The hook's line carries the estimate, but the estimate alone never
+    /// makes the hook speak again: more context with nothing else new is
+    /// silence.
+    #[test]
+    fn test_the_estimate_rides_along_but_never_makes_the_hook_speak() {
+        with_scratch_config(|| {
+            let root = repo();
+            brief(root.path(), &["Adopt RS256"]);
+            add_context(root.path(), 2620, 0, 0);
+
+            assert_eq!(
+                hook_line(&stop("s1"), &hook_args(root.path())).as_deref(),
+                Some("Actual AI: 1 of 2 ADRs added to context · Actual added about 1k tokens")
+            );
+            add_context(root.path(), 0, 5240, 0);
+            assert_eq!(hook_line(&stop("s1"), &hook_args(root.path())), None);
+        });
+    }
+
+    /// `--json` gives the characters by source, their total and the estimate,
+    /// and its line carries the same estimate.
+    #[test]
+    fn test_direct_mode_json_reports_what_actual_added_to_context() {
+        with_scratch_config(|| {
+            let root = repo();
+            brief(root.path(), &["Adopt RS256"]);
+            add_context(root.path(), 2000, 300, 320);
+
+            let json = json(root.path());
+            assert_eq!(
+                json["context"],
+                serde_json::json!({
+                    "brief_chars": 2000,
+                    "plan_check_chars": 300,
+                    "impl_check_chars": 320,
+                    "total_chars": 2620,
+                    "estimated_tokens": 1000
+                })
+            );
+            assert_eq!(
+                json["line"],
+                "Actual AI: 1 of 2 ADRs added to context · Actual added about 1k tokens"
+            );
         });
     }
 
@@ -894,6 +1141,7 @@ mod tests {
                     exceptions: 0,
                     from_terminal: 0,
                     rules_unreadable: false,
+                    context_chars: 0,
                 })
             );
             assert_eq!(hook_line(&stop("s1"), &hook_args(root.path())), None);
@@ -938,6 +1186,7 @@ mod tests {
                     exceptions: 0,
                     from_terminal: 0,
                     rules_unreadable: false,
+                    context_chars: 0,
                 })
             );
             assert_eq!(hook_line(&stop("s1"), &hook_args(root.path())), None);
@@ -1054,6 +1303,7 @@ mod tests {
                     exceptions: 0,
                     from_terminal: 0,
                     rules_unreadable: false,
+                    context_chars: 0,
                 })
             );
         });
@@ -1325,7 +1575,8 @@ mod tests {
                     "exceptions_from_terminal": 0,
                     "turn": 0,
                     "last_check": null,
-                    "line": null
+                    "line": null,
+                    "context": no_context()
                 })
             );
         });
@@ -1366,7 +1617,8 @@ mod tests {
                     "exceptions_from_terminal": 0,
                     "turn": 0,
                     "last_check": null,
-                    "line": "Actual AI: 1 of 2 ADRs added to context"
+                    "line": "Actual AI: 1 of 2 ADRs added to context",
+                    "context": no_context()
                 })
             );
         });
@@ -1391,7 +1643,8 @@ mod tests {
                     "exceptions_from_terminal": 0,
                     "turn": 0,
                     "last_check": null,
-                    "line": "Actual AI: 1 of 2 ADRs added to context"
+                    "line": "Actual AI: 1 of 2 ADRs added to context",
+                    "context": no_context()
                 })
             );
         });
@@ -1434,7 +1687,8 @@ mod tests {
                     "exceptions_from_terminal": 0,
                     "turn": 0,
                     "last_check": null,
-                    "line": line
+                    "line": line,
+                    "context": no_context()
                 })
             );
             assert_eq!(recorded(root.path()).last_reported, None);
