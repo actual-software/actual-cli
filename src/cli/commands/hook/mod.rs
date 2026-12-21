@@ -13,6 +13,9 @@
 //! **Neutral answer:** `allow`, `deny` or `continue`, with a reason, context
 //! for the model, and `checked: false` when nothing was checked. A caller that
 //! gets no answer, or one with `checked: false`, must never treat it as a pass.
+//! `off: true` beside it says nothing here was Actual's to check: the person
+//! switched it off, or no rule file governs the folder. A host stays quiet
+//! then, as the plugins do in a repository without rules.
 //!
 //! **Where a kind runs** is decided in [`answer`], so a kind that moves to
 //! Actual's cloud moves for every plugin at once. Every kind runs locally
@@ -137,8 +140,8 @@ pub struct Answer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
     pub checked: bool,
-    /// Not checked because the person switched Actual off here, which is
-    /// their choice rather than a failure to report.
+    /// Not checked because the person switched Actual off here, or because no
+    /// rule file governs this folder: nothing to report, unlike a failure.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
 }
@@ -338,6 +341,16 @@ fn through_host(
     };
     if off {
         return Delivery::new(switched_off());
+    }
+    // Without rules the checks stay silent, which would read back as a pass.
+    let checks = kind == HookKind::TurnEnd || event.tool_kind == Some(ToolKind::Plan);
+    if checks && host::governed(&ctx).is_none() {
+        return Delivery::new(Answer {
+            off: true,
+            ..Answer::not_checked(
+                "No rule file under .actual/rules/ governs this folder, so nothing was checked.",
+            )
+        });
     }
     // A check that couldn't run says so only in a notice, which reads back as
     // checked: the check engine tells them apart.
@@ -622,6 +635,19 @@ mod tests {
         );
         assert!(!gone.checked, "{gone:?}");
         assert!(gone.reason.unwrap().contains("/no/such/folder"));
+        // A folder without rules: unchecked, and nothing to report.
+        let bare = tempfile::tempdir().unwrap();
+        let cwd = bare.path().display().to_string();
+        for (kind, event) in [
+            (HookKind::TurnEnd, json!({"session_id": "s", "cwd": cwd})),
+            (
+                HookKind::BeforeTool,
+                json!({"session_id": "s", "cwd": cwd, "tool_kind": "plan", "plan": "do it"}),
+            ),
+        ] {
+            let answer = delivered(kind, event);
+            assert!(!answer.checked && answer.off, "{kind:?}: {answer:?}");
+        }
         assert!(!delivered(HookKind::TurnStart, json!({"session_id": "s", "plan": 3})).checked);
         let plan = delivered(
             HookKind::BeforeTool,
