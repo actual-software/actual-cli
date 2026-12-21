@@ -203,7 +203,7 @@ const SWITCHES: &[Switch] = &[
     ),
     (
         "ACTUAL_ADR_REFRESH_EVERY",
-        Accepts::Count,
+        Accepts::Seconds,
         "300",
         None,
         None,
@@ -273,21 +273,29 @@ enum Accepts {
     OnOff,
     /// Only `off` does anything; `on` is the same as unset.
     Off,
-    /// A whole number.
+    /// Whole digits, as `actual hook` reads a briefing number: `5.0` is 5.
     Count,
-    /// A decimal number.
+    /// Whole seconds, digits only.
+    Seconds,
+    /// A number from 0 to 1.
     Score,
     Path,
 }
 
-/// `-?digits(.digits)?`, as the hooks read a number.
-fn is_number(value: &str) -> bool {
-    let unsigned = value.strip_prefix('-').unwrap_or(value);
-    let mut parts = unsigned.splitn(2, '.');
-    let digits =
-        |s: Option<&str>| s.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
-    let whole = parts.next();
-    digits(whole) && parts.next().is_none_or(|d| digits(Some(d)))
+/// The value `actual hook` passes on for a briefing count, or `None` when it
+/// ignores `value`. Keep it in step with `hook/host.rs`'s `brief`.
+fn count_value(value: &str) -> Option<&str> {
+    let value = value.strip_suffix(".0").unwrap_or(value);
+    (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())).then_some(value)
+}
+
+/// Whether `actual hook` uses `value` as the rule briefs' lowest score.
+fn is_score(value: &str) -> bool {
+    value
+        .strip_suffix(".0")
+        .unwrap_or(value)
+        .parse::<f64>()
+        .is_ok_and(|score| (0.0..=1.0).contains(&score))
 }
 
 /// Whether `value` is safe to print: on, off, true, false, yes or no in any
@@ -322,11 +330,13 @@ fn effect(value: &str, accepts: Accepts, default: &str) -> String {
         (Accepts::Off, "on") => "on (same as not set)".into(),
         (Accepts::OnOff, _) => "ignored: accepts on/off".into(),
         (Accepts::Off, _) => "ignored: accepts off".into(),
-        (Accepts::Count, v) if v.chars().all(|c| c.is_ascii_digit()) => v.to_string(),
-        (Accepts::Count, v) if is_number(v) => "used by Claude Code only".into(),
-        (Accepts::Count, _) => "ignored: accepts a whole number".into(),
-        (Accepts::Score, v) if is_number(v) => v.to_string(),
-        (Accepts::Score, _) => "ignored: accepts a number".into(),
+        (Accepts::Count, v) => {
+            count_value(v).map_or_else(|| "ignored: accepts a whole number".into(), str::to_string)
+        }
+        (Accepts::Seconds, v) if v.parse::<u64>().is_ok() => v.to_string(),
+        (Accepts::Seconds, _) => "ignored: accepts whole seconds".into(),
+        (Accepts::Score, v) if is_score(v) => v.to_string(),
+        (Accepts::Score, _) => "ignored: accepts a number from 0 to 1".into(),
         (Accepts::Path, _) => format!("used instead of {default}"),
     }
 }
@@ -347,11 +357,9 @@ fn settings_lines(var: &dyn Fn(&str) -> String) -> Vec<String> {
         let Some(flag) = flag else { continue };
         let mut value = var(name);
         let mut shown = flag.to_string();
-        // Claude Code reads a count as a number, so 00, 0.0 or -1 turns
-        // briefing off as 0 does.
+        // The hooks read 00 or 0.0 as 0, which turns briefing off.
         if accepts == Accepts::Count
-            && is_number(&value)
-            && value.parse::<f64>().is_ok_and(|n| n <= 0.0)
+            && count_value(&value).is_some_and(|n| n.bytes().all(|b| b == b'0'))
         {
             if is_short_setting(&value) {
                 shown = value.clone();
@@ -463,6 +471,22 @@ fn output_file(path: &Path, format: &str) {
     }
 }
 
+/// `url` with the user name, password or token before its host shown as
+/// `***`, so `https://user:token@host/path` prints as `https://***@host/path`.
+/// Only a `scheme://` URL is changed, up to the last `@` before the first `/`
+/// after `://`; `git@host:path`, `file://` URLs and local paths carry no
+/// secret and print as they are. From @Tj-Github30's actual-plugin#239.
+fn hide_url_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://***@{host}{}", &rest[authority.len()..]),
+        None => url.to_string(),
+    }
+}
+
 fn git(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
     out.status
@@ -530,7 +554,9 @@ pub fn exec() -> Result<(), ActualError> {
             "Branch: {}",
             branch.as_deref().unwrap_or("(detached HEAD)")
         ));
-        let origin = git(&["remote", "get-url", "origin"]);
+        // `get-url` applies `url.<base>.insteadOf`, which in CI often adds
+        // a token.
+        let origin = git(&["remote", "get-url", "origin"]).map(|url| hide_url_credentials(&url));
         info(&format!(
             "Origin: {}",
             origin.as_deref().unwrap_or("(no origin remote)")
@@ -564,20 +590,40 @@ mod tests {
             effect("yes", Accepts::OnOff, "on"),
             "ignored: accepts on/off"
         );
-        assert_eq!(
-            effect("2.5", Accepts::Count, "300"),
-            "used by Claude Code only"
-        );
-        assert_eq!(
-            effect("abc", Accepts::Score, "x"),
-            "ignored: accepts a number"
-        );
+        // Both hosts read briefing numbers in the CLI: whole digits, where
+        // 5.0 is 5, and a score from 0 to 1.
+        assert_eq!(effect("5.0", Accepts::Count, "CLI default"), "5");
+        for ignored in ["2.5", "-1", "1e3", ".0"] {
+            assert_eq!(
+                effect(ignored, Accepts::Count, "CLI default"),
+                "ignored: accepts a whole number",
+                "{ignored}"
+            );
+        }
+        assert_eq!(effect("0.25", Accepts::Score, "x"), "0.25");
+        assert_eq!(effect("1.0", Accepts::Score, "x"), "1.0");
+        for ignored in ["abc", "1.5", "-0.5"] {
+            assert_eq!(
+                effect(ignored, Accepts::Score, "x"),
+                "ignored: accepts a number from 0 to 1",
+                "{ignored}"
+            );
+        }
+        // The refresh interval is whole seconds: 1.5 and 5.0 are ignored.
+        assert_eq!(effect("600", Accepts::Seconds, "300"), "600");
+        for ignored in ["1.5", "5.0", "-1"] {
+            assert_eq!(
+                effect(ignored, Accepts::Seconds, "300"),
+                "ignored: accepts whole seconds",
+                "{ignored}"
+            );
+        }
         // A token-shaped value is never shown.
         assert!(!is_short_setting("ghp_0123456789abcdef"));
         assert!(!is_short_setting("/home/me/rules"));
         assert!(is_short_setting("OFF") && is_short_setting("-1") && is_short_setting("0.75"));
         assert!(!is_short_setting("12345678901234") && !is_short_setting("1.1234567"));
-        assert!(!is_short_setting("on\nleak-me") && !is_number("1\nleak-me"));
+        assert!(!is_short_setting("on\nleak-me") && count_value("1\nleak-me").is_none());
     }
 
     /// What a person sees for each switch: a value that turns a check off is
@@ -603,10 +649,89 @@ mod tests {
         assert!(text.contains("[WARN] ACTUAL_PLAN_CHECK=off turns off: the plan check"));
         assert!(text.contains("[WARN] ACTUAL_UNATTENDED=on turns on: approving plans"));
         assert!(text.contains("[WARN] ACTUAL_RULES_BRIEF_MAX_SESSION_CHARS=00: characters"));
+        // -1 is ignored, so briefing stays on.
+        let minus = lines(&[("ACTUAL_RULES_BRIEF_MAX_SESSION_CHARS", "-1")]).join("\n");
+        assert!(minus.contains("No checks are switched off"), "{minus}");
         assert!(
             !text.contains("private-rules") && !text.contains("leak-me"),
             "{text}"
         );
         assert!(!text.contains("No checks are switched off"));
+    }
+
+    /// Credentials in a `scheme://` URL's authority never print; anything
+    /// else prints as is (cases from actual-plugin#239's review).
+    #[test]
+    fn test_origin_credentials_are_hidden() {
+        for (url, shown, secret) in [
+            (
+                "https://x-access-token:ghp_FAKE123@github.com/acme/app.git",
+                "https://***@github.com/acme/app.git",
+                "ghp_FAKE123",
+            ),
+            (
+                "https://ghp_TOKENASUSER@github.com/acme/app.git",
+                "https://***@github.com/acme/app.git",
+                "ghp_TOKENASUSER",
+            ),
+            (
+                "https://user@example.com/acme/app.git",
+                "https://***@example.com/acme/app.git",
+                "user",
+            ),
+            (
+                "https://user:p@ss@example.com:8443/acme/app.git",
+                "https://***@example.com:8443/acme/app.git",
+                "p@ss",
+            ),
+            (
+                "https://user:p%40ss@example.com/acme/app.git",
+                "https://***@example.com/acme/app.git",
+                "p%40ss",
+            ),
+            (
+                "https://user:pa?ss@example.com/acme/app.git",
+                "https://***@example.com/acme/app.git",
+                "pa?ss",
+            ),
+            (
+                "http://user:tok@[::1]:8080/acme/app.git",
+                "http://***@[::1]:8080/acme/app.git",
+                "tok",
+            ),
+            (
+                "HTTPS://user:tok@example.com/acme/app.git",
+                "HTTPS://***@example.com/acme/app.git",
+                "tok",
+            ),
+            (
+                "https://user:tok@example.com",
+                "https://***@example.com",
+                "tok",
+            ),
+            (
+                "ssh://git:sshpass@example.com:2222/acme/app.git",
+                "ssh://***@example.com:2222/acme/app.git",
+                "sshpass",
+            ),
+            (
+                "git+ssh://u:p@example.com/acme/app.git",
+                "git+ssh://***@example.com/acme/app.git",
+                "u:p",
+            ),
+        ] {
+            let hidden = hide_url_credentials(url);
+            assert_eq!(hidden, shown, "{url}");
+            assert!(!hidden.contains(secret), "{url}");
+        }
+        for url in [
+            "git@github.com:acme/app.git",
+            "file:///srv/repos/app.git",
+            "/srv/repos/app.git",
+            "https://github.com/acme/app.git",
+            "https://example.com/a@b/app.git",
+        ] {
+            assert_eq!(hide_url_credentials(url), url);
+        }
     }
 }
