@@ -279,7 +279,15 @@ fn session_start(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<String> {
                 format!("{plan_clause}, and against {diff_clause}"),
             )
         };
-        format!("{lead}: {count} rule file(s) in {dir_text} will be checked against {checked}. Set ACTUAL_HOOKS=off to disable.")
+        let mut message = format!("{lead}: {count} rule file(s) in {dir_text} will be checked against {checked}. Set ACTUAL_HOOKS=off to disable.");
+        // The plan check leaves out decisions written for languages the plan
+        // doesn't touch: those its Languages: line names, with the languages
+        // of the paths it names.
+        if !ctx.plan_check_off() {
+            message.push(' ');
+            message.push_str(&plan_languages_ask());
+        }
+        message
     };
     let text = join(vec![Some(message), refresh.news(true), notice]).unwrap_or_default();
     let mut reply =
@@ -288,6 +296,18 @@ fn session_start(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<String> {
         reply["systemMessage"] = json!(shown);
     }
     Some(reply.to_string())
+}
+
+/// The session-start sentence that asks the agent to end each plan with its
+/// Languages: line, in the plan check's own language names.
+fn plan_languages_ask() -> String {
+    format!(
+        "Make the last line of every implementation plan you present, inside the plan and \
+         outside any code block, read Languages: [...], naming the languages of the files the \
+         plan will create or edit, by file extension, from: {}. Leave out files whose language \
+         isn't on the list. A single .html file with inline CSS and JavaScript is just html.",
+        crate::rules::scope::language::NAMES.join(", ")
+    )
 }
 
 /// The decision files under `docs/adr/`, three folders deep, leaving out
@@ -853,6 +873,39 @@ mod tests {
             json!({"hookSpecificOutput": {"permissionDecision": "allow"}, "systemMessage": "ok"});
         assert_eq!(stop_reply(&allow.to_string(), &stop, None, false), None);
         assert_eq!(stop_reply("not json", &stop, None, false), None);
+    }
+
+    /// While the plan check is on, the session start asks the agent for its
+    /// plans' Languages: line, on both hosts; with it off, it doesn't.
+    #[test]
+    fn test_session_start_asks_for_the_plans_languages_while_the_plan_check_is_on() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".actual/rules")).unwrap();
+        std::fs::write(root.join(".actual/rules/a.md"), "# A\n").unwrap();
+        let context = |host: HookHostName, plan_check: Option<&'static str>| {
+            let var = move |name: &str| match name {
+                "ACTUAL_ADR_REFRESH" => Some("off".to_string()),
+                "ACTUAL_PLAN_CHECK" => plan_check.map(str::to_string),
+                _ => None,
+            };
+            let mut ctx = Ctx::new(host, &var, root.clone());
+            ctx.neutral = true;
+            let reply = session_start(&ctx, "{}", &json!({"source": "compact"})).unwrap();
+            let value: Value = serde_json::from_str(&reply).unwrap();
+            value["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let ask = "Make the last line of every implementation plan you present, inside the plan \
+                   and outside any code block, read Languages: [...]";
+        for host in [HookHostName::ClaudeCode, HookHostName::Codex] {
+            let on = context(host, None);
+            assert!(on.contains(ask), "{on}");
+            assert!(on.contains("from: typescript, javascript, python,"), "{on}");
+            assert!(!context(host, Some("off")).contains("Languages:"));
+        }
     }
 
     /// The allow runs a command with no prompt, so only the agent's own
