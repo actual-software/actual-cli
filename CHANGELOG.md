@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-21
+
 ### Added
 - `actual hook <kind>` answers the plugins' hooks in the CLI: `session_start`, `turn_start`, `before_tool`, `after_tool`, `turn_end`, `permission_request` and `session_end`, in Claude Code's and Codex's own formats with `--host`, or as neutral JSON for a host such as Amp. The checks, the rule briefs, the refresh and every reply to the agent now come from the CLI, so the plugin only finds it, and a brief on a read or an edit takes about 20 ms. See [Hooks](https://docs.actual.ai/plugin/hooks)
 - `actual config set hooks.<switch> <true|false>` switches the checks, briefing and unattended mode for every agent at once (`hooks.enabled`, `hooks.plan_check`, `hooks.impl_check`, `hooks.brief_reads`, `hooks.brief_writes`, `hooks.unattended`), including agents with no settings form, such as Amp. An `ACTUAL_` variable still wins. See [Settings](https://docs.actual.ai/plugin/settings)
