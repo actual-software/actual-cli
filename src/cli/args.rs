@@ -546,16 +546,11 @@ pub enum Command {
 
     /// Answer one hook kind: its input on stdin, its answer on stdout.
     ///
-    /// The plugins' surface: each of their hooks runs it. Hidden until the
-    /// release that announces it.
-    #[command(hide = true)]
+    /// The plugins' surface: each of their hooks runs it.
     Hook(HookArgs),
 
     /// Serve the CLI's read-only commands as tools of a local MCP server over
     /// stdio: checks, decisions, rules, briefs, stats and doctor.
-    ///
-    /// Hidden until the release that announces it.
-    #[command(hide = true)]
     Mcp,
 
     /// Print the version, how this copy was installed, and how to upgrade it
