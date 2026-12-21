@@ -427,7 +427,9 @@ fn run(repo: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Run, String
         let info = objects.path().join("info");
         let blob = objects.path().join(EMPTY_BLOB.0);
         std::fs::create_dir_all(&info)
-            .and_then(|()| std::fs::write(info.join("alternates"), format!("{store}\n")))
+            .and_then(|()| {
+                std::fs::write(info.join("alternates"), format!("{}\n", store.display()))
+            })
             .and_then(|()| std::fs::create_dir_all(blob.parent().expect("a folder")))
             .and_then(|()| std::fs::write(&blob, EMPTY_BLOB.1))
             .map_err(|e| format!("couldn't make a scratch git store: {e}"))?;
@@ -484,7 +486,7 @@ fn run(repo: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Run, String
 }
 
 /// The repository's object store, when `repo` is in a git checkout.
-fn git_objects(repo: &Path) -> Option<String> {
+fn git_objects(repo: &Path) -> Option<PathBuf> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -499,7 +501,7 @@ fn git_objects(repo: &Path) -> Option<String> {
         .ok()
         .filter(|o| o.status.success())?;
     let store = String::from_utf8(output.stdout).ok()?;
-    Some(store.trim_end_matches(['\n', '\r']).to_string())
+    Some(PathBuf::from(store.trim_end_matches(['\n', '\r'])))
 }
 
 fn read_in_thread(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {

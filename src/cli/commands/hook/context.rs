@@ -458,10 +458,7 @@ fn write_private(file: &Path, text: &str) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
-    let tmp = dir.join(format!(".{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, file);
-    }
+    let _ = crate::config::paths::write_secure(file, text.as_bytes());
 }
 
 #[cfg(unix)]

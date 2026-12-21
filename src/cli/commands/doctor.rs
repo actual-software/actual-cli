@@ -6,6 +6,7 @@
 //! only when it is a word such as `on` or a short number. Findings never fail
 //! the command; it exits 0 whatever it finds.
 
+use std::path::Path;
 use std::process::Command;
 
 use crate::error::ActualError;
@@ -438,8 +439,9 @@ fn config_file() {
     }
 }
 
-fn output_file(file: &str, format: &str) {
-    let Ok(text) = std::fs::read_to_string(file) else {
+fn output_file(path: &Path, format: &str) {
+    let file = path.display();
+    let Ok(text) = std::fs::read_to_string(path) else {
         info(&format!("{file} does not exist"));
         return;
     };
@@ -513,9 +515,12 @@ pub fn exec() -> Result<(), ActualError> {
     show_command(&["config", "show"]);
 
     section("Output Files");
-    output_file("CLAUDE.md", "claude-md");
-    output_file("AGENTS.md", "agents-md");
-    output_file(".cursor/rules/actual-policies.mdc", "cursor-rules");
+    output_file(Path::new("CLAUDE.md"), "claude-md");
+    output_file(Path::new("AGENTS.md"), "agents-md");
+    output_file(
+        Path::new(".cursor/rules/actual-policies.mdc"),
+        "cursor-rules",
+    );
 
     section("Git Repository");
     if git(&["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true") {
