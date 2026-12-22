@@ -25,7 +25,9 @@
 //! Those two are not pipes; treating them as empty stdin would skip the
 //! working-tree diff and report "nothing to check" on a dirty tree. An empty
 //! *pipe* is still "nothing to check," same as an empty `--diff-file` — see
-//! [`resolve_direct_diff`].
+//! [`resolve_direct_diff`]. A pipe is read until it closes, so stderr says
+//! when one stays silent, and when an empty one left a dirty tree unchecked
+//! — see [`read_stdin_diff`].
 //!
 //! **A turn's commits are part of the hook's diff.** Against `HEAD`, work the
 //! agent committed during the turn is already in `HEAD`, so a turn that
@@ -438,7 +440,8 @@ struct ImplJson<'a> {
 /// `/dev/null`. A real pipe or redirected file is not a character device;
 /// those still count as the diff, including an empty one. A TTY is skipped
 /// so an interactive run does not block waiting for a keyboard that will
-/// never supply a diff.
+/// never supply a diff. A pipe left open and silent still blocks; see
+/// [`read_stdin_diff`] for what stderr says then.
 ///
 /// An empty result is "nothing to check," not an error — see the module doc
 /// for why, unlike `plan_check::resolve_direct_plan`'s treatment of an empty
@@ -450,11 +453,69 @@ fn resolve_direct_diff(args: &ImplCheckArgs, root: &Path) -> Result<Diff, Actual
     } else if let Some(base) = &args.base {
         working_tree_diff_from(root, &branch_start(root, base)?)?
     } else if stdin_is_explicit_diff_source() {
-        read_diff(std::io::stdin(), "stdin")?
+        read_stdin_diff(root)?
     } else {
         working_tree_diff(root)?
     };
     Ok(diff.fit_parts(args.parts_allowed()))
+}
+
+/// How long stdin may stay silent before [`read_stdin_diff`] says it is
+/// waiting.
+const STDIN_WAIT_NOTE_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Read the diff from stdin, which is read until it closes. A pipe a script or
+/// agent leaves open and never writes to would otherwise look frozen, so
+/// after [`STDIN_WAIT_NOTE_AFTER`] with nothing yet, stderr says what it waits
+/// for. An empty pipe stays "nothing to check", but when the working tree
+/// has changes, stderr says they weren't checked.
+fn read_stdin_diff(root: &Path) -> Result<Diff, ActualError> {
+    use std::io::{BufRead, Write};
+    let (first_input, waiting) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            waiting.recv_timeout(STDIN_WAIT_NOTE_AFTER)
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Waiting for a diff on stdin. To check your uncommitted changes instead, run the same command with `< /dev/null` added."
+            );
+        }
+    });
+    let mut stdin = std::io::stdin().lock();
+    // Returns once the first bytes or the end arrive; `read_diff` reads them
+    // from the lock's buffer.
+    let first = stdin.fill_buf().map(|_| ()).map_err(ActualError::IoError);
+    drop(first_input);
+    first?;
+    let diff = read_diff(stdin, "stdin")?;
+    if diff.text.trim().is_empty() && working_tree_is_clean(root) == Some(false) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Nothing came in on stdin, so your uncommitted changes weren't checked. To check them, run the same command with `< /dev/null` added."
+        );
+    }
+    Ok(diff)
+}
+
+/// Whether `git status` lists no change and no untracked file, leaving out
+/// the rules folder as [`working_tree_diff`] does, so a clean tree has an
+/// empty diff too. `None` when `git status` fails.
+fn working_tree_is_clean(root: &Path) -> Option<bool> {
+    let not_rules = format!(":(exclude,literal){}", crate::rules::RULES_DIR_NAME);
+    git_command(root, None)
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--",
+            not_rules.as_str(),
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| output.stdout.is_empty())
 }
 
 /// True when stdin is a pipe or redirected file the caller supplied as the
@@ -1637,16 +1698,7 @@ fn start_prompt_rank(args: &ImplCheckArgs, host: HookHost, envelope: &HookEnvelo
 /// status` reports clean has an empty diff, so the digest skips the
 /// throwaway-index diff, which rehashes every tracked file.
 fn turn_start_digests(root: &Path, head: &str) -> (Option<String>, BTreeMap<String, String>) {
-    let clean = git_command(root, None)
-        .args([
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-        ])
-        .output()
-        .is_ok_and(|output| output.status.success() && output.stdout.is_empty());
-    if clean {
+    if working_tree_is_clean(root) == Some(true) {
         let diff = String::new();
         return (
             Some(governance_session::content_digest(&diff)),
