@@ -141,16 +141,28 @@ pub fn exec(args: &ImplCheckArgs) -> Result<(), ActualError> {
 // ── direct mode ──────────────────────────────────────────────────────────
 
 fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
+    // An earlier run's report must not stand for this one: a run that stops
+    // on an error leaves no report. Only a regular file that isn't the diff
+    // being checked is removed, so `/dev/stdout` or the input stay.
+    if let Some(path) = &args.report {
+        let is_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+        let is_diff = args.diff_file.as_ref().is_some_and(|diff| {
+            std::fs::canonicalize(diff).ok() == std::fs::canonicalize(path).ok()
+        });
+        if is_file && !is_diff {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     let root = repo_root(args.repo.as_ref());
     let mut diff = match resolve_direct_diff(args, &root) {
         Ok(diff) => diff,
         Err(e @ ActualError::ConfigError(_)) if !args.selection_only => {
-            return diff_unreadable(args.json, &e)
+            return diff_unreadable(args, &e)
         }
         Err(e) => return Err(e),
     };
     if diff.text.trim().is_empty() {
-        let write_res = print_nothing_to_check(args.json, &diff);
+        let write_res = print_nothing_to_check(args, &diff);
         // A change made only of left-out files is one nobody judged; an empty
         // one has nothing to judge, which fails only under `--strict`.
         // `--selection-only` never judges, so it keeps exit 0.
@@ -198,23 +210,27 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     )?;
 
     let width = term_size::terminal_width();
-    let write_res = if args.json {
-        let report = ImplJson {
-            check: check_json(&outcome, ArtifactKind::Diff).locate(
-                &rules_dir,
-                &root,
-                Some(&diff_text),
-            ),
-            skipped_files: diff.left_out(),
-            left_out: diff.left_out_with_reasons(),
-            // Coverage says how much of the change the rules were judged
-            // against, so a run that judged nothing gives none.
-            coverage: matches!(outcome, Outcome::Verdicts { .. })
-                .then(|| diff.coverage(&diff_text)),
-        };
+    let report = (args.json || args.report.is_some()).then(|| ImplJson {
+        check: check_json(&outcome, ArtifactKind::Diff).locate(&rules_dir, &root, Some(&diff_text)),
+        skipped_files: diff.left_out(),
+        left_out: diff.left_out_with_reasons(),
+        // Coverage says how much of the change the rules were judged
+        // against, so a run that judged nothing gives none.
+        coverage: matches!(outcome, Outcome::Verdicts { .. }).then(|| diff.coverage(&diff_text)),
+    });
+    if let Some(report) = &report {
+        // The report reads a `Value`; `--json` prints the struct itself, so
+        // its keys keep their declared order.
+        write_report(
+            args,
+            &serde_json::to_value(report)
+                .expect("impl check report is serializable — this is a programmer error"),
+        );
+    }
+    let write_res = if let (true, Some(report)) = (args.json, &report) {
         super::write_stdout(format_args!(
             "{}\n",
-            serde_json::to_string_pretty(&report)
+            serde_json::to_string_pretty(report)
                 .expect("impl check report is serializable — this is a programmer error")
         ))
     } else {
@@ -300,9 +316,11 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
 /// A diff that couldn't be read is a check that couldn't run: `--json` says
 /// so as `not_checked`, a panel run shows the error, and both exit
 /// [`check_engine::NOT_CHECKED_EXIT`] rather than a conflict's 1.
-fn diff_unreadable(json: bool, error: &ActualError) -> Result<(), ActualError> {
-    let written = if json {
-        super::write_stdout(format_args!("{}\n", diff_unreadable_report(error)))
+fn diff_unreadable(args: &ImplCheckArgs, error: &ActualError) -> Result<(), ActualError> {
+    let report = diff_unreadable_report(error);
+    write_report(args, &report);
+    let written = if args.json {
+        super::write_stdout(format_args!("{report}\n"))
     } else {
         eprintln!(
             "{}",
@@ -359,9 +377,11 @@ fn not_checked_report(diff: &Diff) -> serde_json::Value {
 /// the module doc), just a clean, exit-0 report distinct from
 /// `Outcome::NothingApplies` (which means "rules exist, but none apply to
 /// this material" — a different fact than "there is no material at all").
-fn print_nothing_to_check(json: bool, diff: &Diff) -> Result<(), ActualError> {
-    if json {
-        return super::write_stdout(format_args!("{}\n", not_checked_report(diff)));
+fn print_nothing_to_check(args: &ImplCheckArgs, diff: &Diff) -> Result<(), ActualError> {
+    let report = not_checked_report(diff);
+    write_report(args, &report);
+    if args.json {
+        return super::write_stdout(format_args!("{report}\n"));
     }
     let width = term_size::terminal_width();
     let panel = crate::cli::ui::panel::Panel::titled("Implementation check").separator();
@@ -370,6 +390,20 @@ fn print_nothing_to_check(json: bool, diff: &Diff) -> Result<(), ActualError> {
         None => panel.line("Nothing to check: the diff is empty."),
     };
     super::write_stdout(format_args!("{}\n", panel.render(width)))
+}
+
+/// Write `--report`'s Markdown for `report`, the value `--json` prints, when
+/// the run asked for one. A report that can't be written is said on stderr
+/// and leaves the exit code the check's own: the check ran, and a job that
+/// publishes the file finds it missing.
+fn write_report(args: &ImplCheckArgs, report: &serde_json::Value) {
+    let Some(path) = &args.report else { return };
+    if let Err(error) = std::fs::write(path, super::check_report::markdown(report)) {
+        eprintln!(
+            "warning: couldn't write the report to {}: {error}",
+            path.display()
+        );
+    }
 }
 
 /// Direct mode's `--json`: the check, and beside it what the diff left out
@@ -414,7 +448,7 @@ fn resolve_direct_diff(args: &ImplCheckArgs, root: &Path) -> Result<Diff, Actual
         let file = std::fs::File::open(path).map_err(ActualError::IoError)?;
         read_diff(file, &path.display().to_string())?
     } else if let Some(base) = &args.base {
-        working_tree_diff_from(root, base)?
+        working_tree_diff_from(root, &branch_start(root, base)?)?
     } else if stdin_is_explicit_diff_source() {
         read_diff(std::io::stdin(), "stdin")?
     } else {
@@ -1073,6 +1107,53 @@ fn head_is_unborn(root: &Path) -> Result<bool, ActualError> {
         status(&["rev-parse", "-q", "--verify", "HEAD"])?.code() == Some(1)
             && status(&["symbolic-ref", "-q", "HEAD"])?.success(),
     )
+}
+
+/// The commit `--base <base>` diffs against: where `HEAD`'s history parted
+/// from `base`, as `git diff base...` finds it. A base branch that has moved on
+/// since would otherwise read as this branch undoing its newer commits. A
+/// commit `HEAD` already holds, such as `HEAD~3`, is its own start.
+///
+/// `base` has to name a commit, so a mistyped one is an error here rather than
+/// whatever git makes of it.
+fn branch_start(root: &Path, base: &str) -> Result<String, ActualError> {
+    let id = |args: &[&str]| -> Result<Option<String>, ActualError> {
+        let output = git_command(root, None)
+            .args(args)
+            .output()
+            .map_err(ActualError::IoError)?;
+        let id = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        Ok((output.status.success() && is_object_id(&id)).then_some(id))
+    };
+    let commit = format!("{base}^{{commit}}");
+    let Some(tip) = id(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        &commit,
+    ])?
+    else {
+        return Err(ActualError::ConfigError(format!(
+            "--base `{base}` is not a branch, tag or commit in {}",
+            root.display()
+        )));
+    };
+    // With no commit on this branch yet, there is no shared history to find.
+    if head_is_unborn(root)? {
+        return Ok(tip);
+    }
+    id(&["merge-base", &tip, "HEAD"])?.ok_or_else(|| {
+        ActualError::ConfigError(format!(
+            "--base `{base}` shares no commit with HEAD in {}. In a shallow clone, fetch more \
+             history first, such as with `git fetch --unshallow`",
+            root.display()
+        ))
+    })
 }
 
 /// The empty tree's id in the repository's object format (SHA-1 or SHA-256).
@@ -2042,6 +2123,7 @@ mod tests {
             runner: None,
             model: None,
             json: false,
+            report: None,
             strict: false,
             rebuild: false,
             max_rounds: DEFAULT_MAX_ROUNDS,
@@ -3302,6 +3384,66 @@ mod tests {
         let diff = working_tree_diff_from(repo.path(), &base).unwrap().text;
         assert!(diff.contains("+++ b/service.rs"), "{diff}");
         assert!(!diff.contains(".actual/rules"), "{diff}");
+    }
+
+    /// The base branch's newer commits aren't this branch's doing, so
+    /// `--base` leaves them out, and a commit in this branch's own history is
+    /// still diffed against as it is.
+    #[test]
+    fn test_base_leaves_out_what_the_base_branch_gained_since() {
+        let repo = git_repo_with_baseline();
+        let path = repo.path();
+        run_git(path, &["branch", "-M", "trunk"]);
+        run_git(path, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(path.join("mine.rs"), "fn mine() {}\n").unwrap();
+        run_git(path, &["add", "."]);
+        run_git(path, &["commit", "-q", "-m", "mine"]);
+        run_git(path, &["checkout", "-q", "trunk"]);
+        std::fs::write(path.join("theirs.rs"), "fn theirs() {}\n").unwrap();
+        run_git(path, &["add", "."]);
+        run_git(path, &["commit", "-q", "-m", "theirs"]);
+        run_git(path, &["checkout", "-q", "feature"]);
+        std::fs::write(path.join("unsaved.rs"), "fn unsaved() {}\n").unwrap();
+
+        for (base, mine) in [("trunk", true), ("HEAD~1", true), ("HEAD", false)] {
+            let args = ImplCheckArgs {
+                base: Some(base.to_string()),
+                ..base_args()
+            };
+            let diff = resolve_direct_diff(&args, path).unwrap().text;
+            assert_eq!(diff.contains("+fn mine() {}"), mine, "{base}: {diff}");
+            assert!(diff.contains("+fn unsaved() {}"), "{base}: {diff}");
+            assert!(!diff.contains("theirs"), "{base}: {diff}");
+        }
+    }
+
+    /// A base that names no commit, or shares no history with this branch, is
+    /// an error and never an empty diff.
+    #[test]
+    fn test_base_must_name_a_commit_this_branch_shares_history_with() {
+        let repo = git_repo_with_baseline();
+        let path = repo.path();
+        let blob = git_stdout(path, &["rev-parse", "HEAD:service.rs"]);
+        let error = |base: &str| {
+            let args = ImplCheckArgs {
+                base: Some(base.to_string()),
+                ..base_args()
+            };
+            resolve_direct_diff(&args, path)
+                .map(|diff| diff.text)
+                .unwrap_err()
+                .to_string()
+        };
+        for base in ["--cached", "", "no-such-branch", blob.trim()] {
+            let error = error(base);
+            assert!(error.contains("is not a branch, tag or commit"), "{error}");
+        }
+
+        let branch = git_stdout(path, &["symbolic-ref", "--short", "HEAD"]);
+        run_git(path, &["checkout", "-q", "--orphan", "island"]);
+        run_git(path, &["commit", "-q", "-m", "island"]);
+        let error = error(branch.trim());
+        assert!(error.contains("shares no commit with HEAD"), "{error}");
     }
 
     #[test]

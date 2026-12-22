@@ -3489,12 +3489,26 @@ fn reply(run: &HookRun<'_>, reply: Reply, advice: Option<&str>) -> Result<(), Ac
     emit_to_agent(json, run.session_id, run.rules_dir, run.kind)
 }
 
-/// Count a round that ended without judging anything in the session summary.
+thread_local! {
+    /// Set when a round on this thread ended without judging anything.
+    static UNCHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a round on this thread ended without judging anything since this
+/// was last asked. The session file counts such rounds too, but a folder that
+/// can't be written loses the count, and the round would read as a pass.
+pub(crate) fn take_unchecked() -> bool {
+    UNCHECKED.with(|cell| cell.replace(false))
+}
+
+/// Count a round that ended without judging anything in the session summary,
+/// and note it for [`take_unchecked`].
 pub(super) fn record_not_checked(
     session_id: Option<&str>,
     rules_dir: &Path,
     kind: check::ArtifactKind,
 ) {
+    UNCHECKED.with(|cell| cell.set(true));
     if let Some(session_id) = session_id {
         governance_session::record_check(
             session_id,

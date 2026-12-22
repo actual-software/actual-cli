@@ -95,7 +95,7 @@ fn hook_flag(ctx: &Ctx) -> String {
 /// The repository root and its rules folder, or `None` when it has no rules:
 /// then every hook but the brief is silent, so the plugin never touches a
 /// repository that doesn't use Actual.
-fn governed(ctx: &Ctx) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+pub(super) fn governed(ctx: &Ctx) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let root = ctx.repo_root();
     let dir = ctx.rules_dir(&root);
     (rule_files(&dir) > 0).then_some((root, dir))

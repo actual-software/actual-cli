@@ -2241,6 +2241,8 @@ pub struct ImplCheckArgs {
 
     /// Check the working tree's changes since this branch, tag or commit
     /// instead of since `HEAD`, such as `main` to check a whole branch.
+    /// Changes start where your branch parted from it, so commits it gained
+    /// since are left out.
     #[arg(long, value_name = "REV", conflicts_with_all = ["diff_file", "claude_hook", "codex_hook"])]
     pub base: Option<String>,
 
@@ -2360,6 +2362,20 @@ pub struct ImplCheckArgs {
     /// `--claude-hook`, which always emits the hook's own JSON contract.
     #[arg(long)]
     pub json: bool,
+
+    /// Also write the result as a Markdown report to this file, for a person
+    /// reviewing the change: a CI job summary, a pull request artifact or a
+    /// comment. It says what `--json` says, and an error that stops the
+    /// command leaves no file. Write it outside the checkout, or a later check
+    /// of the working tree takes it in as part of the change. The panel or
+    /// `--json` still prints, and the exit code is the check's. Direct mode
+    /// only, and not with `--selection-only`.
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["claude_hook", "codex_hook", "selection_only"]
+    )]
+    pub report: Option<std::path::PathBuf>,
 
     /// Also exit 6 when no rule applies, there's nothing to check, or only
     /// some of the rules that apply were judged. Files left out of a check
