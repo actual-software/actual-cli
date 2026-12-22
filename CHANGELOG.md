@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- `actual impl-check --base <REV>` checks the working tree's changes since a branch, tag or commit instead of since `HEAD`, such as `--base main` for a whole branch. The changes start where your branch parted from it, so commits `main` has gained since aren't read as your branch undoing them. A `REV` that isn't a commit is an error. See [impl-check](https://docs.actual.ai/cli/impl-check)
+- `actual impl-check --base main` checks the changes since your branch parted from `main`. Before, it compared with `main`'s tip, so commits `main` had gained since read as your branch undoing them. A `REV` that isn't a commit, or shares no history with your branch, is an error. Before, a `REV` with no shared history gave a wrong diff. Thanks @pdej7. See [impl-check](https://docs.actual.ai/cli/impl-check)
 
 ## [0.26.0] - 2026-12-21
 
