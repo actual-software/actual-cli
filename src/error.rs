@@ -457,6 +457,18 @@ impl ActualError {
     pub fn is_rate_limited(&self) -> bool {
         matches!(self, Self::RunnerFailed { message, .. } if names_rate_limit(message))
     }
+
+    /// This error's text without a runner's output: for `RunnerFailed`, its
+    /// message alone. A subprocess runner's stderr can echo the whole prompt,
+    /// the diff and the rules (`codex exec` does), so a check's reason, which
+    /// reaches `--json`'s `detail`, a pull request comment and the default
+    /// log, leaves it out.
+    pub fn without_output(&self) -> String {
+        match self {
+            Self::RunnerFailed { message, .. } => format!("Runner failed: {message}"),
+            other => other.to_string(),
+        }
+    }
 }
 
 /// Whether a runner's failure message says the provider rate-limited the

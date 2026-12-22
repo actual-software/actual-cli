@@ -331,6 +331,25 @@ pub(super) fn run_pipeline_filtered(
         return Ok((outcome, Some(tally)));
     }
 
+    // A rank its provider rate-limited fell back to stage 1, but the judge,
+    // on the same runner, would run into the same limit and add to it: the
+    // round ends here, with the usage-limit notice. Any other failed rank
+    // still falls back and judges.
+    if let Stage2::Failed { reason } = &selection.stage2 {
+        if matches!(
+            conflict_copy::NotChecked::of_failure(reason),
+            conflict_copy::NotChecked::RateLimited { .. }
+        ) {
+            return Ok((
+                Outcome::CheckFailed {
+                    documents_selected: selection.selected.len(),
+                    reason: reason.clone(),
+                },
+                Some(tally),
+            ));
+        }
+    }
+
     // The judge always resolves its own runner, capped at
     // `CHECK_TIMEOUT_SECS`/`CHECK_BUDGET`, regardless of whether stage 2's
     // rank already resolved one above (`early_runner`, capped at the much
@@ -395,10 +414,13 @@ pub(super) fn run_pipeline_filtered(
                 .then_some((gathered.rules.len(), gathered.considered)),
             headers: gathered.headers,
         },
-        Err(e) => Outcome::CheckFailed {
-            documents_selected: selection.selected.len(),
-            reason: e.to_string(),
-        },
+        Err(e) => {
+            tracing::debug!("judge failed: {e}");
+            Outcome::CheckFailed {
+                documents_selected: selection.selected.len(),
+                reason: e.without_output(),
+            }
+        }
     };
     Ok((outcome, Some(tally)))
 }
@@ -6639,6 +6661,97 @@ pub(crate) mod tests {
             outcome,
             Outcome::CheckFailed { .. } | Outcome::Verdicts { .. }
         ));
+    }
+
+    /// A fake Claude Code that logs each completion call to `log`, prints
+    /// `stderr` to stderr (standing in for a runner that echoes the prompt),
+    /// and answers with `envelope`.
+    #[cfg(unix)]
+    fn logging_claude(
+        dir: &Path,
+        log: &Path,
+        stderr: &str,
+        envelope: &serde_json::Value,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let answer = dir.join("answer.json");
+        std::fs::write(&answer, format!("{envelope}\n")).unwrap();
+        let script = dir.join("fake-claude-logging.sh");
+        let body = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"auth\" ]; then printf '%s' '{{\"loggedIn\":true}}'; exit 0; fi\necho call >> '{}'\necho '{stderr}' >&2\ncat '{}'\n",
+            log.display(),
+            answer.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// A rank its provider rate-limited ends the round with the usage-limit
+    /// notice instead of falling back to stage 1 and calling the judge into
+    /// the same limit; any other failed rank still falls back and judges.
+    /// Neither the reason nor `--json`'s `detail` carries the runner's own
+    /// output, which for `codex exec` echoes the diff and the rules.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_rate_limited_rank_ends_the_round_and_no_reason_carries_runner_output() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let root = seed(&[
+            ("cross-cutting-token-signing-1c57.md", OAUTH_DOC),
+            ("cross-cutting-terraform-c340.md", TERRAFORM_DOC),
+        ]);
+        let mut args = base_args();
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+        args.limit = 1;
+        let rules_dir = crate::rules::rules_dir(root.path());
+        let marker = "MARKER-ECHOED-PROMPT";
+        let error = |text: &str| serde_json::json!({"type": "result", "subtype": "success", "is_error": true, "result": text});
+        let run = |envelope: &serde_json::Value| {
+            let bin = tempdir().unwrap();
+            let log = bin.path().join("calls.log");
+            let script = logging_claude(bin.path(), &log, marker, envelope);
+            let _binary = EnvGuard::set("CLAUDE_BINARY", script.to_str().unwrap());
+            let outcome = run_pipeline(
+                "Rotate the OAuth signing key and pin providers",
+                root.path(),
+                &rules_dir,
+                &args.check_knobs(),
+                check::ArtifactKind::Plan,
+                true,
+                &GovernanceSession::default(),
+            )
+            .unwrap();
+            let calls = std::fs::read_to_string(&log).unwrap().lines().count();
+            (outcome, calls)
+        };
+
+        // Rate-limited: one call, the rank's, and the usage-limit notice.
+        let (outcome, calls) = run(&error("You've hit your limit · resets 7pm (Europe/London)"));
+        #[rustfmt::skip]
+        let Outcome::CheckFailed { ref reason, .. } = outcome else { panic!("expected the round to fail") };
+        assert_eq!(calls, 1);
+        assert_eq!(
+            conflict_copy::NotChecked::of_failure(reason),
+            conflict_copy::NotChecked::RateLimited {
+                resets: Some("7pm (Europe/London)".into())
+            }
+        );
+        let detail = check_json(&outcome, check::ArtifactKind::Plan)
+            .detail
+            .unwrap();
+        assert!(detail.contains("hit your limit"), "{detail}");
+        assert!(!detail.contains(marker), "{detail}");
+
+        // Any other failure: the rank falls back, the judge is called (once,
+        // then again after its retry), and its reason leaves the output out.
+        let (outcome, calls) = run(&error("boom"));
+        #[rustfmt::skip]
+        let Outcome::CheckFailed { ref reason, .. } = outcome else { panic!("expected the round to fail") };
+        assert_eq!(calls, 3);
+        assert_eq!(reason, "Runner failed: Claude Code returned an error: boom");
     }
 
     /// `--selection-only` reports what the judge would read — every stage-1

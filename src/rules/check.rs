@@ -91,7 +91,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ActualError;
@@ -771,25 +771,30 @@ pub async fn check<R: StructuredRunner>(
     // queue behind it. Each answer carries its call's index, and its
     // positions put the verdicts back in the order of `rules`.
     let calls = jobs.iter().enumerate().map(|(index, job)| async move {
-        let answer = judge_retrying(runner, kind, job, model_override, max_budget_usd).await;
-        (index, answer)
+        judge_retrying(runner, kind, job, model_override, max_budget_usd)
+            .await
+            .map(|verdicts| (index, verdicts))
     });
+    // One chunk that fails, after its retry, fails the whole check, so the
+    // first failure ends it: no queued call starts, and the ones still running
+    // are dropped. A rate-limited runner is asked at most once per call
+    // already running, not once per chunk.
     let mut answers = tokio::time::timeout(
         CHECK_BUDGET,
         futures::stream::iter(calls)
             .buffer_unordered(JUDGE_CONCURRENCY)
-            .collect::<Vec<_>>(),
+            .try_collect::<Vec<_>>(),
     )
     .await
     .map_err(|_| ActualError::RunnerTimeout {
         seconds: CHECK_BUDGET.as_secs(),
-    })?;
+    })??;
     answers.sort_by_key(|(index, _)| *index);
     // A rule judged in several parts of a diff keeps its strongest verdict,
     // and of equal ones the earlier part's.
     let mut slots: Vec<Option<CheckedRule>> = vec![None; rules.len()];
     for (index, answer) in answers {
-        for (position, verdict) in jobs[index].positions.iter().zip(answer?) {
+        for (position, verdict) in jobs[index].positions.iter().zip(answer) {
             let slot = &mut slots[*position];
             if slot
                 .as_ref()
@@ -1032,7 +1037,10 @@ async fn judge_retrying<R: StructuredRunner>(
     match first {
         Ok(Ok(verdicts)) => return Ok(verdicts),
         Ok(Err(e)) if !worth_retrying(&e) => return Err(e),
-        Ok(Err(e)) => tracing::warn!("judge call failed, making it again: {e}"),
+        Ok(Err(e)) => {
+            tracing::warn!("judge call failed, making it again: {}", e.without_output());
+            tracing::debug!("judge call failed: {e}");
+        }
         Err(_) => tracing::warn!(
             "judge call ran past {} seconds, making it again",
             FIRST_CALL_BUDGET.as_secs()
@@ -1752,6 +1760,7 @@ mod tests {
                 .clone();
             self.calls.lock().unwrap().push(numbers.len());
             if let Some(error) = self.fail_with {
+                tokio::time::sleep(self.delay).await;
                 return Err(error());
             }
             if self.stall_on.is_some_and(|id| prompt.contains(id))
@@ -2338,6 +2347,51 @@ mod tests {
         assert!(matches!(err, ActualError::RuleCheckInvalid(_)), "{err:?}");
         // Five chunks, and the failing one made twice.
         assert_eq!(runner.calls.lock().unwrap().len(), 6);
+    }
+
+    /// The first chunk that fails ends the check: no queued call starts.
+    /// 180 rules are 20 calls in three waves of [`JUDGE_CONCURRENCY`]. A
+    /// rate-limited runner is asked only by the first wave, once each, and an
+    /// ordinary failure only by the first wave, twice each; the check then
+    /// returns that failure, never the verdicts of the calls that answered.
+    #[tokio::test(start_paused = true)]
+    async fn test_check_stops_at_the_first_failed_chunk() {
+        fn limited() -> ActualError {
+            ActualError::RunnerFailed {
+                message: "Codex CLI exited with code 1: exceeded retry limit, last status: 429 Too Many Requests".to_string(),
+                stderr: String::new(),
+            }
+        }
+        fn failed() -> ActualError {
+            ActualError::RunnerFailed {
+                message: "boom".to_string(),
+                stderr: String::new(),
+            }
+        }
+        for (error, calls, seconds) in [
+            (limited as fn() -> ActualError, JUDGE_CONCURRENCY, 10),
+            (failed, 2 * JUDGE_CONCURRENCY, 20),
+        ] {
+            let runner = ChunkRunner {
+                delay: Duration::from_secs(10),
+                fail_with: Some(error),
+                ..ChunkRunner::default()
+            };
+            let started = tokio::time::Instant::now();
+            let err = check(
+                &runner,
+                ArtifactKind::Diff,
+                "diff",
+                &many_rules(180),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.to_string(), error().to_string());
+            assert_eq!(runner.calls.lock().unwrap().len(), calls, "{err}");
+            assert_eq!(started.elapsed(), Duration::from_secs(seconds), "{err}");
+        }
     }
 
     /// A chunk that answers badly once is made again, and the check passes.

@@ -269,11 +269,10 @@ pub fn handle_result(result: Result<(), ActualError>) -> i32 {
 pub(super) fn render_error(e: &ActualError, width: usize) -> String {
     // `RunnerFailed` also carries its stderr in `Display`; the stderr gets its
     // own section below, so the message line leaves it out.
-    let (message, stderr) = match e {
-        ActualError::RunnerFailed { message, stderr } => {
-            (format!("Runner failed: {message}"), stderr.as_str())
-        }
-        _ => (e.to_string(), ""),
+    let message = e.without_output();
+    let stderr = match e {
+        ActualError::RunnerFailed { stderr, .. } => stderr.as_str(),
+        _ => "",
     };
     let error_line = format!("{} {message}", theme::error_prefix().for_stderr());
     let mut panel = Panel::titled("Error").line("").wrapped(&error_line);
