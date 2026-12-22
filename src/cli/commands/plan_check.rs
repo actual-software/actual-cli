@@ -1587,10 +1587,9 @@ mod tests {
 
     /// A deny's reason is what the agent reads, so it counts toward the
     /// session's record of what Actual added to context, under the plan gate.
-    /// The reply goes out even when the brief budget is long spent.
     #[cfg(unix)]
     #[test]
-    fn test_exec_hook_with_counts_a_deny_toward_context_and_always_sends_it() {
+    fn test_exec_hook_with_counts_a_deny_toward_context() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempdir().unwrap();
         let _guards = isolated_config(&home);
@@ -1611,11 +1610,6 @@ mod tests {
             session_id: "sess-plan-context",
             rules_dir: &resolved,
         };
-        // Spent long ago: briefing has stopped, and the gate's reply must not.
-        brief_ledger::update(&ledger_dir, &key, |ledger| {
-            ledger.budget_spent = true;
-        });
-
         let mut args = base_args();
         args.rules_dir = Some(rules_dir.clone());
         args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);

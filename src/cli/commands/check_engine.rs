@@ -3276,8 +3276,9 @@ fn written_exit(write_res: &Result<(), ActualError>) -> i32 {
 
 /// [`emit`], then count what the agent reads in `json` toward the session's
 /// record of what Actual added to context (see [`super::brief_ledger`]), under
-/// `kind`'s gate. The reply goes out first, so the count, which can wait on
-/// the record's lock, never holds it back. A reply that couldn't be written
+/// `kind`'s gate. The reply is written first; the count waits at most
+/// briefly on the record's lock, and the hook's process exits only after it.
+/// A reply that couldn't be written
 /// never reached the agent, so it isn't counted, except under `actual hook`,
 /// which keeps the reply ([`captured`]) and writes it after this counts it. The
 /// count is best effort.
