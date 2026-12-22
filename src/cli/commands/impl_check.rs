@@ -943,10 +943,13 @@ fn left_out_again_note(diff: &Diff) -> Option<String> {
     match count {
         0 => None,
         1 => Some(
-            "1 path is still left out of the check, as named earlier in this session.".to_string(),
+            "The path named earlier in this session is still left out of the check. Review it \
+             yourself."
+                .to_string(),
         ),
         n => Some(format!(
-            "{n} paths are still left out of the check, as named earlier in this session."
+            "The {n} paths named earlier in this session are still left out of the check. Review \
+             them yourself."
         )),
     }
 }
@@ -4577,7 +4580,7 @@ mod tests {
         assert_eq!(notice(&stop(&args, "sess-once")), named);
         assert_eq!(
             notice(&stop(&args, "sess-once")),
-            "1 path is still left out of the check, as named earlier in this session."
+            "The path named earlier in this session is still left out of the check. Review it yourself."
         );
         // Another session has not been told.
         assert_eq!(notice(&stop(&args, "sess-once-other")), named);
@@ -4591,7 +4594,7 @@ mod tests {
         );
         assert_eq!(
             notice(&stop(&args, "sess-once")),
-            "2 paths are still left out of the check, as named earlier in this session."
+            "The 2 paths named earlier in this session are still left out of the check. Review them yourself."
         );
 
         // A round with nothing left out forgets the set, so the same paths
@@ -4668,7 +4671,7 @@ mod tests {
         let notice = pass["systemMessage"].as_str().unwrap_or_default();
         assert!(
             notice.contains(
-                "1 path is still left out of the check, as named earlier in this session."
+                "The path named earlier in this session is still left out of the check. Review it yourself."
             ) && !notice.contains("bundle.min.js"),
             "{pass}"
         );
@@ -4684,8 +4687,9 @@ mod tests {
         let counted = round("fn sign() { sign_with_rs256(); 3 }\n", "not_applicable");
         let notice = counted["systemMessage"].as_str().unwrap_or_default();
         assert!(
-            notice.contains("2 paths are still left out of the check")
-                && !notice.contains("notes.txt"),
+            notice.contains(
+                "The 2 paths named earlier in this session are still left out of the check"
+            ) && !notice.contains("notes.txt"),
             "{counted}"
         );
 
