@@ -206,6 +206,11 @@ pub struct Location {
     /// earlier turn left this conflict, and this turn didn't touch it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub earlier_turn: bool,
+    /// The line appeared outside the agent's work between turns, and this
+    /// turn didn't change its file (see [`TurnStart::outside`]). Never set
+    /// with `earlier_turn`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<OutsideEdit>,
     /// The digest of the file's part of the diff when the check found this,
     /// so the next round keeps this place while that part is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -538,6 +543,11 @@ pub struct GovernanceSession {
     /// rules folder than the prompt did still finds where the turn started.
     #[serde(skip)]
     pub turn_start: Option<TurnStart>,
+    /// The working tree as the latest end-of-turn check found it, kept with
+    /// [`Self::turn_start`]: the next turn start tells from it which files
+    /// changed outside the agent in between.
+    #[serde(skip)]
+    pub turn_end: Option<TurnEnd>,
     /// How many turns have started in this session, counted on the same
     /// `UserPromptSubmit` event that records [`Self::turn_start`], and kept
     /// with it. The ADR question is asked at most once per value in each
@@ -572,6 +582,8 @@ fn is_zero(n: &u64) -> bool {
 struct SessionTurn {
     #[serde(skip_serializing_if = "Option::is_none")]
     turn_start: Option<TurnStart>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_end: Option<TurnEnd>,
     #[serde(skip_serializing_if = "is_zero")]
     turn: u64,
 }
@@ -580,9 +592,54 @@ impl SessionTurn {
     fn of(session: &GovernanceSession) -> Self {
         Self {
             turn_start: session.turn_start.clone(),
+            turn_end: session.turn_end.clone(),
             turn: session.turn,
         }
     }
+}
+
+/// When an added line appeared outside the agent's work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutsideEdit {
+    /// After the last turn's end-of-turn check.
+    SinceLastTurn,
+    /// Before that, in a file no turn has changed since.
+    Earlier,
+}
+
+/// The diff the latest end-of-turn check judged, for the next turn start to
+/// tell from it which added lines appeared outside the agent's work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEnd {
+    /// The canonical top level of the checkout, as in [`TurnStart::root`].
+    pub root: PathBuf,
+    /// The commit (or tree) that diff was taken against: the turn's start.
+    pub base: String,
+    /// `HEAD` when it was taken. Only compared, never passed to git: when
+    /// `HEAD` moves before the next turn, lines the agent committed earlier
+    /// can read as added again, so that turn marks no new lines.
+    pub head: String,
+    /// The session's turn number when it was taken: only the turn that just
+    /// ended tells the next one what changed in between.
+    pub turn: u64,
+    /// Each changed file's digest of its part of that diff. A file the diff
+    /// left out (too large, not UTF-8) has an empty digest: unknown.
+    pub file_digests: BTreeMap<String, String>,
+    /// Each changed file's added lines, by [`line_key`]. A file with more
+    /// than [`MAX_LINE_KEYS`] has none, and an empty digest.
+    pub lines: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// The most added lines the turn records keep keys for in one file. A file
+/// past it, such as generated code, is never marked as changed outside the
+/// agent, which keeps the session file small.
+pub const MAX_LINE_KEYS: usize = 500;
+
+/// An added line's text, trimmed, as a short digest: what the turn records
+/// keep of a line instead of the line.
+pub fn line_key(text: &str) -> String {
+    content_digest(text.trim())[..16].to_string()
 }
 
 /// Where and from which commit a Claude Code turn started.
@@ -605,6 +662,12 @@ pub struct TurnStart {
     /// turn came from an earlier turn.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub file_digests: BTreeMap<String, String>,
+    /// The added lines, by file and [`line_key`], that appeared outside the
+    /// agent's work: since the last turn's end-of-turn check, or before that
+    /// in a file no turn has changed since. A conflict on one, in a file
+    /// this turn doesn't change, is the user's, not an earlier turn's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outside: BTreeMap<String, BTreeMap<String, OutsideEdit>>,
     /// When the turn started, in seconds since the Unix epoch. A commit made
     /// before then, with an older committer date, isn't the turn's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1062,6 +1125,7 @@ pub fn load(session_id: &str, rules_dir: &std::path::Path) -> GovernanceSession 
         .and_then(|text| serde_json::from_str::<SessionTurn>(&text).ok())
         .unwrap_or_default();
     session.turn_start = turn.turn_start;
+    session.turn_end = turn.turn_end;
     session.turn = turn.turn;
     session
 }
@@ -1741,6 +1805,7 @@ mod tests {
         let root = std::path::Path::new("/repo/.actual/rules");
         let svc = std::path::Path::new("/repo/svc/.actual/rules");
         let start = TurnStart {
+            outside: Default::default(),
             root: PathBuf::from("/repo"),
             head: "a".repeat(40),
             diff_digest: None,
@@ -1959,6 +2024,7 @@ mod tests {
 
         record_override("session-race", &rd(), std::slice::from_ref(&k), "approved");
         let turn = TurnStart {
+            outside: Default::default(),
             root: PathBuf::from("/repo"),
             head: "a".repeat(40),
             diff_digest: None,
@@ -1991,6 +2057,7 @@ mod tests {
         record_override("session-turn-race", &rd(), &[key("doc", "R-A")], "ok");
         update("session-turn-race", &rd(), |s| {
             s.turn_start = Some(TurnStart {
+                outside: Default::default(),
                 root: PathBuf::from("/repo"),
                 head: "b".repeat(40),
                 diff_digest: None,
@@ -2300,6 +2367,7 @@ mod tests {
         assert_eq!(load("session-no-turn", &rd()).turn_start, None);
 
         let turn = TurnStart {
+            outside: Default::default(),
             root: PathBuf::from("/repo"),
             head: "a".repeat(40),
             diff_digest: None,

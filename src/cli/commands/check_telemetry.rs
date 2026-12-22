@@ -547,7 +547,7 @@ pub(super) mod tests {
             picker: false,
             started: Started::now(),
             diff: None,
-            turn_files: None,
+            turn_start: None,
             commits_unchecked: false,
         };
         let blocking: Vec<&CheckedRule> = verdicts
@@ -1187,7 +1187,7 @@ pub(super) mod tests {
                     instant: Instant::now(),
                 },
                 diff: None,
-                turn_files: None,
+                turn_start: None,
                 commits_unchecked: false,
             };
 
@@ -1322,7 +1322,7 @@ pub(super) mod tests {
             picker: false,
             started: Started::now(),
             diff: None,
-            turn_files: None,
+            turn_start: None,
             commits_unchecked: false,
         }
     }
