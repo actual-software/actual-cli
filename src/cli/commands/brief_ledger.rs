@@ -43,12 +43,16 @@
 //! breached events per stage. A used ADR keeps the strongest verdict it was
 //! reported with, so a later round reports it again only with a stronger one.
 //!
-//! **What Actual added to context.** `context_chars` counts, by source, every
-//! character of text the CLI put where an agent reads it: briefs and the note
-//! that briefing stopped, and the plan and diff gates' replies (a deny's
-//! reason, a block's continuation, `additionalContext`). A line shown only to
-//! the user, a `systemMessage` or a Codex `stopReason`, is not counted. It is
-//! never reset, so it is the session's whole footprint.
+//! **What Actual added to context.** `context_chars` counts, by source, the
+//! characters of the briefs and their "briefing stopped" note, and of the
+//! plan and diff gates' replies the agent reads (a deny's reason, a block's
+//! continuation, `additionalContext`). A line shown only to the user, a
+//! `systemMessage` or a Codex `stopReason`, is not counted. Neither is other
+//! text the CLI or the plugin gives the agent, such as `actual hook`'s
+//! session-start context, ADR refresh news or an override's confirmation, so
+//! the count is a lower bound. A Codex turn start or picker answer counts
+//! under `impl_check` whichever gate it carries. It is never reset by a
+//! compaction.
 //!
 //! **Pruning.** As with the memory, records untouched for
 //! [`LEDGER_MAX_AGE`] are removed whenever one is written.
@@ -276,13 +280,19 @@ pub fn record_brief<'k>(
     });
 }
 
+/// How long counting a gate's reply waits for the lock. A count is worth
+/// less than the agent's time, so a busy record drops it instead of making
+/// the hook wait the full [`LOCK_WAIT`] a second time in its round.
+const CHECK_COUNT_WAIT: Duration = Duration::from_millis(25);
+
 /// Count `chars` of a `kind` gate's reply that the agent reads, toward the
-/// session's footprint, best effort.
+/// session's footprint, best effort: a record busy for longer than
+/// [`CHECK_COUNT_WAIT`] loses the count.
 pub fn record_check_message(dir: &Path, key: &LedgerKey<'_>, kind: ArtifactKind, chars: usize) {
     if chars == 0 {
         return;
     }
-    update(dir, key, |ledger| {
+    update_within(dir, key, CHECK_COUNT_WAIT, |ledger| {
         let source = match kind {
             ArtifactKind::Plan => &mut ledger.context_chars.plan_check,
             ArtifactKind::Diff => &mut ledger.context_chars.impl_check,
