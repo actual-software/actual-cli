@@ -449,7 +449,9 @@ fn next_policies<'a>(
                 Some(id) => {
                     let rule = &rules[position(id)?];
                     if rule.level == WebLevel::Waived {
-                        return Err(waiver_level(id));
+                        return Err(format!(
+                            "Policy {id} switches off another decision's policy here, so --policy can't list it. Leave it out and it stays."
+                        ));
                     }
                     if !seen.insert(id.as_str()) {
                         return Err(format!("Policy {id} is listed twice."));
@@ -1154,6 +1156,20 @@ mod tests {
             ]),
             ..DecisionEdit::default()
         };
+        let listed = DecisionEdit {
+            policies: Some(vec![PolicyEdit {
+                id: Some(format!("{ROW}:R-0B6F2A1E-002")),
+                level: RuleLevel::Must,
+                statement: "Services may share the audit schema.".to_string(),
+            }]),
+            ..DecisionEdit::default()
+        };
+        let refused = edit_write(
+            &listed_as(three.clone(), DecisionState::Active),
+            &listed,
+            ORG,
+        );
+        assert!(refused.unwrap_err().contains("Leave it out and it stays."));
         let sent = edit_of(three, &relist);
         assert_eq!(
             sent.body["content"]["policyRules"],
