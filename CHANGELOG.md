@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- In a session, `actual impl-check --claude-hook` and `--codex-hook` name the paths left out of the check only the first time. When a later turn leaves out the same paths, for the same reasons, the notice says only how many, as "The 2 paths named earlier in this session are still left out of the check. Review them yourself.", until that set changes or a turn leaves nothing out, when they're named again. A block on a rule conflict still names them in full. Direct mode and `--json` are unchanged. Before, every turn named them again until they were committed or removed. Requested in [#1189](https://github.com/actual-software/actual-cli/issues/1189). See [actual impl-check](https://docs.actual.ai/cli/impl-check)
+
 ### Fixed
 - `actual impl-check --base main` checks the changes since your branch parted from `main`. Before, it compared with `main`'s tip, so commits `main` had gained since read as your branch undoing them. A `REV` that isn't a commit, or shares no history with your branch, is an error. Before, a `REV` with no shared history gave a wrong diff. Thanks @pdej7. See [impl-check](https://docs.actual.ai/cli/impl-check)
 
