@@ -415,7 +415,7 @@ fn write_report(args: &ImplCheckArgs, report: &serde_json::Value) {
 /// lists the same paths in the same order, each with its
 /// [`LeftOutReason`]. Both are absent when nothing was left out.
 /// `coverage` is present when the judge ran, and absent for `no_rules_apply`,
-/// `no_runner` and `check_failed`: see [`Coverage`].
+/// `rules_unreadable`, `no_runner` and `check_failed`: see [`Coverage`].
 #[derive(serde::Serialize)]
 struct ImplJson<'a> {
     #[serde(flatten)]
@@ -4235,25 +4235,6 @@ mod tests {
             Decision::Warn,
             Verdict::RequiresDecision,
         );
-    }
-
-    #[test]
-    fn test_exec_direct_errors_when_the_rules_directory_cannot_be_read() {
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let home = tempdir().unwrap();
-        let _guards = isolated_config(&home);
-        let root = tempdir().unwrap();
-        let not_a_dir = root.path().join("rules-dir-is-a-file");
-        std::fs::write(&not_a_dir, "not a directory").unwrap();
-
-        let diff_dir = tempdir().unwrap();
-        let diff_file = diff_dir.path().join("the.diff");
-        std::fs::write(&diff_file, "+something").unwrap();
-
-        let mut args = base_args();
-        args.diff_file = Some(diff_file);
-        args.rules_dir = Some(not_a_dir);
-        assert!(exec(&args).is_err());
     }
 
     /// A user's `color.ui=always` and `diff.external` must not reach the text

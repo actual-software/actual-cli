@@ -204,6 +204,9 @@ pub(super) enum Outcome {
     /// directory holds none. Not a failure — most plans do not touch every
     /// rule in the corpus.
     NothingApplies,
+    /// The rules directory exists but couldn't be read, so which rules apply
+    /// is unknown. Only [`run_pipeline`], direct mode's entry, returns it.
+    RulesUnreadable { reason: String },
     /// No backend was available to run the judge.
     NoRunner {
         documents_selected: usize,
@@ -264,10 +267,10 @@ pub(super) enum Outcome {
 /// silent-in-hook-mode case, not "nothing applies" (which would misreport
 /// that no rule governs this plan at all).
 ///
-/// Returns `Err` only when the rules directory itself could not be read at
-/// all — the one condition serious enough that a direct-mode caller should
-/// see a real error. `--claude-hook` still catches that `Err` and fails open
-/// on it, per the "missing rules directory... must not deny" contract.
+/// A rules directory that couldn't be read is [`Outcome::RulesUnreadable`]
+/// here, a check that couldn't run. The hooks call [`run_pipeline_filtered`]
+/// instead, catch its `Err` and fail open on it, per the "missing rules
+/// directory... must not deny" contract.
 ///
 /// `kind` selects how `plan_text` is described to the judge and which
 /// revision-loop memory [`GovernanceSession::excludes`] / the judged-window
@@ -284,13 +287,20 @@ pub(super) fn run_pipeline(
     use_rank: bool,
     session: &GovernanceSession,
 ) -> Result<Outcome, ActualError> {
-    run_pipeline_filtered(plan_text, root, rules_dir, knobs, kind, use_rank, session)
-        .map(|(outcome, _)| outcome)
+    match run_pipeline_filtered(plan_text, root, rules_dir, knobs, kind, use_rank, session) {
+        Ok((outcome, _)) => Ok(outcome),
+        Err(ActualError::IoError(e)) => Ok(Outcome::RulesUnreadable {
+            reason: e.to_string(),
+        }),
+        Err(e) => Err(e),
+    }
 }
 
 /// [`run_pipeline`], with the account of what selection kept and dropped on
 /// the way to the judge. The account is `None` only when a rank found no
 /// runner, which stops the round before anything is selected.
+///
+/// Its only `IoError` is a rules directory that couldn't be read.
 pub(super) fn run_pipeline_filtered(
     plan_text: &str,
     root: &Path,
@@ -1083,6 +1093,10 @@ pub(super) fn render_panel(
                 copy.noun
             ))
             .render(width),
+        Outcome::RulesUnreadable { reason } => panel
+            .separator()
+            .wrapped(&format!("Could not check: {reason}"))
+            .render(width),
         Outcome::NoRunner {
             documents_selected,
             reason,
@@ -1233,12 +1247,15 @@ impl CheckJson {
 /// A conflict keeps its own exit 1, so this is consulted only without one.
 pub(super) const NOT_CHECKED_EXIT: i32 = 6;
 
-/// How a direct run without a conflict ends. A check that couldn't run (no
-/// runner, a failed judge call) exits [`NOT_CHECKED_EXIT`]; with `strict`, so
-/// does one with nothing to judge, and one that judged only some of the rules.
+/// How a direct run without a conflict ends. A check that couldn't run (an
+/// unreadable rules directory, no runner, a failed judge call) exits
+/// [`NOT_CHECKED_EXIT`]; with `strict`, so does one with nothing to judge, and
+/// one that judged only some of the rules.
 pub(super) fn direct_exit(outcome: &Outcome, strict: bool) -> Result<(), ActualError> {
     let unchecked = match outcome {
-        Outcome::NoRunner { .. } | Outcome::CheckFailed { .. } => true,
+        Outcome::RulesUnreadable { .. }
+        | Outcome::NoRunner { .. }
+        | Outcome::CheckFailed { .. } => true,
         Outcome::NothingApplies => strict,
         Outcome::Verdicts { partial, .. } => strict && partial.is_some(),
     };
@@ -1261,6 +1278,16 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
                 "no committed rule document applies to this {}",
                 copy.noun
             )),
+            runner: None,
+            documents_selected: 0,
+            verdicts: Vec::new(),
+            partial: None,
+            unjudged_covering: scope::UnjudgedCovering::default(),
+        },
+        Outcome::RulesUnreadable { reason } => CheckJson {
+            status: "not_checked",
+            reason: Some("rules_unreadable"),
+            detail: Some(reason.clone()),
             runner: None,
             documents_selected: 0,
             verdicts: Vec::new(),
@@ -3696,7 +3723,7 @@ pub(super) fn finish_hook_checked(
             let pinned = crate::config::paths::load().ok().and_then(|cfg| cfg.runner);
             not_checked(run, &conflict_copy::NotChecked::NoRunner(pinned))
         }
-        Outcome::CheckFailed { reason, .. } => {
+        Outcome::RulesUnreadable { reason } | Outcome::CheckFailed { reason, .. } => {
             tracing::info!("{} did not run: {reason}", copy.governance);
             not_checked(run, &conflict_copy::NotChecked::of_failure(&reason))
         }

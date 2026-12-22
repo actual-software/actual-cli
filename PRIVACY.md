@@ -118,8 +118,8 @@ the governance outcome, proxied through `api-service.api.prod.actual.ai` to
 PostHog. The CLI never talks to PostHog directly and holds no PostHog
 credentials — the proxy is its only outbound path for this data.
 
-A run that ends before reaching a verdict -- no rule applies, no runner is
-available, the check itself fails, or the diff is empty, couldn't be read or
+A run that ends before reaching a verdict -- the rules folder can't be read, no
+rule applies, no runner is available, the check itself fails, or the diff is empty, couldn't be read or
 had every file left out -- sends no plan-governance events at all. This stream cannot be used to measure how often `plan-check`/`impl-check`
 run in total, or how often either fails open versus produces a verdict; it
 only describes verdicts that were actually reached.
@@ -947,7 +947,7 @@ there it can reach the provider running the agent.
 
 ### Local enforcement log (stays on your machine)
 
-`plan-check` and `impl-check` add one line to `enforcement.jsonl` in the user config directory (by default `~/.actualai/actual/`) for each round that reaches a verdict, whether a Claude Code or Codex hook ran the check or you ran the command. A round that reaches no verdict, because nothing applied, no runner was available or the judge call failed, adds nothing. `actual stats` reads this file, along with `plan-check-overrides.log`, to show how enforcement went on your machine. The CLI never uploads it and no telemetry event reads it.
+`plan-check` and `impl-check` add one line to `enforcement.jsonl` in the user config directory (by default `~/.actualai/actual/`) for each round that reaches a verdict, whether a Claude Code or Codex hook ran the check or you ran the command. A round that reaches no verdict, because nothing applied, the rules folder couldn't be read, no runner was available or the judge call failed, adds nothing. `actual stats` reads this file, along with `plan-check-overrides.log`, to show how enforcement went on your machine. The CLI never uploads it and no telemetry event reads it.
 
 | Field | Contents |
 |-------|----------|
