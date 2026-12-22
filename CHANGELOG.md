@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `actual session summary` estimates what Actual added to the agents' context this session, briefs and check replies together, as "3 of 12 ADRs added to context · briefs and checks added about 1.6k tokens". The figure is an estimate at 2.62 characters per token, and `--json` adds a `context` object with the characters from each source.
+- `rules brief --max-context-chars` caps briefs like `--max-session-chars`, but also counts the plan and end-of-turn checks' replies the agents read since the main agent's context last emptied. A check's reply is always delivered, never dropped; it only leaves less room, so briefing stops sooner. Unset, nothing changes, and `--max-session-chars` still counts briefs alone.
+
 ### Fixed
 - `actual impl-check --base main` checks the changes since your branch parted from `main`. Before, it compared with `main`'s tip, so commits `main` had gained since read as your branch undoing them. A `REV` that isn't a commit, or shares no history with your branch, is an error. Before, a `REV` with no shared history gave a wrong diff. Thanks @pdej7. See [impl-check](https://docs.actual.ai/cli/impl-check)
 

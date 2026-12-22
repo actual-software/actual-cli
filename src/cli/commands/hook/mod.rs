@@ -541,6 +541,7 @@ mod tests {
             max_chars: crate::rules::brief::DEFAULT_MAX_CHARS,
             min_score: None,
             max_session_chars: None,
+            max_context_chars: None,
             no_brief_notice: false,
         };
         let hook: serde_json::Value =
