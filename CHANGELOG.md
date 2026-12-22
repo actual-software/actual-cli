@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `actual impl-check --base main` checks the changes since your branch parted from `main`. Before, it compared with `main`'s tip, so commits `main` had gained since read as your branch undoing them. A `REV` that isn't a commit, or shares no history with your branch, is an error. Before, a `REV` with no shared history gave a wrong diff. Thanks @pdej7. See [impl-check](https://docs.actual.ai/cli/impl-check)
+- `actual impl-check` now prints a note on stderr after 3 seconds if stdin is an open pipe with nothing arriving, and warns when stdin is empty while the working tree has uncommitted changes, showing how to pass `< /dev/null` instead. Thanks @georgeu2000. See [impl-check](https://docs.actual.ai/cli/impl-check)
 
 ## [0.26.0] - 2026-12-21
 

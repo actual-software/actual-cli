@@ -2207,7 +2207,10 @@ pub const DEFAULT_MAX_ROUNDS: u32 = 3;
 /// `after_help` below repeating the load-bearing part of it.
 #[derive(Parser, Debug)]
 #[command(
-    after_help = "Exit codes: 0 when checked with no conflict (conforming or \
+    after_help = "The diff comes from --diff-file, --base, or a pipe on stdin, read until it \
+closes; otherwise it's your uncommitted changes. When stdin is a pipe, add `< /dev/null` to \
+check your uncommitted changes.\n\n\
+Exit codes: 0 when checked with no conflict (conforming or \
 requires_decision), and when no rule applies or the diff is empty. 1 when a rule \
 conflicts. 6 when the check couldn't run: no runner was available, the judge call failed, \
 every changed path was left out, or the diff wasn't a readable git diff. With --strict, also 6 when \
