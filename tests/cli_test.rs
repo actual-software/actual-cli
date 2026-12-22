@@ -2517,7 +2517,7 @@ fn test_session_summary_hook_reports_a_briefed_decision_once() {
     let stop = stop_envelope(repo.path());
     assert_eq!(
         summary_hook(repo.path(), config_dir.path(), &flags, &stop),
-        "Actual AI: 1 of 1 ADR added to context · Actual added about 55 tokens\n"
+        "Actual AI: 1 of 1 ADR added to context · briefs and checks added about 55 tokens\n"
     );
     assert_eq!(
         summary_hook(repo.path(), config_dir.path(), &flags, &stop),
@@ -2543,7 +2543,7 @@ fn test_session_summary_hook_keys_on_its_own_directory_not_the_envelopes_cwd() {
     );
     assert_eq!(
         summary_hook(briefed.path(), config_dir.path(), &[], &stop),
-        "Actual AI: 1 of 1 ADR added to context · Actual added about 55 tokens\n"
+        "Actual AI: 1 of 1 ADR added to context · briefs and checks added about 55 tokens\n"
     );
 }
 
@@ -2688,7 +2688,7 @@ fn test_session_summary_hook_reports_the_areas_with_no_adr() {
     brief_a_read(repo.path(), config_dir.path());
     assert_eq!(
         summary_hook(repo.path(), config_dir.path(), &[], &stop),
-        "Actual AI: 1 of 1 ADR added to context · Actual added about 55 tokens · 1 area with no ADR\n"
+        "Actual AI: 1 of 1 ADR added to context · briefs and checks added about 55 tokens · 1 area with no ADR\n"
     );
     assert_eq!(summary_hook(repo.path(), config_dir.path(), &[], &stop), "");
 
