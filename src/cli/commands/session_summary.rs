@@ -32,9 +32,10 @@
 //!
 //! **What it cost in context.** A clause of its own, second, estimates what
 //! Actual added to the agents' context this session, briefs and the gates'
-//! replies together: "3 of 12 ADRs added to context · Actual added about 1.6k
-//! tokens". It stands apart from the ADR count because it is not that count's
-//! cost alone, and it is left out until Actual added anything. The
+//! replies together: "3 of 12 ADRs added to context · briefs and checks added
+//! about 1.6k tokens". It names its sources because the CLI counts only what
+//! it adds itself. It stands apart from the ADR count because it is not that
+//! count's cost alone, and it is left out until Actual added anything. The
 //! record counts characters ([`super::brief_ledger`]'s `context_chars`), and
 //! [`CHARS_PER_TOKEN`] turns them into tokens, so the figure is an estimate.
 //! `--json` gives the characters by source under `context`. The estimate never
@@ -507,14 +508,14 @@ fn added_clause(counts: Reported) -> String {
     )
 }
 
-/// "Actual added about 1.6k tokens": everything Actual put in the agents'
-/// context, briefs and check replies together, so it stands apart from the
-/// ADR count rather than reading as that count's cost. `None` before Actual
+/// "briefs and checks added about 1.6k tokens": what the CLI put in the
+/// agents' context, briefs and check replies together, so it stands apart from
+/// the ADR count rather than reading as that count's cost. `None` before Actual
 /// added anything.
 fn context_clause(counts: Reported) -> Option<String> {
     (counts.context_chars > 0).then(|| {
         format!(
-            "Actual added about {} tokens",
+            "briefs and checks added about {} tokens",
             token_figure(estimated_tokens(counts.context_chars))
         )
     })
@@ -794,19 +795,19 @@ mod tests {
         assert_eq!(with(0), "Actual AI: 3 of 12 ADRs added to context");
         assert_eq!(
             with(1100),
-            "Actual AI: 3 of 12 ADRs added to context · Actual added about 420 tokens"
+            "Actual AI: 3 of 12 ADRs added to context · briefs and checks added about 420 tokens"
         );
         assert_eq!(
             with(4192),
-            "Actual AI: 3 of 12 ADRs added to context · Actual added about 1.6k tokens"
+            "Actual AI: 3 of 12 ADRs added to context · briefs and checks added about 1.6k tokens"
         );
         assert_eq!(
             with(2620),
-            "Actual AI: 3 of 12 ADRs added to context · Actual added about 1k tokens"
+            "Actual AI: 3 of 12 ADRs added to context · briefs and checks added about 1k tokens"
         );
         assert_eq!(
             with(52_400),
-            "Actual AI: 3 of 12 ADRs added to context · Actual added about 20k tokens"
+            "Actual AI: 3 of 12 ADRs added to context · briefs and checks added about 20k tokens"
         );
         // Second in every form, ahead of the checks and the gaps.
         let mut counts = Reported {
@@ -818,18 +819,18 @@ mod tests {
         };
         assert_eq!(
             line(counts).unwrap(),
-            "Actual AI: no ADR covers the 2 areas you worked in · Actual added about 1k tokens"
+            "Actual AI: no ADR covers the 2 areas you worked in · briefs and checks added about 1k tokens"
         );
         counts.covered = 1;
         counts.checks.passed = 1;
         assert_eq!(
             line(counts).unwrap(),
-            "Actual AI: 0 of 12 ADRs added to context · Actual added about 1k tokens · checks: 1 passed · 2 areas with no ADR"
+            "Actual AI: 0 of 12 ADRs added to context · briefs and checks added about 1k tokens · checks: 1 passed · 2 areas with no ADR"
         );
         counts.rules_unreadable = true;
         assert_eq!(
             line(counts).unwrap(),
-            "Actual AI: couldn't read the rules · Actual added about 1k tokens · checks: 1 passed"
+            "Actual AI: couldn't read the rules · briefs and checks added about 1k tokens · checks: 1 passed"
         );
     }
 
@@ -1098,7 +1099,7 @@ mod tests {
 
             assert_eq!(
                 hook_line(&stop("s1"), &hook_args(root.path())).as_deref(),
-                Some("Actual AI: 1 of 2 ADRs added to context · Actual added about 1k tokens")
+                Some("Actual AI: 1 of 2 ADRs added to context · briefs and checks added about 1k tokens")
             );
             add_context(root.path(), 0, 5240, 0);
             assert_eq!(hook_line(&stop("s1"), &hook_args(root.path())), None);
@@ -1127,7 +1128,7 @@ mod tests {
             );
             assert_eq!(
                 json["line"],
-                "Actual AI: 1 of 2 ADRs added to context · Actual added about 1k tokens"
+                "Actual AI: 1 of 2 ADRs added to context · briefs and checks added about 1k tokens"
             );
         });
     }
