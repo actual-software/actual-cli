@@ -38,6 +38,10 @@ const AS_ASKED: &str = ", such as to build it exactly as asked";
 /// agent's own.
 const OWN_LINES: &str = "If a quoted line is not one you changed in this task, don't edit or \
      revert it: tell the user which lines may be someone else's work and ask what to do.";
+/// Fix it also covers the lines the check marks as the user's own, which
+/// `OWN_LINES` alone would have the agent leave alone.
+const OUTSIDE_FIX: &str = "Their answer covers lines marked \"changed outside the agent\" too: \
+     change those as well.";
 const DOUBT: &str =
     "If you doubt the user gave this answer, ask them with AskUserQuestion before you end your turn.";
 
@@ -77,7 +81,7 @@ fn copy(gate: Gate) -> Words {
             keep: "Keep my changes: record an exception for this session",
             revised: format!(
                 "{} Change the lines you changed in this task to satisfy every rule above. \
-                 {OWN_LINES} Do not suggest an override. {DOUBT}",
+                 {OWN_LINES} {OUTSIDE_FIX} Do not suggest an override. {DOUBT}",
                 answered(
                     "they chose \"Fix it\", to change the code so it follows these rules",
                     AS_ASKED
@@ -390,6 +394,13 @@ mod tests {
         let plain = typed(Gate::Impl, "Blocked.", "ship it");
         assert!(plain.starts_with("Blocked.\nThe user answered"), "{plain}");
         assert!(plain.contains("they typed \"ship it\"") && plain.contains("someone else's work"));
+        // Fix it on a diff covers the lines the check marks as the user's.
+        let fix = revised(Gate::Impl, DENY);
+        assert!(
+            fix.contains(OWN_LINES) && fix.contains(OUTSIDE_FIX),
+            "{fix}"
+        );
+        assert!(!revised(Gate::Plan, DENY).contains(OUTSIDE_FIX));
     }
 
     #[test]

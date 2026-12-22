@@ -502,7 +502,7 @@ fn exec_hook_checked(args: &PlanCheckArgs, host: HookHost, raw: &str) -> Result<
             ask: None,
             note: None,
             diff: None,
-            turn_files: None,
+            turn_start: None,
             commits_unchecked: false,
             codex_ask: args.codex_ask,
             picker: args.codex_picker && picker_available,

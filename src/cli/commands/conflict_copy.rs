@@ -18,7 +18,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::adr_report;
-use super::governance_session::{self, Location, LoopState, OverrideReasonCode};
+use super::governance_session::{
+    self, Location, LoopState, OutsideEdit, OverrideReasonCode, TurnStart,
+};
 use super::hook_host::HookHost;
 use crate::cli::args::RunnerChoice;
 use crate::rules::check::{ArtifactKind, CheckedRule, Verdict};
@@ -266,7 +268,9 @@ pub(super) fn locate(
 
 /// The conflicts `blocking` names, with their titles from the rule files,
 /// where each is in `diff` (a diff check), and whether that file is
-/// unchanged since the turn started (`turn_files`, from the turn's start).
+/// unchanged since the turn started (`turn_start`'s digests): then an
+/// earlier turn left it, or, when `turn_start` marks it outside, it changed
+/// outside the agent.
 ///
 /// `earlier` is the loop as the previous judged round left it. A rule
 /// whose earlier location's file has the same part of the diff now keeps
@@ -277,7 +281,7 @@ pub(super) fn from_verdicts(
     rules_dir: &Path,
     root: &Path,
     diff: Option<&str>,
-    turn_files: Option<&BTreeMap<String, String>>,
+    turn_start: Option<&TurnStart>,
     earlier: Option<&LoopState>,
 ) -> Vec<Conflict> {
     let keys: Vec<String> = blocking
@@ -286,10 +290,30 @@ pub(super) fn from_verdicts(
         .collect();
     let facts = rule_facts(rules_dir, &keys);
     let now_files = diff.map(super::impl_check::file_digests);
+    let changed = diff.map(adr_report::changed_lines).unwrap_or_default();
     let url = checkout_urls(root);
-    let earlier_turn = |file: &str| match (turn_files, &now_files) {
-        (Some(then), Some(now)) => then.get(file).is_some_and(|d| now.get(file) == Some(d)),
+    // Whether this turn left `file` as it started, and, if so, whether the
+    // added line at `line` appeared outside the agent's work (the user's)
+    // or an earlier turn left it.
+    let unchanged = |file: &str| match (turn_start, &now_files) {
+        (Some(then), Some(now)) => then
+            .file_digests
+            .get(file)
+            .is_some_and(|d| now.get(file) == Some(d)),
         _ => false,
+    };
+    let flags = |file: &str, line: u64| {
+        let text = changed.get(file).and_then(|c| c.lines.get(&line));
+        let outside = turn_start
+            .zip(text)
+            .and_then(|(then, (_, text))| {
+                then.outside
+                    .get(file)?
+                    .get(&governance_session::line_key(text))
+                    .copied()
+            })
+            .filter(|_| unchanged(file));
+        (unchanged(file) && outside.is_none(), outside)
     };
     blocking
         .iter()
@@ -304,8 +328,10 @@ pub(super) fn from_verdicts(
                 let (file, _) = now_files.as_ref()?.iter().find(|(file, d)| {
                     d.as_str() == digest && display(file, PATH_MAX) == then.file
                 })?;
+                let (earlier_turn, outside) = flags(file, then.line);
                 let location = Location {
-                    earlier_turn: earlier_turn(file),
+                    earlier_turn,
+                    outside,
                     ..then.clone()
                 };
                 Some((
@@ -321,12 +347,16 @@ pub(super) fn from_verdicts(
                 None => {
                     let location = diff
                         .and_then(|diff| locate(&c.span, &c.statement, &c.files, diff))
-                        .map(|(file, line)| Location {
-                            file: display(&file, PATH_MAX),
-                            line,
-                            earlier_turn: earlier_turn(&file),
-                            digest: now_files.as_ref().and_then(|now| now.get(&file).cloned()),
-                            quote: Some(display(&c.span, QUOTE_MAX)),
+                        .map(|(file, line)| {
+                            let (earlier_turn, outside) = flags(&file, line);
+                            Location {
+                                file: display(&file, PATH_MAX),
+                                line,
+                                earlier_turn,
+                                outside,
+                                digest: now_files.as_ref().and_then(|now| now.get(&file).cloned()),
+                                quote: Some(display(&c.span, QUOTE_MAX)),
+                            }
                         });
                     (location, c.span.clone(), c.reason.clone())
                 }
@@ -414,32 +444,70 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 /// in it; several are listed after it.
 fn headline(kind: ArtifactKind, groups: &[Vec<&Conflict>]) -> String {
     let all: Vec<&Conflict> = groups.iter().flatten().copied().collect();
-    let earlier = from_earlier_turn(kind, &all);
-    let (subject, verb) = if earlier {
-        let mut files: Vec<&str> = all
-            .iter()
-            .filter_map(|c| c.location.as_ref().map(|l| l.file.as_str()))
-            .collect();
-        files.dedup();
-        let verb = if files.len() == 1 {
-            "still breaks"
-        } else {
-            "still break"
-        };
-        (format!("{}, from an earlier turn,", files.join(", ")), verb)
+    let mut files: Vec<&str> = Vec::new();
+    for file in all
+        .iter()
+        .filter_map(|c| c.location.as_ref().map(|l| l.file.as_str()))
+    {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    let outside: Vec<OutsideEdit> = all
+        .iter()
+        .filter_map(|c| c.location.as_ref().and_then(|l| l.outside))
+        .collect();
+    // Which files this turn didn't change, and why they still break rules.
+    let earlier_or_outside = all.iter().all(|c| {
+        c.location
+            .as_ref()
+            .is_some_and(|l| l.earlier_turn || l.outside.is_some())
+    });
+    let unchanged = if from_earlier_turn(kind, &all) {
+        Some(("from an earlier turn,", true))
+    } else if kind == ArtifactKind::Diff && !all.is_empty() && outside.len() == all.len() {
+        Some(
+            if outside.iter().all(|o| *o == OutsideEdit::SinceLastTurn) {
+                ("changed outside the agent since the last turn,", false)
+            } else if outside.iter().all(|o| *o == OutsideEdit::Earlier) {
+                ("changed outside the agent,", true)
+            } else {
+                ("changed outside the agent,", false)
+            },
+        )
+    } else if kind == ArtifactKind::Diff && !all.is_empty() && earlier_or_outside {
+        // Some an earlier turn left, the rest changed outside the agent:
+        // their places say which.
+        Some(("", true))
     } else {
-        match kind {
+        None
+    };
+    let (subject, verb) = match unchanged {
+        Some((why, still)) => {
+            let verb = match (still, files.len() == 1) {
+                (true, true) => "still breaks",
+                (true, false) => "still break",
+                (false, true) => "breaks",
+                (false, false) => "break",
+            };
+            let subject = match why {
+                "" => files.join(", "),
+                why => format!("{}, {why}", files.join(", ")),
+            };
+            (subject, verb)
+        }
+        None => match kind {
             ArtifactKind::Diff => ("The changes in this working tree".to_string(), "break"),
             ArtifactKind::Plan => ("This plan".to_string(), "breaks"),
-        }
+        },
     };
     let object = match groups {
         [one] => format!("an architecture decision: {}", decision_name(one)),
-        _ if earlier => format!("{} architecture decisions", groups.len()),
+        _ if unchanged.is_some() => format!("{} architecture decisions", groups.len()),
         _ => format!("{} architecture decisions:", groups.len()),
     };
-    let tail = if earlier {
-        if groups.len() == 1 {
+    let tail = if unchanged.is_some() {
+        if files.len() == 1 {
             ". This turn didn't change it."
         } else {
             ". This turn didn't change them."
@@ -467,9 +535,19 @@ fn rule_line(conflict: &Conflict, statement_max: usize) -> String {
     }
 }
 
+/// Where a conflict is, marked when the file changed outside the agent, so
+/// the agent and the user can tell those lines from the agent's own.
 fn place(location: &Location) -> String {
-    format!("{}:{}", location.file, location.line)
+    let mark = match location.outside {
+        Some(_) => OUTSIDE_MARK,
+        None => "",
+    };
+    format!("{}:{}{mark}", location.file, location.line)
 }
+
+/// What [`place`] adds to a place in a file changed outside the agent. The
+/// agent's notes name the lines by it.
+pub(super) const OUTSIDE_MARK: &str = " (changed outside the agent)";
 
 /// The conflicts, grouped by decision, for the agent's reply and the Codex
 /// stop entry: each rule, the code it was found in, and the judge's reason.
@@ -893,6 +971,7 @@ mod tests {
             "Title\nWhat should happen?\u{1b}[2J\u{202E}\u{2066}",
         );
         evil.location = Some(Location {
+            outside: None,
             file: display("src/x\n.ts", 120),
             line: 3,
             earlier_turn: false,
@@ -1212,6 +1291,7 @@ mod tests {
             "API calls go through the shared http client",
         );
         c.location = Some(Location {
+            outside: None,
             file: "src/a.ts".to_string(),
             line: 2,
             earlier_turn: false,
@@ -1273,6 +1353,7 @@ mod tests {
     fn test_body_names_an_earlier_turns_conflict() {
         let mut c = conflict("doc", "R-A-001", "Shared client");
         c.location = Some(Location {
+            outside: None,
             file: "src/a.ts".to_string(),
             line: 2,
             earlier_turn: true,
@@ -1390,6 +1471,7 @@ mod tests {
     #[test]
     fn test_body_names_earlier_conflicts_in_two_files() {
         let at = |file: &str| Location {
+            outside: None,
             file: file.to_string(),
             line: 1,
             earlier_turn: true,
@@ -1405,5 +1487,79 @@ mod tests {
             body.starts_with("src/a.ts, src/b.ts, from an earlier turn, still break 2 architecture decisions. This turn didn't change them."),
             "{body}"
         );
+    }
+
+    /// Conflicts in files changed outside the agent read as such: since the
+    /// last turn, from before it ("still"), or a mix of both, counted by
+    /// files. Among this turn's own conflicts, only their places are marked.
+    #[test]
+    fn test_body_names_conflicts_changed_outside_the_agent() {
+        use OutsideEdit::{Earlier, SinceLastTurn};
+        let at = |id: &str, file: &str, line: u64, outside: Option<OutsideEdit>| Conflict {
+            location: Some(Location {
+                outside,
+                file: file.to_string(),
+                line,
+                earlier_turn: false,
+                digest: None,
+                quote: None,
+            }),
+            quote: "log(key);".to_string(),
+            ..conflict("a", id, "A")
+        };
+        let starts = |conflicts: &[Conflict], headline: &str| {
+            let text = body(ArtifactKind::Diff, conflicts);
+            assert!(text.starts_with(headline), "{text}");
+            text
+        };
+        // Two rules at two places in one file: "it", the file.
+        let text = starts(
+            &[at("R-1", "a.rs", 1, Some(SinceLastTurn)), at("R-2", "a.rs", 4, Some(SinceLastTurn))],
+            "a.rs, changed outside the agent since the last turn, breaks an architecture decision: \"A\". This turn didn't change it.",
+        );
+        assert!(
+            text.contains("a.rs:4 (changed outside the agent): \"log(key);\""),
+            "{text}"
+        );
+        starts(
+            &[at("R-1", "a.rs", 1, Some(Earlier)), at("R-2", "b.rs", 1, Some(Earlier))],
+            "a.rs, b.rs, changed outside the agent, still break an architecture decision: \"A\". This turn didn't change them.",
+        );
+        starts(
+            &[at("R-1", "a.rs", 1, Some(SinceLastTurn)), at("R-2", "b.rs", 1, Some(Earlier))],
+            "a.rs, b.rs, changed outside the agent, break an architecture decision: \"A\". This turn didn't change them.",
+        );
+        // One an earlier turn left, one the user's: neither label, but the
+        // turn still didn't change them, and the user's place is marked.
+        let mut earlier = at("R-2", "b.rs", 3, None);
+        earlier.location.as_mut().unwrap().earlier_turn = true;
+        let text = starts(
+            &[at("R-1", "a.rs", 1, Some(SinceLastTurn)), earlier],
+            "a.rs, b.rs still break an architecture decision: \"A\". This turn didn't change them.",
+        );
+        assert!(
+            text.contains("a.rs:1 (changed outside the agent)") && text.contains("b.rs:3: "),
+            "{text}"
+        );
+        // With this turn's own conflict, the general headline; the user's
+        // place is still marked, in the dialog too.
+        let mixed = [
+            at("R-1", "a.rs", 1, Some(SinceLastTurn)),
+            at("R-2", "b.rs", 2, None),
+        ];
+        let text = starts(
+            &mixed,
+            "The changes in this working tree break an architecture decision",
+        );
+        assert!(
+            text.contains("a.rs:1 (changed outside the agent): ") && text.contains("b.rs:2: "),
+            "{text}"
+        );
+        let question = dialog_question(ArtifactKind::Diff, &mixed);
+        assert!(
+            question.contains("a.rs:1 (changed outside the agent)"),
+            "{question}"
+        );
+        assert!(!question.contains("b.rs:2 ("), "{question}");
     }
 }

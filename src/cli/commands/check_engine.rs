@@ -1016,6 +1016,20 @@ macro_rules! shared_checkout {
     };
 }
 
+/// What the agent is told about lines a blocked diff marks as changed
+/// outside the agent (see [`conflict_copy::OUTSIDE_MARK`]): the user's own,
+/// left alone unless the user asks for a fix.
+const OUTSIDE_LINES: &str = "Lines marked \"changed outside the agent\" are the user's: leave \
+     them unless the user asks you to fix them, such as by choosing Fix it.";
+
+/// What a relayed "Fix it" adds: the user's answer covers their own lines too.
+macro_rules! outside_fix {
+    () => {
+        "Their answer covers lines marked \"changed outside the agent\" too: change those as \
+         well."
+    };
+}
+
 /// User-facing nouns for one artifact kind. Shared renderers take `kind`
 /// rather than a pile of string parameters so plan-check and impl-check
 /// cannot drift on a single label.
@@ -2559,6 +2573,17 @@ pub(super) fn hook_deny_reason_for(
     if let Some(checked) = checked {
         lines.push(checked.to_string());
     }
+    // The shared-checkout sentence says to leave lines the agent didn't
+    // write; the user's own are named as theirs, and the user may still ask
+    // for them to be fixed.
+    let revised = if conflicts
+        .iter()
+        .any(|c| c.location.as_ref().is_some_and(|l| l.outside.is_some()))
+    {
+        format!("{} {OUTSIDE_LINES}", copy.revised)
+    } else {
+        copy.revised.to_string()
+    };
     if let Some(session_id) = session_id {
         lines.push(String::new());
         lines.push(match host {
@@ -2568,13 +2593,13 @@ pub(super) fn hook_deny_reason_for(
                  `{OVERRIDE_COMMAND} all`) as a message in this session, or run `actual \
                  check-override` from an ordinary terminal (see `actual check-override --help`). \
                  Session: {session_id}.",
-                copy.revised
+                revised
             ),
             HookHost::Codex => format!(
                 "For the agent: {} Only the user can override a rule — the agent must not try. \
                  Tell the user they can run `actual check-override` from an ordinary terminal \
                  outside Codex (see `actual check-override --help`). Session: {session_id}.",
-                copy.revised
+                revised
             ),
         });
     }
@@ -2628,8 +2653,9 @@ fn picker_copy(kind: check::ArtifactKind) -> PickerCopy {
             revised: concat!(
                 shared_checkout!(),
                 " The user chose to revise the changes so they conform to these rules. \
-                 Change the lines you changed in this task to satisfy every rule below; the check runs again when \
-                 this turn ends. Don't suggest an override."
+                 Change the lines you changed in this task to satisfy every rule below. ",
+                outside_fix!(),
+                " The check runs again when this turn ends. Don't suggest an override."
             ),
         },
     }
@@ -2952,7 +2978,9 @@ fn codex_pending_context(kind: check::ArtifactKind, conflicts: &str) -> String {
             concat!(
                 "If they want the changes revised, make them conform to every rule below; the \
                  check runs again when this turn ends. ",
-                shared_checkout!()
+                shared_checkout!(),
+                " If their message asks for a fix, that covers lines marked \"changed outside the \
+                 agent\" too."
             ),
         ),
     };
@@ -3531,11 +3559,12 @@ pub(super) struct HookRun<'a> {
     pub note: Option<&'a str>,
     /// The diff a diff check judged, to say where each conflict is.
     pub diff: Option<&'a str>,
-    /// Each changed file's digest of its part of the diff when the turn
-    /// started ([`governance_session::TurnStart::file_digests`]), when this
-    /// round diffs from that same start: a conflict in a file whose part is
-    /// unchanged came from an earlier turn.
-    pub turn_files: Option<&'a BTreeMap<String, String>>,
+    /// Where the turn started, when this round diffs from that same start:
+    /// a conflict in a file whose part is unchanged since then
+    /// ([`governance_session::TurnStart::file_digests`]) came from an
+    /// earlier turn, or changed outside the agent
+    /// ([`governance_session::TurnStart::outside`]).
+    pub turn_start: Option<&'a governance_session::TurnStart>,
     /// The turn's commits went unjudged (only what was left uncommitted
     /// was), so a round that passes, or that no rule applied to, counts as
     /// not checked.
@@ -3798,8 +3827,8 @@ fn finish_verdicts(
         // This turn hasn't changed the diff since it started: every file's
         // part of it is as it was, so the conflicts aren't the agent's doing.
         let unchanged = kind == check::ArtifactKind::Diff
-            && run.turn_files.is_some_and(|then| {
-                run.diff.map(super::impl_check::file_digests).as_ref() == Some(then)
+            && run.turn_start.is_some_and(|then| {
+                run.diff.map(super::impl_check::file_digests).as_ref() == Some(&then.file_digests)
             });
         // The last round already denied every rule blocking now over a diff
         // its turn hadn't changed, so the agent was told that once.
@@ -3820,7 +3849,7 @@ fn finish_verdicts(
             run.rules_dir,
             run.root,
             run.diff,
-            run.turn_files,
+            run.turn_start,
             Some(&earlier),
         );
         let state = session.loop_state_mut(kind);
@@ -6958,7 +6987,7 @@ pub(crate) mod tests {
             #[cfg(feature = "telemetry")]
             filter: None,
             diff: None,
-            turn_files: None,
+            turn_start: None,
             commits_unchecked: false,
         }
     }
@@ -7118,6 +7147,107 @@ pub(crate) mod tests {
         }
     }
 
+    /// A turn start whose changed files are `diff`'s, with `outside`'s
+    /// lines (file, text, when) marked.
+    fn turn_start(
+        diff: &str,
+        outside: &[(&str, &str, governance_session::OutsideEdit)],
+    ) -> governance_session::TurnStart {
+        let mut marked: BTreeMap<String, BTreeMap<String, governance_session::OutsideEdit>> =
+            BTreeMap::new();
+        for (file, text, edit) in outside {
+            marked
+                .entry(file.to_string())
+                .or_default()
+                .insert(governance_session::line_key(text), *edit);
+        }
+        governance_session::TurnStart {
+            root: PathBuf::new(),
+            head: String::new(),
+            diff_digest: None,
+            file_digests: super::super::impl_check::file_digests(diff),
+            outside: marked,
+            started: None,
+        }
+    }
+
+    /// A conflict in a file changed outside the agent that this turn didn't
+    /// touch is the user's: a plain block, its place marked, and the agent
+    /// told those lines are the user's. Once the turn changes the file, it is
+    /// the turn's own.
+    #[test]
+    fn test_finish_hook_names_a_conflict_changed_outside_the_agent() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let rules_dir = crate::rules::rules_dir(repo.path());
+        let started =
+            "diff --git a/k.rs b/k.rs\n--- a/k.rs\n+++ b/k.rs\n@@ -1,1 +1,2 @@\n x\n+log(key);\n";
+        let changed = "diff --git a/k.rs b/k.rs\n--- a/k.rs\n+++ b/k.rs\n@@ -1,1 +1,3 @@\n x\n+log(key);\n+y();\n";
+        let then = turn_start(
+            started,
+            &[(
+                "k.rs",
+                "log(key);",
+                governance_session::OutsideEdit::SinceLastTurn,
+            )],
+        );
+        for (sid, diff, expected, unexpected) in [
+            (
+                "s-outside",
+                started,
+                r#"k.rs, changed outside the agent since the last turn, breaks an architecture decision: \"Sign With Asymmetric Keys: Token Signing\". This turn didn't change it."#,
+                "earlier turn",
+            ),
+            (
+                "s-touched",
+                changed,
+                "The changes in this working tree break an architecture decision",
+                "changed outside the agent",
+            ),
+        ] {
+            let mut run = hook_run(check::ArtifactKind::Diff, Some(sid), &rules_dir, 3);
+            run.diff = Some(diff);
+            run.turn_start = Some(&then);
+            let mut session = governance_session::load(sid, &rules_dir);
+            take_emitted();
+            finish_hook(
+                &run,
+                &mut session,
+                verdicts_outcome(vec![checked(
+                    "R-A-002",
+                    Verdict::Conflicting,
+                    "log(key);",
+                    "logs it",
+                )]),
+            );
+            let out = take_emitted().join("\n");
+            assert!(out.contains(expected), "{sid}: {out}");
+            assert!(!out.contains(unexpected), "{sid}: {out}");
+            assert_eq!(
+                governance_session::load(sid, &rules_dir)
+                    .last_check
+                    .expect("a latest check")
+                    .outcome,
+                governance_session::CheckOutcome::Blocked,
+                "{sid}"
+            );
+            // As the hook's JSON escapes it.
+            let note = serde_json::to_string(OUTSIDE_LINES).unwrap();
+            let note = note.trim_matches('"');
+            if sid == "s-outside" {
+                assert!(
+                    out.contains(r#"k.rs:2 (changed outside the agent): \"log(key);\""#),
+                    "{out}"
+                );
+                assert!(out.contains(note), "{out}");
+            } else {
+                assert!(!out.contains(note), "{out}");
+            }
+        }
+    }
+
     /// A conflict this turn didn't touch is recorded where it is and as still
     /// blocked, and the user reads that an earlier turn left it.
     #[test]
@@ -7129,10 +7259,10 @@ pub(crate) mod tests {
         let rules_dir = crate::rules::rules_dir(repo.path());
         let diff =
             "diff --git a/k.rs b/k.rs\n--- a/k.rs\n+++ b/k.rs\n@@ -1,1 +1,2 @@\n x\n+log(key);\n";
-        let then = super::super::impl_check::file_digests(diff);
+        let then = turn_start(diff, &[]);
         let mut run = hook_run(check::ArtifactKind::Diff, Some("s-old"), &rules_dir, 3);
         run.diff = Some(diff);
-        run.turn_files = Some(&then);
+        run.turn_start = Some(&then);
         let mut session = governance_session::load("s-old", &rules_dir);
         take_emitted();
         finish_hook(
@@ -7317,7 +7447,15 @@ pub(crate) mod tests {
         let other = format!(
             "{TWO_BAD_LINES}diff --git a/j.rs b/j.rs\n--- a/j.rs\n+++ b/j.rs\n@@ -1,1 +1,3 @@\n y\n+let z = 2;\n+dump(key);\n"
         );
-        let then = super::super::impl_check::file_digests(TWO_BAD_LINES);
+        let then = turn_start(TWO_BAD_LINES, &[]);
+        let outside = turn_start(
+            TWO_BAD_LINES,
+            &[(
+                "k.rs",
+                "log(key);",
+                governance_session::OutsideEdit::SinceLastTurn,
+            )],
+        );
         use Verdict::{Conflicting, Followed};
         enum Step {
             Plain,
@@ -7325,6 +7463,7 @@ pub(crate) mod tests {
             PassBetween,
             OldSession,
             LaterTurn,
+            Outside,
         }
         use Step::*;
         // (session, what happens before the second round, its diff and
@@ -7370,6 +7509,16 @@ pub(crate) mod tests {
                 "k.rs, from an earlier turn, still breaks",
                 "k.rs:4",
             ),
+            // The kept place names the file as the user's, not an earlier
+            // turn's, once the turn start marks it outside.
+            (
+                "s-outside",
+                Outside,
+                TWO_BAD_LINES,
+                "print(key);",
+                "k.rs, changed outside the agent since the last turn, breaks",
+                "earlier turn",
+            ),
             (
                 "s-old",
                 OldSession,
@@ -7399,7 +7548,8 @@ pub(crate) mod tests {
                 PassBetween => {
                     r_a_002_round(&run, sid, &rules_dir, Followed, "ok", "ok");
                 }
-                LaterTurn => run.turn_files = Some(&then),
+                LaterTurn => run.turn_start = Some(&then),
+                Outside => run.turn_start = Some(&outside),
                 Plain | EmptyReason => {}
             }
             run.diff = Some(second);
@@ -8966,6 +9116,7 @@ pub(crate) mod tests {
         session.diff.locations.insert(
             impl_only.clone(),
             governance_session::Location {
+                outside: None,
                 file: "src/keys.ts".to_string(),
                 line: 7,
                 earlier_turn: false,
@@ -11412,6 +11563,13 @@ pub(crate) mod tests {
             "{context}"
         );
         assert!(context.contains(shared_checkout!()), "{context}");
+        // A fix the user asks for covers their own lines too.
+        assert!(
+            context.contains(
+                "If their message asks for a fix, that covers lines marked \"changed outside the agent\" too."
+            ),
+            "{context}"
+        );
         assert!(context.contains("message is their answer"), "{context}");
         assert!(
             context.ends_with("CONFLICT R-A-002 (MUST): logs it"),
@@ -11728,6 +11886,7 @@ pub(crate) mod tests {
             "{text}"
         );
         assert!(!text.contains("Change the code to satisfy"), "{text}");
+        assert!(text.contains(outside_fix!()), "{text}");
         assert!(text.ends_with("CONFLICT R-A-002"), "{text}");
         assert_eq!(
             governance_session::load("s-r", &rules_dir).diff.pending,

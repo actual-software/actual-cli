@@ -611,14 +611,16 @@ fn codex_turn_end(ctx: &Ctx, raw: &str) -> Option<String> {
     refresh.keep_news();
     let (root, dir) = governed(ctx)?;
     let flags = || [ask_flags(ctx), rank_flag(ctx)].concat();
-    let gate = (!ctx.plan_check_off())
+    let plan = (!ctx.plan_check_off())
         .then(|| plan_check(ctx, raw, &root, &dir, flags()))
-        .flatten()
-        .or_else(|| {
-            (!ctx.impl_check_off())
-                .then(|| impl_check(ctx, raw, &root, &dir, flags()))
-                .flatten()
-        });
+        .flatten();
+    // Also after a Plan-mode turn the plan gate answered: the impl gate then
+    // only records the working tree the turn ends on, which tells the next
+    // turn which files changed outside the agent in between.
+    let implementation = (!ctx.impl_check_off())
+        .then(|| impl_check(ctx, raw, &root, &dir, flags()))
+        .flatten();
+    let gate = plan.or(implementation);
     let gate: Option<Value> = gate.and_then(|text| serde_json::from_str(&text).ok());
     if gate
         .as_ref()
