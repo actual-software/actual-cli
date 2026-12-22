@@ -463,6 +463,19 @@ fn next_policies<'a>(
                 level: Some(policy.level),
             });
         }
+        // A waiver can't be listed, so the new list keeps each one where it was.
+        for (index, rule) in rules.iter().enumerate() {
+            if rule.level == WebLevel::Waived {
+                next.insert(
+                    index.min(next.len()),
+                    NextPolicy {
+                        rule: Some(rule),
+                        statement: rule.statement.clone(),
+                        level: None,
+                    },
+                );
+            }
+        }
     }
     Ok(next)
 }
@@ -1112,8 +1125,44 @@ mod tests {
             }],
             ..DecisionEdit::default()
         };
-        let refused = edit_write(&listed_as(decision, DecisionState::Active), &relevel, ORG);
+        let refused = edit_write(
+            &listed_as(decision.clone(), DecisionState::Active),
+            &relevel,
+            ORG,
+        );
         assert!(refused.unwrap_err().contains("has no level to change"));
+
+        // `--policy` lists the whole policy list, which can't name a waiver:
+        // the waiver stays, in its place, instead of being dropped.
+        let mut three = decision;
+        three.policy_rules.push(three.policy_rules[0].clone());
+        three.policy_rules[2].policy_id = Some("R-0B6F2A1E-003".to_string());
+        three.policy_rules[2].id = "R-0B6F2A1E-003".to_string();
+        three.policy_rules[2].statement = "Keep one schema per service.".to_string();
+        let relist = DecisionEdit {
+            policies: Some(vec![
+                PolicyEdit {
+                    id: Some(format!("{ROW}:r1")),
+                    level: RuleLevel::Must,
+                    statement: "Store relational data in Postgres.".to_string(),
+                },
+                PolicyEdit {
+                    id: None,
+                    level: RuleLevel::Should,
+                    statement: "Name tables in the singular.".to_string(),
+                },
+            ]),
+            ..DecisionEdit::default()
+        };
+        let sent = edit_of(three, &relist);
+        assert_eq!(
+            sent.body["content"]["policyRules"],
+            json!([
+                {"adrId": ROW, "statement": "Store relational data in Postgres.", "level": "MUST", "policyId": "R-0B6F2A1E-001"},
+                {"adrId": ROW, "statement": "Services may share the audit schema.", "policyId": "R-0B6F2A1E-002"},
+                {"adrId": ROW, "statement": "Name tables in the singular.", "level": "SHOULD"}
+            ])
+        );
     }
 
     #[test]
