@@ -1424,7 +1424,8 @@ pub struct AdrUpdateArgs {
 
     /// The whole policy list after the change, one `LEVEL: statement` per
     /// flag. Prefix a policy's id and `=` to keep it (`<id>=MUST: …`); a new
-    /// policy has no id, and a policy you leave out is removed.
+    /// policy has no id, and a policy you leave out is removed. A WAIVED
+    /// policy can't be listed, so it stays where it was.
     #[arg(long = "policy", value_name = "POLICY", conflicts_with = "levels")]
     pub policies: Vec<String>,
 
