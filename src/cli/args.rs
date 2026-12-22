@@ -1792,7 +1792,8 @@ pub struct SessionSummaryArgs {
 
     /// Print the counts, the decisions added, the areas with no ADR and the
     /// line as JSON, in direct mode. When the rules can't be read, X and Y
-    /// are 0 and `rules_error` says why.
+    /// are 0 and `rules_error` says why. `context` gives the characters Actual
+    /// added to the agents' context, by source, and an estimate in tokens.
     #[arg(long, conflicts_with_all = ["claude_hook", "codex_hook"])]
     pub json: bool,
 }

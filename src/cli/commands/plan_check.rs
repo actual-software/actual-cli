@@ -448,7 +448,7 @@ fn exec_hook_checked(args: &PlanCheckArgs, host: HookHost, raw: &str) -> Result<
         &session,
         &plan_digest,
     ) {
-        return emit(reply);
+        return check_engine::emit_to_agent(reply, session_id, &rules_dir, ArtifactKind::Plan);
     }
 
     // Noted before the judge runs, so a judge that outlasts the hook's
@@ -1583,6 +1583,60 @@ mod tests {
         let raw = serde_json::json!({"tool_input": {"plan": "Sign access tokens with RS256"}})
             .to_string();
         exec_hook_with(&args, HookHost::Claude, &raw);
+    }
+
+    /// A deny's reason is what the agent reads, so it counts toward the
+    /// session's record of what Actual added to context, under the plan gate.
+    /// The reply goes out even when the brief budget is long spent.
+    #[cfg(unix)]
+    #[test]
+    fn test_exec_hook_with_counts_a_deny_toward_context_and_always_sends_it() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let root = seed(&[("cross-cutting-token-signing-1c57.md", OAUTH_DOC)]);
+        let bin = tempdir().unwrap();
+        let response = check_output(serde_json::json!([
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "conforming", "span": "", "reason": "uses RS256"},
+            {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "conflicting", "span": "logs the key", "reason": "forbidden"},
+        ]));
+        let _binary = EnvGuard::set(
+            "CLAUDE_BINARY",
+            fake_claude(bin.path(), &response).to_str().unwrap(),
+        );
+        let rules_dir = crate::rules::rules_dir(root.path());
+        let ledger_dir = brief_ledger::ledger_dir().unwrap();
+        let resolved = rules_brief::resolve(&rules_dir);
+        let key = LedgerKey {
+            session_id: "sess-plan-context",
+            rules_dir: &resolved,
+        };
+        // Spent long ago: briefing has stopped, and the gate's reply must not.
+        brief_ledger::update(&ledger_dir, &key, |ledger| {
+            ledger.budget_spent = true;
+        });
+
+        let mut args = base_args();
+        args.rules_dir = Some(rules_dir.clone());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+        let raw = serde_json::json!({
+            "session_id": "sess-plan-context",
+            "tool_input": {"plan": "Sign access tokens with RS256"},
+        })
+        .to_string();
+        check_engine::tests::EMITTED.with(|cell| cell.borrow_mut().clear());
+        exec_hook_with(&args, HookHost::Claude, &raw);
+        let emitted = check_engine::tests::EMITTED.with(|cell| cell.take());
+
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        let reply: serde_json::Value = serde_json::from_str(&emitted[0]).unwrap();
+        let reason = reply["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a deny: {}", emitted[0]));
+        let recorded = brief_ledger::load(&ledger_dir, &key);
+        assert_eq!(recorded.context_chars.plan_check, reason.chars().count());
+        assert_eq!(recorded.context_chars.impl_check, 0);
+        assert_eq!(recorded.context_chars.brief, 0);
     }
 
     /// The plan gate ranks before it judges, as `plan-check` run by hand does,
