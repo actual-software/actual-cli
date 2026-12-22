@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- `actual adr update --policy` on a decision with a `WAIVED` policy keeps the waiver where it was. Before, the new policy list, which can't name a waiver, dropped it.
+- `actual adr update --policy` on a decision with a `WAIVED` policy keeps the waiver where it was, as `--help` now says. Before, the new policy list, which can't name a waiver, dropped it. See [actual adr update](https://docs.actual.ai/cli/adr#actual-adr-update)
 - `actual impl-check --base main` checks the changes since your branch parted from `main`. Before, it compared with `main`'s tip, so commits `main` had gained since read as your branch undoing them. A `REV` that isn't a commit, or shares no history with your branch, is an error. Before, a `REV` with no shared history gave a wrong diff. Thanks @pdej7. See [impl-check](https://docs.actual.ai/cli/impl-check)
 
 ## [0.26.0] - 2026-12-21
