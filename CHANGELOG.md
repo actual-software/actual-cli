@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `actual impl-check --base main` checks the changes since your branch parted from `main`. Before, it compared with `main`'s tip, so commits `main` had gained since read as your branch undoing them. A `REV` that isn't a commit, or shares no history with your branch, is an error. Before, a `REV` with no shared history gave a wrong diff. Thanks @pdej7. See [impl-check](https://docs.actual.ai/cli/impl-check)
+- An override typed as a message, or chosen in Codex's picker, is refused when it comes from the shell of any agent the CLI knows: Claude Code, Codex, Amp or Cursor. Before, some agents' shells were let through, so an agent could record an override as yours. An override you type or choose in your session still works, except in an agent started from inside another agent's shell; there, run `actual check-override` in a separate terminal window. An agent that hides where it runs can still get past this. Reported by @pdej7. See [Overrides](https://docs.actual.ai/guides/overrides)
+- `actual config set` refuses, from an agent's shell, to turn off a check or a briefing (`hooks.enabled`, `hooks.plan_check`, `hooks.impl_check`, `hooks.brief_reads`, `hooks.brief_writes`) or to turn on `hooks.unattended`, and exits 2 with nothing changed. Run it in a separate terminal window. Turning checks on still works anywhere. Reported by @pdej7. See [Settings](https://docs.actual.ai/plugin/settings)
 
 ## [0.26.0] - 2026-12-21
 

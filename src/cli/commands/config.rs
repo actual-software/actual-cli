@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use crate::cli::args::{ConfigAction, ConfigArgs};
+use crate::cli::commands::check_engine::running_under_agent_host;
 use crate::cli::commands::write_stdout;
 use crate::config;
 use crate::error::ActualError;
@@ -70,6 +71,17 @@ fn set_for_repo(cfg: &mut config::Config, key: &str, value: &str) -> Result<(), 
     config::rules_floor::set_floor(cfg, &repo_key, floor)
 }
 
+/// Whether setting `key` to `value` takes a check or brief away from an agent,
+/// or approves its plans for it. Only a person may: from an agent's shell it
+/// would be the agent clearing its own block, in every repository. The other
+/// way round is fine from anywhere.
+fn loosens_checks(key: &str, value: &str) -> bool {
+    match key {
+        "hooks.unattended" => value == "true",
+        _ => key.starts_with("hooks.") && value == "false",
+    }
+}
+
 fn run_with_path(args: &ConfigArgs, path: &Path) -> Result<(), ActualError> {
     match &args.action {
         ConfigAction::Path => write_stdout(format_args!("{}\n", path.display())),
@@ -94,6 +106,14 @@ fn run_with_path(args: &ConfigArgs, path: &Path) -> Result<(), ActualError> {
             } else {
                 config::dotpath::set(&mut cfg, &args.key, &args.value)?
             };
+            if loosens_checks(&args.key, &args.value) && running_under_agent_host() {
+                return Err(ActualError::NotInteractive(format!(
+                    "Run this in a separate terminal window, not inside your agent or a \
+                     terminal it opened: {} = {} loosens the checks on the agent's own work. \
+                     Nothing was changed.",
+                    args.key, args.value
+                )));
+            }
             config::paths::save_to(&cfg, path)?;
             if let Some(msg) = warning {
                 eprintln!("{msg}");
@@ -129,6 +149,59 @@ mod tests {
         // Point to a path inside /dev/null which cannot be a directory
         let _guard = EnvGuard::set("ACTUAL_CONFIG", "/dev/null/impossible.yaml");
         f();
+    }
+
+    /// An agent's shell can turn a check on but not off, for any agent's
+    /// marker; a terminal can do both.
+    #[test]
+    fn test_an_agents_shell_cannot_loosen_the_hooks() {
+        const MARKERS: [&str; 6] = [
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "AMP_CURRENT_THREAD_ID",
+            "CURSOR_AGENT",
+        ];
+        const SWITCHES: [(&str, &str, &str); 6] = [
+            ("hooks.enabled", "false", "true"),
+            ("hooks.plan_check", "false", "true"),
+            ("hooks.impl_check", "false", "true"),
+            ("hooks.brief_reads", "false", "true"),
+            ("hooks.brief_writes", "false", "true"),
+            ("hooks.unattended", "true", "false"),
+        ];
+        with_temp_config(|| {
+            let _clear: Vec<EnvGuard> = MARKERS.into_iter().map(EnvGuard::remove).collect();
+            let set = |key: &str, value: &str| {
+                exec(&ConfigArgs {
+                    action: ConfigAction::Set(ConfigSetArgs {
+                        key: key.to_string(),
+                        value: value.to_string(),
+                        repo: false,
+                    }),
+                })
+            };
+            let saved = |key: &str| {
+                let path = config::paths::config_path().unwrap();
+                config::dotpath::get(&config::paths::load_from(&path).unwrap(), key).unwrap()
+            };
+            for (key, loose, strict) in SWITCHES {
+                for marker in MARKERS {
+                    let _agent = EnvGuard::set(marker, "1");
+                    set(key, strict).unwrap();
+                    let err = set(key, loose).unwrap_err();
+                    assert!(matches!(err, ActualError::NotInteractive(_)), "{err:?}");
+                    assert!(err.to_string().contains("Nothing was changed"), "{err}");
+                    assert_eq!(saved(key), strict, "{marker} {key}");
+                }
+                set(key, loose).unwrap();
+                assert_eq!(saved(key), loose, "{key} from a terminal");
+            }
+            // Any other setting is still an agent's to change.
+            let _agent = EnvGuard::set("CLAUDECODE", "1");
+            set("batch_size", "3").unwrap();
+        });
     }
 
     #[test]

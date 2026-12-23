@@ -2502,9 +2502,9 @@ pub struct PlanCheckOverrideArgs {
     /// `overridden` array lists the keys recorded, or nothing for a prompt
     /// that is not an override command.
     ///
-    /// Refused when this process carries Claude Code's `CLAUDECODE` marker,
-    /// which every shell command an agent runs (and every settings hook)
-    /// inherits and the mod's own spawns do not: the envelope is only JSON on
+    /// Refused when this process carries a marker a coding agent sets on its
+    /// own shell commands (Claude Code's `CLAUDECODE`, or Codex's, Amp's or
+    /// Cursor's), which the plugin's own spawns do not: the envelope is only JSON on
     /// stdin, so without this an agent could pipe one in and clear its own
     /// denial. Like the terminal path's check, this raises the cost of that
     /// rather than ruling it out.

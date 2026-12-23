@@ -1644,7 +1644,7 @@ pub(super) fn send_hook_governance_events(
 /// 0.167.0), so an agent in Codex is refused the same way, and so is one in
 /// Amp, whose shell tool sets `AMP_CURRENT_THREAD_ID`, and in Cursor, whose
 /// agent sets `CURSOR_AGENT`.
-fn running_under_agent_host() -> bool {
+pub(super) fn running_under_agent_host() -> bool {
     use crate::cli::commands::hook_host::{
         AMP_SHELL_MARKERS, CLAUDE_CODE_MARKERS, CODEX_SHELL_MARKERS, CURSOR_AGENT_MARKERS,
     };
@@ -1701,24 +1701,15 @@ pub fn exec_override(args: &PlanCheckOverrideArgs) -> Result<(), ActualError> {
         // session. CLAUDE_CODE_ENTRYPOINT is not checked here, unlike the
         // terminal path: Claude Code's own process carries it, so the mod's
         // spawns inherit it too.
-        if let Some(marker) = codex_agent_marker() {
+        if let Some(marker) = agent_shell_marker() {
             return Err(ActualError::NotInteractive(format!(
                 "check-override --claude-hook was refused: this process carries {marker}, which \
-                 Codex sets for the agent's own shell commands. Nothing was overridden. To \
-                 override a rule in Codex, the user types `actual override <rule-id|all> [code] \
-                 [reason]` as a message, or runs `actual check-override` from an ordinary \
-                 terminal."
+                 a coding agent sets on its own shell commands, so it can't be told apart from \
+                 the agent overriding its own block. Nothing was overridden. To override a rule, \
+                 the user types the plugin's override command as a message in the session (in \
+                 Codex, `actual override <rule-id|all> [code] [reason]`), or runs `actual \
+                 check-override` from an ordinary terminal."
             )));
-        }
-        if std::env::var_os("CLAUDECODE").is_some() {
-            return Err(ActualError::NotInteractive(
-                "check-override --claude-hook was refused: this process carries Claude Code's \
-                 CLAUDECODE marker, so it was started by an agent's shell command or a settings \
-                 hook, not by the plugin's mod. Nothing was overridden. To override a rule, the \
-                 user types the plugin's override command as a message in the session, or runs \
-                 `actual check-override` from an ordinary terminal."
-                    .to_string(),
-            ));
         }
         let mut raw = String::new();
         let _ = std::io::stdin().read_to_string(&mut raw);
@@ -2764,7 +2755,7 @@ pub(super) fn codex_unanswered_picker(
 /// The user's answer to a gate's picker, from a Codex `PostToolUse` on
 /// `request_user_input`: what the agent should do next, as context, or `None`
 /// to say nothing. An answer counts only to a question this session asked,
-/// by its id, and only from a process without Codex's agent markers; anything
+/// by its id, and only from a process without an agent's shell markers; anything
 /// else is left to [`codex_unanswered_picker`].
 pub(super) fn codex_answer_reply(
     session_id: &str,
@@ -2775,7 +2766,7 @@ pub(super) fn codex_answer_reply(
 ) -> Option<String> {
     #[cfg(not(feature = "telemetry"))]
     let _ = root;
-    if codex_agent_marker().is_some() {
+    if agent_shell_marker().is_some() {
         return None;
     }
     let asked: Vec<&str> = tool_input?
@@ -3061,11 +3052,25 @@ fn short_ids(keys: &[String]) -> String {
         .join(", ")
 }
 
-/// The Codex marker set on this process, when it is one the agent's own shell
-/// commands carry. A Codex hook ran without either on Codex CLI 0.167.0.
-fn codex_agent_marker() -> Option<&'static str> {
-    crate::cli::commands::hook_host::CODEX_SHELL_MARKERS
+/// A marker on this process that a coding agent sets on its own shell
+/// commands, whichever agent it is: a message is JSON on stdin, so any agent
+/// could pipe a forged one into any host's hook. `CLAUDE_CODE_ENTRYPOINT` isn't
+/// one: Claude Code's own process carries it, so the plugin's spawns do too
+/// ([`running_under_agent_host`] counts it, for a terminal).
+///
+/// A Codex hook ran without any on Codex CLI 0.167.0. Codex started from inside
+/// another agent's shell may pass that agent's marker on to its hooks. An
+/// override typed there is refused too, since nothing tells it from the outer
+/// agent's.
+fn agent_shell_marker() -> Option<&'static str> {
+    use crate::cli::commands::hook_host::{
+        AMP_SHELL_MARKERS, CODEX_SHELL_MARKERS, CURSOR_AGENT_MARKERS,
+    };
+    CODEX_SHELL_MARKERS
         .into_iter()
+        .chain(["CLAUDECODE"])
+        .chain(AMP_SHELL_MARKERS)
+        .chain(CURSOR_AGENT_MARKERS)
         .find(|name| std::env::var_os(name).is_some())
 }
 
@@ -3078,12 +3083,12 @@ fn codex_typed_override(
     rules_dir: &Path,
     parsed: &OverridePrompt,
 ) -> String {
-    if let Some(marker) = codex_agent_marker() {
+    if let Some(marker) = agent_shell_marker() {
         return format!(
             "Actual AI: nothing was overridden. The override reached actual from a process \
-             carrying {marker}, which Codex sets for the agent's own shell commands, so it \
+             carrying {marker}, which a coding agent sets on its own shell commands, so it \
              can't be told apart from the agent overriding its own block. Run `actual \
-             check-override` from an ordinary terminal outside Codex instead."
+             check-override` from an ordinary terminal outside your agent instead."
         );
     }
     if parsed.target.is_empty() {
@@ -11269,11 +11274,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// No agent's shell marker, as a hook runs: these tests may themselves be
+    /// run from an agent's shell.
     fn no_codex_markers() -> Vec<EnvGuard> {
-        ["CODEX_THREAD_ID", "CODEX_SESSION_ID"]
-            .into_iter()
-            .map(EnvGuard::remove)
-            .collect()
+        [
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "CLAUDECODE",
+            "AMP_CURRENT_THREAD_ID",
+            "CURSOR_AGENT",
+        ]
+        .into_iter()
+        .map(EnvGuard::remove)
+        .collect()
     }
 
     /// A `--codex-ask` deny keeps the conflicts, worded for the agent, for the
@@ -11882,11 +11895,18 @@ pub(crate) mod tests {
             ),
             None
         );
-        {
-            let _thread = EnvGuard::set("CODEX_THREAD_ID", "t-1");
+        for marker in [
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "CLAUDECODE",
+            "AMP_CURRENT_THREAD_ID",
+            "CURSOR_AGENT",
+        ] {
+            let _agent = EnvGuard::set(marker, "1");
             assert_eq!(
                 ask(&choice, answer_output(&choice, "Override all 2 rules")),
-                None
+                None,
+                "{marker}"
             );
         }
         let session = governance_session::load("s-f2", &rules_dir);

@@ -7087,10 +7087,16 @@ mod tests {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempdir().unwrap();
         let _guards = isolated_config(&home);
-        let _codex: Vec<EnvGuard> = ["CODEX_THREAD_ID", "CODEX_SESSION_ID"]
-            .into_iter()
-            .map(EnvGuard::remove)
-            .collect();
+        let _codex: Vec<EnvGuard> = [
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "CLAUDECODE",
+            "AMP_CURRENT_THREAD_ID",
+            "CURSOR_AGENT",
+        ]
+        .into_iter()
+        .map(EnvGuard::remove)
+        .collect();
         let repo = git_repo_with_baseline();
         let rules = crate::rules::rules_dir(repo.path());
         std::fs::create_dir_all(&rules).unwrap();

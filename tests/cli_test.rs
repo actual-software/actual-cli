@@ -1437,10 +1437,21 @@ fn override_hook_cmd(repo: &std::path::Path, config_dir: &std::path::Path) -> Co
         .arg(repo)
         .env("ACTUAL_CONFIG_DIR", config_dir)
         .env_remove("ACTUAL_CONFIG")
-        .env_remove("CLAUDECODE")
         .env("ACTUAL_NO_TELEMETRY", "1");
+    for marker in AGENT_SHELL_MARKERS {
+        command.env_remove(marker);
+    }
     command
 }
+
+/// What each agent sets on the commands its shell tool runs.
+const AGENT_SHELL_MARKERS: [&str; 5] = [
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CLAUDECODE",
+    "AMP_CURRENT_THREAD_ID",
+    "CURSOR_AGENT",
+];
 
 fn override_envelope(prompt: &str) -> String {
     serde_json::json!({
@@ -1560,18 +1571,94 @@ fn test_check_override_claude_hook_is_silent_for_a_namespaced_command() {
     assert!(recorded_overrides(config_dir.path()).is_empty());
 }
 
-/// An agent's shell carries Claude Code's marker: the same envelope is
-/// refused, and nothing is recorded.
+/// Every agent's shell carries a marker of its own: the same envelope is
+/// refused from any of them, and nothing is recorded.
 #[test]
 fn test_check_override_claude_hook_refuses_an_agents_shell() {
     let (repo, config_dir) = override_hook_fixture();
+    for marker in AGENT_SHELL_MARKERS {
+        override_hook_cmd(repo.path(), config_dir.path())
+            .env(marker, "1")
+            .write_stdin(override_envelope("/override R-A-001"))
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("refused"));
+        assert!(recorded_overrides(config_dir.path()).is_empty(), "{marker}");
+    }
+}
+
+/// Claude Code's own process carries `CLAUDE_CODE_ENTRYPOINT`, and so does the
+/// plugin's spawn: a real typed override still records.
+#[test]
+fn test_check_override_claude_hook_records_under_claude_codes_own_marker() {
+    let (repo, config_dir) = override_hook_fixture();
     override_hook_cmd(repo.path(), config_dir.path())
-        .env("CLAUDECODE", "1")
+        .env("CLAUDE_CODE_ENTRYPOINT", "cli")
         .write_stdin(override_envelope("/override R-A-001"))
         .assert()
-        .failure()
-        .stderr(predicate::str::contains("Nothing was overridden"));
-    assert!(recorded_overrides(config_dir.path()).is_empty());
+        .success();
+    assert_eq!(recorded_overrides(config_dir.path()).len(), 1);
+}
+
+/// A message forged into Codex's hook, directly or through `actual hook`, is
+/// refused from any agent's shell; from the hook itself it records.
+#[test]
+fn test_codex_typed_override_refuses_an_agents_shell() {
+    let (repo, config_dir) = override_hook_fixture();
+    let envelope = serde_json::json!({
+        "session_id": "sess-bin-1",
+        "cwd": repo.path(),
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "actual override R-A-001 accepted",
+    })
+    .to_string();
+    let send = |args: &[&str], marker: Option<&str>| -> String {
+        let mut command = cmd();
+        command
+            .args(args)
+            .current_dir(repo.path())
+            .env("ACTUAL_CONFIG_DIR", config_dir.path())
+            .env_remove("ACTUAL_CONFIG")
+            .env("ACTUAL_ADR_REFRESH", "off")
+            .env("ACTUAL_NO_UPDATE_CHECK", "1")
+            .env("ACTUAL_NO_TELEMETRY", "1");
+        for name in AGENT_SHELL_MARKERS {
+            command.env_remove(name);
+        }
+        if let Some(name) = marker {
+            command.env(name, "1");
+        }
+        let out = command
+            .write_stdin(envelope.clone())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(out).unwrap()
+    };
+    let routes: [&[&str]; 2] = [
+        &["impl-check", "--codex-hook"],
+        &["hook", "turn_start", "--host", "codex"],
+    ];
+    for args in routes {
+        for marker in AGENT_SHELL_MARKERS {
+            let said = send(args, Some(marker));
+            assert!(
+                said.contains("nothing was overridden") && said.contains(marker),
+                "{args:?} {marker}: {said}"
+            );
+            assert!(
+                recorded_overrides(config_dir.path()).is_empty(),
+                "{args:?} {marker}"
+            );
+        }
+    }
+    for args in routes {
+        let said = send(args, None);
+        assert!(said.contains("exception recorded"), "{args:?}: {said}");
+    }
+    assert!(!recorded_overrides(config_dir.path()).is_empty());
 }
 
 /// `--via` takes only the documented values, and only with `--claude-hook`.
@@ -4743,6 +4830,9 @@ fn test_impl_check_codex_ask_stops_hands_over_and_takes_an_override() {
             .args(args)
             .env_remove("CODEX_THREAD_ID")
             .env_remove("CODEX_SESSION_ID")
+            .env_remove("CLAUDECODE")
+            .env_remove("AMP_CURRENT_THREAD_ID")
+            .env_remove("CURSOR_AGENT")
             .write_stdin(input)
             .assert()
             .success()
@@ -4827,6 +4917,9 @@ fn test_impl_check_codex_picker_asks_and_records_the_answer() {
             .args(args)
             .env_remove("CODEX_THREAD_ID")
             .env_remove("CODEX_SESSION_ID")
+            .env_remove("CLAUDECODE")
+            .env_remove("AMP_CURRENT_THREAD_ID")
+            .env_remove("CURSOR_AGENT")
             .write_stdin(input)
             .assert()
             .success()
