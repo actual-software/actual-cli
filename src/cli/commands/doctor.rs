@@ -138,6 +138,14 @@ const SWITCHES: &[Switch] = &[
         "approving plans for an agent nobody is watching",
     ),
     (
+        "ACTUAL_AGENT_OVERRIDES",
+        Accepts::AgentOverrides,
+        "auto",
+        None,
+        Some("always"),
+        "the agent overriding rules itself, in every mode",
+    ),
+    (
         "ACTUAL_RULES_BRIEF",
         Accepts::Off,
         "on",
@@ -280,6 +288,8 @@ enum Accepts {
     /// A number from 0 to 1.
     Score,
     Path,
+    /// `auto`, `always` or `never`; anything else counts as `never`.
+    AgentOverrides,
 }
 
 /// The value `actual hook` passes on for a briefing count, or `None` when it
@@ -301,7 +311,9 @@ fn is_score(value: &str) -> bool {
 /// Whether `value` is safe to print: on, off, true, false, yes or no in any
 /// case, or a short number. Anything else could be a path or a token.
 fn is_short_setting(value: &str) -> bool {
-    let words = ["on", "off", "true", "false", "yes", "no"];
+    let words = [
+        "on", "off", "true", "false", "yes", "no", "auto", "always", "never",
+    ];
     if words.iter().any(|w| value.eq_ignore_ascii_case(w)) {
         return true;
     }
@@ -337,6 +349,8 @@ fn effect(value: &str, accepts: Accepts, default: &str) -> String {
         (Accepts::Seconds, _) => "ignored: accepts whole seconds".into(),
         (Accepts::Score, v) if is_score(v) => v.to_string(),
         (Accepts::Score, _) => "ignored: accepts a number from 0 to 1".into(),
+        (Accepts::AgentOverrides, "auto" | "always" | "never") => value.to_string(),
+        (Accepts::AgentOverrides, _) => "never: accepts auto/always/never".into(),
         (Accepts::Path, _) => format!("used instead of {default}"),
     }
 }
@@ -345,6 +359,12 @@ fn plugin_settings(var: &dyn Fn(&str) -> String) {
     for line in settings_lines(var) {
         println!("{line}");
     }
+}
+
+/// Whether strict mode keeps the switch `name` at `value` from doing anything.
+fn unused(name: &str, value: &str) -> bool {
+    let overrides = name == super::agent_override::VARIABLE && !value.is_empty();
+    super::strict_mode::ignores(name, value) || overrides && super::strict_mode::on()
 }
 
 /// The settings section's lines, for the switches as `var` reads them.
@@ -356,6 +376,9 @@ fn settings_lines(var: &dyn Fn(&str) -> String) -> Vec<String> {
     for &(name, accepts, _, _, flag, what) in SWITCHES {
         let Some(flag) = flag else { continue };
         let mut value = var(name);
+        if unused(name, &value) {
+            continue;
+        }
         let mut shown = flag.to_string();
         // The hooks read 00 or 0.0 as 0, which turns briefing off.
         if accepts == Accepts::Count
@@ -370,6 +393,7 @@ fn settings_lines(var: &dyn Fn(&str) -> String) -> Vec<String> {
             flagged += 1;
             match flag {
                 "on" => warn(&mut out, format!("{name}=on turns on: {what}")),
+                "always" => warn(&mut out, format!("{name}=always allows: {what}")),
                 "off" => warn(&mut out, format!("{name}=off turns off: {what}")),
                 _ => warn(&mut out, format!("{name}={shown}: {what}")),
             }
@@ -380,7 +404,14 @@ fn settings_lines(var: &dyn Fn(&str) -> String) -> Vec<String> {
             "  [PASS] No checks are switched off in this shell, and nothing approves plans for you"
                 .into(),
         );
-        info(&mut out, "(A /plugin row can still do either; see below.)");
+        info(
+            &mut out,
+            if super::strict_mode::on() {
+                "(A /plugin row can still approve plans for you; see below.)"
+            } else {
+                "(A /plugin row can still do either; see below.)"
+            },
+        );
     }
     out.push("\n  Plugin switches:".into());
     for &(name, accepts, default, row, _, what) in SWITCHES {
@@ -397,9 +428,15 @@ fn settings_lines(var: &dyn Fn(&str) -> String) -> Vec<String> {
             }
             "set (not shown)".to_string()
         };
+        if unused(name, &value) {
+            does = "not used: strict mode is on".into();
+        }
         let mut what = what.to_string();
         if does.contains("default") || does.starts_with("ignored:") {
-            if let Some(row) = row {
+            // Every row strict mode ignores is one that is turned off.
+            let option = |row: &str| format!("CLAUDE_PLUGIN_OPTION_{}", row.to_uppercase());
+            if let Some(row) = row.filter(|row| !super::strict_mode::ignores(&option(row), "false"))
+            {
                 what.push_str(&format!("; the /plugin row {row} can change this"));
             }
         }
@@ -533,6 +570,8 @@ pub fn exec() -> Result<(), ActualError> {
 
     section("Plugin Settings");
     plugin_settings(&|name| std::env::var(name).unwrap_or_default());
+    let (when, set_by) = super::agent_override::setting();
+    info(&format!("Agent overrides in force: {when} ({set_by})"));
 
     section("Configuration");
     config_file();

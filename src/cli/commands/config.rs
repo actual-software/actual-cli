@@ -2,6 +2,7 @@ use std::path::Path;
 
 use crate::cli::args::{ConfigAction, ConfigArgs};
 use crate::cli::commands::check_engine::running_under_agent_host;
+use crate::cli::commands::strict_mode;
 use crate::cli::commands::write_stdout;
 use crate::config;
 use crate::error::ActualError;
@@ -75,8 +76,18 @@ fn set_for_repo(cfg: &mut config::Config, key: &str, value: &str) -> Result<(), 
 /// or approves its plans for it. Only a person may: from an agent's shell it
 /// would be the agent clearing its own block, in every repository. The other
 /// way round is fine from anywhere.
-fn loosens_checks(key: &str, value: &str) -> bool {
+fn loosens_checks(before: &config::Config, key: &str, value: &str) -> bool {
     match key {
+        "hooks.agent_overrides" => {
+            let now = before
+                .hooks
+                .as_ref()
+                .and_then(|hooks| hooks.agent_overrides)
+                .unwrap_or_default();
+            value
+                .parse::<config::types::AgentOverrides>()
+                .is_ok_and(|new| new > now)
+        }
         "hooks.unattended" => value == "true",
         _ => key.starts_with("hooks.") && value == "false",
     }
@@ -89,6 +100,9 @@ fn run_with_path(args: &ConfigArgs, path: &Path) -> Result<(), ActualError> {
             let cfg = config::paths::load_from(path)?;
             let yaml = serialize_config_for_display(&cfg)?;
             write_stdout(format_args!("{}", redact_yaml(&yaml)))?;
+            if strict_mode::on() {
+                eprintln!("\nNote: strict mode is on, so hooks.agent_overrides counts as never.");
+            }
             if has_any_api_key(&cfg) {
                 eprintln!(
                     "\nNote: API keys are stored as plaintext in ~/.actualai/actual/config.yaml \
@@ -100,19 +114,27 @@ fn run_with_path(args: &ConfigArgs, path: &Path) -> Result<(), ActualError> {
         }
         ConfigAction::Set(args) => {
             let mut cfg = config::paths::load_from(path)?;
+            let loosens = loosens_checks(&cfg, &args.key, &args.value);
             let warning = if args.repo {
                 set_for_repo(&mut cfg, &args.key, &args.value)?;
                 None
             } else {
                 config::dotpath::set(&mut cfg, &args.key, &args.value)?
             };
-            if loosens_checks(&args.key, &args.value) && running_under_agent_host() {
+            if loosens && running_under_agent_host() {
                 return Err(ActualError::NotInteractive(format!(
                     "Run this in a separate terminal window, not inside your agent or a \
                      terminal it opened: {} = {} loosens the checks on the agent's own work. \
                      Nothing was changed.",
                     args.key, args.value
                 )));
+            }
+            if args.key == "hooks.agent_overrides" && args.value != "never" && strict_mode::on() {
+                return Err(ActualError::NotInteractive(
+                    "Strict mode is on, so your agent can't override rules. Nothing was changed. \
+                     To turn it off, run `actual strict off` in a terminal."
+                        .to_string(),
+                ));
             }
             config::paths::save_to(&cfg, path)?;
             if let Some(msg) = warning {
@@ -198,6 +220,19 @@ mod tests {
                 set(key, loose).unwrap();
                 assert_eq!(saved(key), loose, "{key} from a terminal");
             }
+            // Three positions: an agent's shell only moves it down.
+            let key = "hooks.agent_overrides";
+            {
+                let _agent = EnvGuard::set("CLAUDECODE", "1");
+                set(key, "always").unwrap_err();
+                set(key, "auto").unwrap();
+                set(key, "never").unwrap();
+                set(key, "auto").unwrap_err();
+                assert_eq!(saved(key), "never");
+            }
+            set(key, "always").unwrap();
+            let _agent = EnvGuard::set("CLAUDECODE", "1");
+            set(key, "auto").unwrap();
             // Any other setting is still an agent's to change.
             let _agent = EnvGuard::set("CLAUDECODE", "1");
             set("batch_size", "3").unwrap();

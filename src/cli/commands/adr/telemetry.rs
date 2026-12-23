@@ -487,7 +487,7 @@ pub(super) mod tests {
                 let all = attributes(&records[0]);
                 assert!(all["actual.adr.command.duration_ms"].as_i64().unwrap() >= 0);
                 assert_eq!(all["actual.session.id"], "");
-                assert_eq!(all["actual.event.schema_version"], 19);
+                assert_eq!(all["actual.event.schema_version"], 20);
             }
         });
     }
@@ -692,7 +692,7 @@ pub(super) mod tests {
                     }),
                     "{outcome}"
                 );
-                assert_eq!(attributes(&records[0])["actual.event.schema_version"], 19);
+                assert_eq!(attributes(&records[0])["actual.event.schema_version"], 20);
             }
 
             let saved = Creation {
@@ -796,7 +796,7 @@ pub(super) mod tests {
                 let all = attributes(&records[0]);
                 assert!(all["actual.adr.command.duration_ms"].as_i64().unwrap() >= 0);
                 assert_eq!(all["actual.session.id"], "");
-                assert_eq!(all["actual.event.schema_version"], 19);
+                assert_eq!(all["actual.event.schema_version"], 20);
             }
         });
     }
@@ -840,7 +840,7 @@ pub(super) mod tests {
                         "actual.adr.command.stdin_is_terminal": true,
                     })
                 );
-                assert_eq!(attributes(&records[0])["actual.event.schema_version"], 19);
+                assert_eq!(attributes(&records[0])["actual.event.schema_version"], 20);
             }
         });
     }

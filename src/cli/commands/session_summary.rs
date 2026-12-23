@@ -276,7 +276,18 @@ fn check_row(last: &LastCheck) -> Option<String> {
     } else {
         "this turn's changes follow"
     };
+    let titles = || -> String {
+        let titles: Vec<String> = last.adrs.iter().map(|t| format!("\"{t}\"")).collect();
+        titles.join(", ")
+    };
     Some(match last.outcome {
+        // A round that didn't block names decisions only when the agent
+        // overrode them.
+        governance_session::CheckOutcome::Passed | governance_session::CheckOutcome::Fixed
+            if !last.adrs.is_empty() =>
+        {
+            transcript_row("OVERRIDDEN", &format!("your agent overrode {}", titles()))
+        }
         governance_session::CheckOutcome::Passed => {
             transcript_row("PASSED", &format!("{what} your ADRs \u{b7} {rules}"))
         }
@@ -284,11 +295,10 @@ fn check_row(last: &LastCheck) -> Option<String> {
             transcript_row("FIXED", &format!("{what} your ADRs now \u{b7} {rules}"))
         }
         governance_session::CheckOutcome::LetThrough => {
-            let adrs: Vec<String> = last.adrs.iter().map(|t| format!("\"{t}\"")).collect();
-            let adrs = if adrs.is_empty() {
+            let adrs = if last.adrs.is_empty() {
                 "a decision".to_string()
             } else {
-                adrs.join(", ")
+                titles()
             };
             transcript_row(
                 "LET THROUGH",

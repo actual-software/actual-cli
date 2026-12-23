@@ -185,6 +185,11 @@ pub struct LoopState {
     /// with no entry was not located (a plan, or a quote not in the diff).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub locations: BTreeMap<String, Location>,
+    /// For each blocking rule the round couldn't place, the files it was judged
+    /// on and the digest of each one's part of the diff: all that the agent's
+    /// own override of it can cover.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub unplaced: BTreeMap<String, BTreeMap<String, String>>,
     /// The latest judge's bounded, display-safe explanation per blocking rule.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub reasons: BTreeMap<String, String>,
@@ -201,6 +206,9 @@ pub struct LoopState {
 pub struct Location {
     /// Repository-relative path, cleaned for display (no control characters).
     pub file: String,
+    /// The path as the diff names it, since two can read the same in `file`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
     pub line: u64,
     /// The file's part of the diff is unchanged since the turn started: an
     /// earlier turn left this conflict, and this turn didn't touch it.
@@ -417,6 +425,7 @@ impl LoopState {
         self.denied_unchanged = false;
         self.blocking.clear();
         self.locations.clear();
+        self.unplaced.clear();
         self.reasons.clear();
         self.pending = None;
     }
@@ -527,6 +536,11 @@ pub struct GovernanceSession {
     /// Shared by both loops: a human decided this rule does not block this
     /// *effort*.
     pub overrides: Vec<Override>,
+    /// The overrides the agent made itself. Kept apart from a person's: they
+    /// cover less, and a CLI from before they existed skips this field where
+    /// an [`OverrideSource`] it doesn't know would cost it the whole session.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agent_overrides: Vec<AgentOverride>,
     /// `plan-check --claude-hook`'s deny counts, rounds, and clearances.
     pub plan: LoopState,
     /// `impl-check --claude-hook`'s deny counts, rounds, and clearances.
@@ -648,6 +662,19 @@ pub struct Override {
     /// existed was shown on every round, so it reads as told.
     #[serde(default = "told", skip_serializing_if = "Clone::clone")]
     pub announced: bool,
+}
+
+/// One rule the agent overrode itself, where it may (see `agent_override`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOverride {
+    /// `"{doc_slug}::{rule_id}"`.
+    pub key: String,
+    pub reason: String,
+    /// The session's [`GovernanceSession::turn`] when it was made.
+    pub turn: u64,
+    /// The files it covers, each with the digest of its part of the diff. It
+    /// covers a file only while that part stays the same.
+    pub files: BTreeMap<String, String>,
 }
 
 fn told() -> bool {
@@ -786,6 +813,9 @@ pub enum OverrideSource {
     /// A human chose an override in the dialog the plugin's mod raises when
     /// a gate denies.
     SessionDialog,
+    /// The agent overrode the rule itself, in a mode where nobody approves its
+    /// actions. Only the audit log and telemetry carry it.
+    Agent,
 }
 
 impl OverrideSource {
@@ -796,6 +826,7 @@ impl OverrideSource {
             OverrideSource::Terminal => "terminal",
             OverrideSource::SessionPrompt => "session_prompt",
             OverrideSource::SessionDialog => "session_dialog",
+            OverrideSource::Agent => "agent",
         }
     }
 }
@@ -1254,7 +1285,13 @@ pub(crate) struct AuditEntry {
     pub(crate) kind: AuditKind,
     /// Provenance of an [`AuditKind::Override`]; absent for other kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    source: Option<OverrideSource>,
+    pub(crate) source: Option<OverrideSource>,
+    /// The agent's permission mode and the files covered, for an override it
+    /// made itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<String>,
     /// Gate(s) that were blocking the rule when it was overridden; see [`Override::gate`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gate: Option<OverrideGate>,
@@ -1374,6 +1411,44 @@ pub fn record_override_ending(
     (gates, ended)
 }
 
+/// Record an override the agent made itself, in permission mode `mode`: the
+/// audit log's line, and in the session what it covers. Returns what
+/// [`record_override_ending`] does, for the one rule.
+pub fn record_agent_override(
+    session_id: &str,
+    rules_dir: &std::path::Path,
+    made: AgentOverride,
+    mode: Option<&str>,
+) -> (Vec<Option<OverrideGate>>, Vec<(ArtifactKind, EndedEpisode)>) {
+    let mut gate = None;
+    let mut ended = Vec::new();
+    update(session_id, rules_dir, |session| {
+        gate = denying_gate(session, &made.key);
+        append_audit(&AuditEntry {
+            at: Utc::now(),
+            session_id: session_id.to_string(),
+            rules_dir: rules_dir.display().to_string(),
+            key: made.key.clone(),
+            reason: Some(made.reason.clone()),
+            round: session.effort_rounds(),
+            kind: AuditKind::Override,
+            source: Some(OverrideSource::Agent),
+            mode: mode.map(str::to_string),
+            files: made.files.keys().cloned().collect(),
+            gate,
+            reason_code: Some(OverrideReasonCode::Other),
+            judged: None,
+            total: None,
+        });
+        ended = session.end_blocks(|key| (key == made.key).then_some(Resolution::Overridden));
+        session.diff.blocking.remove(&made.key);
+        // Settled, so a later break of this rule gets every try again.
+        session.diff.deny_counts.remove(&made.key);
+        session.agent_overrides.push(made);
+    });
+    (vec![gate], ended)
+}
+
 /// Mark the overrides of `keys` as told, under the session lock.
 pub fn mark_announced(session_id: &str, rules_dir: &std::path::Path, keys: &[String]) {
     update(session_id, rules_dir, |session| {
@@ -1480,6 +1555,8 @@ fn record_overrides_in(
             round,
             kind: AuditKind::Override,
             source: Some(source),
+            mode: None,
+            files: Vec::new(),
             gate,
             reason_code,
             judged: None,
@@ -1511,6 +1588,8 @@ pub fn record_round_limit(
             round,
             kind: AuditKind::RoundLimit,
             source: None,
+            mode: None,
+            files: Vec::new(),
             gate: None,
             judged: None,
             total: None,
@@ -1547,6 +1626,8 @@ pub fn record_partial_coverage(
         round,
         kind: AuditKind::PartialCoverage,
         source: None,
+        mode: None,
+        files: Vec::new(),
         gate: None,
         judged: Some(judged),
         total: Some(total),

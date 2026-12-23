@@ -273,6 +273,7 @@ pub fn applies_to(command: &Command) -> bool {
         | Command::Whoami(_)
         | Command::Advisor(_)
         | Command::Config(_)
+        | Command::Strict(_)
         | Command::Runners
         | Command::Models(_)
         | Command::Cache(_)

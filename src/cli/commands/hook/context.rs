@@ -44,22 +44,35 @@ pub(super) struct Ctx<'a> {
 /// The variable `name` from the environment, else the value the CLI's
 /// config gives it (`hooks.*`, [`crate::config::types::HooksConfig`]), so
 /// every host gets the same switches with or without a settings form. The
-/// config is read once, the first time a switch is asked for.
+/// config is read once, the first time a switch is asked for. Strict mode
+/// ignores a value that would switch a check off.
 pub(super) fn env_then_config() -> impl Fn(&str) -> Option<String> {
+    switches(
+        |name| std::env::var(name).ok(),
+        || {
+            crate::config::paths::load()
+                .ok()
+                .and_then(|config| config.hooks)
+        },
+        crate::cli::commands::strict_mode::ignores,
+    )
+}
+
+fn switches(
+    env: impl Fn(&str) -> Option<String>,
+    config: impl Fn() -> Option<crate::config::types::HooksConfig>,
+    ignores: impl Fn(&str, &str) -> bool,
+) -> impl Fn(&str) -> Option<String> {
     let hooks = std::cell::OnceCell::new();
     move |name: &str| {
-        std::env::var(name)
-            .ok()
-            .filter(|value| !value.is_empty())
+        env(name)
+            .filter(|value| !value.is_empty() && !ignores(name, value))
             .or_else(|| {
                 hooks
-                    .get_or_init(|| {
-                        crate::config::paths::load()
-                            .ok()
-                            .and_then(|config| config.hooks)
-                    })
+                    .get_or_init(&config)
                     .as_ref()
                     .and_then(|hooks| hooks.as_var(name))
+                    .filter(|value| !ignores(name, value))
                     .map(String::from)
             })
     }
@@ -475,6 +488,48 @@ fn parent_pid() -> u32 {
     0
 }
 
+/// Whether an `actual` command started this process, as it does its judges.
+pub fn started_by_actual() -> bool {
+    descends_from_actual(parent_pid(), process_program)
+}
+
+/// Whether `pid` or a process above it runs `actual`, where `look` gives a
+/// process's program and its parent. Yes when not even `pid` can be read,
+/// since a judge that judged its own turn would never end. Further up, one that
+/// can't be read is another user's, and Actual starts its judges as its own.
+fn descends_from_actual(pid: u32, look: impl Fn(u32) -> Option<(String, u32)>) -> bool {
+    let Some(mut at) = look(pid) else {
+        return true;
+    };
+    loop {
+        let (program, parent) = at;
+        if program == "actual" {
+            return true;
+        }
+        match look(parent) {
+            Some(above) => at = above,
+            None => return false,
+        }
+    }
+}
+
+/// The file name of the program `pid` runs, and its parent. It is the
+/// system's own record: the process's arguments can claim any name.
+fn process_program(pid: u32) -> Option<(String, u32)> {
+    if pid == 0 {
+        return None;
+    }
+    let (_, parent) = process_args(Path::new("/proc"), pid)?;
+    let path = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|exe| exe.to_string_lossy().into_owned())
+        .ok()
+        .or_else(|| ps("ucomm=", pid))?;
+    // Linux marks a program replaced since it started, as by an update.
+    let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
+    let name = path.rsplit('/').next().unwrap_or(path);
+    Some((name.to_string(), parent))
+}
+
 /// A process's arguments and its parent: `/proc` where it exists, else `ps`.
 fn process_args(proc: &Path, pid: u32) -> Option<(Vec<String>, u32)> {
     let dir = proc.join(pid.to_string());
@@ -493,20 +548,28 @@ fn process_args(proc: &Path, pid: u32) -> Option<(Vec<String>, u32)> {
             .unwrap_or(0);
         return Some((words, parent));
     }
-    let ps = |field: &str| {
-        std::process::Command::new("ps")
-            .args(["-o", field, "-p", &pid.to_string()])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
-    let words = ps("args=")?
+    let words = ps("args=", pid)?
         .split_whitespace()
         .map(str::to_string)
         .collect();
-    let parent = ps("ppid=")?.parse().ok()?;
+    let parent = ps("ppid=", pid)?.parse().ok()?;
     Some((words, parent))
+}
+
+/// One `field` of a process as `ps` prints it: on macOS the system's own,
+/// whatever `PATH` says.
+fn ps(field: &str, pid: u32) -> Option<String> {
+    let program = if cfg!(target_os = "macos") {
+        "/bin/ps"
+    } else {
+        "ps"
+    };
+    std::process::Command::new(program)
+        .args(["-o", field, "-p", &pid.to_string()])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// Run this same binary with `args`, for at most `limit`, and return what it
@@ -601,6 +664,63 @@ mod tests {
                 assert!(!ctx.unattended());
             },
         );
+    }
+
+    /// An off switch strict mode ignores counts from neither place it can be
+    /// set.
+    #[test]
+    fn test_switches_leave_out_what_strict_mode_ignores() {
+        let read = |env: Option<&'static str>, strict: bool| {
+            let config = || {
+                Some(crate::config::types::HooksConfig {
+                    impl_check: Some(false),
+                    ..Default::default()
+                })
+            };
+            let ignores = move |_: &str, value: &str| strict && value == "off";
+            switches(move |_| env.map(String::from), config, ignores)("ACTUAL_IMPL_CHECK")
+        };
+        assert_eq!(read(None, false).as_deref(), Some("off"));
+        assert_eq!(read(Some("off"), false).as_deref(), Some("off"));
+        assert_eq!(read(Some("on"), false).as_deref(), Some("on"));
+        assert_eq!(read(None, true), None);
+        assert_eq!(read(Some("off"), true), None);
+    }
+
+    /// The program counts, not a path among the arguments, and the walk ends
+    /// where a process can't be read.
+    #[test]
+    fn test_descends_from_actual() {
+        let tree = |rows: &'static [(u32, &'static str, u32)]| {
+            move |pid: u32| {
+                let row = rows.iter().find(|row| row.0 == pid)?;
+                Some((row.1.to_string(), row.2))
+            }
+        };
+        let judge = tree(&[(9, "sh", 8), (8, "claude", 7), (7, "actual", 1)]);
+        assert!(descends_from_actual(9, judge));
+        let shell = tree(&[(9, "sh", 8), (8, "claude", 1), (1, "init", 0)]);
+        assert!(!descends_from_actual(9, shell));
+        let container = tree(&[(9, "sh", 8), (8, "claude", 0)]);
+        assert!(!descends_from_actual(9, container));
+        assert!(descends_from_actual(0, tree(&[])));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn test_process_program_is_not_what_the_arguments_claim() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg0("/usr/bin/actual")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let found = process_program(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (program, parent) = found.unwrap();
+        assert_ne!(program, "actual");
+        assert_eq!(parent, std::process::id());
     }
 
     /// Print mode follows the nearest `claude` above this process, and an

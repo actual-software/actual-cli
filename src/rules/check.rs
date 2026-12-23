@@ -331,6 +331,10 @@ pub struct RuleForJudging {
     /// here, and it is judged against the whole diff. Not shown to the judge.
     #[serde(skip)]
     pub files: Vec<String>,
+    /// Changed files the rule must not be judged on, which its call never
+    /// shows.
+    #[serde(skip)]
+    pub left_out: std::collections::BTreeSet<String>,
 }
 
 impl RuleForJudging {
@@ -346,6 +350,7 @@ impl RuleForJudging {
             level,
             statement: statement.into(),
             files: Vec::new(),
+            left_out: Default::default(),
         }
     }
 
@@ -820,12 +825,13 @@ pub struct Call {
 
 /// The most judge calls one check makes. Calls run [`JUDGE_CONCURRENCY`] at
 /// a time inside [`CHECK_BUDGET`], so this is six waves; a diff is judged in
-/// at most [`diff_parts_allowed`] parts so its calls never pass it.
+/// at most [`diff_parts_allowed`] parts to keep its calls within it.
 pub const MAX_JUDGE_CALLS: usize = 6 * JUDGE_CONCURRENCY;
 
 /// How many [`crate::rules::scope::DIFF_PART_BYTES`] parts a diff may be
 /// judged in when up to `max_rules` rules judge it: as many as keep the most
-/// calls those rules can make within [`MAX_JUDGE_CALLS`]. Each part's rules
+/// calls those rules can make within [`MAX_JUDGE_CALLS`], unless files the
+/// agent overrode rules in keep groups apart. Each part's rules
 /// fall in at most [`MAX_DIFF_GROUPS`] groups of [`JUDGE_CHUNK`]-rule calls,
 /// and every group may end in a short call. At least one part.
 pub fn diff_parts_allowed(max_rules: usize) -> usize {
@@ -971,6 +977,8 @@ fn calls_over(text: &str, rules: &[RuleForJudging], positions: Vec<usize>) -> Ve
 /// groups. The rules with no file form the whole-diff group; a scoped group
 /// never merges into it. Past the cap the two smallest scoped groups merge
 /// (ties broken by the first rule's document slug) and see both file sets.
+/// Two groups never merge when that would show a rule a file it leaves out
+/// ([`RuleForJudging::left_out`]), so those can pass the cap.
 /// Groups come out whole-diff first, then in order of their first rule.
 fn group_rules(rules: &[RuleForJudging]) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
@@ -986,13 +994,23 @@ fn group_rules(rules: &[RuleForJudging]) -> Vec<Group> {
     }
     let slug = |group: &Group| rules[group.positions[0]].doc_slug.clone();
     while groups.len() > MAX_DIFF_GROUPS {
-        // More than the cap means at least `MAX_DIFF_GROUPS` scoped groups: the
-        // whole-diff group is at most one.
         let mut scoped: Vec<usize> = (0..groups.len())
             .filter(|&i| !groups[i].files.is_empty())
             .collect();
         scoped.sort_by_key(|&i| (groups[i].positions.len(), slug(&groups[i]), i));
-        let (keep, drop) = (scoped[0].min(scoped[1]), scoped[0].max(scoped[1]));
+        let shows_left_out = |shown: usize, to: usize| {
+            groups[to]
+                .positions
+                .iter()
+                .any(|&p| !rules[p].left_out.is_disjoint(&groups[shown].files))
+        };
+        let pair = scoped.iter().enumerate().find_map(|(at, &a)| {
+            scoped[at + 1..]
+                .iter()
+                .find(|&&b| !shows_left_out(a, b) && !shows_left_out(b, a))
+                .map(|&b| (a.min(b), a.max(b)))
+        });
+        let Some((keep, drop)) = pair else { break };
         let merged = groups.remove(drop);
         groups[keep].files.extend(merged.files);
         groups[keep].positions.extend(merged.positions);
@@ -2152,6 +2170,31 @@ mod tests {
         let groups = group_files(&rules);
         assert_eq!(groups.len(), 6);
         assert!(groups.contains(&(vec!["b.rs".into(), "c.rs".into()], vec![2, 3])));
+    }
+
+    /// A merge never shows a rule a file it leaves out, however many groups
+    /// that makes, and any other merge still happens.
+    #[test]
+    fn test_a_merge_never_shows_a_left_out_file() {
+        let rules = |left_out: &[&str]| -> Vec<RuleForJudging> {
+            let mut rules: Vec<_> = (0..8)
+                .map(|i| scoped(&format!("s{i}"), "R", &[&format!("f{i}.rs")]))
+                .collect();
+            rules[0].left_out = left_out.iter().map(|f| f.to_string()).collect();
+            rules
+        };
+        // The two smallest would merge first: 0 and 1.
+        let groups = group_files(&rules(&["f1.rs"]));
+        assert_eq!(groups.len(), 6);
+        assert!(groups.contains(&(vec!["f0.rs".into(), "f2.rs".into()], vec![0, 2])));
+        let mut all = rules(&[]);
+        for (i, rule) in all.iter_mut().enumerate() {
+            rule.left_out = (0..8)
+                .filter(|&j| j != i)
+                .map(|j| format!("f{j}.rs"))
+                .collect();
+        }
+        assert_eq!(group_files(&all).len(), 8);
     }
 
     #[test]

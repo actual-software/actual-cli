@@ -94,6 +94,7 @@ define_config_keys! {
     (HooksBriefReads, "hooks.brief_reads"),
     (HooksBriefWrites, "hooks.brief_writes"),
     (HooksUnattended, "hooks.unattended"),
+    (HooksAgentOverrides, "hooks.agent_overrides"),
 }
 
 /// Get a config value by dotpath, returning its string representation.
@@ -227,6 +228,12 @@ pub fn get(config: &Config, path: &str) -> Result<String, ActualError> {
             .hooks
             .as_ref()
             .and_then(|h| h.brief_writes)
+            .map(|v| v.to_string())
+            .ok_or_else(|| ActualError::ConfigError(format!("config key not set: {path}"))),
+        ConfigKey::HooksAgentOverrides => config
+            .hooks
+            .as_ref()
+            .and_then(|h| h.agent_overrides)
             .map(|v| v.to_string())
             .ok_or_else(|| ActualError::ConfigError(format!("config key not set: {path}"))),
         ConfigKey::HooksUnattended => config
@@ -443,6 +450,13 @@ pub fn set(config: &mut Config, path: &str, value: &str) -> Result<Option<String
                     });
                 }
             }
+        }
+        ConfigKey::HooksAgentOverrides => {
+            let when = value
+                .parse()
+                .map_err(|e| ActualError::ConfigError(format!("invalid value for {path}: {e}")))?;
+            let hooks = config.hooks.get_or_insert_with(Default::default);
+            hooks.agent_overrides = Some(when);
         }
         ConfigKey::HooksEnabled
         | ConfigKey::HooksPlanCheck
@@ -1240,6 +1254,7 @@ mod tests {
             ("hooks.brief_reads", "false"),
             ("hooks.brief_writes", "true"),
             ("hooks.unattended", "true"),
+            ("hooks.agent_overrides", "always"),
         ];
 
         // Sanity-check: valid_values must cover every variant in ConfigKey::ALL.

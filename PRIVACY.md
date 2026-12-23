@@ -153,7 +153,7 @@ Each event includes a subset of these properties:
 | `org_id` | A synthetic, repo-derived org identifier (a UUID from the repo slug), sent **only when not logged in**, so logged-out runs still have an org-shaped grouping key -- derived deterministically from the repo slug and **not** peppered, so recomputable from the repository |
 | `reason_length_bucket` | `check-override` only: a coarse length bucket of the override reason (`empty`/`short`/`medium`/`long`) -- derived from length, never the text |
 | `reason_len` | `check-override` only: the character length of the override reason |
-| `override_source` | `check-override` only: how the override was issued -- `terminal`, `session_prompt` (typed as `/actual:override` in the Claude Code session) or `session_dialog` (chosen in the dialog the plugin shows when a gate denies) |
+| `override_source` | `check-override` only: how the override was issued -- `terminal`, `session_prompt` (typed as `/actual:override` in the Claude Code session) or `session_dialog` (chosen in the dialog the plugin shows when a gate denies), or `agent` when the agent overrode the rule itself at the end of its turn |
 | `override_gate` | `check-override` only: which gate was blocking the rule when it was overridden (that gate's latest check in the session denied it) -- `plan`, `impl`, or `both` (absent if neither was) |
 | `scope_run_id` | `rules select` only: a random per-run correlation id (not derived from any data) |
 | `rules_scanned` / `stage1_candidates` / `selected` | `rules select` only: counts of rules scanned, stage-1 candidates, and rules finally selected -- numbers only |
@@ -291,14 +291,16 @@ The CLI sends OpenTelemetry log events about ADRs on six occasions:
   and a check run outside a Claude Code hook sends neither.
 - `actual.gate.evaluated`, with `actual.gate.outcome` set to `overridden`, each
   time a human records an override with `actual check-override`: one event per
-  ADR with a rule the command names, every time it runs.
+  ADR with a rule the command names, every time it runs. The agent overriding a
+  rule itself, where it may, sends one too, with `actual.override.source` set to
+  `agent`.
 - `actual.gate.resolved`, once per ADR when a gate's block on it ends, with
   `actual.gate.resolution` saying how: `fixed` when a later check judges its
   rules followed, `not_rechecked` when a later check decides without judging
   them followed (its selection or the judged window left them out, nothing
   applied, or the judge found them not applicable),
   `round_limit` when the round limit lets the check through over them,
-  `overridden` when a human overrides them, and `still_open` when the session
+  `overridden` when a human or the agent overrides them, and `still_open` when the session
   ends with them still blocking. A block opens at the first check that denies
   one of the ADR's rules and ends when the last of them stops blocking, so a
   block that returns after a fix sends a second event. When the ADR's rules
@@ -416,7 +418,7 @@ Local session state stores only that boolean, a duplicate-suppression flag and t
 
 The events exist to evaluate the CLI: whoever receives them can see which ADRs
 each session's agents were given, which ones the gates checked work against and
-blocked on, which of them a human overrode and why (as a code, plus, from a
+blocked on, which of them a human or the agent overrode and why (as a code, plus, from a
 signed-in run, the text typed for an `other` override), how each check came out
 and what made a check warn, how long it took, and when and how a session ended and whether its last completed hook check blocked, plus, from a signed-in session, how many tokens each model used in it.
 
@@ -514,7 +516,7 @@ has only the classes its fields carry below:
 |-----------|------------|---------------|
 | `log.record.uid` | The event's `actual.event.id`, repeated under the name OpenTelemetry tools use to drop a duplicate delivery | anonymous |
 | `actual.event.id` | A fresh random UUIDv7 per event | anonymous |
-| `actual.event.schema_version` | The version of this attribute set, currently `19` (2 added `actual.override.reason` and `actual.override.reason_text`, 3 added the `actual.adr.discovered` and `actual.adr.reviewed` events, 4 added `actual.adr.verdict`, 5 added `actual.adr.reported` and its attributes, 6 added `actual.filter.evaluated` and its attributes, 7 added `actual.gate.resolved` and its attributes, 8 changed only what Actual's web app records, 9 added `actual.adr.created` and its attributes, 10 added `actual.adr.review.pathway` and `actual.adr.review.prior_status`, 11 added the `actual.usage.*` attributes, 13 added the `actual.adr.surveyed` and `actual.adr.normalized` events and their attributes, 14 widened `actual.filter.dropped.excluded_path` to count a rule file whose declared paths cover none of a diff's changed files, and 15 added `actual.plugin.version`, `actual.agent.host` and `actual.install.channel`, 16 removed email addresses and home directories from `actual.override.reason_text`, 17 and 18 are ADR Enforce v2's, which shares this line, and 19 added `actual.filter.dropped.excluded_language` and moved the rule files it counts out of `actual.filter.dropped.excluded_path`) | anonymous |
+| `actual.event.schema_version` | The version of this attribute set, currently `20` (2 added `actual.override.reason` and `actual.override.reason_text`, 3 added the `actual.adr.discovered` and `actual.adr.reviewed` events, 4 added `actual.adr.verdict`, 5 added `actual.adr.reported` and its attributes, 6 added `actual.filter.evaluated` and its attributes, 7 added `actual.gate.resolved` and its attributes, 8 changed only what Actual's web app records, 9 added `actual.adr.created` and its attributes, 10 added `actual.adr.review.pathway` and `actual.adr.review.prior_status`, 11 added the `actual.usage.*` attributes, 13 added the `actual.adr.surveyed` and `actual.adr.normalized` events and their attributes, 14 widened `actual.filter.dropped.excluded_path` to count a rule file whose declared paths cover none of a diff's changed files, and 15 added `actual.plugin.version`, `actual.agent.host` and `actual.install.channel`, 16 removed email addresses and home directories from `actual.override.reason_text`, 17 and 18 are ADR Enforce v2's, which shares this line, and 19 added `actual.filter.dropped.excluded_language` and moved the rule files it counts out of `actual.filter.dropped.excluded_path`, and 20 added `agent` to `actual.override.source`) | anonymous |
 | `actual.action.id` | A fresh random UUIDv7 per run of the CLI, shared by every event that run sends | anonymous |
 | `actual.session.id` | Claude Code's id for the conversation: random, generated by Claude Code, never derived from account data. It groups one conversation's events. An override event carries the id the human passed to `check-override --session`, which the gate's denial printed, and a check run outside a hook and every `actual adr` event send it empty | first-party identity-linked |
 | `actual.agent.id` | Claude Code's id for the subagent that was briefed, or whose plan or diff a gate checked, empty for the main agent, on every override event and `actual adr` event, and on a check run outside a hook. On `actual.gate.resolved` it names the agent whose check ended the block, which can differ from the one the block stopped, because a session's agents share each gate's blocks; it is empty for an override and at the session's end: random, generated by Claude Code | first-party identity-linked |
@@ -525,13 +527,13 @@ has only the classes its fields carry below:
 | `actual.adr.ids` | The `adr_id` of each of the ADR's rule files with at least one rule in the brief that added it; on an event from a gate, with at least one rule the gate judged, or for a breach blocked on; on an override event, with at least one rule the override named | first-party identity-linked |
 | `actual.detection.method` | How the ADR was detected: `context` when a brief added it to an agent's context, or the gate that judged its rules, `planning` for `plan-check` and `implementation` for `impl-check` | anonymous |
 | `actual.adr.verdict` | The strongest verdict a gate's check gave any of the ADR's rules, strongest first: `conflicting`, `requires_decision`, `followed` (the change falls within the rule's domain and meets it) or `not_applicable`. Only the word is sent; the line a `followed` verdict quotes stays on your machine | anonymous |
-| `actual.gate.outcome` | What the evaluation came to: `breached` when a gate blocked on the ADR's rules, `overridden` when a human overrode them | anonymous |
+| `actual.gate.outcome` | What the evaluation came to: `breached` when a gate blocked on the ADR's rules, `overridden` when a human, or the agent itself, overrode them | anonymous |
 | `actual.gate.type` | The gate that blocked on the rules: `planning` for `plan-check`, `implementation` for `impl-check` | anonymous |
 | `actual.gate.denied_types` | Which gates, `planning` and `implementation`, had denied any of the overridden rules at any point in the session, and an empty list when none had: overridden before any denial | anonymous |
-| `actual.override.blocking_types` | Which gates, `planning` and `implementation`, were blocking any of the overridden rules when the human overrode them (the gate's latest check in the session denied it), and an empty list when none was: overridden before any denial, or after a later check stopped denying it | anonymous |
-| `actual.override.source` | How the override was issued: `terminal` when a human ran `actual check-override`, `session_prompt` when they typed the override command in the session, `session_dialog` when they chose it in the plugin's dialog | anonymous |
-| `actual.override.reason` | Why the human overrode, as a code: `misread`, `not-here`, `adr-wrong`, `adr-outdated` or `accepted`, `other` when the typed reason names no code, and empty when none was given. Words typed after one of the five named codes stay on your machine; the text of an `other` reason is sent as `actual.override.reason_text` | anonymous |
-| `actual.override.reason_text` | The reason the human typed, sent only when its code is `other` (the text names no code) and only in a request that carries your sign-in's token. It's left out for every other code, when no reason was given, and from every request without the token. Before it's sent, anything that looks like a secret and any email address becomes `[redacted]`, a home directory becomes `~` (see below), and the result is cut to 280 characters | first-party identity-linked: customer free text, shown only to your organization's admins |
+| `actual.override.blocking_types` | Which gates, `planning` and `implementation`, were blocking any of the overridden rules when they were overridden (the gate's latest check in the session denied it), and an empty list when none was: overridden before any denial, or after a later check stopped denying it | anonymous |
+| `actual.override.source` | How the override was issued: `terminal` when a human ran `actual check-override`, `session_prompt` when they typed the override command in the session, `session_dialog` when they chose it in the plugin's dialog, `agent` when the agent overrode the rule itself | anonymous |
+| `actual.override.reason` | Why the rule was overridden, as a code: `misread`, `not-here`, `adr-wrong`, `adr-outdated` or `accepted`, `other` when the typed reason names no code, and empty when none was given. An override the agent made is always `other`, and its words stay on your machine. Words typed after one of the five named codes stay on your machine; the text of an `other` reason is sent as `actual.override.reason_text` | anonymous |
+| `actual.override.reason_text` | The reason the human typed, sent only when its code is `other` (the text names no code) and only in a request that carries your sign-in's token. It's left out for every other code, when no reason was given, and from every request without the token, and an agent's own reason is never sent. Before it's sent, anything that looks like a secret and any email address becomes `[redacted]`, a home directory becomes `~` (see below), and the result is cut to 280 characters | first-party identity-linked: customer free text, shown only to your organization's admins |
 | `actual.session.end_reason` | The coarse reason Claude Code ended the session: `clear`, `resume`, `logout`, `prompt_input_exit` or `other` | anonymous |
 | `actual.session.last_check_blocked` | Whether the last completed hook check blocked; `false` when none completed | anonymous |
 | `actual.usage.source` | Where a signed-in end's token totals came from: `session_totals` for Claude Code's last `cost-state` line, `messages` for the sum of assistant messages, `responses` for the sum of a Codex rollout's per-response usage. Sent only in a request that carries your sign-in's token, and only when the transcript gave totals | first-party identity-linked |
@@ -944,6 +946,15 @@ in that session that reach a verdict repeat it, word for word, in what they
 return to Claude Code: a round that blocks puts it in the denial the agent
 reads, and a round that lets the plan or diff through shows it as a notice. From
 there it can reach the provider running the agent.
+
+An override the agent makes itself is kept in the same two files, with the
+agent's reason, its permission mode and the files it covers. The hook reads it
+from the agent's last message, which nothing else keeps. The mode, the
+files and the words of the reason are not sent; its length is, as
+`reason_len` and `reason_length_bucket` above.
+
+`actual strict` sends no event, like the `actual config` commands: it changes
+one file on this computer.
 
 ### Local enforcement log (stays on your machine)
 

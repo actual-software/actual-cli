@@ -25,7 +25,8 @@
 //! pre-emptive override from the override of a live breach.
 //!
 //! **How it was issued.** `actual.override.source` is `terminal`,
-//! `session_prompt` or `session_dialog`.
+//! `session_prompt` or `session_dialog`, or `agent` when the agent overrode the
+//! rule itself, whose code is always `other` and whose words are never sent.
 //!
 //! **Why.** `actual.override.reason` is the override's reason code
 //! (`misread`, `not-here`, `adr-wrong`, `adr-outdated`, `accepted`, or
@@ -468,6 +469,7 @@ pub(super) mod tests {
                 OverrideSource::Terminal,
                 OverrideSource::SessionPrompt,
                 OverrideSource::SessionDialog,
+                OverrideSource::Agent,
             ] {
                 report(rules, SESSION, &keys, source, None, None);
                 let records = take_captured();

@@ -140,6 +140,8 @@ pub(super) struct CheckKnobs<'a> {
     /// can order by them (see [`super::task_rank`]). `None` run by hand, where
     /// there is no session to brief.
     pub(super) rank_sink: Option<&'a str>,
+    /// What the agent overrode, by rule: the files that rule isn't judged on.
+    pub(super) covered: Option<&'a super::agent_override::Covered>,
 }
 
 impl<'a> CheckKnobs<'a> {
@@ -185,6 +187,7 @@ impl PlanCheckArgs {
             rank_budget: RANK_BUDGET,
             max_rules: usize::try_from(self.max_rules).unwrap_or(usize::MAX),
             rank_sink: None,
+            covered: None,
         }
     }
 }
@@ -302,7 +305,7 @@ pub(super) fn run_pipeline_filtered(
 ) -> Result<(Outcome, Option<FilterTally>), ActualError> {
     let Prepared {
         selection,
-        gathered,
+        mut gathered,
         tally,
         cfg,
         runtime,
@@ -311,6 +314,10 @@ pub(super) fn run_pipeline_filtered(
         PreparedRound::Stopped { outcome, tally, .. } => return Ok((outcome, tally)),
         PreparedRound::Prepared(prepared) => prepared,
     };
+    if let Some(covered) = knobs.covered {
+        gathered.excluded +=
+            super::agent_override::leave_out(&mut gathered.rules, covered, plan_text);
+    }
     if gathered.rules.is_empty() {
         let outcome = if gathered.excluded > 0 {
             // Every applicable rule was already settled this session: there
@@ -3074,6 +3081,50 @@ fn agent_shell_marker() -> Option<&'static str> {
         .find(|name| std::env::var_os(name).is_some())
 }
 
+/// [`agent_shell_marker`] of an agent whose shell can't be running `host`'s own
+/// hook. Claude Code sets `CLAUDECODE` on its settings hooks as on its shell,
+/// so on its hooks that one says nothing.
+pub(super) fn other_agents_shell(host: HookHost) -> Option<&'static str> {
+    use crate::cli::commands::hook_host::{
+        AMP_SHELL_MARKERS, CODEX_SHELL_MARKERS, CURSOR_AGENT_MARKERS,
+    };
+    match host {
+        HookHost::Codex => agent_shell_marker(),
+        HookHost::Claude => CODEX_SHELL_MARKERS
+            .into_iter()
+            .chain(AMP_SHELL_MARKERS)
+            .chain(CURSOR_AGENT_MARKERS)
+            .find(|name| std::env::var_os(name).is_some()),
+    }
+}
+
+/// Record that the agent itself overrode a rule, and send the same events a
+/// person's override sends. The agent's words stay on this machine: they can
+/// quote the code or the user, so telemetry gets the code `other` alone.
+// `root` only feeds telemetry.
+#[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
+pub(super) fn record_agent_override(
+    session_id: &str,
+    root: &Path,
+    rules_dir: &Path,
+    made: governance_session::AgentOverride,
+    mode: Option<&str>,
+) {
+    #[cfg(feature = "telemetry")]
+    let (keys, reason) = ([made.key.clone()], made.reason.clone());
+    #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
+    let (gates, ended) =
+        governance_session::record_agent_override(session_id, rules_dir, made, mode);
+    #[cfg(feature = "telemetry")]
+    {
+        let source = governance_session::OverrideSource::Agent;
+        let code = Some(governance_session::OverrideReasonCode::Other);
+        send_override_events(root, &keys, &reason, source, &gates);
+        super::override_telemetry::report(rules_dir, session_id, &keys, source, code, None);
+        super::check_telemetry::report_resolved(Some(session_id), None, &ended);
+    }
+}
+
 /// Record a typed Codex override and say what happened, for the stop reason
 /// the user sees. Records nothing when this process looks like the agent's
 /// own shell, when no rule is named, or when the target matches nothing.
@@ -3552,6 +3603,10 @@ pub(super) struct HookRun<'a> {
     /// and the rollout says `request_user_input` works in the turn's mode),
     /// so a conflict tells it to ask instead of ending the turn.
     pub picker: bool,
+    /// The agent may override what this round blocks (see `agent_override`),
+    /// with what it already did and why any line of its last message didn't
+    /// count.
+    pub agent_may_override: Option<&'a super::agent_override::Overriding>,
     #[cfg(feature = "telemetry")]
     pub started: super::check_telemetry::Started,
     /// What this round's selection kept and dropped.
@@ -3660,6 +3715,7 @@ pub(super) fn finish_hook_checked(
             let state = session.loop_state_mut(run.kind);
             state.blocking.clear();
             state.locations.clear();
+            state.unplaced.clear();
             state.reasons.clear();
             state.pending = None;
             if let Some(session_id) = run.session_id {
@@ -3669,6 +3725,7 @@ pub(super) fn finish_hook_checked(
                     let state = s.loop_state_mut(run.kind);
                     state.blocking.clear();
                     state.locations.clear();
+                    state.unplaced.clear();
                     state.reasons.clear();
                     #[cfg(feature = "telemetry")]
                     {
@@ -3745,7 +3802,15 @@ fn finish_verdicts(
     let session_id = run.session_id;
     // The loop as the previous round left it: what blocked, to tell a fix
     // from a plain pass, and where, so an unchanged file keeps its place.
-    let earlier = session.loop_state(kind).clone();
+    let mut earlier = session.loop_state(kind).clone();
+    let overriding = run.agent_may_override;
+    let covers = |key: &str, location: &governance_session::Location| {
+        overriding.is_some_and(|overriding| overriding.covers(key, location))
+    };
+    // A rule the agent overrode in one file can block only over another.
+    earlier
+        .locations
+        .retain(|key, location| !covers(key, location));
     if session_id.is_some() {
         let state = session.loop_state_mut(kind);
         for v in &verdicts {
@@ -3773,6 +3838,7 @@ fn finish_verdicts(
             // nothing blocks -- not a round, but the gate's latest decision.
             state.blocking.clear();
             state.locations.clear();
+            state.unplaced.clear();
             state.reasons.clear();
             state.pending = None;
         }
@@ -3788,6 +3854,26 @@ fn finish_verdicts(
         .iter()
         .filter(|v| matches!(v.verdict, Verdict::Conflicting | Verdict::RequiresDecision))
         .collect();
+    let mut conflicts = conflict_copy::from_verdicts(
+        &blocking,
+        run.rules_dir,
+        run.root,
+        run.diff,
+        run.turn_files,
+        Some(&earlier),
+    );
+    // The judge wasn't shown a file the agent overrode the rule in, so a quote
+    // that is also there says nothing of where the break is.
+    for conflict in &mut conflicts {
+        let key = &conflict.key;
+        conflict.location.take_if(|location| covers(key, location));
+    }
+    let overridden: Vec<String> = overriding
+        .into_iter()
+        .flat_map(|overriding| overriding.covered.keys())
+        .filter(|key| !conflicts.iter().any(|conflict| conflict.key == **key))
+        .cloned()
+        .collect();
     #[cfg(feature = "telemetry")]
     let mut records: Vec<_> = super::check_telemetry::filter_record(run)
         .into_iter()
@@ -3798,8 +3884,12 @@ fn finish_verdicts(
 
     if !blocking.is_empty() {
         // `--codex-ask` needs a session: the conflicts wait in it for the
-        // user's next message, and an override is recorded against it.
-        let ask = run.codex_ask && run.host == HookHost::Codex && session_id.is_some();
+        // user's next message, and an override is recorded against it. An
+        // agent that may override decides instead of the user.
+        let ask = run.codex_ask
+            && run.host == HookHost::Codex
+            && session_id.is_some()
+            && run.agent_may_override.is_none();
         // This turn hasn't changed the diff since it started: every file's
         // part of it is as it was, so the conflicts aren't the agent's doing.
         let unchanged = kind == check::ArtifactKind::Diff
@@ -3820,17 +3910,9 @@ fn finish_verdicts(
                 session.record_denial(kind, &governance_session::key(&c.doc_slug, &c.rule_id));
             }
         }
-        let conflicts = conflict_copy::from_verdicts(
-            &blocking,
-            run.rules_dir,
-            run.root,
-            run.diff,
-            run.turn_files,
-            Some(&earlier),
-        );
         let state = session.loop_state_mut(kind);
         state.denied_unchanged = unchanged;
-        for conflict in &conflicts {
+        for (conflict, rule) in conflicts.iter().zip(&blocking) {
             if session_id.is_some() && !conflict.reason.is_empty() {
                 state.reasons.insert(
                     conflict.key.clone(),
@@ -3841,6 +3923,10 @@ fn finish_verdicts(
                 state
                     .locations
                     .insert(conflict.key.clone(), location.clone());
+            } else if let Some(diff) = run.diff {
+                let mut judged = super::impl_check::file_digests(diff);
+                judged.retain(|file, _| rule.files.is_empty() || rule.files.contains(file));
+                state.unplaced.insert(conflict.key.clone(), judged);
             }
         }
 
@@ -4023,6 +4109,16 @@ fn finish_verdicts(
                 None => reason,
             };
             emit(run.host.stop(&remind(reason)))
+        } else if let Some(overriding) = overriding {
+            // Without the session, the reason leaves out how the user overrides.
+            let reason =
+                hook_deny_reason_for(run.host, &conflicts, None, partial, kind, checked_line);
+            let reason = format!(
+                "{reason}\n\nFor the agent: {} {}",
+                artifact_copy(kind).revised,
+                super::agent_override::instructions(&conflicts, &overriding.refused)
+            );
+            reply(run, Reply::Deny(remind(reason)), advice)
         } else {
             let deny_reason = hook_deny_reason_for(
                 run.host,
@@ -4099,15 +4195,15 @@ fn finish_verdicts(
     }
     // An active override on an otherwise-clean round is still worth
     // distinguishing from a truly clean allow -- something was once wrong here
-    // and a human waived it, which is exactly the kind of fact this stream
+    // and a human or the agent waived it, which is exactly the kind of fact this stream
     // exists to preserve, whether or not this round's reply repeats it.
     // `verdicts` this round holds only passing entries ([`Verdict::passes`])
     // by construction (any such rule would already be in `blocking`, handled
     // above), so no violation events are emitted here regardless.
-    let has_override_reminder = !session.overrides.is_empty();
+    let has_override_reminder = !session.overrides.is_empty() || !overridden.is_empty();
     let notes = with_override_reminder(notes.join("\n"), session, run.rules_dir, session_id);
     let (checked, total) = checked_counts(&verdicts, partial);
-    if let (Some(session_id), true) = (session_id, judge_ran) {
+    if let (Some(session_id), true) = (session_id, judge_ran || !overridden.is_empty()) {
         let fixed = verdicts.iter().any(|v| {
             let key = governance_session::key(&v.doc_slug, &v.rule_id);
             v.verdict == Verdict::Followed
@@ -4125,14 +4221,19 @@ fn finish_verdicts(
             } else {
                 governance_session::CheckOutcome::Passed
             },
-            Vec::new(),
+            decision_titles(&conflict_copy::from_keys(
+                &overridden,
+                run.rules_dir,
+                run.root,
+                &BTreeMap::new(),
+            )),
             (checked, total),
         );
     }
     let write_res = reply(
         run,
         Reply::Passed {
-            headline: conflict_copy::passed(checked, total, checked_line),
+            headline: conflict_copy::passed(checked, total, !overridden.is_empty(), checked_line),
             notes: Some(notes.trim_start().to_string()).filter(|n| !n.is_empty()),
             checked: checked_line.map(str::to_string),
         },
@@ -4227,6 +4328,14 @@ fn settle_episodes(
     let stored = governance_session::update(session_id, run.rules_dir, |s| {
         let state = s.loop_state_mut(run.kind);
         state.end_blocks(|key| match judged.get(key) {
+            verdict
+                if !verdict.is_some_and(|v| !v.passes())
+                    && run
+                        .agent_may_override
+                        .is_some_and(|overriding| overriding.covered.contains_key(key)) =>
+            {
+                Some(Resolution::Overridden)
+            }
             Some(Verdict::Followed) => Some(Resolution::Fixed),
             Some(Verdict::NotApplicable) | None => Some(Resolution::NotRechecked),
             Some(_) if round_limited.iter().any(|k| k == key) => Some(Resolution::RoundLimit),
@@ -6958,6 +7067,7 @@ pub(crate) mod tests {
             note: None,
             codex_ask: false,
             picker: false,
+            agent_may_override: None,
             #[cfg(feature = "telemetry")]
             started: super::super::check_telemetry::Started::now(),
             #[cfg(feature = "telemetry")]
@@ -8972,6 +9082,7 @@ pub(crate) mod tests {
             impl_only.clone(),
             governance_session::Location {
                 file: "src/keys.ts".to_string(),
+                path: String::new(),
                 line: 7,
                 earlier_turn: false,
                 digest: None,
@@ -11584,6 +11695,7 @@ pub(crate) mod tests {
     fn picker_run<'a>(session_id: &'a str, rules_dir: &'a Path) -> HookRun<'a> {
         HookRun {
             picker: true,
+            agent_may_override: None,
             ..codex_ask_run(check::ArtifactKind::Diff, session_id, rules_dir)
         }
     }

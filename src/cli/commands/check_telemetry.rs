@@ -545,6 +545,7 @@ pub(super) mod tests {
             filter: None,
             codex_ask: false,
             picker: false,
+            agent_may_override: None,
             started: Started::now(),
             diff: None,
             turn_files: None,
@@ -1182,6 +1183,7 @@ pub(super) mod tests {
                 filter: None,
                 codex_ask: false,
                 picker: false,
+                agent_may_override: None,
                 started: Started {
                     time: std::time::UNIX_EPOCH + std::time::Duration::from_secs(7),
                     instant: Instant::now(),
@@ -1320,6 +1322,7 @@ pub(super) mod tests {
             filter,
             codex_ask: false,
             picker: false,
+            agent_may_override: None,
             started: Started::now(),
             diff: None,
             turn_files: None,
