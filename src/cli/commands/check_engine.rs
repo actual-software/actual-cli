@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -1232,9 +1232,13 @@ pub(super) struct JsonVerdict {
 }
 
 impl CheckJson {
-    /// Name the uncommitted rule `files` that governed this check.
-    pub(super) fn with_uncommitted(mut self, files: Vec<String>) -> Self {
-        self.uncommitted_rules = files;
+    /// Name the uncommitted rule `files` that governed this check. JSON holds
+    /// only UTF-8, so other bytes in a name are shown as `\u{fffd}`.
+    pub(super) fn with_uncommitted(mut self, files: Vec<PathBuf>) -> Self {
+        self.uncommitted_rules = files
+            .iter()
+            .map(|file| file.display().to_string())
+            .collect();
         self
     }
 
