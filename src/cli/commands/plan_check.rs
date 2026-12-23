@@ -165,6 +165,7 @@ use crate::cli::ui::term_size;
 use crate::error::ActualError;
 use crate::rules::check::{ArtifactKind, CheckedRule};
 use crate::rules::scope::{self, PlanLanguages, Query};
+use crate::rules::uncommitted::{uncommitted_note, uncommitted_rule_files};
 
 #[cfg(feature = "telemetry")]
 use crate::cli::commands::check_engine::send_governance_events;
@@ -201,7 +202,10 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
             crate::rules::check::ArtifactKind::Plan,
             !args.no_rank,
         )?;
-        return super::write_stdout(format_args!("{report}\n"));
+        let after = uncommitted_note(&uncommitted_rule_files(&root, &rules_dir))
+            .map(|note| format!("{note}\n"))
+            .unwrap_or_default();
+        return super::write_stdout(format_args!("{report}\n{after}"));
     }
 
     // The pass the hook runs before its judge, reported by `--json` and noted
@@ -226,14 +230,19 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
 
     let width = term_size::terminal_width();
     let write_res = if args.json {
-        let check = check_json(&outcome, ArtifactKind::Plan).locate(&rules_dir, &root, None);
+        let check = check_json(&outcome, ArtifactKind::Plan)
+            .locate(&rules_dir, &root, None)
+            .with_uncommitted(uncommitted_rule_files(&root, &rules_dir));
         super::write_stdout(format_args!(
             "{}\n",
             plan_json(check, &plan_text, folders.as_ref())
         ))
     } else {
+        let after = uncommitted_note(&uncommitted_rule_files(&root, &rules_dir))
+            .map(|note| format!("{note}\n"))
+            .unwrap_or_default();
         super::write_stdout(format_args!(
-            "{}\n",
+            "{}\n{after}",
             render_panel(
                 &outcome,
                 &plan_text,
@@ -485,6 +494,7 @@ fn exec_hook_checked(args: &PlanCheckArgs, host: HookHost, raw: &str) -> Result<
         }
     };
 
+    let note = uncommitted_note(&uncommitted_rule_files(&root, &rules_dir));
     finish_hook_checked(
         &HookRun {
             host,
@@ -500,7 +510,7 @@ fn exec_hook_checked(args: &PlanCheckArgs, host: HookHost, raw: &str) -> Result<
             rules_dir: &rules_dir,
             max_rounds: args.max_rounds,
             ask: None,
-            note: None,
+            note: note.as_deref(),
             diff: None,
             turn_files: None,
             commits_unchecked: false,

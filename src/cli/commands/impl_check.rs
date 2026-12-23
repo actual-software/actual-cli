@@ -99,6 +99,7 @@ use crate::cli::ui::term_size;
 use crate::error::ActualError;
 use crate::rules::check::{ArtifactKind, CheckedRule};
 use crate::rules::scope::DIFF_PART_BYTES;
+use crate::rules::uncommitted::{uncommitted_note, uncommitted_rule_files};
 
 #[cfg(feature = "telemetry")]
 use crate::cli::commands::check_engine::send_governance_events;
@@ -173,12 +174,13 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
         };
         return super::keep_answer(result, write_res);
     }
-    let note = skipped_note(&diff);
-    let diff_text = std::mem::take(&mut diff.text);
     let rules_dir = args
         .rules_dir
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
+    let uncommitted = uncommitted_rule_files(&root, &rules_dir);
+    let note = join_notes(skipped_note(&diff), uncommitted_note(&uncommitted));
+    let diff_text = std::mem::take(&mut diff.text);
 
     if args.selection_only {
         let report = check_engine::selection_report(
@@ -211,7 +213,9 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
 
     let width = term_size::terminal_width();
     let report = (args.json || args.report.is_some()).then(|| ImplJson {
-        check: check_json(&outcome, ArtifactKind::Diff).locate(&rules_dir, &root, Some(&diff_text)),
+        check: check_json(&outcome, ArtifactKind::Diff)
+            .locate(&rules_dir, &root, Some(&diff_text))
+            .with_uncommitted(uncommitted),
         skipped_files: diff.left_out(),
         left_out: diff.left_out_with_reasons(),
         // Coverage says how much of the change the rules were judged
@@ -907,6 +911,14 @@ fn header_path(line: &[u8]) -> String {
     path.strip_prefix("b/").unwrap_or(&path).to_string()
 }
 
+/// Two notes as one, a blank line apart, either of which may be absent.
+fn join_notes(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first}\n\n{second}")),
+        (first, second) => first.or(second),
+    }
+}
+
 /// What to tell the user about files [`read_diff`] or [`Diff::fit_parts`]
 /// left out, if any: a sentence for each reason.
 fn skipped_note(diff: &Diff) -> Option<String> {
@@ -1377,14 +1389,14 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
     // A turn whose commits can't be told from other history is checked on
     // what is left uncommitted, and told its commits weren't; with nothing
     // left, the round counts as not checked (#1104).
-    let note = match (skipped_note(&diff), unchecked) {
+    let skipped = match (skipped_note(&diff), unchecked) {
         (Some(skipped), Some(unchecked)) => Some(format!("{unchecked}\n\n{skipped}")),
         (skipped, unchecked) => skipped.or(unchecked),
     };
     let diff_digest = diff.digest();
     let diff_text = diff.text;
     if diff_text.trim().is_empty() {
-        if let Some(note) = &note {
+        if let Some(note) = &skipped {
             record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
             return emit(host.notice(note));
         }
@@ -1464,6 +1476,11 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
             _ => super::adr_report::discard_diff(session_id),
         }
     }
+
+    let note = join_notes(
+        skipped,
+        uncommitted_note(&uncommitted_rule_files(&root, &rules_dir)),
+    );
 
     // Each file's content when the turn started, to tell a line this turn
     // wrote from one an earlier turn left; only a turn-based diff has it.
@@ -6690,6 +6707,10 @@ mod tests {
             super::super::check_telemetry::tests::with_header("adr-sign", None, OAUTH_DOC),
         )
         .unwrap();
+        // Committed, as a reviewed rule is: an uncommitted one is named on
+        // every round, which this fixture's silent passes don't expect.
+        run_git(repo.path(), &["add", ".actual"]);
+        run_git(repo.path(), &["commit", "-q", "-m", "rules"]);
         let index = crate::rules::scope::resolve_in(&rules, repo.path(), false)
             .unwrap()
             .index;

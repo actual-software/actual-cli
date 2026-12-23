@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `actual plan-check` and `actual impl-check` name the rule files under `.actual/rules/` that no commit holds as they are (new, changed, staged or ignored by git) and that governed the check all the same: `--json` adds `uncommitted_rules`, the paths from the top of the repository, present only when there are some; the panel, `--selection-only` and the plugin's hook notices add "Uncommitted rule file(s) governed this check: …", naming five and counting the rest. Before, a rule file written to disk governed every check in that checkout before anyone had reviewed or committed it, with nothing to say so. Outside a git checkout nothing is named, since there is no commit to compare with. See [actual plan-check](https://docs.actual.ai/cli/plan-check) and [actual impl-check](https://docs.actual.ai/cli/impl-check)
+
 ### Fixed
 - `actual impl-check --base main` checks the changes since your branch parted from `main`. Before, it compared with `main`'s tip, so commits `main` had gained since read as your branch undoing them. A `REV` that isn't a commit, or shares no history with your branch, is an error. Before, a `REV` with no shared history gave a wrong diff. Thanks @pdej7. See [impl-check](https://docs.actual.ai/cli/impl-check)
 
