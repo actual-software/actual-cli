@@ -2979,6 +2979,115 @@ fn test_impl_check_json_reports_an_unreadable_diff() {
     run(&["--json", "--selection-only"]).code(1);
 }
 
+/// `--report` writes the check's result as Markdown beside the panel or
+/// `--json`, on every way a direct run ends, and never changes the exit code:
+/// here a check with no runner (exit 6) and a diff that isn't readable (exit
+/// 6). A hook run can't take it.
+#[test]
+fn test_impl_check_report_writes_the_result_as_markdown() {
+    let repo = governed_repo();
+    let config_dir = tempfile::tempdir().unwrap();
+    let diff = repo.path().join("change.diff");
+    std::fs::write(
+        &diff,
+        "diff --git a/services/auth/token.ts b/services/auth/token.ts\n\
+         --- a/services/auth/token.ts\n\
+         +++ b/services/auth/token.ts\n\
+         @@ -0,0 +1 @@\n\
+         +export const sign = (t: string) => t;\n",
+    )
+    .unwrap();
+    let report = repo.path().join("report.md");
+    let run = |diff: &std::path::Path, extra: &[&str]| {
+        let mut args = vec![
+            "impl-check",
+            "--no-rank",
+            "--runner",
+            "claude-cli",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--diff-file",
+            diff.to_str().unwrap(),
+            "--report",
+            report.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        actual_in(repo.path(), config_dir.path(), &args)
+            .env("CLAUDE_BINARY", "/nonexistent/path/to/claude")
+            .assert()
+    };
+
+    let output = run(&diff, &["--json"]).code(6).get_output().stdout.clone();
+    let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    // `--report` leaves `--json`'s own key order alone.
+    assert!(
+        output.starts_with(b"{\n  \"status\""),
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+    assert_eq!(value["reason"], "no_runner", "{value}");
+    let markdown = std::fs::read_to_string(&report).unwrap();
+    assert!(
+        markdown.starts_with("## Architecture check\n"),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("The change wasn't checked."),
+        "{markdown}"
+    );
+    assert!(markdown.contains("No runner available"), "{markdown}");
+
+    std::fs::remove_file(&report).unwrap();
+    run(&diff, &[]).code(6);
+    assert!(report.exists(), "the panel run writes the report too");
+
+    let unreadable = repo.path().join("unreadable.diff");
+    std::fs::write(&unreadable, b"caf\xe9 before any header\n").unwrap();
+    run(&unreadable, &[]).code(6);
+    let markdown = std::fs::read_to_string(&report).unwrap();
+    assert!(markdown.contains("is not valid UTF-8"), "{markdown}");
+
+    // A run that stops on an error leaves no report, not the last one.
+    run(&repo.path().join("missing.diff"), &[]).code(5);
+    assert!(
+        !report.exists(),
+        "an earlier run's report was left in place"
+    );
+
+    // A report path that is the diff itself leaves the diff to be read.
+    let same = repo.path().join("same.diff");
+    std::fs::copy(&diff, &same).unwrap();
+    actual_in(
+        repo.path(),
+        config_dir.path(),
+        &[
+            "impl-check",
+            "--no-rank",
+            "--runner",
+            "claude-cli",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--diff-file",
+            same.to_str().unwrap(),
+            "--report",
+            same.to_str().unwrap(),
+            "--json",
+        ],
+    )
+    .env("CLAUDE_BINARY", "/nonexistent/path/to/claude")
+    .assert()
+    .code(6)
+    .stdout(predicate::str::contains("no_runner"));
+
+    actual_in(
+        repo.path(),
+        config_dir.path(),
+        &["impl-check", "--claude-hook", "--report", "r.md"],
+    )
+    .assert()
+    .code(2);
+}
+
 /// Run from a subfolder the agent changed into, a hook given the conventional
 /// `--rules-dir` and no `--repo` still places files from the repository root:
 /// a governed file is briefed under its root-relative path, and a file outside
@@ -5808,6 +5917,20 @@ fn test_neutral_hook_switched_off_is_not_a_failure() {
     assert!(
         on["reason"].as_str().unwrap().contains("couldn't check"),
         "{on}"
+    );
+    // The same with a sessions folder that can't be written, so nothing on
+    // disk says the round was unchecked.
+    let sessions = fixture.config_dir.path().join("plan-check-sessions");
+    std::fs::remove_dir_all(&sessions).unwrap();
+    std::fs::write(&sessions, "not a folder").unwrap();
+    let unwritable = answer("turn_end", &[("PATH", "/usr/bin:/bin")]);
+    assert_eq!(unwritable["checked"], false, "{unwritable}");
+    assert!(
+        unwritable["reason"]
+            .as_str()
+            .unwrap()
+            .contains("couldn't check"),
+        "{unwritable}"
     );
 }
 
