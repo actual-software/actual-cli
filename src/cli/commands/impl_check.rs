@@ -612,6 +612,31 @@ impl Diff {
             .collect()
     }
 
+    /// A key over the paths left out of the check, each with its reason,
+    /// or `None` when nothing was left out. Two rounds that leave out the
+    /// same set have the same key, in whatever order the diff lists them
+    /// and whatever else changed.
+    pub(super) fn left_out_key(&self) -> Option<String> {
+        let mut entries: Vec<(&str, &str)> = self
+            .left_out_with_reasons()
+            .iter()
+            .map(|entry| (entry.reason.as_str(), entry.path))
+            .collect();
+        if entries.is_empty() {
+            return None;
+        }
+        entries.sort_unstable();
+        // A path can hold a tab or a newline, never a NUL.
+        let mut material = String::new();
+        for (reason, path) in entries {
+            material.push_str(reason);
+            material.push('\0');
+            material.push_str(path);
+            material.push('\0');
+        }
+        Some(governance_session::content_digest(&material))
+    }
+
     /// How much of the change `judged` holds, the text taken from
     /// [`Self::text`] for the judge: see [`Coverage`].
     fn coverage(&self, judged: &str) -> Coverage {
@@ -943,6 +968,21 @@ fn skipped_note(diff: &Diff) -> Option<String> {
         .flatten()
         .collect();
     (!sentences.is_empty()).then(|| sentences.join("\n"))
+}
+
+/// The note for a session already told which paths were left out: how
+/// many still are, without naming them again.
+fn left_out_again_note(diff: &Diff) -> Option<String> {
+    let count = diff.left_out_with_reasons().len();
+    match count {
+        0 => None,
+        1 => Some(
+            "1 path is still left out of the check, as named earlier in this session.".to_string(),
+        ),
+        n => Some(format!(
+            "{n} paths are still left out of the check, as named earlier in this session."
+        )),
+    }
 }
 
 /// Why `paths` were left out, then which to review: ten names, then a count.
@@ -1377,16 +1417,35 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
     // A turn whose commits can't be told from other history is checked on
     // what is left uncommitted, and told its commits weren't; with nothing
     // left, the round counts as not checked (#1104).
-    let note = match (skipped_note(&diff), unchecked) {
+    let with_unchecked = |skipped: Option<String>| match (skipped, unchecked.as_deref()) {
         (Some(skipped), Some(unchecked)) => Some(format!("{unchecked}\n\n{skipped}")),
-        (skipped, unchecked) => skipped.or(unchecked),
+        (skipped, unchecked) => skipped.or_else(|| unchecked.map(str::to_string)),
     };
+    let note = with_unchecked(skipped_note(&diff));
+    // A session already told which paths were left out is given a count
+    // instead, until the set changes (#1189).
+    let left_out_key = diff.left_out_key();
+    let note_again = left_out_key
+        .as_deref()
+        .filter(|key| session.left_out_named.as_deref() == Some(*key))
+        .and_then(|_| with_unchecked(left_out_again_note(&diff)));
+    // With nothing left out, the set is forgotten: paths left out again
+    // later are named again.
+    if left_out_key.is_none() && session.left_out_named.is_some() {
+        if let Some(id) = session_id.filter(|id| !id.is_empty()) {
+            governance_session::update(id, &rules_dir, |s| s.left_out_named = None);
+        }
+    }
     let diff_digest = diff.digest();
     let diff_text = diff.text;
     if diff_text.trim().is_empty() {
         if let Some(note) = &note {
             record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
-            return emit(host.notice(note));
+            emit(host.notice(note_again.as_deref().unwrap_or(note)))?;
+            if let (Some(key), None) = (&left_out_key, &note_again) {
+                check_engine::remember_left_out(session_id, &rules_dir, key);
+            }
+            return Ok(());
         }
         return emit_status(
             host,
@@ -1488,6 +1547,10 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
             max_rounds: args.max_rounds,
             ask: ask.as_ref(),
             note: note.as_deref(),
+            note_once: left_out_key.as_deref().map(|key| check_engine::NoteOnce {
+                key,
+                again: note_again.as_deref(),
+            }),
             diff: Some(&diff_text),
             turn_files: turn_files.as_ref(),
             commits_unchecked,
@@ -4498,6 +4561,178 @@ mod tests {
             notice.starts_with("No committed rule")
                 && notice.ends_with("Review it yourself: bundle.min.js"),
             "{out:?}"
+        );
+    }
+
+    /// The same set of left-out paths has the same key in any order; another
+    /// reason or another path is another set.
+    #[test]
+    fn test_left_out_key_names_the_set_whatever_its_order() {
+        let of = |too_large: &[&str], not_utf8: &[&str]| {
+            Diff {
+                too_large_files: too_large.iter().map(|p| p.to_string()).collect(),
+                not_utf8: not_utf8.iter().map(|p| p.to_string()).collect(),
+                ..Diff::default()
+            }
+            .left_out_key()
+        };
+        assert_eq!(of(&[], &[]), None);
+        assert_eq!(of(&["a.js", "b.js"], &[]), of(&["b.js", "a.js"], &[]));
+        assert_ne!(of(&["a.js"], &[]), of(&[], &["a.js"]));
+        assert_ne!(of(&["a.js"], &[]), of(&["a.js", "b.js"], &[]));
+        assert_ne!(of(&["a\tb"], &[]), of(&["a", "b"], &[]));
+    }
+
+    /// The hook names a set of left-out paths once per session (#1189): a
+    /// later round that leaves out the same set gives a count, a changed set
+    /// is named again, and another session is told in full.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn test_exec_hook_with_names_left_out_paths_once_per_session() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        std::fs::write(
+            repo.path().join("bundle.min.js"),
+            "x".repeat(DIFF_PART_BYTES + 1),
+        )
+        .unwrap();
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        let notice = |out: &[serde_json::Value]| {
+            assert_eq!(out.len(), 1, "{out:?}");
+            out[0]["systemMessage"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let named = "The changes to this file are too large to check against your rules, so it was left out. Review it yourself: bundle.min.js";
+
+        assert_eq!(notice(&stop(&args, "sess-once")), named);
+        assert_eq!(
+            notice(&stop(&args, "sess-once")),
+            "1 path is still left out of the check, as named earlier in this session."
+        );
+        // Another session has not been told.
+        assert_eq!(notice(&stop(&args, "sess-once-other")), named);
+
+        // A new path changes the set, so both are named again, then counted.
+        std::fs::write(repo.path().join("notes.txt"), b"caf\xe9\n").unwrap();
+        let again = notice(&stop(&args, "sess-once"));
+        assert!(
+            again.contains("bundle.min.js") && again.ends_with("notes.txt"),
+            "{again}"
+        );
+        assert_eq!(
+            notice(&stop(&args, "sess-once")),
+            "2 paths are still left out of the check, as named earlier in this session."
+        );
+
+        // A round with nothing left out forgets the set, so the same paths
+        // left out later are named again.
+        std::fs::remove_file(repo.path().join("bundle.min.js")).unwrap();
+        std::fs::remove_file(repo.path().join("notes.txt")).unwrap();
+        std::fs::write(repo.path().join("service.rs"), "fn handler() { 4 }\n").unwrap();
+        stop(&args, "sess-once");
+        std::fs::remove_file(repo.path().join("service.rs")).unwrap();
+        std::fs::write(
+            repo.path().join("bundle.min.js"),
+            "x".repeat(DIFF_PART_BYTES + 1),
+        )
+        .unwrap();
+        std::fs::write(repo.path().join("notes.txt"), b"caf\xe9\n").unwrap();
+        let back = notice(&stop(&args, "sess-once"));
+        assert!(
+            back.contains("bundle.min.js") && back.ends_with("notes.txt"),
+            "{back}"
+        );
+    }
+
+    /// A clean pass shows the count once the session was told; a deny keeps
+    /// the paths named in full beside its reason, so the agent's next step
+    /// stays clear (#1189).
+    #[cfg(all(unix, feature = "telemetry"))]
+    #[test]
+    fn test_exec_hook_with_counts_left_out_paths_on_a_pass_and_names_them_on_a_deny() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = repo.path().join(".actual/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+        std::fs::write(
+            repo.path().join("bundle.min.js"),
+            "x".repeat(DIFF_PART_BYTES + 1),
+        )
+        .unwrap();
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+        let bin = tempdir().unwrap();
+        let judge = |verdict: &str| {
+            check_output(serde_json::json!([
+                {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "followed", "span": "sign_with_rs256()", "reason": "uses RS256"},
+                {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": verdict, "span": "logs the key", "reason": "forbidden"},
+            ]))
+        };
+        let round = |body: &str, verdict: &str| {
+            std::fs::write(repo.path().join("oauth.rs"), body).unwrap();
+            let _binary = EnvGuard::set(
+                "CLAUDE_BINARY",
+                fake_claude(bin.path(), &judge(verdict)).to_str().unwrap(),
+            );
+            let out = stop(&args, "sess-once-judged");
+            assert_eq!(out.len(), 1, "{out:?}");
+            out[0].clone()
+        };
+
+        let first = round("fn sign() { sign_with_rs256(); }\n", "not_applicable");
+        let notice = first["systemMessage"].as_str().unwrap_or_default();
+        assert!(
+            notice.contains("Review it yourself: bundle.min.js"),
+            "{first}"
+        );
+
+        let pass = round("fn sign() { sign_with_rs256(); 1 }\n", "not_applicable");
+        assert!(
+            pass["hookSpecificOutput"]["permissionDecision"].is_null(),
+            "{pass}"
+        );
+        let notice = pass["systemMessage"].as_str().unwrap_or_default();
+        assert!(
+            notice.contains(
+                "1 path is still left out of the check, as named earlier in this session."
+            ) && !notice.contains("bundle.min.js"),
+            "{pass}"
+        );
+
+        // A changed set is named again on a judged round, then counted.
+        std::fs::write(repo.path().join("notes.txt"), b"caf\xe9\n").unwrap();
+        let changed = round("fn sign() { sign_with_rs256(); 2 }\n", "not_applicable");
+        let notice = changed["systemMessage"].as_str().unwrap_or_default();
+        assert!(
+            notice.contains("bundle.min.js") && notice.contains("notes.txt"),
+            "{changed}"
+        );
+        let counted = round("fn sign() { sign_with_rs256(); 3 }\n", "not_applicable");
+        let notice = counted["systemMessage"].as_str().unwrap_or_default();
+        assert!(
+            notice.contains("2 paths are still left out of the check")
+                && !notice.contains("notes.txt"),
+            "{counted}"
+        );
+
+        let deny = round(
+            "fn sign() { sign_with_rs256(); log_signing_key(); }\n",
+            "conflicting",
+        );
+        assert!(deny_reason(&deny).contains("R-A-002"), "{deny}");
+        let notice = deny["systemMessage"].as_str().unwrap_or_default();
+        assert!(
+            notice.contains("Review it yourself: bundle.min.js"),
+            "{deny}"
         );
     }
 

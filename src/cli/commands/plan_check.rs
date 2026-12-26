@@ -501,6 +501,7 @@ fn exec_hook_checked(args: &PlanCheckArgs, host: HookHost, raw: &str) -> Result<
             max_rounds: args.max_rounds,
             ask: None,
             note: None,
+            note_once: None,
             diff: None,
             turn_files: None,
             commits_unchecked: false,

@@ -557,6 +557,11 @@ pub struct GovernanceSession {
     /// The latest check round (see [`record_check`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_check: Option<LastCheck>,
+    /// Which paths `impl-check`'s hook last named in full as left out of
+    /// its check, as a key over each path and its reason. A later round
+    /// that leaves out the same set gives only a count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_out_named: Option<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
