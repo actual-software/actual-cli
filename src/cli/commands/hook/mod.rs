@@ -153,6 +153,9 @@ pub struct Answer {
 pub struct Delivery<T> {
     pub reply: T,
     briefs: rules_brief::PendingBriefState,
+    // Serialize simultaneous starts through the successful write, not through
+    // the update or refresh that precedes it.
+    switch_warning: Option<(PathBuf, std::fs::File)>,
     #[cfg(feature = "telemetry")]
     notice: Option<crate::telemetry::notice::Pending>,
 }
@@ -167,17 +170,9 @@ impl<T> Delivery<T> {
         Self {
             reply,
             briefs,
+            switch_warning: None,
             #[cfg(feature = "telemetry")]
             notice: None,
-        }
-    }
-
-    /// A reply that shows the telemetry notice `notice`.
-    #[cfg(feature = "telemetry")]
-    pub(super) fn with_notice(reply: T, notice: Option<crate::telemetry::notice::Pending>) -> Self {
-        Self {
-            notice,
-            ..Self::new(reply)
         }
     }
 
@@ -185,6 +180,7 @@ impl<T> Delivery<T> {
         Delivery {
             reply: f(self.reply),
             briefs: self.briefs,
+            switch_warning: self.switch_warning,
             #[cfg(feature = "telemetry")]
             notice: self.notice,
         }
@@ -195,6 +191,12 @@ impl<T> Delivery<T> {
     pub fn deliver<E>(self, write: impl FnOnce(&T) -> Result<(), E>) -> Result<(), E> {
         write(&self.reply)?;
         self.briefs.commit();
+        if let Some((path, _lock)) = self.switch_warning {
+            context::write_private(&path, "true");
+            if let Some(dir) = path.parent() {
+                super::brief_ledger::prune_stale(dir);
+            }
+        }
         #[cfg(feature = "telemetry")]
         if let Some(notice) = self.notice {
             notice.record();

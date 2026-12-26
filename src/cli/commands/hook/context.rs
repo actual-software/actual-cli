@@ -452,7 +452,7 @@ fn state_file(name: &str, root: &Path) -> Option<PathBuf> {
 
 /// Write `text` to `file`, making its folders private to this user. A
 /// failure leaves the hook as it would be without the file.
-fn write_private(file: &Path, text: &str) {
+pub(super) fn write_private(file: &Path, text: &str) {
     let Some(dir) = file.parent() else { return };
     if std::fs::create_dir_all(dir).is_err() {
         return;

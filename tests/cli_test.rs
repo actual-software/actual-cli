@@ -6065,6 +6065,76 @@ fn test_neutral_hook_switched_off_is_not_a_failure() {
     );
 }
 
+#[test]
+fn test_switch_warnings_in_doctor_and_session_start() {
+    let home = tempfile::tempdir().unwrap();
+    let run = || {
+        let mut c = cmd();
+        c.current_dir(home.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home.path())
+            .env("ACTUAL_CONFIG_DIR", home.path().join("config"))
+            .env("ACTUAL_NO_TELEMETRY", "1")
+            .env("ACTUAL_NO_UPDATE_CHECK", "1")
+            .env("ACTUAL_ADR_REFRESH", "off")
+            .env("ACTUAL_UNATENDED", "hunter2-secret")
+            .env("ACTUAL_UNATENDD", "another-secret")
+            .env("ACTUAL_UNATEND", "more-secret")
+            .env("ACTUAL_RULES_BRIEF_LIMIT", "ten")
+            .env("ACTUAL_RULES_BRIEF_MIN_SCORE", "hunter2")
+            .env("ACTUAL_RULES_BRIEF_MAX_CHARS", "5.0");
+        c
+    };
+    let check = |text: &str| {
+        assert_eq!(
+            text.matches("Did you mean ACTUAL_UNATTENDED?").count(),
+            2,
+            "{text}"
+        );
+        assert!(!text.contains("hunter2") && !text.contains("-secret"));
+        assert!(text.contains("ACTUAL_RULES_BRIEF_LIMIT=ten") && text.contains("default"));
+        assert!(text.contains("ACTUAL_RULES_BRIEF_MIN_SCORE (value not shown)"));
+        assert!(!text.contains("ignored ACTUAL_RULES_BRIEF_MAX_CHARS"));
+    };
+    let doctor = run().arg("doctor").assert().success();
+    check(std::str::from_utf8(&doctor.get_output().stdout).unwrap());
+    for host in ["claude-code", "codex"] {
+        let start = || {
+            let mut c = run();
+            c.args(["hook", "session_start", "--host", host])
+                .env("ACTUAL_UNATTENDED", "ON")
+                .env("ACTUAL_GATE_RANK", "OFF")
+                .write_stdin(format!(r#"{{"session_id":"{host}","source":"compact"}}"#));
+            c
+        };
+        for (k, v) in [
+            ("ACTUAL_HOOKS", "off"),
+            ("ACTUAL_PLAN_GATE", "off"),
+            ("ACTUAL_CLI_SUBPROCESS", "1"),
+        ] {
+            start().env(k, v).assert().success().stdout("");
+        }
+        let mut first = start();
+        if host == "claude-code" {
+            first.env("CLAUDE_PLUGIN_OPTION_UNATTENDED", "true");
+        }
+        let output = first.assert().success();
+        let reply: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        let note = reply["systemMessage"].as_str().unwrap();
+        assert_eq!(reply["hookSpecificOutput"]["additionalContext"], note);
+        check(note);
+        let state = if host == "claude-code" { "on" } else { "off" };
+        assert!(note
+            .lines()
+            .any(|l| l.contains("ACTUAL_UNATTENDED=ON") && l.contains(&format!("stayed {state}"))));
+        assert!(note
+            .lines()
+            .any(|l| l.contains("ACTUAL_GATE_RANK=OFF") && l.contains("stayed on")));
+        start().assert().success().stdout("");
+    }
+}
+
 /// `actual doctor` never prints a token that `url.<base>.insteadOf` adds to
 /// a clean origin, as CI often configures (actual-plugin#237).
 #[test]

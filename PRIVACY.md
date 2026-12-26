@@ -1147,6 +1147,12 @@ only once its reply has been written. Showing it sends no telemetry event: it
 only tells you about telemetry, and an event about that would say nothing about
 how the CLI's ADR guidance works.
 
+Session-start setting warnings also send no telemetry. They tell you and your
+agent about possible typos by name only. For an ignored setting, they show
+only a short word or number-like value. To avoid repeating a warning, the CLI
+stores `true` under a hash of the session ID in `switch-warnings/` in its
+config directory. It removes records older than seven days when it writes one.
+
 ## How to opt out of telemetry
 
 One setting turns telemetry off:
