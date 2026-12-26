@@ -171,6 +171,7 @@ pub fn identity(token: &str) -> Result<Identity, ActualError> {
 
 /// The sign-in `token` gives from the cache alone, never asking Actual's API:
 /// `None` when the cache holds no usable identity for it, or holds a recent 401.
+#[cfg(feature = "telemetry")]
 pub fn cached_credentials(token: &str) -> Option<StoredCredentials> {
     let now = Utc::now();
     let entry = read_entry(token);

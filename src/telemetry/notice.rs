@@ -108,7 +108,6 @@ pub fn recorded() -> bool {
 /// The stamp of the sign-in telemetry would go out under now, from local files
 /// only: `None` signed out, for an endpoint other than Actual's API, or for an
 /// `ACTUAL_TOKEN` with no usable cached identity.
-#[cfg(feature = "telemetry")]
 fn current_stamp(config: &crate::config::types::Config) -> Option<String> {
     let endpoint = crate::telemetry::otlp::Outputs::resolve(config)?.endpoint?;
     if !crate::telemetry::sign_in::is_actual_api(&endpoint) {
@@ -121,11 +120,6 @@ fn current_stamp(config: &crate::config::types::Config) -> Option<String> {
             .flatten()?,
     };
     Some(crate::telemetry::sign_in::stamp(&creds))
-}
-
-#[cfg(not(feature = "telemetry"))]
-fn current_stamp(_config: &crate::config::types::Config) -> Option<String> {
-    None
 }
 
 /// What to show now: the notice when this install hasn't recorded the current
@@ -207,12 +201,7 @@ pub fn after_sign_in(creds: &crate::auth::store::StoredCredentials) -> Option<&'
     if !matches!(quiet_gate(), Gate::Send(_)) {
         return None;
     }
-    #[cfg(feature = "telemetry")]
-    {
-        record(0, Some(&crate::telemetry::sign_in::stamp(creds)));
-    }
-    #[cfg(not(feature = "telemetry"))]
-    let _ = creds;
+    record(0, Some(&crate::telemetry::sign_in::stamp(creds)));
     Some(SIGNED_IN)
 }
 
@@ -259,7 +248,6 @@ mod tests {
 
         /// Point telemetry at Actual's API, as a release build does, so a
         /// stored sign-in counts.
-        #[cfg(feature = "telemetry")]
         fn endpoint_is_actual(&mut self) {
             let endpoint = format!("{}/v1/logs", crate::api::resolve_api_url(None));
             self._guards
@@ -417,7 +405,6 @@ mod tests {
             .contains("secret"));
     }
 
-    #[cfg(feature = "telemetry")]
     #[test]
     fn test_a_new_sign_in_shows_the_sign_in_text_once() {
         let _lock = lock();
@@ -451,7 +438,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "telemetry")]
     #[test]
     fn test_an_actual_token_reads_only_its_cached_identity() {
         use sha2::{Digest, Sha256};

@@ -153,28 +153,27 @@ pub struct Answer {
 pub struct Delivery<T> {
     pub reply: T,
     briefs: rules_brief::PendingBriefState,
+    #[cfg(feature = "telemetry")]
     notice: Option<crate::telemetry::notice::Pending>,
 }
 
 impl<T> Delivery<T> {
     /// A reply that carries no brief.
     pub(crate) fn new(reply: T) -> Self {
-        Self {
-            reply,
-            briefs: rules_brief::PendingBriefState::default(),
-            notice: None,
-        }
+        Self::with_briefs(reply, rules_brief::PendingBriefState::default())
     }
 
     pub(super) fn with_briefs(reply: T, briefs: rules_brief::PendingBriefState) -> Self {
         Self {
             reply,
             briefs,
+            #[cfg(feature = "telemetry")]
             notice: None,
         }
     }
 
     /// A reply that shows the telemetry notice `notice`.
+    #[cfg(feature = "telemetry")]
     pub(super) fn with_notice(reply: T, notice: Option<crate::telemetry::notice::Pending>) -> Self {
         Self {
             notice,
@@ -186,6 +185,7 @@ impl<T> Delivery<T> {
         Delivery {
             reply: f(self.reply),
             briefs: self.briefs,
+            #[cfg(feature = "telemetry")]
             notice: self.notice,
         }
     }
@@ -195,6 +195,7 @@ impl<T> Delivery<T> {
     pub fn deliver<E>(self, write: impl FnOnce(&T) -> Result<(), E>) -> Result<(), E> {
         write(&self.reply)?;
         self.briefs.commit();
+        #[cfg(feature = "telemetry")]
         if let Some(notice) = self.notice {
             notice.record();
         }

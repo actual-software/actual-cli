@@ -46,7 +46,10 @@ pub(super) fn reply(
         return brief(ctx, raw, &envelope, read);
     }
     let reply = match kind {
+        #[cfg(feature = "telemetry")]
         HookKind::SessionStart => return session_start_with_notice(ctx, raw, &envelope),
+        #[cfg(not(feature = "telemetry"))]
+        HookKind::SessionStart => session_start(ctx, raw, &envelope),
         HookKind::TurnStart => turn_start(ctx, raw),
         HookKind::BeforeTool => match tool {
             "ExitPlanMode" if !codex => plan_gate(ctx, raw, override_command),
@@ -185,6 +188,7 @@ fn context_reply(event: &str, context: &str) -> String {
 /// session someone watches: on `startup`, for the plugin (not the neutral
 /// form), and outside print mode. The notice is recorded once the reply is
 /// written, so one that never arrives is shown again next time.
+#[cfg(feature = "telemetry")]
 fn session_start_with_notice(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<Delivery<String>> {
     let reply = session_start(ctx, raw, envelope);
     let due = !ctx.hooks_off()
