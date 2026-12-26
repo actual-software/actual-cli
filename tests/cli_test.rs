@@ -3026,6 +3026,78 @@ fn test_impl_check_json_reports_an_unreadable_diff() {
     run(&["--json", "--selection-only"]).code(1);
 }
 
+/// A rules folder that can't be read is a check that couldn't run, in both
+/// commands: exit 6, and `--json`, the panel and `--report` each give the
+/// folder and the system's error. `--selection-only` never judges, so it keeps
+/// the plain error's exit 5. A file in the folder's place fails the same way
+/// for every user, root included, which removed permissions don't.
+#[test]
+fn test_checks_report_an_unreadable_rules_folder() {
+    let repo = tempfile::tempdir().unwrap();
+    let config_dir = tempfile::tempdir().unwrap();
+    let rules = repo.path().join(".actual").join("rules");
+    std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
+    std::fs::write(&rules, "not a folder").unwrap();
+    let diff = repo.path().join("change.diff");
+    std::fs::write(&diff, "diff --git a/a.rs b/a.rs\n+fn a() {}\n").unwrap();
+    let report = repo.path().join("report.md");
+    let failure = "Failed to read rules directory";
+    let impl_check = [
+        "impl-check",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "--diff-file",
+        diff.to_str().unwrap(),
+    ];
+    let plan_check = [
+        "plan-check",
+        "--repo",
+        repo.path().to_str().unwrap(),
+        "Add a function to a.rs",
+    ];
+    let run = |command: &[&str], extra: &[&str], code: i32| {
+        let args = [command, extra].concat();
+        let output = actual_in(repo.path(), config_dir.path(), &args)
+            .assert()
+            .code(code)
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(output).unwrap()
+    };
+
+    for command in [&impl_check[..], &plan_check[..]] {
+        let json = run(command, &["--json"], 6);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["status"], "not_checked", "{value}");
+        assert_eq!(value["reason"], "rules_unreadable", "{value}");
+        assert_eq!(value["documents_selected"], 0, "{value}");
+        let detail = value["detail"].as_str().unwrap();
+        assert!(detail.starts_with(failure), "{detail}");
+        assert!(detail.contains(rules.to_str().unwrap()), "{detail}");
+
+        // The error at the end of the message isn't cut off to fit the panel.
+        // It wraps where the folder's length puts it, so the lines are joined.
+        let panel = run(command, &[], 6).replace('│', " ");
+        let panel = panel.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            panel.contains(&format!("Could not check: {failure}")),
+            "{panel}"
+        );
+        assert!(panel.contains("os error"), "{panel}");
+
+        run(command, &["--selection-only"], 5);
+    }
+
+    run(&impl_check, &["--report", report.to_str().unwrap()], 6);
+    let markdown = std::fs::read_to_string(&report).unwrap();
+    assert!(
+        markdown.contains("The change wasn't checked."),
+        "{markdown}"
+    );
+    assert!(markdown.contains(failure), "{markdown}");
+}
+
 /// `--report` writes the check's result as Markdown beside the panel or
 /// `--json`, on every way a direct run ends, and never changes the exit code:
 /// here a check with no runner (exit 6) and a diff that isn't readable (exit

@@ -2010,8 +2010,9 @@ pub struct RulesEvalArgs {
 /// Two callers, two shapes. A human runs this directly: the plan is a
 /// positional argument, a `--plan-file`, or stdin, and the result is a panel
 /// or `--json`: exit 1 for a `conflicting` verdict (a real rule violation),
-/// 6 for a check that couldn't run (no runner, or the judge call failed), and
-/// 0 otherwise, `requires_decision` and a plan no rule applies to included.
+/// 6 for a check that couldn't run (the rules folder couldn't be read, no
+/// runner, or the judge call failed), and 0 otherwise, `requires_decision` and
+/// a plan no rule applies to included.
 /// `--strict` also exits 6 when no rule applies or only some were judged. `hooks/plan-gate.sh` runs it with
 /// `--claude-hook`: the plan comes from a Claude Code `PreToolUse` hook
 /// envelope on stdin instead, and the result is the hook's own JSON contract
@@ -2026,10 +2027,10 @@ pub struct RulesEvalArgs {
 #[command(
     after_help = "Exit codes: 0 when checked with no conflict (conforming or \
 requires_decision), and when no rule applies. 1 when a rule conflicts. 6 when the check \
-couldn't run: no runner was available or the judge call failed. With --strict, also 6 \
-when no rule applies or only some of the rules that apply were judged. 5 when the check \
-would have exited 0 but its report couldn't be written, or the plan file couldn't be \
-read; a report that can't be written never changes a 1 or a 6. --json's `reason` says \
+couldn't run: the rules folder couldn't be read, no runner was available or the judge call \
+failed. With --strict, also 6 when no rule applies or only some of the rules that apply were \
+judged. 5 when the check would have exited 0 but its report couldn't be written, or the plan \
+file couldn't be read; a report that can't be written never changes a 1 or a 6. --json's `reason` says \
 why nothing was judged."
 )]
 pub struct PlanCheckArgs {
@@ -2212,8 +2213,9 @@ closes; otherwise it's your uncommitted changes. When stdin is a pipe, add `< /d
 check your uncommitted changes.\n\n\
 Exit codes: 0 when checked with no conflict (conforming or \
 requires_decision), and when no rule applies or the diff is empty. 1 when a rule \
-conflicts. 6 when the check couldn't run: no runner was available, the judge call failed, \
-every changed path was left out, or the diff wasn't a readable git diff. With --strict, also 6 when \
+conflicts. 6 when the check couldn't run: the rules folder couldn't be read, no runner was \
+available, the judge call failed, every changed path was left out, or the diff wasn't a \
+readable git diff. With --strict, also 6 when \
 no rule applies, the diff is empty, or only some of the rules that apply were judged. \
 5 when the check would have exited 0 but its report couldn't be written, or the diff file \
 couldn't be read; a report that can't be written never changes a 1 or a 6. --json's \

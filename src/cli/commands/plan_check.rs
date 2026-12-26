@@ -1421,26 +1421,6 @@ mod tests {
         );
     }
 
-    /// Direct mode's counterpart to
-    /// `test_exec_hook_with_reports_a_rules_directory_load_failure`: a
-    /// caller at a real terminal needs this surfaced as a real `Err`, not
-    /// fail-open silence — see `run_pipeline`'s own doc comment on when it
-    /// returns `Err` at all.
-    #[test]
-    fn test_exec_direct_errors_when_the_rules_directory_cannot_be_read() {
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let home = tempdir().unwrap();
-        let _guards = isolated_config(&home);
-        let root = tempdir().unwrap();
-        let not_a_dir = root.path().join("rules-dir-is-a-file");
-        std::fs::write(&not_a_dir, "not a directory").unwrap();
-
-        let mut args = base_args();
-        args.plan = vec!["a plan".to_string()];
-        args.rules_dir = Some(not_a_dir);
-        assert!(exec(&args).is_err());
-    }
-
     // ── exec_hook_with: every notice/deny branch, without touching stdin ────
 
     #[test]
