@@ -178,9 +178,10 @@ const GATE_HOOK_TIMEOUT: Duration = Duration::from_secs(200);
 /// first.
 pub const CHECK_TIMEOUT_SECS: u64 = CHECK_BUDGET.as_secs();
 
-/// The reasoning-effort level the judge call runs at, on backends that
-/// support one (currently `claude-cli`, via [`InvocationOptions::effort`]
-/// (crate::runner::options::InvocationOptions::effort)).
+/// The reasoning-effort level the judge call runs at by default, on the
+/// backends that take one (`claude-cli` as `--effort`, `codex-cli` as
+/// `model_reasoning_effort`). `ACTUAL_JUDGE_EFFORT` overrides it; the caller
+/// resolves that and passes the level to [`check`].
 ///
 /// The judge is a bounded classification task — the prompt already spells
 /// out exactly what each verdict means for
@@ -195,7 +196,7 @@ pub const CHECK_TIMEOUT_SECS: u64 = CHECK_BUDGET.as_secs();
 /// same complete, correctly-reasoned 60-verdict answer (including correctly
 /// classifying a deliberate rule deviation as `requires_decision`) in under
 /// half that time, at roughly half the cost.
-const JUDGE_EFFORT: &str = "low";
+pub(crate) const JUDGE_EFFORT: &str = "low";
 
 /// The most rules one judge call reads; a longer list is split into calls of
 /// near-equal size, sent concurrently.
@@ -765,13 +766,15 @@ pub async fn check<R: StructuredRunner>(
     rules: &[RuleForJudging],
     model_override: Option<&str>,
     max_budget_usd: Option<f64>,
+    effort: Option<&'static str>,
 ) -> Result<Vec<CheckedRule>, ActualError> {
     let jobs = plan_calls(kind, text, rules);
     // Unordered: a call that stalls toward its retry must not hold back the
     // queue behind it. Each answer carries its call's index, and its
     // positions put the verdicts back in the order of `rules`.
     let calls = jobs.iter().enumerate().map(|(index, job)| async move {
-        let answer = judge_retrying(runner, kind, job, model_override, max_budget_usd).await;
+        let answer =
+            judge_retrying(runner, kind, job, model_override, max_budget_usd, effort).await;
         (index, answer)
     });
     let mut answers = tokio::time::timeout(
@@ -1023,10 +1026,11 @@ async fn judge_retrying<R: StructuredRunner>(
     call: &Call,
     model_override: Option<&str>,
     max_budget_usd: Option<f64>,
+    effort: Option<&'static str>,
 ) -> Result<Vec<CheckedRule>, ActualError> {
     let first = tokio::time::timeout(
         FIRST_CALL_BUDGET,
-        judge_chunk(runner, kind, call, model_override, max_budget_usd),
+        judge_chunk(runner, kind, call, model_override, max_budget_usd, effort),
     )
     .await;
     match first {
@@ -1038,7 +1042,7 @@ async fn judge_retrying<R: StructuredRunner>(
             FIRST_CALL_BUDGET.as_secs()
         ),
     }
-    judge_chunk(runner, kind, call, model_override, max_budget_usd).await
+    judge_chunk(runner, kind, call, model_override, max_budget_usd, effort).await
 }
 
 /// Whether a failed judge call might succeed if made again: a model that
@@ -1067,6 +1071,7 @@ async fn judge_chunk<R: StructuredRunner>(
     call: &Call,
     model_override: Option<&str>,
     max_budget_usd: Option<f64>,
+    effort: Option<&'static str>,
 ) -> Result<Vec<CheckedRule>, ActualError> {
     let rules = &call.rules;
     let prompt = build_prompt(kind, &call.text, rules, call.note.as_deref());
@@ -1077,7 +1082,7 @@ async fn judge_chunk<R: StructuredRunner>(
             model_override,
             max_budget_usd,
             Tuning {
-                effort: Some(JUDGE_EFFORT),
+                effort,
                 ..Tuning::default()
             },
         )
@@ -1786,9 +1791,17 @@ mod tests {
         };
         let rules = many_rules(45);
         let started = tokio::time::Instant::now();
-        let verdicts = check(&runner, ArtifactKind::Diff, "diff", &rules, None, None)
-            .await
-            .unwrap();
+        let verdicts = check(
+            &runner,
+            ArtifactKind::Diff,
+            "diff",
+            &rules,
+            None,
+            None,
+            Some(JUDGE_EFFORT),
+        )
+        .await
+        .unwrap();
         assert_eq!(started.elapsed(), Duration::from_secs(10));
         assert_eq!(*runner.calls.lock().unwrap(), vec![9; 5]);
         let ids: Vec<&str> = verdicts.iter().map(|v| v.rule_id.as_str()).collect();
@@ -2014,9 +2027,17 @@ mod tests {
         let judge = |diff: String| {
             let rules = rules.clone();
             async move {
-                check(&MarkerRunner, ArtifactKind::Diff, &diff, &rules, None, None)
-                    .await
-                    .unwrap()
+                check(
+                    &MarkerRunner,
+                    ArtifactKind::Diff,
+                    &diff,
+                    &rules,
+                    None,
+                    None,
+                    Some(JUDGE_EFFORT),
+                )
+                .await
+                .unwrap()
             }
         };
         let diff = format!(
@@ -2097,9 +2118,17 @@ mod tests {
             stalled: std::sync::atomic::AtomicBool::new(false),
         };
         let started = tokio::time::Instant::now();
-        let verdicts = check(&runner, ArtifactKind::Diff, &diff, &rules, None, None)
-            .await
-            .unwrap();
+        let verdicts = check(
+            &runner,
+            ArtifactKind::Diff,
+            &diff,
+            &rules,
+            None,
+            None,
+            Some(JUDGE_EFFORT),
+        )
+        .await
+        .unwrap();
         assert!(started.elapsed() < CHECK_BUDGET, "{:?}", started.elapsed());
         assert_eq!(verdicts.len(), rules.len());
         assert_eq!(runner.inner.calls.load(SeqCst), expected);
@@ -2241,9 +2270,17 @@ mod tests {
                 rules.push(scoped(&format!("s{g}"), &format!("R-{g}-{i:02}"), &[&path]));
             }
         }
-        let verdicts = check(&runner, ArtifactKind::Diff, &diff, &rules, None, None)
-            .await
-            .unwrap();
+        let verdicts = check(
+            &runner,
+            ArtifactKind::Diff,
+            &diff,
+            &rules,
+            None,
+            None,
+            Some(JUDGE_EFFORT),
+        )
+        .await
+        .unwrap();
         assert_eq!(runner.calls.load(SeqCst), 6 * 40usize.div_ceil(JUDGE_CHUNK));
         assert!(runner.peak.load(SeqCst) <= JUDGE_CONCURRENCY);
         let ids: Vec<&str> = verdicts.iter().map(|v| v.rule_id.as_str()).collect();
@@ -2260,9 +2297,17 @@ mod tests {
         let runner = PeakRunner::new(Duration::from_secs(10));
         let rules = many_rules(420);
         let started = tokio::time::Instant::now();
-        let verdicts = check(&runner, ArtifactKind::Diff, "diff", &rules, None, None)
-            .await
-            .unwrap();
+        let verdicts = check(
+            &runner,
+            ArtifactKind::Diff,
+            "diff",
+            &rules,
+            None,
+            None,
+            Some(JUDGE_EFFORT),
+        )
+        .await
+        .unwrap();
         assert_eq!(runner.calls.load(SeqCst), 42);
         assert_eq!(runner.peak.load(SeqCst), JUDGE_CONCURRENCY);
         let waves = 42usize.div_ceil(JUDGE_CONCURRENCY) as u64;
@@ -2287,6 +2332,7 @@ mod tests {
             &many_rules(120),
             None,
             None,
+            Some(JUDGE_EFFORT),
         )
         .await
         .unwrap();
@@ -2309,6 +2355,7 @@ mod tests {
             &many_rules(120),
             None,
             None,
+            Some(JUDGE_EFFORT),
         )
         .await
         .unwrap_err();
@@ -2332,6 +2379,7 @@ mod tests {
             &many_rules(45),
             None,
             None,
+            Some(JUDGE_EFFORT),
         )
         .await
         .unwrap_err();
@@ -2357,6 +2405,7 @@ mod tests {
             &many_rules(45),
             None,
             None,
+            Some(JUDGE_EFFORT),
         )
         .await
         .unwrap();
@@ -2383,6 +2432,7 @@ mod tests {
             &many_rules(45),
             None,
             None,
+            Some(JUDGE_EFFORT),
         )
         .await
         .unwrap();
@@ -2436,6 +2486,7 @@ mod tests {
                 &many_rules(10),
                 None,
                 None,
+                Some(JUDGE_EFFORT),
             )
             .await
             .unwrap_err();
@@ -2464,6 +2515,7 @@ mod tests {
             &many_rules(45),
             None,
             None,
+            Some(JUDGE_EFFORT),
         )
         .await
         .unwrap_err();
@@ -2497,7 +2549,7 @@ mod tests {
     }
 
     /// A runner that records the `effort` it was called with, so
-    /// [`test_check_requests_low_effort`] can assert on it directly rather
+    /// [`test_check_requests_the_effort_it_was_given`] can assert on it directly rather
     /// than only on the (identical either way) verdicts.
     struct EffortCapturingRunner {
         response: serde_json::Value,
@@ -2518,12 +2570,11 @@ mod tests {
         }
     }
 
-    /// The exact behavior this module's review closed: the judge call must
-    /// request [`JUDGE_EFFORT`], not the backend's own default -- a real
-    /// judge call measured over 90 seconds of extended-thinking tokens alone
-    /// under the default, for a 60-rule batch, before this override existed.
+    /// The judge asks for the effort it was given, not the backend's own
+    /// default: a real judge call measured over 90 seconds of
+    /// extended-thinking tokens alone under the default, for a 60-rule batch.
     #[tokio::test]
-    async fn test_check_requests_low_effort() {
+    async fn test_check_requests_the_effort_it_was_given() {
         let runner = EffortCapturingRunner {
             response: verdicts_value(serde_json::json!([
                 {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "not_applicable", "span": "", "reason": "ok"},
@@ -2531,12 +2582,20 @@ mod tests {
             ])),
             seen_effort: std::sync::Mutex::new(None),
         };
-        check(&runner, ArtifactKind::Plan, "a plan", &rules(), None, None)
-            .await
-            .unwrap();
+        check(
+            &runner,
+            ArtifactKind::Plan,
+            "a plan",
+            &rules(),
+            None,
+            None,
+            Some("medium"),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             *runner.seen_effort.lock().unwrap(),
-            Some(Some(JUDGE_EFFORT.to_string()))
+            Some(Some("medium".to_string()))
         );
     }
 
@@ -2548,9 +2607,17 @@ mod tests {
                 {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": "not_applicable", "span": "", "reason": "ok"},
             ])),
         };
-        let verdicts = check(&runner, ArtifactKind::Plan, "a plan", &rules(), None, None)
-            .await
-            .unwrap();
+        let verdicts = check(
+            &runner,
+            ArtifactKind::Plan,
+            "a plan",
+            &rules(),
+            None,
+            None,
+            Some(JUDGE_EFFORT),
+        )
+        .await
+        .unwrap();
         assert_eq!(verdicts.len(), 2);
         assert!(verdicts.iter().all(|v| v.verdict == Verdict::NotApplicable));
     }
@@ -2560,9 +2627,17 @@ mod tests {
         let runner = FakeRunner {
             response: serde_json::json!({ "nonsense": true }),
         };
-        let err = check(&runner, ArtifactKind::Plan, "a plan", &rules(), None, None)
-            .await
-            .unwrap_err();
+        let err = check(
+            &runner,
+            ArtifactKind::Plan,
+            "a plan",
+            &rules(),
+            None,
+            None,
+            Some(JUDGE_EFFORT),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, ActualError::RuleCheckInvalid(_)));
     }
 
@@ -2597,6 +2672,7 @@ mod tests {
             &rules(),
             None,
             None,
+            Some(JUDGE_EFFORT),
         )
         .await
         .unwrap_err();

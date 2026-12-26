@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::adr_report;
+use super::check_engine::{bad_judge_effort, judge_effort_levels, JUDGE_EFFORT_ENV};
 use super::governance_session::{self, Location, LoopState, OverrideReasonCode};
 use super::hook_host::HookHost;
 use crate::cli::args::RunnerChoice;
@@ -611,6 +612,9 @@ pub(super) enum NotChecked {
     RateLimited {
         resets: Option<String>,
     },
+    /// `ACTUAL_JUDGE_EFFORT` holds a value that isn't a level, so the judge
+    /// wasn't called. Holds the value, as the reason quotes it.
+    BadSetting(String),
     Failed,
 }
 
@@ -619,7 +623,14 @@ impl NotChecked {
     pub(super) fn of_failure(reason: &str) -> Self {
         let timed_out = crate::error::ActualError::RunnerTimeout { seconds: 0 }.to_string();
         let prefix = timed_out.split(" after").next().unwrap_or(&timed_out);
-        if reason.starts_with(prefix) {
+        // First: the reason echoes the value, which could name a rate limit.
+        if let Some((value, _)) = reason
+            .strip_prefix(JUDGE_EFFORT_ENV)
+            .and_then(|rest| rest.strip_prefix(" is \""))
+            .and_then(|rest| rest.rsplit_once("\", which isn't a level"))
+        {
+            NotChecked::BadSetting(value.to_string())
+        } else if reason.starts_with(prefix) {
             NotChecked::TimedOut
         } else if let Some(message) = rate_limit_message(reason) {
             NotChecked::RateLimited {
@@ -688,6 +699,13 @@ pub(super) fn not_checked(kind: ArtifactKind, host: HookHost, cause: &NotChecked
                     "Checks work again once the limit resets. To check sooner, choose another runner with {choose}."
                 ),
             },
+        ),
+        NotChecked::BadSetting(value) => (
+            bad_judge_effort(value),
+            format!(
+                "Set it to {}, or unset it, in the shell that starts {agent}, then restart {agent}.",
+                judge_effort_levels()
+            ),
         ),
         NotChecked::Failed => (
             "the check didn't finish".to_string(),
@@ -1195,6 +1213,20 @@ mod tests {
             "your runner has hit its usage limit for now. Nothing was blocked. Checks work again once the limit resets. To check sooner, choose another runner with `actual config set runner <name>` (`actual runners` lists them)."
         ), "{limited}");
         assert!(!limited.contains("Send another message"));
+        // A bad ACTUAL_JUDGE_EFFORT quotes the value, lists every level and
+        // says to restart the agent, which is what picks up a changed
+        // variable, even when the value reads like a rate limit.
+        let reason =
+            super::super::check_engine::judge_effort_setting(Some("rate limit")).unwrap_err();
+        let cause = NotChecked::of_failure(&reason);
+        assert_eq!(cause, NotChecked::BadSetting("rate limit".into()));
+        let dotted =
+            super::super::check_engine::judge_effort_setting(Some("e.g. high")).unwrap_err();
+        assert!(text(HookHost::Claude, NotChecked::of_failure(&dotted))
+            .contains("ACTUAL_JUDGE_EFFORT is \"e.g. high\", which isn't"));
+        assert!(text(HookHost::Codex, cause).ends_with(
+            "ACTUAL_JUDGE_EFFORT is \"rate limit\", which isn't a level checks can use. Nothing was blocked. Set it to low, medium, high, xhigh or max, or unset it, in the shell that starts Codex, then restart Codex."
+        ));
         assert!(
             not_checked(ArtifactKind::Plan, HookHost::Claude, &NotChecked::Failed).starts_with(
                 "Actual couldn't check this plan against your ADRs: the check didn't finish."

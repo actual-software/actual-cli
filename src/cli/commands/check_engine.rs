@@ -289,8 +289,9 @@ pub(super) fn run_pipeline(
 }
 
 /// [`run_pipeline`], with the account of what selection kept and dropped on
-/// the way to the judge. The account is `None` only when a rank found no
-/// runner, which stops the round before anything is selected.
+/// the way to the judge. The account is `None` when a rank found no runner,
+/// or `ACTUAL_JUDGE_EFFORT` isn't a level, which stop the round before
+/// anything is selected.
 pub(super) fn run_pipeline_filtered(
     plan_text: &str,
     root: &Path,
@@ -300,6 +301,18 @@ pub(super) fn run_pipeline_filtered(
     use_rank: bool,
     session: &GovernanceSession,
 ) -> Result<(Outcome, Option<FilterTally>), ActualError> {
+    let asked_effort = match judge_effort_setting(std::env::var(JUDGE_EFFORT_ENV).ok().as_deref()) {
+        Ok(asked) => asked,
+        Err(reason) => {
+            return Ok((
+                Outcome::CheckFailed {
+                    documents_selected: 0,
+                    reason,
+                },
+                None,
+            ))
+        }
+    };
     let Prepared {
         selection,
         gathered,
@@ -360,6 +373,7 @@ pub(super) fn run_pipeline_filtered(
             ))
         }
     };
+    let effort = judge_effort(asked_effort, &resolved_runner.choice);
     let label = resolved_runner.label();
     let terminal_runner = (knobs.default_runners == rules_rank::CODEX_DEFAULT_RUNNERS)
         .then(|| {
@@ -376,6 +390,7 @@ pub(super) fn run_pipeline_filtered(
         &gathered.rules,
         resolved_runner.model.as_deref(),
         resolved_runner.max_budget_usd,
+        effort,
     ));
     tracing::info!(
         "judge: {} rules in {} calls, {:.1} s, {}",
@@ -1247,6 +1262,59 @@ pub(super) fn direct_exit(outcome: &Outcome, strict: bool) -> Result<(), ActualE
     } else {
         Ok(())
     }
+}
+
+/// The environment variable that overrides the judge's reasoning effort.
+pub(super) const JUDGE_EFFORT_ENV: &str = "ACTUAL_JUDGE_EFFORT";
+
+/// The levels [`JUDGE_EFFORT_ENV`] accepts: the ones both `claude --effort`
+/// and Codex's `model_reasoning_effort` name. A model may not offer every one.
+pub(super) const JUDGE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// The level [`JUDGE_EFFORT_ENV`] asks for: `None` when it is unset or empty,
+/// so the default applies. A value that isn't a level is refused with a reason
+/// that starts with the variable's name, which
+/// [`conflict_copy::NotChecked::of_failure`] reads. Read before anything calls
+/// a model, so a typo costs no rank call.
+pub(super) fn judge_effort_setting(raw: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let wanted = value.to_ascii_lowercase();
+    JUDGE_EFFORTS
+        .iter()
+        .find(|level| **level == wanted)
+        .map(|level| Some(*level))
+        .ok_or_else(|| {
+            format!(
+                "{}. Set it to {}, or unset it.",
+                bad_judge_effort(value),
+                judge_effort_levels()
+            )
+        })
+}
+
+/// What's wrong with `value` as a judge effort, as one sentence without its
+/// full stop. Starts with [`JUDGE_EFFORT_ENV`].
+pub(super) fn bad_judge_effort(value: &str) -> String {
+    format!(
+        "{JUDGE_EFFORT_ENV} is \"{}\", which isn't a level checks can use",
+        conflict_copy::display(value, 40)
+    )
+}
+
+/// [`JUDGE_EFFORTS`] as a person reads them: "low, medium, high, xhigh or max".
+pub(super) fn judge_effort_levels() -> String {
+    let (last, rest) = JUDGE_EFFORTS.split_last().expect("levels");
+    format!("{} or {last}", rest.join(", "))
+}
+
+/// The effort the judge runs at on `runner`: the level asked for, or
+/// [`check::JUDGE_EFFORT`], on the two runners that take one; `None` on the
+/// others, which have no effort setting.
+fn judge_effort(asked: Option<&'static str>, runner: &RunnerChoice) -> Option<&'static str> {
+    matches!(runner, RunnerChoice::ClaudeCli | RunnerChoice::CodexCli)
+        .then(|| asked.unwrap_or(check::JUDGE_EFFORT))
 }
 
 /// A direct run's `--json` report, which each command prints with fields of
@@ -5704,6 +5772,34 @@ pub(crate) mod tests {
         assert!(panel.contains("sign with RS256."));
         assert!(panel.contains("DECISION"));
         assert!(panel.contains("R-A-003"));
+    }
+
+    /// The judge's effort: `low` unless `ACTUAL_JUDGE_EFFORT` names a level,
+    /// on the two runners that take one, and nothing on the others. A value
+    /// that isn't a level is refused, quoting it.
+    #[test]
+    fn test_judge_effort() {
+        assert_eq!(judge_effort_setting(None), Ok(None));
+        assert_eq!(judge_effort_setting(Some(" ")), Ok(None));
+        assert_eq!(judge_effort_setting(Some(" Medium ")), Ok(Some("medium")));
+        assert_eq!(judge_effort_setting(Some("xhigh")), Ok(Some("xhigh")));
+        for bad in ["fast", "minimal", "low --model x"] {
+            let reason = judge_effort_setting(Some(bad)).unwrap_err();
+            assert_eq!(
+                reason,
+                format!("ACTUAL_JUDGE_EFFORT is \"{bad}\", which isn't a level checks can use. Set it to low, medium, high, xhigh or max, or unset it.")
+            );
+        }
+        let (claude, codex) = (RunnerChoice::ClaudeCli, RunnerChoice::CodexCli);
+        assert_eq!(judge_effort(None, &claude), Some("low"));
+        assert_eq!(judge_effort(Some("max"), &codex), Some("max"));
+        for other in [
+            RunnerChoice::AnthropicApi,
+            RunnerChoice::OpenAiApi,
+            RunnerChoice::CursorCli,
+        ] {
+            assert_eq!(judge_effort(Some("high"), &other), None);
+        }
     }
 
     #[test]
