@@ -6193,6 +6193,70 @@ fn test_doctor_hides_a_token_insteadof_adds_to_origin() {
     assert!(!text.contains("ghp_CI999") && !text.contains("x-access-token"));
 }
 
+#[test]
+fn test_hook_subfolder_uses_the_nearest_committed_rules_or_marker() {
+    let repo = governed_repo();
+    let root = repo.path().canonicalize().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let package = root.join("my package");
+    let start = package.join("src");
+    let rules = package.join(".actual/rules");
+    std::fs::create_dir_all(&start).unwrap();
+    std::fs::create_dir_all(&rules).unwrap();
+    run_git(&root, &["init", "-q"]);
+    run_git(&root, &["add", "-f", ".actual"]);
+    run_git(&root, &["commit", "-qm", "root rules"]);
+    let session = |host: &str, home: &std::path::Path| {
+        let result = actual_in(
+            &start,
+            config.path(),
+            &["hook", "session_start", "--host", host],
+        )
+        .env("CLAUDE_PROJECT_DIR", &start)
+        .env("HOME", home)
+        .env("ACTUAL_ADR_REFRESH", "off")
+        .env_remove("ACTUAL_RULES_DIR")
+        .write_stdin(r#"{"source":"fork"}"#)
+        .assert()
+        .success();
+        let out = &result.get_output().stdout;
+        if out.is_empty() {
+            return String::new();
+        }
+        let reply: serde_json::Value = serde_json::from_slice(out).unwrap();
+        let note = reply["systemMessage"].as_str().unwrap();
+        assert!(!note.is_empty());
+        assert_eq!(
+            reply["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .matches(note)
+                .count(),
+            1
+        );
+        note.to_owned()
+    };
+    std::fs::write(rules.join("mine.MD"), "# Local").unwrap();
+    std::fs::write(rules.join(".ungoverned"), "").unwrap();
+    run_git(&package, &["add", "-f", ".actual/rules/.ungoverned"]);
+    for host in ["claude-code", "codex"] {
+        assert!(session(host, config.path()).ends_with(&format!("in {}.", root.display())));
+        assert!(session(host, &root).is_empty());
+    }
+    run_git(&root, &["commit", "-qm", "opt out"]);
+    assert!(
+        session("codex", config.path()).contains(&rules.join(".ungoverned").display().to_string())
+    );
+    run_git(&package, &["add", "-f", ".actual/rules/mine.MD"]);
+    run_git(
+        &root,
+        &["commit", "-qm", "package rules win over the marker"],
+    );
+    assert!(session("claude-code", config.path()).ends_with(&format!("in {}.", package.display())));
+    run_git(&start, &["init", "-q"]);
+    assert!(session("codex", config.path()).is_empty());
+}
+
 /// The plugin's session start shows the telemetry notice once, as the
 /// person's `systemMessage` on a `startup`, and records it only after the
 /// reply is written: not on a resume, not in print mode, not with telemetry

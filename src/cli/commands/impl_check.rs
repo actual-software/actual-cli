@@ -1268,7 +1268,7 @@ pub(crate) const SCRATCH_OBJECTS: &str = "ACTUAL_GIT_OBJECT_DIRECTORY";
 /// are cleared. A git hook exports `GIT_DIR` and `GIT_INDEX_FILE` for the
 /// repository it runs in, and inherited, they would make a call in a nested
 /// repository answer for the outer one.
-fn git_command(root: &Path, index: Option<&Path>) -> std::process::Command {
+pub(super) fn git_command(root: &Path, index: Option<&Path>) -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
     cmd.args(["--no-pager", "-c", "color.ui=never"])
         .current_dir(root)

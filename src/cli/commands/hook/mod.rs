@@ -284,15 +284,16 @@ pub fn answer(kind: HookKind, event: &Event) -> Delivery<Answer> {
         (HookKind::BeforeTool, Some(ToolKind::Edit))
         | (HookKind::AfterTool, Some(ToolKind::Read)) => {
             let var = context::env_then_config();
-            let ctx =
+            let mut ctx =
                 context::Ctx::new(crate::cli::args::HookHostName::ClaudeCode, &var, cwd(event));
+            ctx.neutral = true;
             if ctx.hooks_off() {
                 return Delivery::new(switched_off());
             }
             if ctx.brief_off(kind == HookKind::AfterTool) {
                 return Delivery::new(Answer::proceed(None));
             }
-            return brief(event).map(Answer::proceed);
+            return brief(event, &ctx).map(Answer::proceed);
         }
         (HookKind::BeforeTool | HookKind::PermissionRequest, Some(ToolKind::Plan)) => {
             let Some(plan) = event.plan.as_deref().filter(|plan| !plan.trim().is_empty()) else {
@@ -428,9 +429,9 @@ fn cwd(event: &Event) -> PathBuf {
         .unwrap_or_else(super::sync::resolve_cwd)
 }
 /// The rules governing each file, as one context, or `None` when none do.
-fn brief(event: &Event) -> Delivery<Option<String>> {
-    let cwd = cwd(event);
-    let root = super::impl_check::checkout_root(&cwd);
+fn brief(event: &Event, ctx: &context::Ctx) -> Delivery<Option<String>> {
+    let root = ctx.repo_root();
+    let dir = ctx.rules_dir(&root);
     let mut pending = rules_brief::PendingBriefState::default();
     let briefs: Vec<String> = event
         .files
@@ -439,9 +440,7 @@ fn brief(event: &Event) -> Delivery<Option<String>> {
         .filter_map(|file| {
             rules_brief::brief_file(
                 &root,
-                std::env::var_os("ACTUAL_RULES_DIR")
-                    .filter(|dir| !dir.is_empty())
-                    .map(PathBuf::from),
+                Some(dir.clone()),
                 file,
                 event.session_id.as_deref(),
                 event.agent_id.as_deref(),
