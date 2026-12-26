@@ -1671,7 +1671,7 @@ pub(super) fn send_hook_governance_events(
 /// 0.167.0), so an agent in Codex is refused the same way, and so is one in
 /// Amp, whose shell tool sets `AMP_CURRENT_THREAD_ID`, and in Cursor, whose
 /// agent sets `CURSOR_AGENT`.
-fn running_under_agent_host() -> bool {
+pub(crate) fn running_under_agent_host() -> bool {
     use crate::cli::commands::hook_host::{
         AMP_SHELL_MARKERS, CLAUDE_CODE_MARKERS, CODEX_SHELL_MARKERS, CURSOR_AGENT_MARKERS,
     };
@@ -9991,6 +9991,7 @@ pub(crate) mod tests {
         let _guards = isolated_config(&home);
         let _tel_on = EnvGuard::remove("ACTUAL_NO_TELEMETRY");
         std::fs::write(home.path().join("config.yaml"), config).unwrap();
+        crate::testutil::notice_recorded(home.path());
         let repo = seed(&[("doc.md", OAUTH_DOC)]);
 
         let events = with_captured_plan_governance_events(|| {
@@ -10037,6 +10038,7 @@ pub(crate) mod tests {
         let _guards = isolated_config(&home);
         let _tel_on = EnvGuard::remove("ACTUAL_NO_TELEMETRY");
         std::fs::write(home.path().join("config.yaml"), config).unwrap();
+        crate::testutil::notice_recorded(home.path());
         let repo = seed(&[("doc.md", OAUTH_DOC)]);
         let args = PlanCheckOverrideArgs {
             session: Some("sess-cli-config-1".to_string()),

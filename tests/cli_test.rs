@@ -945,6 +945,13 @@ impl GovernedPlanCheck {
             format!("api_url: \"{api_url}\"\n"),
         )
         .unwrap();
+        // Someone has seen the telemetry notice, so the run saves its id. The
+        // highest version counts as shown whatever the notice's version is.
+        std::fs::write(
+            config_dir.path().join("telemetry-notice"),
+            r#"{"version":4294967295}"#,
+        )
+        .unwrap();
 
         let envelope = r#"{"type":"result","subtype":"success","is_error":false,"structured_output":{"verdicts":[{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-001","verdict":"followed","span":"Sign every access token with RS256.","reason":"uses RS256"},{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-002","verdict":"not_applicable","span":"","reason":"no logging"}]}}"#;
         let fake_claude = config_dir.path().join("fake-claude.sh");
@@ -1678,6 +1685,13 @@ impl GovernedImplCheck {
         std::fs::write(
             config_dir.path().join("config.yaml"),
             format!("api_url: \"{api_url}\"\n"),
+        )
+        .unwrap();
+        // Someone has seen the telemetry notice, so the run saves its id. The
+        // highest version counts as shown whatever the notice's version is.
+        std::fs::write(
+            config_dir.path().join("telemetry-notice"),
+            r#"{"version":4294967295}"#,
         )
         .unwrap();
 
@@ -6080,4 +6094,90 @@ fn test_doctor_hides_a_token_insteadof_adds_to_origin() {
         "{text}"
     );
     assert!(!text.contains("ghp_CI999") && !text.contains("x-access-token"));
+}
+
+/// The plugin's session start shows the telemetry notice once, as the
+/// person's `systemMessage` on a `startup`, and records it only after the
+/// reply is written: not on a resume, not in print mode, not with telemetry
+/// off, and again after a reply that couldn't be written.
+#[cfg(all(target_os = "linux", feature = "telemetry"))]
+#[test]
+fn test_hook_session_start_shows_the_telemetry_notice_once() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let fixture = GovernedPlanCheck::new("http://127.0.0.1:1");
+    let config = fixture.config_dir.path();
+    let notice_file = config.join("telemetry-notice");
+    let _ = std::fs::remove_file(&notice_file);
+    let run = |host: &str, source: &str, env: &[(&str, &str)], stdout: Stdio| {
+        let envelope = serde_json::json!({"session_id": "s-notice", "cwd": fixture.repo.path(),
+            "hook_event_name": "SessionStart", "source": source});
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"));
+        cmd.args(["hook", "session_start", "--host", host])
+            .current_dir(fixture.repo.path())
+            .env("ACTUAL_CONFIG_DIR", config)
+            .env("ACTUAL_NO_UPDATE_CHECK", "1")
+            .env("ACTUAL_ADR_REFRESH", "off")
+            .env("ACTUAL_PRINT_MODE", "off")
+            .env_remove("ACTUAL_NO_TELEMETRY")
+            .env_remove("CI")
+            .stdin(Stdio::piped())
+            .stdout(stdout)
+            .stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(envelope.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let shown = |out: &std::process::Output| -> String {
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        value["systemMessage"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let notice = "Actual CLI includes free reports";
+
+    for (source, env) in [
+        ("resume", &[][..]),
+        ("startup", &[("ACTUAL_PRINT_MODE", "on")][..]),
+        ("startup", &[("ACTUAL_NO_TELEMETRY", "1")][..]),
+    ] {
+        let out = run("claude-code", source, env, Stdio::piped());
+        assert!(!shown(&out).contains(notice), "{source} {env:?}: {out:?}");
+        assert!(
+            !notice_file.exists()
+                || !std::fs::read_to_string(&notice_file)
+                    .unwrap()
+                    .contains("\"version\":1")
+        );
+    }
+
+    let lost = run("claude-code", "startup", &[], unwritable_stdout(true));
+    assert_eq!(lost.status.code(), Some(5), "{lost:?}");
+    assert!(
+        !config.join("telemetry-id").exists(),
+        "a reply never written records nothing"
+    );
+
+    let codex = run("codex", "startup", &[], Stdio::piped());
+    let text = shown(&codex);
+    assert!(
+        text.starts_with("Actual AI checks this repository's changes against its")
+            && text.contains(&format!("\n\n{notice}")),
+        "the notice follows Codex's own line: {text}"
+    );
+    assert!(
+        config.join("telemetry-id").exists(),
+        "recording it saves the id"
+    );
+    let again = run("claude-code", "startup", &[], Stdio::piped());
+    assert!(!shown(&again).contains(notice), "shown once: {again:?}");
 }
