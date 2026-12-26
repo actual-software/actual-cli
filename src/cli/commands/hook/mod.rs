@@ -149,37 +149,57 @@ pub struct Answer {
 
 /// A reply, and what the briefs in it record for their session (what was
 /// briefed and the budget spent), which waits until the reply is written, so
-/// a reply that never arrives leaves nothing briefed (#1183).
+/// a reply that never arrives leaves nothing briefed (#1183). The telemetry
+/// notice a session start shows is recorded the same way.
 pub struct Delivery<T> {
     pub reply: T,
     briefs: rules_brief::PendingBriefState,
+    #[cfg(feature = "telemetry")]
+    notice: Option<crate::telemetry::notice::Pending>,
 }
 
 impl<T> Delivery<T> {
     /// A reply that carries no brief.
     pub(crate) fn new(reply: T) -> Self {
-        Self {
-            reply,
-            briefs: rules_brief::PendingBriefState::default(),
-        }
+        Self::with_briefs(reply, rules_brief::PendingBriefState::default())
     }
 
     pub(super) fn with_briefs(reply: T, briefs: rules_brief::PendingBriefState) -> Self {
-        Self { reply, briefs }
+        Self {
+            reply,
+            briefs,
+            #[cfg(feature = "telemetry")]
+            notice: None,
+        }
+    }
+
+    /// A reply that shows the telemetry notice `notice`.
+    #[cfg(feature = "telemetry")]
+    pub(super) fn with_notice(reply: T, notice: Option<crate::telemetry::notice::Pending>) -> Self {
+        Self {
+            notice,
+            ..Self::new(reply)
+        }
     }
 
     pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Delivery<U> {
         Delivery {
             reply: f(self.reply),
             briefs: self.briefs,
+            #[cfg(feature = "telemetry")]
+            notice: self.notice,
         }
     }
 
-    /// Writes the reply with `write`, and records its briefs only once that
-    /// succeeds.
+    /// Writes the reply with `write`, and records its briefs and notice only
+    /// once that succeeds.
     pub fn deliver<E>(self, write: impl FnOnce(&T) -> Result<(), E>) -> Result<(), E> {
         write(&self.reply)?;
         self.briefs.commit();
+        #[cfg(feature = "telemetry")]
+        if let Some(notice) = self.notice {
+            notice.record();
+        }
         Ok(())
     }
 }

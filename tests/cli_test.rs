@@ -6,8 +6,24 @@ use predicates::prelude::*;
 fn cmd() -> Command {
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("actual");
     cmd.env_remove("ACTUAL_TOKEN");
+    // The tests may run inside a coding agent's shell; a test that wants one
+    // sets its variables itself.
+    for agent_var in AGENT_VARS {
+        cmd.env_remove(agent_var);
+    }
     cmd
 }
+
+/// The variables coding agents set on what they start, which `actual` reads
+/// to tell an agent's shell from a person's terminal.
+const AGENT_VARS: [&str; 6] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CURSOR_AGENT",
+    "ACTUAL_HOOK_HOST",
+];
 
 #[test]
 fn test_help() {
@@ -945,6 +961,13 @@ impl GovernedPlanCheck {
             format!("api_url: \"{api_url}\"\n"),
         )
         .unwrap();
+        // Someone has seen the telemetry notice, so the run saves its id. The
+        // highest version counts as shown whatever the notice's version is.
+        std::fs::write(
+            config_dir.path().join("telemetry-notice"),
+            r#"{"version":4294967295}"#,
+        )
+        .unwrap();
 
         let envelope = r#"{"type":"result","subtype":"success","is_error":false,"structured_output":{"verdicts":[{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-001","verdict":"followed","span":"Sign every access token with RS256.","reason":"uses RS256"},{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-002","verdict":"not_applicable","span":"","reason":"no logging"}]}}"#;
         let fake_claude = config_dir.path().join("fake-claude.sh");
@@ -1782,6 +1805,13 @@ impl GovernedImplCheck {
             format!("api_url: \"{api_url}\"\n"),
         )
         .unwrap();
+        // Someone has seen the telemetry notice, so the run saves its id. The
+        // highest version counts as shown whatever the notice's version is.
+        std::fs::write(
+            config_dir.path().join("telemetry-notice"),
+            r#"{"version":4294967295}"#,
+        )
+        .unwrap();
 
         let envelope = r#"{"type":"result","subtype":"success","is_error":false,"structured_output":{"verdicts":[{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-001","verdict":"followed","span":"Sign every access token with RS256.","reason":"uses RS256"},{"doc_slug":"cross-cutting-token-signing-1c57","rule_id":"R-A-002","verdict":"not_applicable","span":"","reason":"no logging"}]}}"#;
         let fake_claude = config_dir.path().join("fake-claude.sh");
@@ -1824,11 +1854,11 @@ impl GovernedImplCheck {
         command
     }
 
-    /// `cmd` without its pipe: `assert_cmd` always rebinds stdin to one, which
-    /// is read as the diff, so this gives the child `/dev/null` and it reads
-    /// the working tree.
-    fn on_working_tree(&self, extra: &[&str]) -> std::process::Output {
-        std::process::Command::new(env!("CARGO_BIN_EXE_actual"))
+    /// `cmd` as a plain process, for the tests that choose its stdin
+    /// themselves.
+    fn process(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_actual"));
+        command
             .env_remove("ACTUAL_TOKEN")
             .args([
                 "impl-check",
@@ -1838,15 +1868,96 @@ impl GovernedImplCheck {
                 "--runner",
                 "claude-cli",
             ])
-            .args(extra)
             .env("ACTUAL_CONFIG_DIR", self.config_dir.path())
             .env_remove("ACTUAL_CONFIG")
             .env_remove("ACTUAL_NO_TELEMETRY")
-            .env("CLAUDE_BINARY", &self.fake_claude)
+            .env("CLAUDE_BINARY", &self.fake_claude);
+        command
+    }
+
+    /// `cmd` without its pipe: `assert_cmd` always rebinds stdin to one, which
+    /// is read as the diff, so this gives the child `/dev/null` and it reads
+    /// the working tree.
+    fn on_working_tree(&self, extra: &[&str]) -> std::process::Output {
+        self.process()
+            .args(extra)
             .stdin(std::process::Stdio::null())
             .output()
             .expect("impl-check should spawn")
     }
+
+    /// `cmd` as a child whose stdin pipe the test holds and writes when it
+    /// chooses, with stdout and stderr piped.
+    fn spawn_on_pipe(&self) -> std::process::Child {
+        self.process()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("impl-check should spawn")
+    }
+}
+
+#[cfg(unix)]
+const STDIN_WAITING: &str = "Waiting for a diff on stdin. To check your uncommitted changes instead, run the same command with `< /dev/null` added.";
+#[cfg(unix)]
+const STDIN_EMPTY: &str = "Nothing came in on stdin, so your uncommitted changes weren't checked. To check them, run the same command with `< /dev/null` added.";
+
+/// Each line `child` writes to stderr, as it writes it.
+#[cfg(unix)]
+fn stderr_lines(child: &mut std::process::Child) -> std::sync::mpsc::Receiver<String> {
+    use std::io::BufRead;
+    let stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    rx
+}
+
+/// A pipe left open and silent says, after a few seconds, what the check
+/// waits for, and a diff that comes after that is still judged. A diff that
+/// comes at once never brings the note, however long the pipe then stays
+/// open.
+#[cfg(unix)]
+#[test]
+fn test_impl_check_says_it_waits_on_a_silent_stdin_pipe() {
+    use std::io::Write;
+    use std::time::Duration;
+    let fixture = GovernedImplCheck::new("http://127.0.0.1:1");
+
+    // Its diff comes at once, and the pipe stays open while the other
+    // child waits out the note.
+    let mut prompt = fixture.spawn_on_pipe();
+    let prompt_said = stderr_lines(&mut prompt);
+    let mut prompt_stdin = prompt.stdin.take().unwrap();
+    prompt_stdin
+        .write_all(GovernedImplCheck::DIFF.as_bytes())
+        .unwrap();
+
+    let mut silent = fixture.spawn_on_pipe();
+    let lines = stderr_lines(&mut silent);
+    let first = lines.recv_timeout(Duration::from_secs(15));
+    if first.is_err() {
+        let _ = silent.kill();
+        let _ = prompt.kill();
+    }
+    assert_eq!(first.as_deref(), Ok(STDIN_WAITING));
+    let mut stdin = silent.stdin.take().unwrap();
+    stdin.write_all(GovernedImplCheck::DIFF.as_bytes()).unwrap();
+    drop(stdin);
+    let output = silent.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Conforming"), "{stdout}");
+
+    drop(prompt_stdin);
+    let output = prompt.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let said: Vec<String> = prompt_said.iter().collect();
+    assert!(!said.iter().any(|l| l == STDIN_WAITING), "{said:?}");
 }
 
 #[cfg(unix)]
@@ -1933,7 +2044,8 @@ fn test_impl_check_direct_mode_reads_the_diff_from_stdin() {
         .success()
         .stdout(predicate::str::contains(
             "Conforming: no selected rule was violated.",
-        ));
+        ))
+        .stderr(predicate::str::contains("stdin").not());
 }
 
 /// CI, nohup, and most hook runners attach stdin to `/dev/null` — a
@@ -1961,24 +2073,61 @@ fn test_impl_check_direct_mode_uses_git_diff_head_when_stdin_is_dev_null() {
         !stdout.contains("Nothing to check"),
         "stdin=/dev/null must not be treated as an empty diff: {stdout}"
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("stdin"), "{stderr}");
 }
 
 /// An empty *pipe* is still an explicit diff source: the caller supplied
 /// stdin, it just happened to be blank. That stays "nothing to check" even
 /// when the working tree is dirty — unlike `/dev/null` above. If this fell
 /// through to `git diff HEAD`, the fixture's oauth.rs change would be
-/// judged and this would print Conforming instead.
+/// judged and this would print Conforming instead. Stderr says the change
+/// wasn't checked, keeping `--json`'s stdout as it was, and says nothing
+/// once the tree is clean apart from the rules it never checks.
 #[cfg(unix)]
 #[test]
 fn test_impl_check_direct_mode_empty_piped_stdin_is_nothing_to_check() {
     let fixture = GovernedImplCheck::new("http://127.0.0.1:1");
+    let warned = format!("{STDIN_EMPTY}\n");
 
     fixture
         .cmd()
         .write_stdin("   \n")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Nothing to check"));
+        .stdout(predicate::str::contains("Nothing to check"))
+        .stderr(warned.clone());
+    let output = fixture
+        .cmd()
+        .arg("--json")
+        .write_stdin("")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["reason"], "empty_diff");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), warned);
+
+    // Only a change the check leaves out, a repository with no commit.
+    std::fs::write(fixture.repo.path().join("oauth.rs"), "fn sign() {}\n").unwrap();
+    let nested = fixture.repo.path().join("scratch");
+    std::fs::create_dir(&nested).unwrap();
+    run_git(&nested, &["init", "-q"]);
+    fixture
+        .cmd()
+        .write_stdin("")
+        .assert()
+        .success()
+        .stderr(warned);
+
+    std::fs::remove_dir_all(&nested).unwrap();
+    fixture
+        .cmd()
+        .write_stdin("")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Nothing to check"))
+        .stderr("");
 }
 
 /// A repository with no commit inside the working tree is left out and
@@ -4232,20 +4381,8 @@ fn test_adr_commands_work_on_docs_adr_signed_out() {
     assert!(run(&["update", &id, "--title", "Use Postgres 16"]).contains("Updated"));
     assert_eq!(count(".actual/rules"), 1);
 
-    // None of these leaves a file under docs/adr/ in a status other than accepted.
+    // These need Actual AI, and change nothing signed out.
     assert!(refused(&["unpublish", &id], 2).contains("actual adr delete"));
-    let draft = refused(
-        &[
-            "create",
-            "Use Redis",
-            "--policy",
-            "MUST: Use Redis.",
-            "--status",
-            "draft",
-        ],
-        2,
-    );
-    assert!(draft.contains("actual login"), "{draft}");
     assert!(refused(&["create", "--all"], 2).contains("actual login"));
     let file = std::fs::read_dir(dir.path().join("docs/adr"))
         .unwrap()
@@ -4267,6 +4404,86 @@ fn test_adr_commands_work_on_docs_adr_signed_out() {
     assert_eq!(count(".actual/rules"), 1);
     run(&["delete", &id]);
     assert_eq!((count("docs/adr"), count(".actual/rules")), (0, 0));
+}
+
+/// Signed out, a coding agent's shell gets safe defaults, not refusals:
+/// `create` saves a draft with no rule file, and an explicit governing
+/// command (`publish`, `create --status accepted`) runs as asked, since the
+/// agent's permission prompt decides whether it may run one. With no agent,
+/// `create --status draft` saves a draft too.
+#[test]
+fn test_adr_an_agent_gets_drafts_by_default_signed_out() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = |agent: bool, args: &[&str]| {
+        let mut cmd = home_cmd(home.path());
+        cmd.current_dir(dir.path()).arg("adr").args(args);
+        if agent {
+            cmd.env("CLAUDECODE", "1");
+        }
+        cmd
+    };
+    let rule_files = || {
+        std::fs::read_dir(dir.path().join(".actual/rules"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    };
+    let created = |agent: bool, args: &[&str]| -> serde_json::Value {
+        let out = run(agent, args)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+
+    let drafted = created(
+        true,
+        &[
+            "create",
+            "Use Redis for sessions",
+            "--policy",
+            "MUST: Store sessions in Redis.",
+        ],
+    );
+    assert_eq!(drafted["status"], "draft", "{drafted}");
+    assert_eq!(rule_files(), 0, "a draft governs nothing");
+
+    // The agent publishes it when told to, and it governs.
+    let id = drafted["adr_id"].as_str().unwrap();
+    run(true, &["publish", id]).assert().success();
+    assert_eq!(rule_files(), 1);
+
+    let accepted = created(
+        true,
+        &[
+            "create",
+            "Use Postgres",
+            "--policy",
+            "MUST: Use Postgres.",
+            "--status",
+            "accepted",
+        ],
+    );
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    assert_eq!(rule_files(), 2);
+
+    // A person's or a script's `--status draft` saves a draft as well.
+    let person = created(
+        false,
+        &[
+            "create",
+            "Use Kafka for events",
+            "--policy",
+            "MUST: Publish events to Kafka.",
+            "--status",
+            "draft",
+        ],
+    );
+    assert_eq!(person["status"], "draft", "{person}");
+    assert_eq!(rule_files(), 2);
 }
 
 /// Every file under `root` with its bytes, by path.
@@ -6323,4 +6540,90 @@ fn test_doctor_hides_a_token_insteadof_adds_to_origin() {
         "{text}"
     );
     assert!(!text.contains("ghp_CI999") && !text.contains("x-access-token"));
+}
+
+/// The plugin's session start shows the telemetry notice once, as the
+/// person's `systemMessage` on a `startup`, and records it only after the
+/// reply is written: not on a resume, not in print mode, not with telemetry
+/// off, and again after a reply that couldn't be written.
+#[cfg(all(target_os = "linux", feature = "telemetry"))]
+#[test]
+fn test_hook_session_start_shows_the_telemetry_notice_once() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let fixture = GovernedPlanCheck::new("http://127.0.0.1:1");
+    let config = fixture.config_dir.path();
+    let notice_file = config.join("telemetry-notice");
+    let _ = std::fs::remove_file(&notice_file);
+    let run = |host: &str, source: &str, env: &[(&str, &str)], stdout: Stdio| {
+        let envelope = serde_json::json!({"session_id": "s-notice", "cwd": fixture.repo.path(),
+            "hook_event_name": "SessionStart", "source": source});
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("actual"));
+        cmd.args(["hook", "session_start", "--host", host])
+            .current_dir(fixture.repo.path())
+            .env("ACTUAL_CONFIG_DIR", config)
+            .env("ACTUAL_NO_UPDATE_CHECK", "1")
+            .env("ACTUAL_ADR_REFRESH", "off")
+            .env("ACTUAL_PRINT_MODE", "off")
+            .env_remove("ACTUAL_NO_TELEMETRY")
+            .env_remove("CI")
+            .stdin(Stdio::piped())
+            .stdout(stdout)
+            .stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(envelope.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let shown = |out: &std::process::Output| -> String {
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        value["systemMessage"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let notice = "Actual CLI includes free reports";
+
+    for (source, env) in [
+        ("resume", &[][..]),
+        ("startup", &[("ACTUAL_PRINT_MODE", "on")][..]),
+        ("startup", &[("ACTUAL_NO_TELEMETRY", "1")][..]),
+    ] {
+        let out = run("claude-code", source, env, Stdio::piped());
+        assert!(!shown(&out).contains(notice), "{source} {env:?}: {out:?}");
+        assert!(
+            !notice_file.exists()
+                || !std::fs::read_to_string(&notice_file)
+                    .unwrap()
+                    .contains("\"version\":1")
+        );
+    }
+
+    let lost = run("claude-code", "startup", &[], unwritable_stdout(true));
+    assert_eq!(lost.status.code(), Some(5), "{lost:?}");
+    assert!(
+        !config.join("telemetry-id").exists(),
+        "a reply never written records nothing"
+    );
+
+    let codex = run("codex", "startup", &[], Stdio::piped());
+    let text = shown(&codex);
+    assert!(
+        text.starts_with("Actual AI checks this repository's changes against its")
+            && text.contains(&format!("\n\n{notice}")),
+        "the notice follows Codex's own line: {text}"
+    );
+    assert!(
+        config.join("telemetry-id").exists(),
+        "recording it saves the id"
+    );
+    let again = run("claude-code", "startup", &[], Stdio::piped());
+    assert!(!shown(&again).contains(notice), "shown once: {again:?}");
 }

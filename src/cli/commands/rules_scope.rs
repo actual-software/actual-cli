@@ -1472,6 +1472,7 @@ mod tests {
         let _guards = isolated_config(&home);
         let _tel_on = EnvGuard::remove("ACTUAL_NO_TELEMETRY");
         std::fs::write(home.path().join("config.yaml"), config).unwrap();
+        crate::testutil::notice_recorded(home.path());
 
         let root = seed(&[("cross-cutting-token-signing-e410.md", OAUTH)]);
         let resolved_index = resolved(root.path());
