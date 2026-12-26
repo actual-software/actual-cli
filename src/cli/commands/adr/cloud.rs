@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use super::telemetry::{self, Creation, Reviewed};
 use super::{
-    a_person_decides, content_from_flags, json_text, missing_level, pick_repo, rule_spelling,
-    runtime, save_status, session, Repo, RepoPick, Session,
+    coding_agent, content_from_flags, json_text, missing_level, pick_repo, rule_spelling, runtime,
+    session, Repo, RepoPick, Session,
 };
 use crate::adr::context_file::{self, js_trim, ContextFile};
 use crate::adr::files::{self, DecisionFile, RenameOutcome};
@@ -291,7 +291,7 @@ pub(super) fn exec_create(args: &AdrCreateArgs) -> Result<(), ActualError> {
         rt.block_on(run_create_noting(
             args,
             &dir,
-            a_person_decides(),
+            coding_agent().is_none(),
             &mut creation,
         ))
     });
@@ -343,21 +343,19 @@ fn stored_title(doc: &ContextFile) -> String {
 pub(super) async fn run_create(
     args: &AdrCreateArgs,
     dir: &Path,
-    interactive: bool,
+    no_agent: bool,
 ) -> Result<String, ActualError> {
     let mut creation = Creation::cloud(args.file.is_some());
-    run_create_noting(args, dir, interactive, &mut creation).await
+    run_create_noting(args, dir, no_agent, &mut creation).await
 }
 
 /// Run `create`, noting in `creation` what it read and what it saved.
 async fn run_create_noting(
     args: &AdrCreateArgs,
     dir: &Path,
-    interactive: bool,
+    no_agent: bool,
     creation: &mut Creation,
 ) -> Result<String, ActualError> {
-    let status = save_status(args.status, interactive);
-    creation.status = status.as_str().to_string();
     let outgoing = outgoing(args, dir)?;
     creation.policies = outgoing.doc.policies.len();
     // A pushed file names its own repository through the checkout it sits in.
@@ -365,6 +363,8 @@ async fn run_create_noting(
         Some(file) => files::root_of(&file.path).unwrap_or_else(|| dir.to_path_buf()),
         None => dir.to_path_buf(),
     };
+    let status = super::create_status(&root, args.status, !no_agent)?;
+    creation.status = status.as_str().to_string();
     let session = session(&args.api).await?;
     let repo = match pick_repo(&session, args.repo.as_deref(), &root).await? {
         RepoPick::Chosen(repo) => repo,
@@ -1810,7 +1810,7 @@ mod tests {
     }
 
     #[test]
-    fn create_from_a_relative_file_with_no_terminal_saves_a_draft_and_leaves_the_files() {
+    fn create_from_a_relative_file_by_an_agent_saves_a_draft_and_leaves_the_files() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempdir().unwrap();
         let _guards = sign_in(tmp.path());

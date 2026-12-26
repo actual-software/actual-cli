@@ -968,8 +968,7 @@ struct Prepared {
     text: String,
     read: Read,
     merged: Extraction,
-    /// A model wrote its policies.
-    by_model: bool,
+    draft_inferred: bool,
 }
 
 /// Refuse a named file under `docs/adr/drafts/`: work in progress `actual
@@ -1003,6 +1002,7 @@ async fn run_normalize<R: StructuredRunner>(
     resolve: impl FnOnce() -> Result<Model<R>, String>,
 ) -> Result<NormalizeReport, ActualError> {
     refuse_drafts(root, &args.files)?;
+    let draft_inferred = args.yes && super::default_status(root)? == SaveStatus::Draft;
     let extracted = read_keyed(args.extracted.as_deref())?;
     let answers = read_keyed(args.answers.as_deref())?;
     let keyed = |map: &HashMap<String, Extraction>, rel: &str, abs: &Path| {
@@ -1070,6 +1070,7 @@ async fn run_normalize<R: StructuredRunner>(
         // scope it sets is its inference, which plan checks.
         if let Some(mut extraction) = keyed(&extracted, &rel, &entry.path) {
             extraction.scope_inferred = extraction.scope.is_some();
+            extraction.policies_inferred = extraction.policies.is_some();
             merged = read.found.overlay(&extraction);
         }
         converting.push(Prepared {
@@ -1078,7 +1079,7 @@ async fn run_normalize<R: StructuredRunner>(
             text,
             read,
             merged,
-            by_model: false,
+            draft_inferred,
         });
     }
 
@@ -1145,8 +1146,8 @@ async fn run_normalize<R: StructuredRunner>(
                                 extraction.uncertain.retain(|field| field != "scope");
                             }
                             extraction.scope_inferred = extraction.scope.is_some();
+                            extraction.policies_inferred = extraction.policies.is_some();
                             prepared.merged = extraction.overlay(&prepared.read.found);
-                            prepared.by_model = true;
                         }
                         Err(reason) => {
                             model_note =
@@ -1163,6 +1164,14 @@ async fn run_normalize<R: StructuredRunner>(
 
     let hinted = Cell::new(false);
     for mut prepared in converting {
+        // An inference is not approval. Only a person's answer can override
+        // the document's status when a model supplies the policies.
+        if prepared.merged.policies_inferred {
+            prepared
+                .merged
+                .status
+                .clone_from(&prepared.read.found.status);
+        }
         if let Some(answer) = keyed(&answers, &prepared.rel, &prepared.entry.path) {
             prepared.merged = prepared.merged.overlay(&answer);
         }
@@ -1344,7 +1353,7 @@ async fn convert(
         text,
         read,
         mut merged,
-        by_model,
+        draft_inferred,
     } = prepared;
     let stem = entry
         .path
@@ -1358,6 +1367,7 @@ async fn convert(
         duplicate: entry.state == State::PossibleDuplicate,
         allow_duplicate: args.allow_duplicate,
         yes: args.yes,
+        draft_inferred,
         today,
         fallback_title: &fallback_title,
         matches: &matches,
@@ -1441,6 +1451,10 @@ async fn convert(
     }
     .is_active();
 
+    let drafted_for_model = ready
+        .defaulted
+        .iter()
+        .any(|note| note == normalize::MODEL_POLICIES_DRAFTED);
     let mut outcome = FileOutcome {
         adr_id: Some(adr_id.clone()),
         status: Some(ready.status.clone()),
@@ -1456,7 +1470,9 @@ async fn convert(
                     relative(root, path)
                 )
             })
-            .chain(by_model.then(|| {
+            // When `plan` drafted it for the model's policies, its note
+            // already says so.
+            .chain((merged.policies_inferred && !drafted_for_model).then(|| {
                 "A model wrote its policies from the decision's prose; review them in the doc."
                     .to_string()
             }))
@@ -2305,10 +2321,30 @@ mod tests {
         assert_eq!(nygard.outcome, Outcome::Written);
         assert_eq!(nygard.status.as_deref(), Some("accepted"));
         assert!(nygard.follow_ups.is_empty());
+        // The model's policies don't govern until a person confirms them,
+        // however sure the model is: they come back as the suggested answer.
         let prose = file(&report, "0008-cache.md");
-        assert_eq!(prose.outcome, Outcome::Written);
-        assert!(prose.follow_ups[0].contains("A model wrote its policies"));
+        assert_eq!(prose.outcome, Outcome::NeedsInput, "{prose:#?}");
+        assert_eq!(prose.questions[0].field, "policies");
+        assert_eq!(
+            prose.questions[0].suggested,
+            ["MUST: Sessions are cached in Redis."]
+        );
         assert_eq!(file(&report, "a.md").outcome, Outcome::Reindexed);
+        let text = render_normalize(&report);
+
+        // A person confirms them, and the decision governs.
+        let answers = root.join("answers.json");
+        write(
+            &answers,
+            r#"{"docs/adr/0008-cache.md": {"policies": ["MUST: Sessions are cached in Redis."]}}"#,
+        );
+        let mut confirmed = args(&[]);
+        confirmed.answers = Some(answers);
+        let report = run(&confirmed, root, None, Some(Ok(model_answer()))).unwrap();
+        let prose = file(&report, "0008-cache.md");
+        assert_eq!(prose.outcome, Outcome::Written, "{prose:#?}");
+        assert_eq!(prose.status.as_deref(), Some("accepted"));
 
         let entries = discovery::discover(root);
         assert!(
@@ -2317,7 +2353,6 @@ mod tests {
         );
         let cache = files::read_decision_file(&root.join("docs/adr/0008-cache.md")).unwrap();
         assert_eq!(cache.meta.unwrap().paths, ["src/**"]);
-        let text = render_normalize(&report);
         assert!(text.contains("normalized (accepted)"), "{text}");
         assert!(text.contains("re-indexed (accepted)"), "{text}");
         assert!(text.contains("Model: fake"), "{text}");
@@ -2569,7 +2604,14 @@ mod tests {
             ))
             .unwrap()
         };
+        write(
+            &root.join(".actual/config.yaml"),
+            "adr:\n  default_status: draft\n",
+        );
+        let mut yes = args(&[]);
+        yes.yes = true;
         let mut dry = args(&[]);
+        dry.yes = true;
         dry.dry_run = true;
         let shown = with(&dry, "MUST: Sessions are cached in Redis.");
         let diff = file(&shown, "0008-cache.md").diff.clone().unwrap();
@@ -2581,8 +2623,25 @@ mod tests {
 
         // The model would answer differently now; the dry run's answer wins,
         // and is let go once written.
-        let written = with(&args(&[]), "SHOULD: Sessions live in memory.");
+        let written = with(&yes, "SHOULD: Sessions live in memory.");
         assert_eq!(file(&written, "0008-cache.md").outcome, Outcome::Written);
+        assert_eq!(
+            file(&written, "0008-cache.md").status.as_deref(),
+            Some("draft")
+        );
+        // One note says why: a model wrote its policies, so it's a draft.
+        let drafted = file(&written, "0008-cache.md");
+        let model_notes: Vec<&String> = drafted
+            .defaulted
+            .iter()
+            .chain(&drafted.follow_ups)
+            .filter(|note| note.contains("a model") || note.contains("A model"))
+            .collect();
+        assert_eq!(
+            model_notes,
+            [normalize::MODEL_POLICIES_DRAFTED],
+            "{drafted:#?}"
+        );
         let text = std::fs::read_to_string(&doc).unwrap();
         assert!(
             text.contains("MUST: Sessions are cached in Redis."),
@@ -2642,7 +2701,10 @@ mod tests {
             &answers,
             &serde_json::json!({ abs.display().to_string(): {"status": "draft"} }).to_string(),
         );
+        // An agent's extraction is its reading of the prose, so nobody has
+        // confirmed its policies; under --yes that leaves a draft.
         let mut a = args(&[]);
+        a.yes = true;
         a.extracted = Some(extracted);
         a.answers = Some(answers.clone());
         let report = run(&a, root, None, None).unwrap();
@@ -2679,9 +2741,17 @@ mod tests {
         let mut a = args(&[]);
         a.extracted = Some(extracted);
         let report = run(&a, root, None, None).unwrap();
+        // The agent's policies are its reading of the prose: a person
+        // confirms them before they govern.
+        let events = file(&report, "0011-events.md");
+        assert_eq!(events.outcome, Outcome::NeedsInput, "{events:#?}");
+        assert_eq!(events.questions[0].field, "policies");
+        // An extracted status cannot promote the document's Proposed status.
+        a.yes = true;
+        let report = run(&a, root, None, None).unwrap();
         let events = file(&report, "0011-events.md");
         assert_eq!(events.outcome, Outcome::Written, "{events:#?}");
-        assert_eq!(events.status.as_deref(), Some("accepted"));
+        assert_eq!(events.status.as_deref(), Some("draft"));
         let written = std::fs::read_to_string(doc).unwrap();
         assert!(
             written.contains("1. MUST: Services publish domain events to Kafka."),
@@ -3258,7 +3328,15 @@ mod tests {
             &kept,
             &text.replace("1. MUST: Charge cards through Stripe.\n", ""),
         );
-        let report = run(&args(&[]), root, None, Some(Ok(model_answer()))).unwrap();
+        // A person confirms the model's policies, so a rule file is written.
+        let answers = root.join("answers.json");
+        write(
+            &answers,
+            r#"{"docs/adr/a.md": {"policies": ["MUST: Sessions are cached in Redis."]}}"#,
+        );
+        let mut a = args(&[]);
+        a.answers = Some(answers);
+        let report = run(&a, root, None, Some(Ok(model_answer()))).unwrap();
         let written = file(&report, "a.md");
         assert_eq!(written.outcome, Outcome::Written, "{written:#?}");
         let rule =
