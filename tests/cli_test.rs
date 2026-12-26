@@ -5909,7 +5909,7 @@ fn test_doctor_hides_a_token_insteadof_adds_to_origin() {
 /// person's `systemMessage` on a `startup`, and records it only after the
 /// reply is written: not on a resume, not in print mode, not with telemetry
 /// off, and again after a reply that couldn't be written.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "telemetry"))]
 #[test]
 fn test_hook_session_start_shows_the_telemetry_notice_once() {
     use std::io::Write;

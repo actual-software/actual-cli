@@ -32,6 +32,7 @@ fn main() {
         std::process::exit(code);
     }
     drop(input);
+    #[cfg(feature = "telemetry")]
     if actual_cli::telemetry::notice::shows_in_terminal(&cli.command) {
         actual_cli::telemetry::notice::show_in_terminal(&mut std::io::stderr());
     }
