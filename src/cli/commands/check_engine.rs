@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -577,7 +577,7 @@ pub(super) fn selection_report(
     // as the selection used them. A diff is selected by its changed files.
     let languages =
         matches!(kind, check::ArtifactKind::Plan).then(|| Query::for_plan(plan_text).languages);
-    Ok(match round {
+    let mut report = match round {
         PreparedRound::Stopped {
             outcome, selection, ..
         } => serde_json::json!({
@@ -607,7 +607,16 @@ pub(super) fn selection_report(
             "max_rules": knobs.max_rules,
             "rank_seconds": prepared.rank_seconds,
         }),
-    })
+    };
+    let files = crate::rules::uncommitted::uncommitted_rule_files(root, rules_dir);
+    if !files.is_empty() {
+        report["uncommitted_rules"] = files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .into();
+    }
+    Ok(report)
 }
 
 /// The account of one round's selection: stage 1's and the limit's drops from
@@ -1208,6 +1217,9 @@ pub(super) struct CheckJson {
     /// declared paths cover a changed file: how many, and which documents.
     #[serde(skip_serializing_if = "scope::UnjudgedCovering::is_empty")]
     unjudged_covering: scope::UnjudgedCovering,
+    /// Uncommitted rule files in the checkout, independent of selection.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    uncommitted_rules: Vec<String>,
 }
 
 /// One verdict in `--json`, with the decision's title, where in the diff the
@@ -1227,6 +1239,16 @@ pub(super) struct JsonVerdict {
 }
 
 impl CheckJson {
+    /// Name the uncommitted rule `files` in this checkout. JSON holds
+    /// only UTF-8, so other bytes in a name are shown as `\u{fffd}`.
+    pub(super) fn with_uncommitted(mut self, files: Vec<PathBuf>) -> Self {
+        self.uncommitted_rules = files
+            .iter()
+            .map(|file| file.display().to_string())
+            .collect();
+        self
+    }
+
     /// Fill in each verdict's title, place in `diff` and link, from the rule
     /// files in `rules_dir` and checkout `root`.
     pub(super) fn locate(mut self, rules_dir: &Path, root: &Path, diff: Option<&str>) -> Self {
@@ -1280,6 +1302,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             verdicts: Vec::new(),
             partial: None,
             unjudged_covering: scope::UnjudgedCovering::default(),
+            uncommitted_rules: Vec::new(),
         },
         Outcome::NoRunner {
             documents_selected,
@@ -1293,6 +1316,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             verdicts: Vec::new(),
             partial: None,
             unjudged_covering: scope::UnjudgedCovering::default(),
+            uncommitted_rules: Vec::new(),
         },
         Outcome::CheckFailed {
             documents_selected,
@@ -1306,6 +1330,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
             verdicts: Vec::new(),
             partial: None,
             unjudged_covering: scope::UnjudgedCovering::default(),
+            uncommitted_rules: Vec::new(),
         },
         Outcome::Verdicts {
             selection,
@@ -1342,6 +1367,7 @@ pub(super) fn check_json(outcome: &Outcome, kind: check::ArtifactKind) -> CheckJ
                     .collect(),
                 partial: partial.map(|(judged, total)| PartialCoverage { judged, total }),
                 unjudged_covering: selection.unjudged_covering.clone(),
+                uncommitted_rules: Vec::new(),
             }
         }
     }
