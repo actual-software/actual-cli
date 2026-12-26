@@ -345,6 +345,91 @@ fn plugin_settings(var: &dyn Fn(&str) -> String) {
     for line in settings_lines(var) {
         println!("{line}");
     }
+    for warning in switch_warnings(var, |_| None, false) {
+        println!("  [WARN] {warning}");
+    }
+}
+
+/// Doctor already lists on/off settings. A session can also say which
+/// setting actually won, including the host's own options.
+pub(super) fn switch_warnings(
+    var: &dyn Fn(&str) -> String,
+    effective: impl Fn(&str) -> Option<bool>,
+    hooks_only: bool,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for &(name, accepts, default, _, _, _) in SWITCHES {
+        if hooks_only && !matches!(name, "ACTUAL_HOOKS" | "ACTUAL_PLAN_GATE") {
+            continue;
+        }
+        let value = var(name);
+        if value.is_empty() || accepts == Accepts::Path {
+            continue;
+        }
+        let (expected, kept) = match accepts {
+            Accepts::OnOff | Accepts::Off => {
+                if matches!(value.as_str(), "on" | "off") {
+                    continue;
+                }
+                let Some(on) = effective(name) else { continue };
+                let expected = if accepts == Accepts::Off {
+                    "off"
+                } else {
+                    "on or off"
+                };
+                (expected, if on { "on" } else { "off" })
+            }
+            Accepts::Count if count_value(&value).is_none() => ("a whole number", default),
+            Accepts::Seconds if value.parse::<u64>().is_err() => ("whole seconds", default),
+            Accepts::Score if !is_score(&value) => ("a number from 0 to 1", default),
+            _ => continue,
+        };
+        let shown = if value.len() <= 12
+            && (value.bytes().all(|b| b.is_ascii_alphabetic())
+                || value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b".,+-".contains(&b)))
+        {
+            format!("{name}={value}")
+        } else {
+            format!("{name} (value not shown)")
+        };
+        let fallback = match kept {
+            "on" | "off" => format!("The setting stayed {kept}."),
+            "CLI default" | "repository default" => format!("The {kept} stayed in effect."),
+            _ => format!("The default ({kept}) stayed in effect."),
+        };
+        notes.push(format!(
+            "Actual ignored {shown} (expected {expected}). {fallback}"
+        ));
+    }
+    if hooks_only {
+        return notes;
+    }
+    // Never look up a misspelled variable's value or put arbitrary text
+    // from an environment key into the agent's context.
+    for (key, _) in std::env::vars_os() {
+        let Some(name) = key.to_str() else { continue };
+        if !name.starts_with("ACTUAL_")
+            || name == "ACTUAL_TOKEN"
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || SWITCHES.iter().any(|s| s.0 == name)
+        {
+            continue;
+        }
+        let nearest = SWITCHES
+            .iter()
+            .map(|s| s.0)
+            .filter(|s| s.len().abs_diff(name.len()) <= 2)
+            .map(|s| (strsim::levenshtein(name, s), s))
+            .min();
+        if let Some((0..=2, suggestion)) = nearest {
+            notes.push(format!(
+                "{name} isn't a plugin switch. Did you mean {suggestion}?"
+            ));
+        }
+    }
+    notes
 }
 
 /// The settings section's lines, for the switches as `var` reads them.
@@ -572,7 +657,7 @@ pub fn exec() -> Result<(), ActualError> {
 
     section("Diagnostic Complete");
     info("Review [FAIL] items above for issues to resolve.");
-    info("[WARN] items switch a check off or approve plans for you; change them only if that isn't what you want.");
+    info("[WARN] marks disabled checks, automatic approvals, ignored numbers and possible typos.");
     info("For detailed error help, see references/error-catalog.md in the actual skill");
     Ok(())
 }

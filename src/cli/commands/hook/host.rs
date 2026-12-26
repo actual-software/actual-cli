@@ -17,7 +17,9 @@ use super::context::{rule_files, run_self, Ctx, Tier};
 use super::Delivery;
 use crate::cli::args::{Cli, Command, HookHostName, HookKind, RulesAction};
 use crate::cli::commands::hook_host::HookHost;
-use crate::cli::commands::{impl_check, plan_check, rules_brief, session_summary};
+use crate::cli::commands::{
+    brief_ledger, doctor, governance_session, impl_check, plan_check, rules_brief, session_summary,
+};
 
 /// What the agent is told, in print mode, after the ADR question, so the
 /// person still reads its real answer last.
@@ -46,10 +48,7 @@ pub(super) fn reply(
         return brief(ctx, raw, &envelope, read);
     }
     let reply = match kind {
-        #[cfg(feature = "telemetry")]
         HookKind::SessionStart => return session_start_with_notice(ctx, raw, &envelope),
-        #[cfg(not(feature = "telemetry"))]
-        HookKind::SessionStart => session_start(ctx, raw, &envelope),
         HookKind::TurnStart => turn_start(ctx, raw),
         HookKind::BeforeTool => match tool {
             "ExitPlanMode" if !codex => plan_gate(ctx, raw, override_command),
@@ -183,31 +182,97 @@ fn context_reply(event: &str, context: &str) -> String {
 
 // ── Session start ────────────────────────────────────────────────────────
 
-/// The session start's reply with the CLI's telemetry notice shown to the
-/// person as its `systemMessage`, after anything it already shows, on a
-/// session someone watches: on `startup`, for the plugin (not the neutral
-/// form), and outside print mode. The notice is recorded once the reply is
-/// written, so one that never arrives is shown again next time.
-#[cfg(feature = "telemetry")]
+/// Append notices after update and refresh. Delivery records them only if
+/// the host receives the reply, including when there are no rules.
 fn session_start_with_notice(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<Delivery<String>> {
     let reply = session_start(ctx, raw, envelope);
-    let due = !ctx.hooks_off()
-        && !ctx.neutral
-        && envelope["source"].as_str() == Some("startup")
-        && !ctx.print_mode();
-    let Some(notice) = due.then(crate::telemetry::notice::pending).flatten() else {
-        return reply.map(Delivery::new);
+    let off = ctx.hooks_off();
+    if off
+        && (ctx.var("ACTUAL_HOOKS").as_deref() == Some("off")
+            || ctx.var("ACTUAL_PLAN_GATE").as_deref() == Some("off")
+            || ctx
+                .var(crate::runner::subprocess::SUBPROCESS_MARKER_ENV)
+                .as_deref()
+                == Some("1"))
+    {
+        return None;
+    }
+    let mut delivery = Delivery::new(
+        reply
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or_else(|| json!({})),
+    );
+    let value = &mut delivery.reply;
+    let append = |field: &mut Value, note: &str| {
+        *field = match field.as_str().filter(|s| !s.is_empty()) {
+            Some(text) => json!(format!("{text}\n\n{note}")),
+            None => json!(note),
+        };
     };
-    let mut value: Value = reply
-        .as_deref()
-        .and_then(|reply| serde_json::from_str(reply).ok())
-        .unwrap_or_else(|| json!({}));
-    let shown = match value["systemMessage"].as_str() {
-        Some(shown) if !shown.is_empty() => format!("{shown}\n\n{}", notice.text),
-        _ => notice.text.clone(),
-    };
-    value["systemMessage"] = json!(shown);
-    Some(Delivery::with_notice(value.to_string(), Some(notice)))
+    let notes = doctor::switch_warnings(
+        &|name| ctx.var(name).unwrap_or_default(),
+        |name| {
+            Some(match name {
+                "ACTUAL_HOOKS" | "ACTUAL_PLAN_GATE" => !off,
+                "ACTUAL_UNATTENDED" => ctx.unattended(),
+                "ACTUAL_PLAN_CHECK" => !ctx.plan_check_off(),
+                "ACTUAL_IMPL_CHECK" => !ctx.impl_check_off(),
+                "ACTUAL_RULES_BRIEF_READS" => !ctx.brief_off(true),
+                "ACTUAL_RULES_BRIEF_WRITES" => !ctx.brief_off(false),
+                "ACTUAL_RULES_BRIEF" | "ACTUAL_RULES_BRIEF_NOTICE" => {
+                    !ctx.brief_off(true) || !ctx.brief_off(false)
+                }
+                "ACTUAL_PRINT_MODE" => ctx.print_mode(),
+                "ACTUAL_OVERRIDE_DIALOG" | "ACTUAL_CODEX_PICKER" => {
+                    !ctx.unattended()
+                        && if ctx.host == HookHostName::Codex {
+                            ctx.var("ACTUAL_OVERRIDE_DIALOG").as_deref() != Some("off")
+                        } else {
+                            ctx.switch_on(
+                                "ACTUAL_OVERRIDE_DIALOG",
+                                "CLAUDE_PLUGIN_OPTION_OVERRIDEDIALOG",
+                            )
+                        }
+                }
+                "ACTUAL_GATE_RANK" | "ACTUAL_ADR_REFRESH" => true,
+                _ => return None,
+            })
+        },
+        off,
+    )
+    .join("\n");
+    if !notes.is_empty() {
+        let marker = envelope["session_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
+                let dir = crate::config::paths::config_dir()
+                    .ok()?
+                    .join("switch-warnings");
+                std::fs::create_dir_all(&dir).ok()?;
+                let lock = brief_ledger::lock(&dir, Duration::from_millis(250))?;
+                let path = dir.join(format!("{}.json", governance_session::content_digest(id)));
+                Some((path, lock))
+            });
+        if !marker.as_ref().is_some_and(|(path, _)| path.exists()) {
+            append(&mut value["systemMessage"], &notes);
+            value["hookSpecificOutput"]["hookEventName"] = json!("SessionStart");
+            append(
+                &mut value["hookSpecificOutput"]["additionalContext"],
+                &notes,
+            );
+            delivery.switch_warning = marker;
+        }
+    }
+    #[cfg(feature = "telemetry")]
+    if !off && !ctx.neutral && envelope["source"].as_str() == Some("startup") && !ctx.print_mode() {
+        if let Some(notice) = crate::telemetry::notice::pending() {
+            append(&mut value["systemMessage"], &notice.text);
+            delivery.notice = Some(notice);
+        }
+    }
+    (!value.as_object()?.is_empty()).then(|| delivery.map(|value| value.to_string()))
 }
 
 fn session_start(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<String> {
