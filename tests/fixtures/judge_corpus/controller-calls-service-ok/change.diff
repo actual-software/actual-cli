@@ -1,0 +1,22 @@
+diff --git a/src/main/java/petclinic/owner/OwnerController.java b/src/main/java/petclinic/owner/OwnerController.java
+new file mode 100644
+index 0000000..868115d
+--- /dev/null
++++ b/src/main/java/petclinic/owner/OwnerController.java
+@@ -0,0 +1,16 @@
++@Controller
++class OwnerController {
++
++	private final OwnerService owners;
++
++	OwnerController(OwnerService owners) {
++		this.owners = owners;
++	}
++
++	@GetMapping("/owners/{id}")
++	String show(@PathVariable int id, Model model) {
++		model.addAttribute("owner", this.owners.find(id));
++		return "owners/ownerDetails";
++	}
++
++}
