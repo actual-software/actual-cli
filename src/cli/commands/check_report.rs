@@ -60,10 +60,9 @@ pub(super) fn markdown(report: &Value) -> String {
     );
     if status == "not_checked" && !nothing_to_say {
         if let Some(detail) = str_field(report, "detail") {
-            // A runner's error can span lines and end in an empty `stderr:`.
+            // A runner's error can span lines.
             let detail = one_line(detail);
-            let detail = detail.strip_suffix(" stderr:").unwrap_or(&detail);
-            out.push_str(&format!("{}\n\n", sentence(&detail_text(detail))));
+            out.push_str(&format!("{}\n\n", sentence(&detail_text(&detail))));
         }
     } else if status != "not_checked" {
         out.push_str(&summary_line(report, verdicts.len()));
@@ -691,7 +690,7 @@ mod tests {
         let md = markdown(&json!({
             "status": "not_checked",
             "reason": "check_failed",
-            "detail": "Runner failed: Claude Code exited without producing a result\nstderr: ",
+            "detail": "Runner failed: Claude Code exited\nwithout producing a result",
         }));
         assert!(
             md.contains("\nRunner failed: Claude Code exited without producing a result.\n"),

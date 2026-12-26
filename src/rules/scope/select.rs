@@ -480,7 +480,10 @@ impl Prefiltered {
             Ok(_) => self.fall_back(&crate::error::ActualError::RuleRankInvalid(
                 rank::RankError::NothingKept.to_string(),
             )),
-            Err(e) => self.fall_back(&e),
+            Err(e) => {
+                tracing::debug!("stage-2 rank failed: {e}");
+                self.fall_back(&e.without_output())
+            }
         }
     }
 
@@ -492,7 +495,7 @@ impl Prefiltered {
 
     /// The stage-1 answer, for a rank that could not be used because of `e`.
     fn fall_back(&self, e: &dyn std::fmt::Display) -> Selection {
-        tracing::warn!("stage-2 rank failed, falling back to the prefilter: {e}");
+        tracing::warn!("stage-2 rank failed: {e}");
         self.finish(Stage2::Failed {
             reason: e.to_string(),
         })

@@ -621,22 +621,14 @@ impl NotChecked {
         let prefix = timed_out.split(" after").next().unwrap_or(&timed_out);
         if reason.starts_with(prefix) {
             NotChecked::TimedOut
-        } else if let Some(message) = rate_limit_message(reason) {
+        } else if crate::error::names_rate_limit(reason) {
             NotChecked::RateLimited {
-                resets: resets_at(message),
+                resets: resets_at(reason),
             }
         } else {
             NotChecked::Failed
         }
     }
-}
-
-/// The runner's message, when a failed check's error text says the provider
-/// rate-limited the call. It reads only the text before the "\nstderr:" that
-/// `RunnerFailed`'s text appends, where `codex exec` echoes the prompt.
-fn rate_limit_message(reason: &str) -> Option<&str> {
-    let message = reason.split("\nstderr:").next().unwrap_or(reason);
-    crate::error::names_rate_limit(message).then_some(message)
 }
 
 /// When the limit resets, as Claude Code words it after "resets": "7pm
@@ -1140,7 +1132,7 @@ mod tests {
             stderr: String::new(),
         };
         assert!(capped.is_rate_limited());
-        let cause = NotChecked::of_failure(&capped.to_string());
+        let cause = NotChecked::of_failure(&capped.without_output());
         assert_eq!(
             cause,
             NotChecked::RateLimited {
@@ -1151,8 +1143,9 @@ mod tests {
             "your runner has hit its usage limit for now. Nothing was blocked. Checks work again when the limit resets: 7pm (Europe/London). To check sooner, choose another runner with `actual config set runner <name>` (`actual runners` lists them)."
         ));
         // codex-cli 0.153.3 echoes the prompt to stderr before its own
-        // ERROR: lines. Only the message decides: a 401 after a prompt that
-        // names a RateLimiter and a 429 is not a rate limit; the real 429 is.
+        // ERROR: lines. The check's reason leaves that output out, so a 401
+        // after a prompt that names a RateLimiter and a 429 is not a rate
+        // limit; the real 429 is.
         let codex = |error: &str| {
             crate::error::ActualError::RunnerFailed {
                 message: format!("Codex CLI exited with code 1: {error}"),
@@ -1163,7 +1156,7 @@ mod tests {
                      ERROR: {error}\n"
                 ),
             }
-            .to_string()
+            .without_output()
         };
         assert_eq!(
             NotChecked::of_failure(&codex(
