@@ -83,8 +83,8 @@ plan-governance events carry the same hash beside `user_id_hash` when you are
 logged in.
 
 Telemetry does not include raw usernames, email addresses, IP addresses, file
-contents, file paths, or source code, with one exception: the reason a person
-types for an `other` override, which a signed-in run sends as
+contents, file paths, or source code, with one exception: an agent's explanation
+or a reason you type for an `other` override, which a signed-in run sends as
 `actual.override.reason_text` and which can hold any of these (see below). When you are logged in, plan-governance
 events include one-way identity hashes that let Actual, as the first party,
 attribute activity to your Actual account, organization, and connected
@@ -215,7 +215,7 @@ an unambiguous denominator. **The override reason is customer free text, and
 the event never carries it or a hash of it** -- only `reason_length_bucket` and
 `reason_len` (see above). A reason is optional; without one,
 `reason_length_bucket` is `empty`. The OpenTelemetry override event is the one
-place typed reason text goes, and only for the `other` code from a signed-in
+place typed or agent-written reason text goes, and only for the `other` code from a signed-in
 run (see `actual.override.reason_text` below).
 
 Each event also carries a `distinct_id`: a random, opaque identifier
@@ -460,7 +460,7 @@ account or organization, go in a request of their own without the token. A
 request Actual refuses with a 401 is sent once more without it. Any other
 endpoint, a custom one included, never gets the token. The default endpoint is
 at that address unless the config file's `api_url` or `ACTUAL_API_URL` names
-another one. Typed reason text, `actual.override.reason_text`, the decision a
+another one. Override reason text, `actual.override.reason_text`, the decision a
 review or create command acted on, `actual.adr.decision_id`, a reported claim's file
 path, `actual.report.file_path`, and a session end's token totals, the six
 `actual.usage.*` attributes, go only in a request that carries the token:
@@ -502,7 +502,7 @@ A report event adds `actual.adr.ref` and `actual.adr.ids`, then `actual.turn.ind
 A filter event adds `actual.filter.selector`, `actual.filter.min_score`, `actual.filter.index_size`, the ten `actual.filter.dropped.*` counts, `actual.filter.kept_count`, `actual.filter.kept_refs` and `actual.filter.kept_scores`.
 A resolution event adds `actual.adr.ref` and `actual.adr.ids`, then `actual.gate.type`, `actual.gate.mechanism`, `actual.gate.resolution`, `actual.gate.rounds`, `actual.gate.denials` and `actual.gate.block_action_id`.
 An unknown value is sent as an empty string. Apart from
-`actual.override.reason_text`, which holds whatever a person typed,
+`actual.override.reason_text`, which holds a person's or agent's explanation,
 `actual.adr.decision_id`, `actual.report.file_path` and the six
 `actual.usage.*` attributes, all of which go only in a signed-in request,
 none of them names you, your organization, your
@@ -532,8 +532,8 @@ has only the classes its fields carry below:
 | `actual.gate.denied_types` | Which gates, `planning` and `implementation`, had denied any of the overridden rules at any point in the session, and an empty list when none had: overridden before any denial | anonymous |
 | `actual.override.blocking_types` | Which gates, `planning` and `implementation`, were blocking any of the overridden rules when they were overridden (the gate's latest check in the session denied it), and an empty list when none was: overridden before any denial, or after a later check stopped denying it | anonymous |
 | `actual.override.source` | How the override was issued: `terminal` when a human ran `actual check-override`, `session_prompt` when they typed the override command in the session, `session_dialog` when they chose it in the plugin's dialog, `agent` when the agent overrode the rule itself | anonymous |
-| `actual.override.reason` | Why the rule was overridden, as a code: `misread`, `not-here`, `adr-wrong`, `adr-outdated` or `accepted`, `other` when the typed reason names no code, and empty when none was given. An override the agent made is always `other`, and its words stay on your machine. Words typed after one of the five named codes stay on your machine; the text of an `other` reason is sent as `actual.override.reason_text` | anonymous |
-| `actual.override.reason_text` | The reason the human typed, sent only when its code is `other` (the text names no code) and only in a request that carries your sign-in's token. It's left out for every other code, when no reason was given, and from every request without the token, and an agent's own reason is never sent. Before it's sent, anything that looks like a secret and any email address becomes `[redacted]`, a home directory becomes `~` (see below), and the result is cut to 280 characters | first-party identity-linked: customer free text, shown only to your organization's admins |
+| `actual.override.reason` | Why the rule was overridden, as a code: `misread`, `not-here`, `adr-wrong`, `adr-outdated` or `accepted`, `other` for an agent's override or when the typed reason names no code, and empty when none was given | anonymous |
+| `actual.override.reason_text` | Includes agent-written override reasons and reasons you type under `other`. Text you add after a predefined code stays local. The CLI sends reason text only through Actual’s authenticated telemetry when you’re signed in with telemetry enabled. It never sends the text to PostHog. Before sending, the CLI replaces suspected secrets and email addresses with `[redacted]`, replaces your home directory with `~`, and limits the result to 280 characters. Your organization’s owners, admins and Actual staff supporting your organization can read the text. | first-party identity-linked: customer free text |
 | `actual.session.end_reason` | The coarse reason Claude Code ended the session: `clear`, `resume`, `logout`, `prompt_input_exit` or `other` | anonymous |
 | `actual.session.last_check_blocked` | Whether the last completed hook check blocked; `false` when none completed | anonymous |
 | `actual.usage.source` | Where a signed-in end's token totals came from: `session_totals` for Claude Code's last `cost-state` line, `messages` for the sum of assistant messages, `responses` for the sum of a Codex rollout's per-response usage. Sent only in a request that carries your sign-in's token, and only when the transcript gave totals | first-party identity-linked |
@@ -626,7 +626,7 @@ plan or diff text, override reasons, decision titles, context, policies or
 scope globs, rejection reasons, file paths, raw account identifiers, identity
 hashes or installation id.**
 
-`actual.override.reason_text` carries whatever the human typed under "Other"
+`actual.override.reason_text` carries the agent's explanation or whatever the human typed under "Other"
 in the override dialog, as a typed `/actual:override` reason whose first
 word is no code, or as a `check-override --reason` with no `--reason-code`, so
 it can hold anything they wrote, file paths included. The CLI strips it
@@ -645,7 +645,7 @@ characters. Stripping matches patterns, so it can miss a secret in an unusual
 shape; don't type one. A run that isn't signed in to Actual, a request whose
 token Actual refuses, and any other endpoint send the code without the text, so
 the text reaches Actual only with your organization attached. Actual shows it
-only to your organization's admins. Text typed with `misread`, `not-here`, `adr-wrong`, `adr-outdated` or
+to your organization's owners, admins and Actual staff supporting your organization. Text typed with `misread`, `not-here`, `adr-wrong`, `adr-outdated` or
 `accepted` is never sent, and the plan-governance analytics event carries no
 reason text or hash for any code.
 
@@ -949,9 +949,9 @@ there it can reach the provider running the agent.
 
 An override the agent makes itself is kept in the same two files, with the
 agent's reason, its permission mode and the files it covers. The hook reads it
-from the agent's last message, which nothing else keeps. The mode, the
-files and the words of the reason are not sent; its length is, as
-`reason_len` and `reason_length_bucket` above.
+from the agent's last message. The mode and files stay local. PostHog gets
+only the reason's length. Signed-in telemetry can send the redacted explanation
+to Actual as `actual.override.reason_text`.
 
 `actual strict` sends no event, like the `actual config` commands: it changes
 one file on this computer.

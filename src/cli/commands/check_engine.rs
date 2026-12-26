@@ -3099,8 +3099,8 @@ pub(super) fn other_agents_shell(host: HookHost) -> Option<&'static str> {
 }
 
 /// Record that the agent itself overrode a rule, and send the same events a
-/// person's override sends. The agent's words stay on this machine: they can
-/// quote the code or the user, so telemetry gets the code `other` alone.
+/// person's override sends. Only authenticated OTLP may include the redacted
+/// reason, under the same rules as a person's free text.
 // `root` only feeds telemetry.
 #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
 pub(super) fn record_agent_override(
@@ -3120,7 +3120,14 @@ pub(super) fn record_agent_override(
         let source = governance_session::OverrideSource::Agent;
         let code = Some(governance_session::OverrideReasonCode::Other);
         send_override_events(root, &keys, &reason, source, &gates);
-        super::override_telemetry::report(rules_dir, session_id, &keys, source, code, None);
+        super::override_telemetry::report(
+            rules_dir,
+            session_id,
+            &keys,
+            source,
+            code,
+            Some(&reason),
+        );
         super::check_telemetry::report_resolved(Some(session_id), None, &ended);
     }
 }
@@ -9743,7 +9750,7 @@ pub(crate) mod tests {
     /// With an OTLP output configured, an override also sends one
     /// `actual.gate.evaluated` record per ADR it names, with the outcome
     /// `overridden` and the gate that had denied it. A file without a v2
-    /// header sends nothing, and no record carries the reason.
+    /// header sends nothing. Free text is redacted before upload.
     #[cfg(feature = "telemetry")]
     #[test]
     fn test_exec_override_impl_sends_an_otlp_event_per_overridden_adr() {
@@ -9838,6 +9845,28 @@ pub(crate) mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(attribute(&records[0], "actual.override.reason"), "accepted");
         assert!(!records[0].to_string().contains("reviewed and accepted"));
+
+        record_agent_override(
+            "sess-otlp-agent",
+            repo.path(),
+            &rules_dir,
+            governance_session::AgentOverride {
+                key: args.rules[0].clone(),
+                reason: "Requested by dev@example.com".into(),
+                turn: 1,
+                files: [("lib.rs".into(), "digest".into())].into(),
+            },
+            Some("auto"),
+        );
+        let records = take_captured();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(attribute(record, "actual.override.source"), "agent");
+        assert_eq!(attribute(record, "actual.override.reason"), "other");
+        assert_eq!(
+            attribute(record, "actual.override.reason_text"),
+            "Requested by [redacted]"
+        );
     }
 
     /// The override must land in the same governed context (`rules_dir`) the
