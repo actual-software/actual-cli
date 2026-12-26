@@ -1215,17 +1215,17 @@ pub struct AdrNormalizeArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Ask nothing: an open question takes its safe answer, which writes the
-    /// decision as a draft, and a file with no policy is left alone.
+    /// Ask nothing. Model-written and `--extracted` policies follow the
+    /// document's status unless `adr.default_status` is `draft` in
+    /// `.actual/config.yaml`. Other unresolved questions can still leave a
+    /// draft. A file with no policy is left alone.
     #[arg(long)]
     pub yes: bool,
 
     /// A JSON file of extractions, keyed by each doc's path from the
-    /// repository root, used instead of a model. Each field an extraction
-    /// sets replaces what the doc's layout gave. Policies it sets are an
-    /// inference, as a model's are: they govern only once a person confirms
-    /// them through the question or `--answers`, and with `--yes` the
-    /// decision is written as a draft.
+    /// repository root, used instead of a model. Confirm the policies it
+    /// supplies in the prompt or through `--answers`, or use `--yes`.
+    /// When it supplies policies, the document still decides the status.
     #[arg(long, value_name = "FILE")]
     pub extracted: Option<std::path::PathBuf>,
 
@@ -1361,10 +1361,10 @@ pub struct AdrCreateArgs {
     /// `accepted` governs at once; `draft` is read by no check until it's
     /// published, and signed out, or signed in where the checkout's repository
     /// isn't in Actual AI, it is written under docs/adr/ with no rule file.
-    /// Without it, `create` saves an accepted decision at a terminal,
-    /// and a draft when no person is at one or in a coding agent's shell
-    /// (Claude Code, Codex or Cursor). Under docs/adr/, a script's `create`
-    /// still saves an accepted one.
+    /// Without it, `create` saves a draft in a coding agent's shell (Claude
+    /// Code, Codex or Cursor). Otherwise it uses `adr.default_status` in the
+    /// repository's `.actual/config.yaml`, or `accepted` if unset, including
+    /// in scripts and CI. `--all` keeps each file's status.
     #[arg(long, value_enum)]
     pub status: Option<crate::api::adr_types::SaveStatus>,
 

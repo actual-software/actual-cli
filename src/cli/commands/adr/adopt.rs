@@ -968,8 +968,7 @@ struct Prepared {
     text: String,
     read: Read,
     merged: Extraction,
-    /// A model wrote its policies.
-    by_model: bool,
+    draft_inferred: bool,
 }
 
 /// Refuse a named file under `docs/adr/drafts/`: work in progress `actual
@@ -1003,6 +1002,7 @@ async fn run_normalize<R: StructuredRunner>(
     resolve: impl FnOnce() -> Result<Model<R>, String>,
 ) -> Result<NormalizeReport, ActualError> {
     refuse_drafts(root, &args.files)?;
+    let draft_inferred = args.yes && super::default_status(root)? == SaveStatus::Draft;
     let extracted = read_keyed(args.extracted.as_deref())?;
     let answers = read_keyed(args.answers.as_deref())?;
     let keyed = |map: &HashMap<String, Extraction>, rel: &str, abs: &Path| {
@@ -1079,7 +1079,7 @@ async fn run_normalize<R: StructuredRunner>(
             text,
             read,
             merged,
-            by_model: false,
+            draft_inferred,
         });
     }
 
@@ -1148,7 +1148,6 @@ async fn run_normalize<R: StructuredRunner>(
                             extraction.scope_inferred = extraction.scope.is_some();
                             extraction.policies_inferred = extraction.policies.is_some();
                             prepared.merged = extraction.overlay(&prepared.read.found);
-                            prepared.by_model = true;
                         }
                         Err(reason) => {
                             model_note =
@@ -1165,6 +1164,14 @@ async fn run_normalize<R: StructuredRunner>(
 
     let hinted = Cell::new(false);
     for mut prepared in converting {
+        // An inference is not approval. Only a person's answer can override
+        // the document's status when a model supplies the policies.
+        if prepared.merged.policies_inferred {
+            prepared
+                .merged
+                .status
+                .clone_from(&prepared.read.found.status);
+        }
         if let Some(answer) = keyed(&answers, &prepared.rel, &prepared.entry.path) {
             prepared.merged = prepared.merged.overlay(&answer);
         }
@@ -1346,7 +1353,7 @@ async fn convert(
         text,
         read,
         mut merged,
-        by_model,
+        draft_inferred,
     } = prepared;
     let stem = entry
         .path
@@ -1360,6 +1367,7 @@ async fn convert(
         duplicate: entry.state == State::PossibleDuplicate,
         allow_duplicate: args.allow_duplicate,
         yes: args.yes,
+        draft_inferred,
         today,
         fallback_title: &fallback_title,
         matches: &matches,
@@ -1464,7 +1472,7 @@ async fn convert(
             })
             // When `plan` drafted it for the model's policies, its note
             // already says so.
-            .chain((by_model && !drafted_for_model).then(|| {
+            .chain((merged.policies_inferred && !drafted_for_model).then(|| {
                 "A model wrote its policies from the decision's prose; review them in the doc."
                     .to_string()
             }))
@@ -2596,8 +2604,10 @@ mod tests {
             ))
             .unwrap()
         };
-        // With --yes nobody confirms the model's policies, so the decision
-        // is written as a draft.
+        write(
+            &root.join(".actual/config.yaml"),
+            "adr:\n  default_status: draft\n",
+        );
         let mut yes = args(&[]);
         yes.yes = true;
         let mut dry = args(&[]);
@@ -2736,8 +2746,7 @@ mod tests {
         let events = file(&report, "0011-events.md");
         assert_eq!(events.outcome, Outcome::NeedsInput, "{events:#?}");
         assert_eq!(events.questions[0].field, "policies");
-        // With --yes nobody confirmed them, so the decision waits as a draft,
-        // whatever status the extraction gave.
+        // An extracted status cannot promote the document's Proposed status.
         a.yes = true;
         let report = run(&a, root, None, None).unwrap();
         let events = file(&report, "0011-events.md");

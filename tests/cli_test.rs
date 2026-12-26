@@ -4354,6 +4354,21 @@ fn test_adr_an_agent_gets_drafts_by_default_signed_out() {
     run(true, &["publish", id]).assert().success();
     assert_eq!(rule_files(), 1);
 
+    let config = dir.path().join(".actual/config.yaml");
+    std::fs::write(&config, "adr:\n  default_status: draft\n").unwrap();
+    assert_eq!(created(false, &["refresh"])["default_status"], "draft");
+    let local = created(
+        false,
+        &[
+            "create",
+            "Use TLS",
+            "--policy",
+            "MUST: Use TLS for connections.",
+        ],
+    );
+    assert_eq!(local["status"], "draft");
+    assert_eq!(rule_files(), 1);
+
     let accepted = created(
         true,
         &[
@@ -4381,6 +4396,20 @@ fn test_adr_an_agent_gets_drafts_by_default_signed_out() {
         ],
     );
     assert_eq!(person["status"], "draft", "{person}");
+    assert_eq!(rule_files(), 2);
+    std::fs::write(config, "adr:\n  default_status: drfat\n").unwrap();
+    run(
+        false,
+        &[
+            "create",
+            "Use queues",
+            "--policy",
+            "MUST: Use queues for jobs.",
+        ],
+    )
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("adr.default_status"));
     assert_eq!(rule_files(), 2);
 }
 

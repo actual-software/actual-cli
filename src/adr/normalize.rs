@@ -97,8 +97,8 @@ pub struct Extraction {
     #[serde(skip)]
     pub scope_inferred: bool,
     /// The policies are a model's or an agent's reading of the prose, not the
-    /// file's or a person's, so [`plan`] never lets them govern unconfirmed,
-    /// however sure the model says it is. Never read from or written to JSON.
+    /// file's or a person's, so [`plan`] asks unless `--yes` was given.
+    /// Never read from or written to JSON.
     #[serde(skip)]
     pub policies_inferred: bool,
 }
@@ -989,6 +989,8 @@ pub struct Settings<'a> {
     pub allow_duplicate: bool,
     /// `--yes`: take the safe answer to every open question.
     pub yes: bool,
+    /// The repository asks for drafts when a model supplies policies.
+    pub draft_inferred: bool,
     /// Today, `YYYY-MM-DD`, for a decision whose file has no date.
     pub today: &'a str,
     /// The title when the file has none, from its name.
@@ -1143,12 +1145,10 @@ pub fn plan(read: &Read, merged: &Extraction, settings: &Settings) -> Plan {
                 .to_string(),
             merged.policies.clone().unwrap_or_default(),
         ));
-    } else if merged.is_uncertain("policies") || merged.policies_inferred {
+    } else if merged.policies_inferred || merged.is_uncertain("policies") {
         if settings.yes {
-            draft = true;
-            // A retired one's note would only repeat `normalize`'s "review
-            // them in the doc".
-            if retired.is_none() {
+            if settings.draft_inferred && merged.policies_inferred && retired.is_none() {
+                draft = true;
                 defaulted.push(MODEL_POLICIES_DRAFTED.to_string());
             }
         } else {
@@ -1446,6 +1446,7 @@ mod tests {
             duplicate: false,
             allow_duplicate: false,
             yes: false,
+            draft_inferred: false,
             today: TODAY,
             fallback_title: "From name",
             matches,
@@ -2289,7 +2290,7 @@ It should be modular.
     }
 
     #[test]
-    fn model_policies_never_govern_unconfirmed_however_sure_the_model_is() {
+    fn inferred_policies_follow_the_repository_default_only_with_yes() {
         // The doc says accepted and its prose holds no levelled policy, so a
         // model writes them, and says it is sure of every field.
         let text = "# Use Postgres\n\nStatus: accepted\n\n## Context\n\nWe need a store.\n\n\
@@ -2305,9 +2306,10 @@ It should be modular.
 
         // Asked, a person confirms the wording.
         assert!(questions(plan(&read, &merged, &settings(&any))).contains(&"policies"));
-        // With --yes nobody confirmed it, so it waits as a draft.
         let mut yes = settings(&any);
         yes.yes = true;
+        assert_eq!(ready(plan(&read, &merged, &yes)).status, "accepted");
+        yes.draft_inferred = true;
         let drafted = ready(plan(&read, &merged, &yes));
         assert_eq!(drafted.status, "draft");
         assert!(drafted
@@ -2339,9 +2341,10 @@ It should be modular.
     }
 
     #[test]
-    fn model_policies_are_confirmed_or_drafted() {
+    fn uncertainty_does_not_change_the_default_for_inferred_policies() {
         let read = Read::default();
         let mut merged = found(&["MUST: Use Postgres."]);
+        merged.policies_inferred = true;
         merged.uncertain = vec!["policies".to_string()];
         assert_eq!(
             questions(plan(&read, &merged, &settings(&any))),
@@ -2349,6 +2352,8 @@ It should be modular.
         );
         let mut yes = settings(&any);
         yes.yes = true;
+        assert_eq!(ready(plan(&read, &merged, &yes)).status, "accepted");
+        yes.draft_inferred = true;
         let drafted = ready(plan(&read, &merged, &yes));
         assert_eq!(drafted.status, "draft");
         assert_eq!(drafted.defaulted.len(), 1);
