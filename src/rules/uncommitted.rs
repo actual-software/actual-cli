@@ -17,10 +17,14 @@ const NAMED: usize = 5;
 /// Empty when `root` isn't in a git checkout or git can't be run, since then
 /// there is no commit to compare with.
 pub fn uncommitted_rule_files(root: &Path, rules_dir: &Path) -> Vec<PathBuf> {
+    let Ok(dir) = rules_dir.canonicalize() else {
+        return Vec::new();
+    };
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
         .args([
+            "--literal-pathspecs",
             "status",
             "--porcelain=v1",
             "-z",
@@ -29,20 +33,29 @@ pub fn uncommitted_rule_files(root: &Path, rules_dir: &Path) -> Vec<PathBuf> {
             "--no-renames",
             "--",
         ])
-        .arg(rules_dir)
+        .arg(&dir)
         .output();
-    let Some(output) = output.ok().filter(|o| o.status.success()) else {
+    let Some(output) = output
+        .ok()
+        .filter(|o| o.status.success() && !o.stdout.is_empty())
+    else {
         return Vec::new();
     };
-    let top = git_top(root);
+    let Some(top) = git_top(root) else {
+        return Vec::new();
+    };
     let mut files: Vec<PathBuf> = parse_porcelain(&output.stdout)
         .into_iter()
         .filter(|path| {
             path.extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
         })
-        // A deleted rule file governs nothing.
-        .filter(|path| top.as_deref().is_none_or(|top| top.join(path).is_file()))
+        // Discovery only reads regular files directly in the rules directory.
+        .filter(|path| {
+            let file = top.join(path);
+            file.parent() == Some(dir.as_path())
+                && file.symlink_metadata().is_ok_and(|m| m.is_file())
+        })
         .collect();
     files.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
     files.dedup();
@@ -59,7 +72,9 @@ fn git_top(root: &Path) -> Option<PathBuf> {
         .ok()
         .filter(|o| o.status.success())?;
     let line = &output.stdout;
-    Some(path_from_git(line.strip_suffix(b"\n").unwrap_or(line)))
+    path_from_git(line.strip_suffix(b"\n").unwrap_or(line))
+        .canonicalize()
+        .ok()
 }
 
 /// The paths of `git status --porcelain=v1 -z --no-renames` output: each
@@ -107,7 +122,7 @@ pub fn uncommitted_note(files: &[PathBuf]) -> Option<String> {
     let mut sentence = format!("{they} {is}");
     sentence[..1].make_ascii_uppercase();
     Some(format!(
-        "Uncommitted {noun} governed this check: {named}. {sentence} committed, so nobody may \
+        "Uncommitted {noun}: {named}. {sentence} committed, so nobody may \
          have reviewed {them}. Review and commit {them}, or remove {them} if {they} shouldn't \
          govern."
     ))
@@ -154,6 +169,7 @@ mod tests {
         write(&rules.join("staged.md"), "a");
         git(root, &["add", ".actual/rules/staged.md"]);
         write(&rules.join("notes.txt"), "not a rule file");
+        write(&rules.join("notes/ignored.md"), "not a rule file");
         std::fs::remove_file(rules.join("gone.md")).unwrap();
         write(&root.join("src/lib.rs"), "changed, but not a rule");
         write(&rules.join("ignored.md"), "a");
@@ -209,13 +225,13 @@ mod tests {
         let one = uncommitted_note(&[PathBuf::from("a.md")]).unwrap();
         assert_eq!(
             one,
-            "Uncommitted rule file governed this check: a.md. It isn't committed, so nobody may \
+            "Uncommitted rule file: a.md. It isn't committed, so nobody may \
              have reviewed it. Review and commit it, or remove it if it shouldn't govern."
         );
         let many: Vec<PathBuf> = (1..=7).map(|n| format!("{n}.md").into()).collect();
         let note = uncommitted_note(&many).unwrap();
         assert!(
-            note.starts_with("Uncommitted rule files governed this check: 1.md, 2.md, 3.md, 4.md, 5.md and 2 more. They aren't committed"),
+            note.starts_with("Uncommitted rule files: 1.md, 2.md, 3.md, 4.md, 5.md and 2 more. They aren't committed"),
             "{note}"
         );
         assert!(

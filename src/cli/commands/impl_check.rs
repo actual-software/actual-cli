@@ -180,8 +180,6 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
         .rules_dir
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
-    let uncommitted = uncommitted_rule_files(&root, &rules_dir);
-    let note = join_notes(skipped_note(&diff), uncommitted_note(&uncommitted));
     let diff_text = std::mem::take(&mut diff.text);
 
     if args.selection_only {
@@ -194,12 +192,14 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
             !args.no_rank,
         )?;
         super::write_stdout(format_args!("{report}\n"))?;
-        if let Some(note) = &note {
+        if let Some(note) = skipped_note(&diff) {
             super::write_stdout(format_args!("{note}\n"))?;
         }
         return Ok(());
     }
 
+    let uncommitted = uncommitted_rule_files(&root, &rules_dir);
+    let note = join_notes(skipped_note(&diff), uncommitted_note(&uncommitted));
     #[cfg(feature = "telemetry")]
     let started = super::check_telemetry::Started::now();
 

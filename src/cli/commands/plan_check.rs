@@ -202,10 +202,7 @@ fn exec_direct(args: &PlanCheckArgs) -> Result<(), ActualError> {
             crate::rules::check::ArtifactKind::Plan,
             !args.no_rank,
         )?;
-        let after = uncommitted_note(&uncommitted_rule_files(&root, &rules_dir))
-            .map(|note| format!("{note}\n"))
-            .unwrap_or_default();
-        return super::write_stdout(format_args!("{report}\n{after}"));
+        return super::write_stdout(format_args!("{report}\n"));
     }
 
     // The pass the hook runs before its judge, reported by `--json` and noted

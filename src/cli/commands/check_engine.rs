@@ -577,7 +577,7 @@ pub(super) fn selection_report(
     // as the selection used them. A diff is selected by its changed files.
     let languages =
         matches!(kind, check::ArtifactKind::Plan).then(|| Query::for_plan(plan_text).languages);
-    Ok(match round {
+    let mut report = match round {
         PreparedRound::Stopped {
             outcome, selection, ..
         } => serde_json::json!({
@@ -607,7 +607,16 @@ pub(super) fn selection_report(
             "max_rules": knobs.max_rules,
             "rank_seconds": prepared.rank_seconds,
         }),
-    })
+    };
+    let files = crate::rules::uncommitted::uncommitted_rule_files(root, rules_dir);
+    if !files.is_empty() {
+        report["uncommitted_rules"] = files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .into();
+    }
+    Ok(report)
 }
 
 /// The account of one round's selection: stage 1's and the limit's drops from
@@ -1208,9 +1217,7 @@ pub(super) struct CheckJson {
     /// declared paths cover a changed file: how many, and which documents.
     #[serde(skip_serializing_if = "scope::UnjudgedCovering::is_empty")]
     unjudged_covering: scope::UnjudgedCovering,
-    /// The rule files under the rules directory that no commit holds as
-    /// they are, which governed this check all the same; absent when there
-    /// are none. See [`crate::rules::uncommitted`].
+    /// Uncommitted rule files in the checkout, independent of selection.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     uncommitted_rules: Vec<String>,
 }
@@ -1232,7 +1239,7 @@ pub(super) struct JsonVerdict {
 }
 
 impl CheckJson {
-    /// Name the uncommitted rule `files` that governed this check. JSON holds
+    /// Name the uncommitted rule `files` in this checkout. JSON holds
     /// only UTF-8, so other bytes in a name are shown as `\u{fffd}`.
     pub(super) fn with_uncommitted(mut self, files: Vec<PathBuf>) -> Self {
         self.uncommitted_rules = files

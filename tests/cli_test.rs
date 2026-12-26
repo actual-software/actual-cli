@@ -1038,13 +1038,15 @@ fn test_plan_check_names_uncommitted_rule_files() {
         serde_json::json!([".actual/rules/cross-cutting-token-signing-1c57.md"]),
         "{report}"
     );
+    let selected = fixture.cmd().arg("--selection-only").assert().success();
+    let selection: serde_json::Value =
+        serde_json::from_slice(&selected.get_output().stdout).unwrap();
+    assert_eq!(selection["uncommitted_rules"], report["uncommitted_rules"]);
     fixture
         .cmd()
         .assert()
         .success()
-        .stdout(predicate::str::contains(
-            "Uncommitted rule file governed this check",
-        ));
+        .stdout(predicate::str::contains("Uncommitted rule file:"));
 }
 
 /// Wait up to ten seconds for the uploader a command started to deliver to
@@ -1991,10 +1993,7 @@ fn test_impl_check_names_uncommitted_rule_files_in_every_output() {
     );
 
     let panel = stdout(fixture.cmd().write_stdin(GovernedImplCheck::DIFF));
-    assert!(
-        panel.contains("Uncommitted rule file governed this check"),
-        "{panel}"
-    );
+    assert!(panel.contains("Uncommitted rule file:"), "{panel}");
     assert!(panel.contains(rule), "{panel}");
 
     let hook = stdout(
@@ -2003,10 +2002,7 @@ fn test_impl_check_names_uncommitted_rule_files_in_every_output() {
             .arg("--claude-hook")
             .write_stdin(r#"{"session_id":"uncommitted","hook_event_name":"Stop"}"#),
     );
-    assert!(
-        hook.contains("Uncommitted rule file governed this check"),
-        "{hook}"
-    );
+    assert!(hook.contains("Uncommitted rule file:"), "{hook}");
     assert!(hook.contains(rule), "{hook}");
 
     run_git(fixture.repo.path(), &["checkout", "--", ".actual"]);
