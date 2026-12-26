@@ -487,6 +487,7 @@ fn exec_hook_checked(args: &PlanCheckArgs, host: HookHost, raw: &str) -> Result<
 
     finish_hook_checked(
         &HookRun {
+            agent_may_override: None,
             host,
             kind: ArtifactKind::Plan,
             command: match host {
@@ -498,7 +499,7 @@ fn exec_hook_checked(args: &PlanCheckArgs, host: HookHost, raw: &str) -> Result<
             artifact_digest: &plan_digest,
             root: &root,
             rules_dir: &rules_dir,
-            max_rounds: args.max_rounds,
+            max_rounds: super::strict_mode::max_rounds(args.max_rounds),
             ask: None,
             note: None,
             diff: None,

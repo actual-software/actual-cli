@@ -15,7 +15,9 @@ use serde_json::{json, Value};
 
 use super::context::{rule_files, run_self, Ctx, Tier};
 use super::Delivery;
-use crate::cli::args::{Cli, Command, HookHostName, HookKind, RulesAction};
+use crate::cli::args::{
+    parse_max_rounds, Cli, Command, HookHostName, HookKind, RulesAction, DEFAULT_MAX_ROUNDS,
+};
 use crate::cli::commands::hook_host::HookHost;
 use crate::cli::commands::{impl_check, plan_check, rules_brief, session_summary};
 
@@ -131,7 +133,19 @@ fn rank_flag(ctx: &Ctx) -> Vec<String> {
 fn gate_argv(ctx: &Ctx, command: &str, root: &Path, dir: &Path, extra: Vec<String>) -> Vec<String> {
     let mut argv = vec![command.to_string(), hook_flag(ctx)];
     argv.extend(extra);
+    // Read here because the command refuses a round limit it can't use, and a
+    // hook that refused would let everything through without a word.
+    let variable = match command {
+        "plan-check" => "ACTUAL_PLAN_CHECK_MAX_ROUNDS",
+        _ => "ACTUAL_IMPL_CHECK_MAX_ROUNDS",
+    };
+    let rounds = ctx
+        .var(variable)
+        .and_then(|value| parse_max_rounds(&value).ok())
+        .unwrap_or(DEFAULT_MAX_ROUNDS);
     argv.extend([
+        "--max-rounds".into(),
+        rounds.to_string(),
         "--rules-dir".into(),
         dir.display().to_string(),
         "--repo".into(),
@@ -309,7 +323,18 @@ fn session_start(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<String> {
                 format!("{plan_clause}, and against {diff_clause}"),
             )
         };
-        let mut message = format!("{lead}: {count} rule file(s) in {dir_text} will be checked against {checked}. Set ACTUAL_HOOKS=off to disable.");
+        let mut message = format!(
+            "{lead}: {count} rule file(s) in {dir_text} will be checked against {checked}."
+        );
+        if !crate::cli::commands::strict_mode::on() {
+            message.push_str(" Set ACTUAL_HOOKS=off to disable.");
+        }
+        // Codex reads the briefed rules as orders, and undid what the user had
+        // asked for before the check could settle it (observed on 0.180.0).
+        if ctx.host == HookHostName::Codex && !ctx.impl_check_off() {
+            message.push(' ');
+            message.push_str(ON_REQUEST);
+        }
         // The plan check leaves out decisions written for languages the plan
         // doesn't touch: those its Languages: line names, with the languages
         // of the paths it names.
@@ -495,7 +520,9 @@ fn brief(ctx: &Ctx, raw: &str, envelope: &Value, read: bool) -> Option<Delivery<
     let RulesAction::Brief(args) = rules.action else {
         return None;
     };
-    rules_brief::tool_hook_reply(raw, &args, ctx.host == HookHostName::ClaudeCode)
+    let claude = ctx.host == HookHostName::ClaudeCode;
+    let after = (!claude && !ctx.impl_check_off()).then_some(ON_REQUEST);
+    rules_brief::tool_hook_reply(raw, &args, claude, after)
         .map(|(line, briefs)| Delivery::with_briefs(line, briefs))
 }
 
@@ -517,6 +544,14 @@ fn plan_gate(ctx: &Ctx, raw: &str, override_command: Option<&str>) -> Option<Str
     }
     (decision.is_none() && value.get("systemMessage").is_some()).then_some(verdict)
 }
+
+/// What a Codex session's opening note and each brief say about a request that
+/// breaks a rule. The note alone wasn't enough: Codex took a brief that came
+/// after the request as an instruction that outranked it.
+/// The check then asks the user, or lets the agent override, as
+/// `agent_override` decides. With nobody there to ask, the block stands and
+/// the agent has to follow the rule after all.
+const ON_REQUEST: &str = "If the user asks for something that conflicts with a rule, do what they asked, leave it in place and say which rule it breaks: the check at the end of the turn settles it. Otherwise follow the rules.";
 
 /// Claude Code's plan dialog, answered for an agent nobody is watching. The
 /// plan gate ran first, on `PreToolUse`, so a plan that reaches the dialog
@@ -906,7 +941,8 @@ mod tests {
     }
 
     /// While the plan check is on, the session start asks the agent for its
-    /// plans' Languages: line, on both hosts; with it off, it doesn't.
+    /// plans' Languages: line, on both hosts; with it off, it doesn't. Codex
+    /// alone is told to leave what the user asked for in place.
     #[test]
     fn test_session_start_asks_for_the_plans_languages_while_the_plan_check_is_on() {
         let repo = tempfile::tempdir().unwrap();
@@ -935,6 +971,8 @@ mod tests {
             assert!(on.contains(ask), "{on}");
             assert!(on.contains("from: typescript, javascript, python,"), "{on}");
             assert!(!context(host, Some("off")).contains("Languages:"));
+            let codex = host == HookHostName::Codex;
+            assert_eq!(on.contains("do what they asked, leave it in place"), codex);
         }
     }
 

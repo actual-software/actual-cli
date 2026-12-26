@@ -87,6 +87,7 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use crate::cli::args::ImplCheckArgs;
+use crate::cli::commands::agent_override;
 use crate::cli::commands::check_engine::{
     self, capped_read, check_json, deny_summary, direct_decision, emit, emit_status,
     finish_hook_checked, record_direct_round, record_not_checked, render_panel, run_pipeline,
@@ -129,6 +130,7 @@ impl ImplCheckArgs {
             rank_budget: crate::rules::scope::rank::RANK_BUDGET,
             max_rules: usize::try_from(self.max_rules).unwrap_or(usize::MAX),
             rank_sink: None,
+            covered: None,
         }
     }
 }
@@ -1280,7 +1282,9 @@ fn git_command(root: &Path, index: Option<&Path>) -> std::process::Command {
     // A store whose `info/alternates` names the repository's own: what the
     // diff writes, a new file's empty blob, lands there instead, so `actual
     // mcp`'s read-only check leaves the repository as it was.
-    if let Some(store) = std::env::var_os(SCRATCH_OBJECTS) {
+    if let Some(store) = std::env::var_os(SCRATCH_OBJECTS)
+        .filter(|_| !super::strict_mode::ignores(SCRATCH_OBJECTS, ""))
+    {
         cmd.env("GIT_OBJECT_DIRECTORY", store);
     }
     if let Some(index) = index {
@@ -1444,9 +1448,31 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
     };
     let diff_digest = diff.digest();
     let diff_text = diff.text;
+    // What the agent overrode as it ended its turn is recorded first, so this
+    // round already honors it.
+    let overriding = session_id
+        .filter(|id| !id.is_empty() && agent_override::allowed(host, &envelope, &facts))
+        .map(|id| {
+            let turn = agent_override::Turn {
+                session_id: id,
+                root: &root,
+                rules_dir: &rules_dir,
+                envelope: &envelope,
+                facts: &facts,
+                diff: &diff_text,
+            };
+            agent_override::take(&mut session, &turn)
+        });
+    let not_all_checked = note.is_some();
+    let note = match (agent_override::notice(&session, &rules_dir), note) {
+        (Some(notice), Some(note)) => Some(format!("{notice}\n\n{note}")),
+        (notice, note) => notice.or(note),
+    };
     if diff_text.trim().is_empty() {
         if let Some(note) = &note {
-            record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
+            if not_all_checked {
+                record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
+            }
             return emit(host.notice(note));
         }
         return emit_status(
@@ -1497,7 +1523,10 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
         &diff_text,
         &root,
         &rules_dir,
-        &args.check_knobs().for_host(host).with_rank_sink(session_id),
+        &check_engine::CheckKnobs {
+            covered: overriding.as_ref().map(|overriding| &overriding.covered),
+            ..args.check_knobs().for_host(host).with_rank_sink(session_id)
+        },
         ArtifactKind::Diff,
         !args.no_rank,
         &session,
@@ -1546,7 +1575,7 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
             artifact_digest: &text_digest,
             root: &root,
             rules_dir: &rules_dir,
-            max_rounds: args.max_rounds,
+            max_rounds: super::strict_mode::max_rounds(args.max_rounds),
             ask: ask.as_ref(),
             note: note.as_deref(),
             diff: Some(&diff_text),
@@ -1554,6 +1583,7 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
             commits_unchecked,
             codex_ask: args.codex_ask,
             picker: args.codex_picker && facts.picker == Some(true),
+            agent_may_override: overriding.as_ref(),
             #[cfg(feature = "telemetry")]
             started,
             #[cfg(feature = "telemetry")]
@@ -7139,10 +7169,16 @@ mod tests {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempdir().unwrap();
         let _guards = isolated_config(&home);
-        let _codex: Vec<EnvGuard> = ["CODEX_THREAD_ID", "CODEX_SESSION_ID"]
-            .into_iter()
-            .map(EnvGuard::remove)
-            .collect();
+        let _codex: Vec<EnvGuard> = [
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "CLAUDECODE",
+            "AMP_CURRENT_THREAD_ID",
+            "CURSOR_AGENT",
+        ]
+        .into_iter()
+        .map(EnvGuard::remove)
+        .collect();
         let repo = git_repo_with_baseline();
         let rules = crate::rules::rules_dir(repo.path());
         std::fs::create_dir_all(&rules).unwrap();

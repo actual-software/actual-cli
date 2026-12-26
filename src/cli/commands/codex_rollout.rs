@@ -37,6 +37,11 @@
 //!   whether the agent can show the user a picker (observed on Codex CLI
 //!   0.169.0).
 //!
+//! - a `turn_context` names the turn and its `approvals_reviewer`: `"user"`, or
+//!   `"auto_review"` on automatic review, which the `Stop` envelope reports as
+//!   `permission_mode: "default"` like any other (observed on Codex CLI
+//!   0.180.0).
+//!
 //! Codex documents the rollout as "not a stable interface", so everything here
 //! fails open: an unreadable file, a compressed (`.zst`) rollout, an unknown
 //! line shape or a turn that never appears all read as "unknown", and the
@@ -70,6 +75,9 @@ pub struct TurnFacts {
     /// turn's mode, `Some(false)` when the rollout says it can't, `None` when
     /// the rollout doesn't say (no tool list, or no mode for the turn).
     pub picker: Option<bool>,
+    /// The turn ran on automatic review: Codex, not the user, approves what
+    /// the agent asks to do. The hook envelope says `default` either way.
+    pub auto_review: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -87,6 +95,7 @@ struct Payload {
     kind: Option<String>,
     turn_id: Option<String>,
     collaboration_mode_kind: Option<String>,
+    approvals_reviewer: Option<String>,
     item: Option<Item>,
     role: Option<String>,
     phase: Option<String>,
@@ -158,7 +167,8 @@ fn scan_capped(source: impl Read, turn_id: &str, cap: u64) -> TurnFacts {
             }
             continue;
         }
-        if !(task_started || item || answer) {
+        let context = line.contains("\"turn_context\"");
+        if !(task_started || item || answer || context) {
             continue;
         }
         let Ok(parsed) = serde_json::from_str::<Line>(&line) else {
@@ -169,6 +179,9 @@ fn scan_capped(source: impl Read, turn_id: &str, cap: u64) -> TurnFacts {
         };
         let this_turn = payload.turn_id.as_deref() == Some(turn_id);
         match (parsed.kind.as_deref(), payload.kind.as_deref()) {
+            (Some("turn_context"), _) if this_turn => {
+                facts.auto_review = payload.approvals_reviewer.as_deref() == Some("auto_review");
+            }
             (Some("event_msg"), Some("task_started")) => {
                 in_turn = this_turn;
                 if this_turn {
@@ -320,6 +333,21 @@ mod tests {
             task_started(TURN, "default"),
         ]);
         assert_eq!(changed.picker, Some(true));
+    }
+
+    /// Automatic review counts only when this turn's own context names it.
+    #[test]
+    fn test_reads_who_reviews_approvals() {
+        let context = |turn: &str, reviewer: &str| {
+            serde_json::json!({"type":"turn_context","payload":{"turn_id":turn,"approval_policy":"on-request","approvals_reviewer":reviewer}}).to_string()
+        };
+        assert!(facts(&[context(TURN, "auto_review")]).auto_review);
+        assert!(!facts(&[context(TURN, "user")]).auto_review);
+        assert!(!facts(&[context("other", "auto_review")]).auto_review);
+        // Changed during the turn: the latest wins.
+        let changed = [context(TURN, "auto_review"), context(TURN, "user")];
+        assert!(!facts(&changed).auto_review);
+        assert!(!facts(&[answer(&context(TURN, "auto_review"))]).auto_review);
     }
 
     /// No tool list, or no mode for the turn, says nothing.

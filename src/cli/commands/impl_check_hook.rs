@@ -16,7 +16,7 @@
 use serde::Deserialize;
 
 /// The fields this module reads out of a `PreToolUse` hook envelope. Every
-/// other field Claude Code sends (`cwd`, `permission_mode`, `tool_name`,
+/// other field Claude Code sends (`cwd`,
 /// `tool_input`, `prompt_id`, ...) is ignored by construction — an
 /// unrecognized field is simply absent from this struct rather than
 /// rejected, so a newer hook envelope with additional fields still
@@ -39,6 +39,11 @@ pub struct HookEnvelope {
     /// tell a Plan-mode turn (no edits, nothing to check) from any other.
     pub transcript_path: Option<String>,
     pub turn_id: Option<String>,
+    /// How the host treats the agent's actions, such as `auto`, and what the
+    /// agent said as its turn ended: read for an override of its own (see
+    /// `agent_override`).
+    pub permission_mode: Option<String>,
+    pub last_assistant_message: Option<String>,
     /// The text of a `UserPromptSubmit`: on Codex, read for an override the
     /// user typed (see `check_engine::codex_prompt_reply`); on both hosts, the
     /// task the session's first rank is made against (see `task_rank`).

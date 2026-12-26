@@ -294,7 +294,7 @@ fn parse_min_score(s: &str) -> Result<f64, String> {
 /// disable governance (`ACTUAL_PLAN_GATE=off`, read by the shell hook in
 /// `actual-skill`); this parser exists so a fat-fingered or templated-into-CI
 /// zero is rejected outright instead of quietly reproducing that switch.
-fn parse_max_rounds(s: &str) -> Result<u32, String> {
+pub(crate) fn parse_max_rounds(s: &str) -> Result<u32, String> {
     let val: u32 = s
         .parse()
         .map_err(|_| format!("'{s}' is not a valid number"))?;
@@ -508,6 +508,19 @@ pub enum Command {
     MintToken(MintTokenArgs),
     /// View or edit configuration
     Config(ConfigArgs),
+    /// Let only a person override a rule on this computer
+    #[command(
+        long_about = "Let only a person override a rule on this computer.\n\nWithout strict \
+                      mode, an agent whose actions nobody approves may override a rule itself, \
+                      and tells you. With it on, Actual never lets an agent do that, and Actual's \
+                      own off switches stop working. Turning it on or off asks for the \
+                      administrator's password, or whatever else sudo asks for here, such as \
+                      Touch ID.\n\nIt needs Actual's plugin 4.0.0 or later. An agent can still get \
+                      past it, for example by hiding where it runs or removing the plugin. \
+                      https://docs.actual.ai/guides/overrides#strict-mode lists the ways.\n\nWith \
+                      no argument, says whether it is on."
+    )]
+    Strict(StrictArgs),
     /// List all available AI backend runners
     Runners,
     /// List known model names grouped by runner
@@ -943,6 +956,20 @@ pub enum ConfigAction {
     Set(ConfigSetArgs),
     /// Print config file location
     Path,
+}
+
+/// Arguments for the `strict` command
+#[derive(Parser, Debug)]
+pub struct StrictArgs {
+    /// Turn strict mode on or off
+    #[arg(value_enum)]
+    pub state: Option<StrictState>,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrictState {
+    On,
+    Off,
 }
 
 /// Arguments for `config set`
@@ -2509,9 +2536,9 @@ pub struct PlanCheckOverrideArgs {
     /// `overridden` array lists the keys recorded, or nothing for a prompt
     /// that is not an override command.
     ///
-    /// Refused when this process carries Claude Code's `CLAUDECODE` marker,
-    /// which every shell command an agent runs (and every settings hook)
-    /// inherits and the mod's own spawns do not: the envelope is only JSON on
+    /// Refused when this process carries a marker a coding agent sets on its
+    /// own shell commands (Claude Code's `CLAUDECODE`, or Codex's, Amp's or
+    /// Cursor's), which the plugin's own spawns do not: the envelope is only JSON on
     /// stdin, so without this an agent could pipe one in and clear its own
     /// denial. Like the terminal path's check, this raises the cost of that
     /// rather than ruling it out.

@@ -50,6 +50,7 @@ pub fn run(cli: Cli) -> Result<(), ActualError> {
         Command::Advisor(args) => cli::commands::advisor::exec(args),
         Command::MintToken(args) => cli::commands::mint_token::exec(args),
         Command::Config(args) => cli::commands::config::exec(args),
+        Command::Strict(args) => cli::commands::strict_mode::exec(args),
         Command::Runners => cli::commands::runners::exec(),
         Command::Models(args) => cli::commands::models::exec(args.no_fetch),
         Command::Cache(args) => cli::commands::cache::exec(args),

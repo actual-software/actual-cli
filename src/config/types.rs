@@ -262,6 +262,46 @@ pub struct HooksConfig {
     /// Approve plans for an agent nobody is watching (`ACTUAL_UNATTENDED`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattended: Option<bool>,
+    /// Whether an agent may override a rule itself (`ACTUAL_AGENT_OVERRIDES`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_overrides: Option<AgentOverrides>,
+}
+
+/// When an agent may override a rule that blocks its changes, from least to
+/// most.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentOverrides {
+    /// Only a person overrides.
+    Never,
+    /// In the modes where nobody approves the agent's actions.
+    #[default]
+    Auto,
+    /// In every mode.
+    Always,
+}
+
+impl std::str::FromStr for AgentOverrides {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        match value {
+            "never" => Ok(Self::Never),
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            _ => Err(format!("expected auto, always or never, got \"{value}\"")),
+        }
+    }
+}
+
+impl std::fmt::Display for AgentOverrides {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Never => "never",
+            Self::Auto => "auto",
+            Self::Always => "always",
+        })
+    }
 }
 
 impl HooksConfig {

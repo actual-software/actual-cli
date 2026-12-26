@@ -11,6 +11,7 @@ pub mod adr;
 #[deny(clippy::print_stdout)]
 mod adr_report;
 pub mod advisor;
+pub mod agent_override;
 pub mod auth;
 pub mod auto_update;
 pub(crate) mod brief_ledger;
@@ -74,6 +75,7 @@ mod session_usage;
 pub mod stats;
 #[deny(clippy::print_stdout)]
 pub mod status;
+pub mod strict_mode;
 pub mod sync;
 pub(crate) mod sync_kb_poller;
 pub(crate) mod sync_wiring;

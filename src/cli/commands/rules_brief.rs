@@ -693,23 +693,29 @@ fn counted(n: usize, singular: &str) -> String {
 /// The Codex hook's reply for one envelope, or `None` for silence. Like
 /// [`hook_delivery`], every failure is silence.
 fn codex_hook_delivery(raw: &str, args: &RulesBriefArgs) -> Option<PendingDelivery> {
-    tool_hook_delivery(raw, args, false)
+    tool_hook_delivery(raw, args, false, None)
 }
 
 /// [`tool_hook_delivery`]'s reply for `actual hook`, which writes it itself
-/// and records what the brief holds only once it has.
+/// and records what the brief holds only once it has. `after` closes the brief.
 pub(crate) fn tool_hook_reply(
     raw: &str,
     args: &RulesBriefArgs,
     claude: bool,
+    after: Option<&str>,
 ) -> Option<(String, PendingBriefState)> {
-    tool_hook_delivery(raw, args, claude).map(|delivery| (delivery.line, delivery.pending))
+    tool_hook_delivery(raw, args, claude, after).map(|delivery| (delivery.line, delivery.pending))
 }
 
 /// The brief for one tool call on either host, with the user's line beside
 /// it: `apply_patch` and the shell's reads on Codex; `Read`, `Edit`, `Write`
 /// and the shell's reads on Claude Code. Every failure is silence.
-fn tool_hook_delivery(raw: &str, args: &RulesBriefArgs, claude: bool) -> Option<PendingDelivery> {
+fn tool_hook_delivery(
+    raw: &str,
+    args: &RulesBriefArgs,
+    claude: bool,
+    after: Option<&str>,
+) -> Option<PendingDelivery> {
     let envelope: CodexEnvelope = serde_json::from_str(raw).ok()?;
     let event = envelope.hook_event_name?;
     let tool = envelope.tool_name?;
@@ -773,6 +779,8 @@ fn tool_hook_delivery(raw: &str, args: &RulesBriefArgs, claude: bool) -> Option<
     } else {
         codex_notice(&briefed, budget_spent)
     };
+    // The note that briefing has stopped holds no rule to say it about.
+    briefs.extend(after.filter(|_| !briefed.is_empty()).map(str::to_string));
     Some(PendingDelivery {
         line: notice_reply(event, briefs.join("\n\n"), notice),
         pending,

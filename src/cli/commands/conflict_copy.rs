@@ -63,6 +63,11 @@ pub(super) fn display_whole(text: &str) -> String {
     display(text, usize::MAX)
 }
 
+/// A file's path as [`Location::file`] keeps it.
+pub(super) fn display_path(path: &str) -> String {
+    display(path, PATH_MAX)
+}
+
 /// Unicode format characters that change how text around them renders:
 /// bidirectional marks, embeddings, overrides and isolates, and zero-width
 /// characters.
@@ -280,6 +285,9 @@ pub(super) fn from_verdicts(
     turn_files: Option<&BTreeMap<String, String>>,
     earlier: Option<&LoopState>,
 ) -> Vec<Conflict> {
+    if blocking.is_empty() {
+        return Vec::new();
+    }
     let keys: Vec<String> = blocking
         .iter()
         .map(|c| governance_session::key(&c.doc_slug, &c.rule_id))
@@ -296,15 +304,17 @@ pub(super) fn from_verdicts(
         .zip(keys)
         .map(|(c, key)| {
             let fact = facts.get(&key);
-            // `Location::file` is cleaned for display, so the file is found
-            // by its digest, which covers its path.
+            // Found by its digest, which covers its path: a session from an
+            // earlier version holds only the path cleaned for display.
             let kept = earlier.and_then(|earlier| {
                 let then = earlier.locations.get(&key)?;
                 let digest = then.digest.as_deref()?;
-                let (file, _) = now_files.as_ref()?.iter().find(|(file, d)| {
-                    d.as_str() == digest && display(file, PATH_MAX) == then.file
-                })?;
+                let (file, _) = now_files
+                    .as_ref()?
+                    .iter()
+                    .find(|(file, d)| d.as_str() == digest && display_path(file) == then.file)?;
                 let location = Location {
+                    path: file.clone(),
                     earlier_turn: earlier_turn(file),
                     ..then.clone()
                 };
@@ -322,11 +332,12 @@ pub(super) fn from_verdicts(
                     let location = diff
                         .and_then(|diff| locate(&c.span, &c.statement, &c.files, diff))
                         .map(|(file, line)| Location {
-                            file: display(&file, PATH_MAX),
+                            file: display_path(&file),
                             line,
                             earlier_turn: earlier_turn(&file),
                             digest: now_files.as_ref().and_then(|now| now.get(&file).cloned()),
                             quote: Some(display(&c.span, QUOTE_MAX)),
+                            path: file,
                         });
                     (location, c.span.clone(), c.reason.clone())
                 }
@@ -829,7 +840,12 @@ pub(super) fn terminal_advice(used: &RunnerChoice, terminal: &RunnerChoice) -> S
 /// The first line of a passing round's reply when it carries the ADR question:
 /// that there is nothing for the user to do, and, when the round judged only
 /// some of the rules, how many. The full count is the plugin's PASSED row.
-pub(super) fn passed(checked: usize, total: usize, judge: Option<&str>) -> String {
+pub(super) fn passed(checked: usize, total: usize, waived: bool, judge: Option<&str>) -> String {
+    let but = if waived {
+        ", apart from what your agent overrode"
+    } else {
+        ""
+    };
     let partly = if checked < total {
         format!(" ({checked} of {total} rules checked)")
     } else {
@@ -837,7 +853,7 @@ pub(super) fn passed(checked: usize, total: usize, judge: Option<&str>) -> Strin
     };
     let judge = judge.map(|line| format!(" {line}")).unwrap_or_default();
     format!(
-        "Nothing for you to do: this turn's changes follow your ADRs{partly}.{judge} For the agent:"
+        "Nothing for you to do: this turn's changes follow your ADRs{but}{partly}.{judge} For the agent:"
     )
 }
 
@@ -894,6 +910,7 @@ mod tests {
         );
         evil.location = Some(Location {
             file: display("src/x\n.ts", 120),
+            path: String::new(),
             line: 3,
             earlier_turn: false,
             digest: None,
@@ -954,12 +971,18 @@ mod tests {
     #[test]
     fn test_passed_names_a_partial_count_only() {
         assert_eq!(
-            passed(12, 12, None),
+            passed(12, 12, false, None),
             "Nothing for you to do: this turn's changes follow your ADRs. For the agent:"
         );
-        assert!(passed(40, 90, None).contains("ADRs (40 of 90 rules checked). For"));
+        assert!(passed(12, 12, true, None).contains("ADRs, apart from what your agent overrode. "));
+        assert!(passed(40, 90, false, None).contains("ADRs (40 of 90 rules checked). For"));
         assert_eq!(
-            passed(40, 90, Some("Checked with claude-cli (claude-sonnet-5-5).")),
+            passed(
+                40,
+                90,
+                false,
+                Some("Checked with claude-cli (claude-sonnet-5-5).")
+            ),
             "Nothing for you to do: this turn's changes follow your ADRs (40 of 90 rules \
              checked). Checked with claude-cli (claude-sonnet-5-5). For the agent:"
         );
@@ -1213,6 +1236,7 @@ mod tests {
         );
         c.location = Some(Location {
             file: "src/a.ts".to_string(),
+            path: String::new(),
             line: 2,
             earlier_turn: false,
             digest: None,
@@ -1274,6 +1298,7 @@ mod tests {
         let mut c = conflict("doc", "R-A-001", "Shared client");
         c.location = Some(Location {
             file: "src/a.ts".to_string(),
+            path: String::new(),
             line: 2,
             earlier_turn: true,
             digest: None,
@@ -1391,6 +1416,7 @@ mod tests {
     fn test_body_names_earlier_conflicts_in_two_files() {
         let at = |file: &str| Location {
             file: file.to_string(),
+            path: String::new(),
             line: 1,
             earlier_turn: true,
             digest: None,

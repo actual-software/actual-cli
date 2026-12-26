@@ -41,6 +41,7 @@ use crate::cli::args::{HookArgs, HookKind};
 use crate::cli::commands::{check_engine, rules_brief};
 
 mod context;
+pub(super) use context::started_by_actual;
 mod host;
 use crate::error::ActualError;
 

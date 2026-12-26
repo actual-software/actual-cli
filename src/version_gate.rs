@@ -258,6 +258,7 @@ fn role(command: &Command) -> Role {
         | Command::Advisor(_)
         | Command::MintToken(_)
         | Command::Config(_)
+        | Command::Strict(_)
         | Command::Runners
         | Command::Models(_)
         | Command::Cache(_)

@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::enforcement_log::{self, Decision, Gate, Mode, Round};
-use super::governance_session::{self, AuditEntry, AuditKind, OverrideReasonCode};
+use super::governance_session::{self, AuditEntry, AuditKind, OverrideReasonCode, OverrideSource};
 use super::rules_brief;
 use crate::cli::args::{Since, StatsArgs};
 use crate::cli::commands::write_stdout;
@@ -63,6 +63,8 @@ struct AdrStats {
 struct Overrides {
     total: usize,
     by_reason: BTreeMap<&'static str, usize>,
+    /// How many of them the agent made itself; a person made the rest.
+    by_agent: usize,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -166,6 +168,9 @@ fn build(
         match entry.kind {
             AuditKind::Override => {
                 overrides.total += 1;
+                if entry.source == Some(OverrideSource::Agent) {
+                    overrides.by_agent += 1;
+                }
                 let code = entry
                     .reason_code
                     .or_else(|| OverrideReasonCode::split_reason(entry.reason.as_deref()).0);
@@ -305,8 +310,12 @@ fn render(report: &Report, json: bool) -> String {
             .map(|(reason, count)| format!("{reason} {count}"))
             .collect();
         notes.push(format!(
-            "Overrides: {} ({})",
+            "Overrides: {}{} ({})",
             report.overrides.total,
+            match report.overrides.by_agent {
+                0 => String::new(),
+                n => format!(", {n} by your agent"),
+            },
             reasons.join(", ")
         ));
     }

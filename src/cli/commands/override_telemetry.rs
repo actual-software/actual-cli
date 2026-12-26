@@ -1,11 +1,11 @@
-//! The OpenTelemetry event `actual check-override` sends when a human
+//! The OpenTelemetry event sent when a human or agent
 //! overrides rules: one [`otlp::GATE_EVALUATED`] record per logical ADR among
 //! the rule files the override names, with `actual.gate.outcome` set to
 //! `overridden`.
 //!
 //! # Design
 //!
-//! **Every override is sent.** Each run is a separate human act, so nothing
+//! **Every override is sent.** Each run is a separate decision, so nothing
 //! is deduplicated: two rules of one ADR in one run make one record, and the
 //! same override run twice makes two. A rule file without a v2 header has no
 //! ADR id, so it sends nothing.
@@ -25,12 +25,13 @@
 //! pre-emptive override from the override of a live breach.
 //!
 //! **How it was issued.** `actual.override.source` is `terminal`,
-//! `session_prompt` or `session_dialog`.
+//! `session_prompt` or `session_dialog`, or `agent` when the agent overrode the
+//! rule itself, in which case its code is always `other`.
 //!
 //! **Why.** `actual.override.reason` is the override's reason code
 //! (`misread`, `not-here`, `adr-wrong`, `adr-outdated`, `accepted`, or
-//! `other` for typed text that names no code), empty when no reason was
-//! given. Only an `other` override also records its typed text, as
+//! `other` for agent explanations or typed text that names no code), empty when no reason was
+//! given. Only an `other` override also records its reason text, as
 //! `actual.override.reason_text`, stripped of anything that looks like a
 //! secret and cut to [`reason_text::MAX_CHARS`] characters, and the uploader
 //! sends it only in a request carrying the sign-in's token. Text typed with
@@ -468,6 +469,7 @@ pub(super) mod tests {
                 OverrideSource::Terminal,
                 OverrideSource::SessionPrompt,
                 OverrideSource::SessionDialog,
+                OverrideSource::Agent,
             ] {
                 report(rules, SESSION, &keys, source, None, None);
                 let records = take_captured();
