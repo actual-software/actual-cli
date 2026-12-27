@@ -1,8 +1,4 @@
 //! YAML reading and writing, with the parser options kept in one place.
-//!
-//! The readers split on who wrote the input: [`from_str`] for the files the
-//! CLI writes itself, [`from_repo_str`] for files in the repository under
-//! analysis.
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -24,17 +20,6 @@ pub(crate) fn from_str<T: DeserializeOwned>(input: &str) -> Result<T, serde_saph
             budget: None,
             with_snippet: false,
             non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::PassThrough,
-        },
-    )
-}
-
-/// Parses YAML read from the repository under analysis, such as
-/// `pnpm-workspace.yaml`, under serde-saphyr's default parse budget.
-pub(crate) fn from_repo_str<T: DeserializeOwned>(input: &str) -> Result<T, serde_saphyr::Error> {
-    serde_saphyr::from_str_with_options(
-        input,
-        serde_saphyr::options! {
-            with_snippet: false,
         },
     )
 }
@@ -69,25 +54,14 @@ mod tests {
     }
 
     #[test]
-    fn test_repo_files_keep_the_default_budget() {
-        let err = from_repo_str::<Vec<u8>>(&over_default_budget()).unwrap_err();
-        assert!(
-            err.to_string().contains("budget"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
     fn test_errors_do_not_quote_neighbouring_lines() {
         let yaml = "access_token: secret-access-value\norganization_id: [1, 2]\n";
         let own = from_str::<crate::auth::store::StoredCredentials>(yaml).unwrap_err();
-        let repo = from_repo_str::<crate::auth::store::StoredCredentials>(yaml).unwrap_err();
-        for err in [own.to_string(), repo.to_string()] {
-            assert!(
-                !err.contains("secret-access-value"),
-                "error quotes a secret: {err}"
-            );
-        }
+        let err = own.to_string();
+        assert!(
+            !err.contains("secret-access-value"),
+            "error quotes a secret: {err}"
+        );
     }
 
     #[test]

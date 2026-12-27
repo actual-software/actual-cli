@@ -264,8 +264,7 @@ fn may_check(config: Option<&Config>) -> bool {
 /// be placed on one side or the other.
 pub fn applies_to(command: &Command) -> bool {
     match command {
-        Command::AdrBot(_)
-        | Command::Status(_)
+        Command::Status(_)
         | Command::Doctor
         | Command::Auth(_)
         | Command::Login(_)
@@ -1172,7 +1171,6 @@ mod tests {
     #[test]
     fn applies_to_commands_a_person_reads() {
         let shown: &[&[&str]] = &[
-            &["adr-bot"],
             &["status"],
             &["auth"],
             &["login"],

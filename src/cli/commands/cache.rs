@@ -73,30 +73,13 @@ fn run_with_path(args: &CacheArgs, path: &std::path::Path) -> Result<(), ActualE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::types::RepoAnalysis;
     use crate::cli::args::{CacheAction, CacheArgs};
     use crate::cli::commands::handle_result;
-    use crate::config::types::{CachedAnalysis, CachedTailoring};
-    use crate::tailoring::types::{TailoringOutput, TailoringSummary};
     use tempfile::tempdir;
 
     fn make_args_clear() -> CacheArgs {
         CacheArgs {
             action: CacheAction::Clear,
-        }
-    }
-
-    fn sample_analysis() -> CachedAnalysis {
-        CachedAnalysis {
-            repo_path: "/repo".to_string(),
-            head_commit: Some("abc123".to_string()),
-            config_hash: Some("hash".to_string()),
-            analysis: RepoAnalysis {
-                is_monorepo: false,
-                workspace_type: None,
-                projects: vec![],
-            },
-            analyzed_at: chrono::Utc::now(),
         }
     }
 
@@ -121,20 +104,8 @@ mod tests {
             "model: opus\nbatch_size: 20\ncached_tailoring:\n  cache_key: old\n",
         )
         .unwrap();
-        config::cache_file::save_analysis(&config_file, &sample_analysis());
-        config::cache_file::save_tailoring(
-            &config_file,
-            &CachedTailoring {
-                cache_key: "key".to_string(),
-                repo_path: "/repo".to_string(),
-                tailoring: TailoringOutput {
-                    files: vec![],
-                    skipped_adrs: vec![],
-                    summary: TailoringSummary::default(),
-                },
-                tailored_at: chrono::Utc::now(),
-            },
-        );
+        std::fs::write(dir.path().join("analysis-cache.yaml"), "old").unwrap();
+        std::fs::write(dir.path().join("tailoring-cache.yaml"), "old").unwrap();
         std::fs::write(dir.path().join("tailoring-cache.yaml.tmp"), "staged").unwrap();
 
         run_with_path(&make_args_clear(), &config_file).unwrap();
@@ -160,7 +131,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let config_file = dir.path().join("config.yaml");
         std::fs::write(&config_file, "cached_analysis: {{{{ not yaml").unwrap();
-        config::cache_file::save_analysis(&config_file, &sample_analysis());
+        std::fs::write(dir.path().join("analysis-cache.yaml"), "old").unwrap();
 
         run_with_path(&make_args_clear(), &config_file).unwrap();
 

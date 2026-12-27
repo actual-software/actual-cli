@@ -60,8 +60,6 @@ pub(crate) enum Stream {
     Otlp,
     /// Plan-governance and scope events, to the PostHog proxy.
     Governance,
-    /// The `adr-bot` sync counters.
-    Metrics,
 }
 
 impl Stream {
@@ -69,7 +67,6 @@ impl Stream {
         match self {
             Self::Otlp => "otlp",
             Self::Governance => "governance",
-            Self::Metrics => "metrics",
         }
     }
 }
@@ -371,7 +368,7 @@ pub(crate) fn spool_entries(stream: Stream, stage: Stage, lines: &[String]) -> V
                         .as_object_mut()
                         .and_then(|record| record.remove("actualSignIn"))
                         .is_some(),
-                    Stream::Governance | Stream::Metrics => governance_signed_in(&event),
+                    Stream::Governance => governance_signed_in(&event),
                 };
                 Entry::new(stream, stage).signed_in(signed_in).event(event)
             }
@@ -647,7 +644,7 @@ pub(crate) mod tests {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let _guards = debug_on(home.path(), "modes");
-        record(Entry::new(Stream::Metrics, Stage::Sent));
+        record(Entry::new(Stream::Governance, Stage::Sent));
         let dir = home.path().join(DIR);
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);

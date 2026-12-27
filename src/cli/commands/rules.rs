@@ -39,7 +39,7 @@ fn exec_ls(args: &RulesLsArgs) -> Result<(), ActualError> {
     let root = args
         .path
         .clone()
-        .unwrap_or_else(crate::cli::commands::sync::resolve_cwd);
+        .unwrap_or_else(crate::repository::resolve_cwd);
     let report = load_rule_set(&root)?;
 
     if args.json {

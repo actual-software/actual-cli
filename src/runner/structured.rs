@@ -1,19 +1,5 @@
 //! One structured invocation, independent of what the schema describes.
 //!
-//! # Design
-//!
-//! [`TailoringRunner`](crate::runner::TailoringRunner) names its return type,
-//! so every runner that implements it can answer exactly one question. Stage-2
-//! rule selection asks a different one against the same five backends, and the
-//! honest way to reach them is not a second parallel set of implementations but
-//! the same bodies with the output type lifted out.
-//!
-//! Each runner therefore keeps one private `run_structured::<T>` holding the
-//! plumbing it already had — subprocess flags, retry, tool-use extraction — and
-//! both traits are thin calls into it. `run_tailoring` still returns
-//! `TailoringOutput` and behaves identically; this trait returns
-//! [`serde_json::Value`] and lets the caller decide what the bytes mean.
-//!
 //! `Value` rather than a second generic method is deliberate. A generic trait
 //! method would make the trait unusable behind a `dyn`, and every caller here
 //! validates the payload against its own rules anyway — a rank naming a rule

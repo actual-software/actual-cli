@@ -425,7 +425,7 @@ fn cwd(event: &Event) -> PathBuf {
         .as_deref()
         .filter(|cwd| !cwd.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(super::sync::resolve_cwd)
+        .unwrap_or_else(crate::repository::resolve_cwd)
 }
 /// The rules governing each file, as one context, or `None` when none do.
 fn brief(event: &Event) -> Delivery<Option<String>> {

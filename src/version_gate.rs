@@ -248,8 +248,7 @@ fn role(command: &Command) -> Role {
             | RulesAction::Select(_)
             | RulesAction::Eval(_) => Role::Command,
         },
-        Command::AdrBot(_)
-        | Command::Status(_)
+        Command::Status(_)
         | Command::Doctor
         | Command::Auth(_)
         | Command::Login(_)

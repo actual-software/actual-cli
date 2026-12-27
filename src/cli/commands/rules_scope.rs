@@ -34,7 +34,7 @@ use crate::rules::scope::{
 fn repo_root(explicit: Option<&PathBuf>) -> PathBuf {
     explicit
         .cloned()
-        .unwrap_or_else(crate::cli::commands::sync::resolve_cwd)
+        .unwrap_or_else(crate::repository::resolve_cwd)
 }
 
 // ── rules index ──────────────────────────────────────────────────────────
@@ -452,7 +452,7 @@ pub(crate) fn effective_min_score(flag: Option<f64>, root: &Path) -> Result<f64,
             cfg.as_ref()
                 .filter(|cfg| cfg.rules_min_score_by_repo.is_some())
                 .and_then(|cfg| {
-                    let key = crate::cli::commands::sync::compute_repo_key(root);
+                    let key = crate::repository::compute_repo_key(root);
                     crate::config::rules_floor::get_floor(cfg, &key)
                 })
                 .or_else(|| cfg.and_then(|cfg| cfg.rules_min_score))
@@ -514,8 +514,8 @@ fn emit_scope_telemetry(
         return;
     };
 
-    let repo_url = crate::analysis::cache::get_git_remote_origin_url(root).unwrap_or_default();
-    let commit = crate::analysis::cache::get_git_head(root).unwrap_or_default();
+    let repo_url = crate::repository::get_git_remote_origin_url(root).unwrap_or_default();
+    let commit = crate::repository::get_git_head(root).unwrap_or_default();
     let repo_hash = crate::telemetry::identity::hash_repo_identity(&repo_url, &commit);
     let repo_url_hash = crate::telemetry::identity::hash_repo_url(&repo_url);
 
@@ -883,7 +883,7 @@ fn stage2_rows(summary: &str, width: usize) -> (String, Vec<String>) {
     // The panel's own frame and padding take four columns, and the `Stage 2: `
     // label takes the indent's worth on top of that.
     let available = width.saturating_sub(4).saturating_sub(STAGE2_INDENT.len());
-    let mut lines = crate::cli::ui::tui::log::wrap_line(summary, available).into_iter();
+    let mut lines = crate::cli::ui::wrap::wrap_line(summary, available).into_iter();
     let headline = lines.next().unwrap_or_default();
     (headline, lines.collect())
 }
@@ -2936,7 +2936,7 @@ mod tests {
 
         let mut cfg = crate::config::paths::load().unwrap_or_default();
         cfg.rules_min_score = Some(1.5);
-        let key = crate::cli::commands::sync::compute_repo_key(root.path());
+        let key = crate::repository::compute_repo_key(root.path());
         crate::config::rules_floor::set_floor(&mut cfg, &key, 0.5).unwrap();
         crate::config::paths::save(&cfg).unwrap();
 

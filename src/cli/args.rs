@@ -1,7 +1,6 @@
 use clap::{Parser, Subcommand};
 
 use crate::cli::commands::models::known_cursor_model_names;
-use crate::generation::OutputFormat;
 
 /// AI backend runner selection for the `--runner` flag.
 ///
@@ -260,19 +259,6 @@ impl clap::ValueEnum for RunnerChoice {
     }
 }
 
-/// Parse and validate a budget value, rejecting negative and non-finite numbers.
-fn parse_budget(s: &str) -> Result<f64, String> {
-    let val: f64 = s
-        .parse()
-        .map_err(|_| format!("'{s}' is not a valid number"))?;
-    if val < 0.0 || !val.is_finite() {
-        return Err(format!(
-            "budget must be a non-negative finite number, got {val}"
-        ));
-    }
-    Ok(val)
-}
-
 /// Parse and validate a rule-selection score floor.
 ///
 /// `NaN` is especially dangerous here: every `score >= NaN` comparison is
@@ -356,34 +342,6 @@ fn parse_reject_reason(s: &str) -> Result<String, String> {
     } else {
         Ok(s.to_string())
     }
-}
-
-/// Parse and validate a model name, rejecting flag-like values and shell metacharacters.
-///
-/// Allowed: alphanumeric start, then alphanumeric, dots, underscores, slashes, or hyphens.
-/// Rejects anything starting with `-`, containing whitespace, shell metacharacters, or
-/// exceeding 100 characters.
-fn parse_model(s: &str) -> Result<String, String> {
-    if s.starts_with('-') {
-        return Err(format!("model name must not start with '-': {s:?}"));
-    }
-    if s.contains(char::is_whitespace) {
-        return Err(format!("model name must not contain whitespace: {s:?}"));
-    }
-    for c in s.chars() {
-        if matches!(
-            c,
-            '|' | '&' | ';' | '(' | ')' | '<' | '>' | '`' | '$' | '\\' | '!' | '\'' | '"'
-        ) {
-            return Err(format!(
-                "model name contains invalid character {c:?}: {s:?}"
-            ));
-        }
-    }
-    if s.len() > 100 {
-        return Err(format!("model name too long (max 100 chars): {s:?}"));
-    }
-    Ok(s.to_string())
 }
 
 /// Arguments for the `models` command
@@ -486,13 +444,6 @@ pub enum Command {
     /// Show which repository in Actual AI this checkout uses, and add it
     /// there or point the checkout at one
     Repo(RepoArgs),
-    /// Deprecated: analyze repo, fetch ADRs, tailor and write AI context files
-    ///
-    /// adr-bot will be removed in a later release. Write new decisions with
-    /// `actual adr create`. To have the checks enforce the ADRs adr-bot wrote
-    /// under docs/adr/, run `actual adr normalize --all --legacy`, which asks
-    /// which ones to enforce.
-    AdrBot(SyncArgs),
     /// Check output file state
     Status(StatusArgs),
     /// Check everything the CLI and the Actual plugin need, read-only: the
@@ -512,7 +463,7 @@ pub enum Command {
     Runners,
     /// List known model names grouped by runner
     Models(ModelsArgs),
-    /// Clear local cache (analysis and tailoring results)
+    /// Clear legacy analysis and tailoring caches
     Cache(CacheArgs),
 
     /// Report what Actual AI did in a coding session
@@ -692,92 +643,6 @@ pub struct MintTokenArgs {
     pub json: bool,
 }
 
-/// Arguments for the `adr-bot` command
-#[derive(Parser, Debug, Clone)]
-pub struct SyncArgs {
-    /// Show summary of what would change without writing files
-    #[arg(long)]
-    pub dry_run: bool,
-
-    /// With --dry-run, output the full rendered file to stdout
-    #[arg(long, requires = "dry_run")]
-    pub full: bool,
-
-    /// Skip user confirmation and force fresh analysis and tailoring (bypass all caches)
-    #[arg(long)]
-    pub force: bool,
-
-    /// Clear remembered ADR rejections and show all ADRs again
-    #[arg(long)]
-    pub reset_rejections: bool,
-
-    /// Target a specific sub-project in a monorepo (can be repeated)
-    #[arg(long = "project", value_name = "PATH")]
-    pub projects: Vec<String>,
-
-    /// Override Claude Code model (e.g., "sonnet", "opus")
-    #[arg(long, value_parser = parse_model)]
-    pub model: Option<String>,
-
-    /// Override the ADR bank API endpoint
-    #[arg(long)]
-    pub api_url: Option<String>,
-
-    /// Show detailed progress and Claude Code output
-    #[arg(long)]
-    pub verbose: bool,
-
-    /// Skip the local tailoring step; use ADRs as-is from the bank
-    #[arg(long)]
-    pub no_tailor: bool,
-
-    /// Maximum budget per tailoring invocation (USD)
-    #[arg(long, value_parser = parse_budget, allow_hyphen_values = true)]
-    pub max_budget_usd: Option<f64>,
-
-    /// Disable the ratatui TUI and use plain line output instead
-    #[arg(long)]
-    pub no_tui: bool,
-
-    /// Output file format to generate.
-    ///
-    /// Supported values:
-    ///   claude-md    — write CLAUDE.md (default, for Claude Code)
-    ///   agents-md    — write AGENTS.md (for Codex CLI and compatible tools)
-    ///   cursor-rules — write .cursor/rules/actual-policies.mdc (for Cursor IDE)
-    ///
-    /// Examples:
-    ///   actual adr-bot --output-format agents-md
-    ///   actual adr-bot --output-format cursor-rules
-    ///
-    /// Can also be set permanently via: actual config set output_format agents-md
-    #[arg(long, value_enum, value_name = "FORMAT")]
-    pub output_format: Option<OutputFormat>,
-
-    /// AI backend to use for tailoring.
-    ///
-    /// Supported values:
-    ///   claude-cli     — Claude Code CLI subprocess (default)
-    ///   anthropic-api  — Anthropic Messages API (requires ANTHROPIC_API_KEY)
-    ///   openai-api     — OpenAI Responses API (requires OPENAI_API_KEY)
-    ///   codex-cli      — Codex CLI subprocess (requires codex binary)
-    ///   cursor-cli     — Cursor CLI subprocess (requires agent binary)
-    ///
-    /// Can also be set permanently via: actual config set runner anthropic-api
-    #[arg(long, value_enum, value_name = "RUNNER")]
-    pub runner: Option<RunnerChoice>,
-
-    /// Stream Claude Code subprocess stderr to the display in real time.
-    ///
-    /// When the 30-second hang warning fires, stderr output captured so far
-    /// is shown. Without this flag only a generic tip is displayed.
-    ///
-    /// Useful for diagnosing hangs — permission prompts, auth failures, and
-    /// other Claude Code diagnostics appear on stderr.
-    #[arg(long)]
-    pub show_errors: bool,
-}
-
 /// Arguments for the `login` command
 #[derive(Parser, Debug)]
 pub struct LoginArgs {
@@ -923,7 +788,7 @@ pub struct CreateTokenArgs {
 /// Arguments for the `status` command
 #[derive(Parser, Debug)]
 pub struct StatusArgs {
-    /// Show full cached analysis and ADR counts
+    /// Show configuration and legacy cache details
     #[arg(long)]
     pub verbose: bool,
 }
@@ -968,7 +833,7 @@ pub struct CacheArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum CacheAction {
-    /// Clear all cached data (analysis and tailoring results)
+    /// Clear legacy analysis and tailoring caches
     Clear,
 }
 
@@ -2690,121 +2555,6 @@ mod parse_tests {
     use super::*;
     use clap::Parser;
 
-    /// Extract model from a parsed command; returns None for non-AdrBot commands.
-    fn model_from_command(cmd: Command) -> Option<String> {
-        match cmd {
-            Command::AdrBot(args) => args.model,
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn test_model_from_non_sync_command_returns_none() {
-        // Exercises the `_ => None` arm of model_from_command.
-        let cli = Cli::try_parse_from(["actual", "status"]).unwrap();
-        assert_eq!(model_from_command(cli.command), None);
-    }
-
-    // ---- RunnerChoice / --runner flag tests ----
-
-    /// Helper to extract runner from a parsed AdrBot command.
-    fn runner_from_command(cmd: Command) -> Option<RunnerChoice> {
-        match cmd {
-            Command::AdrBot(args) => args.runner,
-            _ => None,
-        }
-    }
-
-    /// Helper: try to parse `actual adr-bot --runner <value>` and return the result.
-    fn parse_runner(value: &str) -> Result<Option<RunnerChoice>, clap::Error> {
-        Cli::try_parse_from(["actual", "adr-bot", "--runner", value])
-            .map(|cli| runner_from_command(cli.command))
-    }
-
-    #[test]
-    fn test_runner_claude_cli_accepted() {
-        let result = parse_runner("claude-cli");
-        assert!(result.is_ok(), "claude-cli should be accepted");
-        assert_eq!(result.unwrap(), Some(RunnerChoice::ClaudeCli));
-    }
-
-    #[test]
-    fn test_runner_anthropic_api_accepted() {
-        let result = parse_runner("anthropic-api");
-        assert!(result.is_ok(), "anthropic-api should be accepted");
-        assert_eq!(result.unwrap(), Some(RunnerChoice::AnthropicApi));
-    }
-
-    #[test]
-    fn test_runner_openai_api_accepted() {
-        let result = parse_runner("openai-api");
-        assert!(result.is_ok(), "openai-api should be accepted");
-        assert_eq!(result.unwrap(), Some(RunnerChoice::OpenAiApi));
-    }
-
-    #[test]
-    fn test_runner_codex_cli_accepted() {
-        let result = parse_runner("codex-cli");
-        assert!(result.is_ok(), "codex-cli should be accepted");
-        assert_eq!(result.unwrap(), Some(RunnerChoice::CodexCli));
-    }
-
-    #[test]
-    fn test_runner_cursor_cli_accepted() {
-        let result = parse_runner("cursor-cli");
-        assert!(result.is_ok(), "cursor-cli should be accepted");
-        assert_eq!(result.unwrap(), Some(RunnerChoice::CursorCli));
-    }
-
-    #[test]
-    fn test_runner_invalid_value_rejected() {
-        let result = parse_runner("unknown-runner");
-        assert!(result.is_err(), "unknown-runner should be rejected by clap");
-    }
-
-    #[test]
-    fn test_runner_log_injection_rejected() {
-        // Ensure clap rejects a runner value that contains characters used for log
-        // injection (newline + payload).  The key security property is that clap
-        // rejects the value entirely — business logic (sync_wiring.rs) never sees
-        // it, so it can never appear in an ActualError message constructed there.
-        //
-        // Clap's own error message may quote the invalid value for usability, but
-        // that is acceptable because clap's error messages are not written to
-        // structured logs; they are displayed directly to the user on stderr.
-        let injected = "invalid\nlog-injection";
-        let result = parse_runner(injected);
-        assert!(
-            result.is_err(),
-            "log-injection runner value must be rejected by clap"
-        );
-    }
-
-    #[test]
-    fn test_runner_empty_value_rejected() {
-        let result = parse_runner("");
-        assert!(result.is_err(), "empty runner value should be rejected");
-    }
-
-    #[test]
-    fn test_runner_absent_is_none() {
-        let cli = Cli::try_parse_from(["actual", "adr-bot"])
-            .expect("adr-bot without --runner should parse");
-        assert_eq!(runner_from_command(cli.command), None);
-    }
-
-    // ---- parse_budget unit tests ----
-
-    #[test]
-    fn test_parse_budget_valid_zero() {
-        assert_eq!(parse_budget("0").unwrap(), 0.0);
-    }
-
-    #[test]
-    fn test_parse_budget_valid_positive() {
-        assert_eq!(parse_budget("1.5").unwrap(), 1.5);
-    }
-
     // ---- parse_max_rounds unit tests ----
 
     #[test]
@@ -3149,140 +2899,12 @@ mod parse_tests {
         assert_eq!(args.max_rounds, 5);
     }
 
-    #[test]
-    fn test_parse_budget_rejects_negative() {
-        let err = parse_budget("-1.0").unwrap_err();
-        assert!(err.contains("non-negative"), "message: {err}");
-    }
-
-    #[test]
-    fn test_parse_budget_rejects_infinite() {
-        // f64::INFINITY parses but is not finite
-        let err = parse_budget("inf").unwrap_err();
-        assert!(err.contains("non-negative"), "message: {err}");
-    }
-
-    #[test]
-    fn test_parse_budget_rejects_invalid_string() {
-        let err = parse_budget("not-a-number").unwrap_err();
-        assert!(err.contains("not a valid number"), "message: {err}");
-    }
-
-    // ---- parse_model unit tests ----
-
-    #[test]
-    fn test_parse_model_valid() {
-        let valid = [
-            "sonnet",
-            "opus",
-            "gpt-5",
-            "gpt-5.2",
-            "claude-sonnet-4-6",
-            "openai/gpt-5",
-            "provider/model-name_v2",
-            "gpt-5.2-codex",
-            "gpt-5.1-codex-mini",
-        ];
-        for m in &valid {
-            assert!(parse_model(m).is_ok());
-        }
-    }
-
-    #[test]
-    fn test_parse_model_rejects_flag_like() {
-        let err = parse_model("--allow-dangerously-skip-permissions").unwrap_err();
-        assert!(err.contains("must not start with '-'"), "message: {err}");
-    }
-
-    #[test]
-    fn test_parse_model_rejects_leading_dash() {
-        assert!(parse_model("-model").is_err());
-    }
-
-    #[test]
-    fn test_parse_model_rejects_whitespace() {
-        let err = parse_model("model name").unwrap_err();
-        assert!(err.contains("whitespace"), "message: {err}");
-    }
-
-    #[test]
-    fn test_parse_model_rejects_pipe() {
-        let err = parse_model("model|cmd").unwrap_err();
-        assert!(err.contains("invalid character"), "message: {err}");
-    }
-
-    #[test]
-    fn test_parse_model_rejects_semicolon() {
-        assert!(parse_model("model;cmd").is_err());
-    }
-
-    #[test]
-    fn test_parse_model_rejects_dollar() {
-        assert!(parse_model("model$var").is_err());
-    }
-
-    #[test]
-    fn test_parse_model_rejects_backtick() {
-        assert!(parse_model("model`cmd`").is_err());
-    }
-
-    #[test]
-    fn test_parse_model_rejects_too_long() {
-        let long_model = "a".repeat(101);
-        let err = parse_model(&long_model).unwrap_err();
-        assert!(err.contains("too long"), "message: {err}");
-    }
-
-    #[test]
-    fn test_parse_model_accepts_exactly_100_chars() {
-        // 1 char start + 99 valid chars = 100 total
-        let model = format!("a{}", "b".repeat(99));
-        assert_eq!(model.len(), 100);
-        assert!(parse_model(&model).is_ok());
-    }
-
-    // ---- Integration: clap rejects flag-like --model values ----
-
-    #[test]
-    fn test_cli_rejects_flag_like_model() {
-        let result = Cli::try_parse_from([
-            "actual",
-            "adr-bot",
-            "--model",
-            "--allow-dangerously-skip-permissions",
-        ]);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_cli_accepts_valid_model() {
-        let cli = Cli::try_parse_from(["actual", "adr-bot", "--model", "claude-sonnet-4-6"])
-            .expect("expected Ok");
-        assert_eq!(
-            model_from_command(cli.command),
-            Some("claude-sonnet-4-6".to_string())
-        );
-    }
-
-    #[test]
-    fn test_cli_rejects_model_with_shell_metacharacters() {
-        let result = Cli::try_parse_from(["actual", "adr-bot", "--model", "model|cmd"]);
-        assert!(result.is_err(), "expected clap to reject model with '|'");
-    }
-
     /// Helper to extract ConfigAction from a parsed Config command.
     fn config_action_from_command(cmd: Command) -> Option<ConfigAction> {
         match cmd {
             Command::Config(args) => Some(args.action),
             _ => None,
         }
-    }
-
-    #[test]
-    fn test_runner_from_non_sync_command_returns_none() {
-        // Exercises the `_ => None` arm of runner_from_command.
-        let cli = Cli::try_parse_from(["actual", "status"]).unwrap();
-        assert_eq!(runner_from_command(cli.command), None);
     }
 
     #[test]
@@ -3332,45 +2954,6 @@ mod parse_tests {
         let cli = Cli::try_parse_from(["actual", "config", "show"]).unwrap();
         let action = config_action_from_command(cli.command).expect("expected Config command");
         assert!(set_args_from_action(action).is_none());
-    }
-
-    // ---- parse_budget NaN test ----
-
-    #[test]
-    fn test_parse_budget_rejects_nan() {
-        let err = parse_budget("nan").unwrap_err();
-        assert!(err.contains("non-negative"), "message: {err}");
-    }
-
-    // ---- --no-tui flag tests ----
-
-    /// Helper to extract no_tui from a parsed AdrBot command.
-    fn no_tui_from_command(cmd: Command) -> bool {
-        match cmd {
-            Command::AdrBot(args) => args.no_tui,
-            _ => false,
-        }
-    }
-
-    #[test]
-    fn test_no_tui_flag_absent_is_false() {
-        let cli = Cli::try_parse_from(["actual", "adr-bot"])
-            .expect("adr-bot without --no-tui should parse");
-        assert!(!no_tui_from_command(cli.command));
-    }
-
-    #[test]
-    fn test_no_tui_flag_present_is_true() {
-        let cli = Cli::try_parse_from(["actual", "adr-bot", "--no-tui"])
-            .expect("adr-bot with --no-tui should parse");
-        assert!(no_tui_from_command(cli.command));
-    }
-
-    #[test]
-    fn test_no_tui_from_non_adr_bot_command_returns_false() {
-        // Exercises the `_ => false` arm of no_tui_from_command.
-        let cli = Cli::try_parse_from(["actual", "status"]).unwrap();
-        assert!(!no_tui_from_command(cli.command));
     }
 
     // ---- RunnerChoice::display_name tests ----

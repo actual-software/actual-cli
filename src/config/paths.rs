@@ -192,9 +192,7 @@ fn config_yaml(config: &Config, path: &Path) -> Result<String, ActualError> {
         .map_err(|e| config_error(format!("Failed to serialize config to YAML: {e}")))?;
     if yaml.len() > MAX_CONFIG_SIZE {
         return Err(config_error(format!(
-            "Config file {} is too large (over 1 MiB). Run `actual adr-bot --reset-rejections` \
-             in repositories whose rejected ADRs you no longer need, or move the file aside and \
-             set your settings again with `actual config set`.",
+            "Config file {} is too large (over 1 MiB). Move the file aside and set your settings again with `actual config set`.",
             path.display()
         )));
     }

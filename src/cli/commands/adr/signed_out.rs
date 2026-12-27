@@ -36,9 +36,9 @@ use crate::api::adr_types::{
     Decision, DecisionList, DecisionPolicy, DecisionScope, DecisionState, LifecycleAction, WebLevel,
 };
 use crate::cli::args::{AdrAction, AdrIdArgs, AdrListArgs, AdrShowArgs, AdrUpdateArgs};
-use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
+use crate::repository::resolve_cwd;
 
 pub(super) fn exec(action: &AdrAction) -> Result<(), ActualError> {
     exec_at(action, &resolve_cwd())

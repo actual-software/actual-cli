@@ -3,10 +3,11 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+#[cfg(test)]
+use super::structured::StructuredRunner;
 use crate::error::ActualError;
-use crate::tailoring::types::TailoringOutput;
 
-use super::subprocess::{resolve_output, TailoringRunner};
+use super::subprocess::resolve_output;
 use super::util::{find_binary, model_name_regex, strip_markdown_json_fences};
 
 /// Environment variable that overrides the default binary lookup.
@@ -29,7 +30,7 @@ const CURSOR_BINARY_ENV: &str = "CURSOR_BINARY";
 /// Since Cursor CLI does not support `--json-schema`, the JSON schema is
 /// embedded in the prompt itself with instructions to output conforming JSON.
 /// The agent's response is written to stdout as a JSON envelope, which is
-/// parsed to extract the `result` field containing the `TailoringOutput`.
+/// parsed to extract the `result` field containing the structured output.
 ///
 /// The `max_budget_usd` parameter is not forwarded because Cursor CLI does not
 /// expose a cost-limit flag.
@@ -146,7 +147,7 @@ fn build_cursor_args(model: Option<&str>) -> Result<Vec<String>, ActualError> {
 /// JSON envelope returned by Cursor CLI when invoked with `--output-format json`.
 ///
 /// The `result` field contains the agent's text response as a string, which
-/// we then parse as `TailoringOutput` JSON.
+/// we then parse as structured output JSON.
 #[derive(serde::Deserialize)]
 struct CursorEnvelope {
     #[serde(default)]
@@ -256,12 +257,7 @@ async fn run_cursor_subprocess<T: serde::de::DeserializeOwned>(
 
 impl CursorCliRunner {
     /// One structured invocation, generic over what the schema describes.
-    ///
-    /// `_model_override` is not taken: it comes from
-    /// `ConcurrentTailoringConfig`, which resolves from `config.model` (a
-    /// Claude Code alias like "haiku"). The Cursor runner's `self.model` was
-    /// already correctly resolved in `sync_wiring` from `--model` flag >
-    /// `config.model` > None (Cursor CLI default), so we always use it here.
+    /// Use the model selected when the runner was constructed.
     async fn run_structured<T: serde::de::DeserializeOwned>(
         &self,
         prompt: &str,
@@ -271,7 +267,7 @@ impl CursorCliRunner {
 
         // Embed the JSON schema in the prompt since Cursor CLI does not
         // support --json-schema.  The original prompt already contains the
-        // tailoring instructions; we append a schema conformance directive.
+        // instructions; we append a schema conformance directive.
         let augmented_prompt = format!(
             "{prompt}\n\n\
              IMPORTANT: Your response must be ONLY valid JSON (no markdown fences, no commentary) \
@@ -287,18 +283,6 @@ impl CursorCliRunner {
             self.api_key.as_deref(),
         )
         .await
-    }
-}
-
-impl TailoringRunner for CursorCliRunner {
-    async fn run_tailoring(
-        &self,
-        prompt: &str,
-        schema: &str,
-        _model_override: Option<&str>,
-        _max_budget_usd: Option<f64>,
-    ) -> Result<TailoringOutput, ActualError> {
-        self.run_structured(prompt, schema).await
     }
 }
 
@@ -334,7 +318,7 @@ mod tests {
         seconds
     }
 
-    /// Build a minimal valid `TailoringOutput` JSON string.
+    /// Build a minimal valid structured output JSON string.
     fn minimal_tailoring_json() -> String {
         serde_json::json!({
             "files": [],
@@ -359,7 +343,7 @@ mod tests {
         )
     }
 
-    /// A stage-2 rank payload, which shares nothing with `TailoringOutput`.
+    /// A stage-2 rank payload, which shares nothing with structured output.
     const RANK_PAYLOAD: &str =
         r#"{"verdicts":[{"slug":"a-rule","verdict":"governs","reason":"because"}]}"#;
 
@@ -439,12 +423,18 @@ mod tests {
             Duration::from_secs(10),
         );
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await
             .unwrap();
 
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(result.summary.total_input, 0);
+        assert_eq!(result["files"].as_array().unwrap().len(), 0);
+        assert_eq!(result["summary"]["total_input"], 0);
     }
 
     // ---- Test 2: non-zero exit maps to RunnerFailed ----
@@ -469,7 +459,13 @@ mod tests {
             Duration::from_secs(10),
         );
         let result = runner
-            .run_tailoring(&"x".repeat(200_000), r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                &"x".repeat(200_000),
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         let (message, stderr) = subprocess_failed(result.unwrap_err());
@@ -495,7 +491,13 @@ mod tests {
             Duration::from_millis(100),
         );
         let result = runner
-            .run_tailoring(&"x".repeat(200_000), r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                &"x".repeat(200_000),
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         // 100ms timeout → 0 seconds when truncated
@@ -512,7 +514,13 @@ mod tests {
             Duration::from_secs(10),
         );
         let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         let (message, stderr) = subprocess_failed(result.unwrap_err());
@@ -627,7 +635,7 @@ echo '{envelope}'
         std::fs::write(&script, script_content).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // Runner is constructed with model "gpt-5.2" (set by sync_wiring).
+        // Runner is constructed with model "gpt-5.2".
         // model_override is "haiku" (a Claude alias from config.model).
         // The runner should use "gpt-5.2", NOT "haiku".
         let runner =
@@ -637,7 +645,13 @@ echo '{envelope}'
         // as a flag.
         let prompt = format!("-{}", "Judge this diff. ".repeat(12_000));
         runner
-            .run_tailoring(&prompt, r#"{"type":"object"}"#, Some("haiku"), None)
+            .run_structured_json(
+                &prompt,
+                r#"{"type":"object"}"#,
+                Some("haiku"),
+                None,
+                Default::default(),
+            )
             .await
             .unwrap();
 
@@ -702,7 +716,13 @@ echo '{envelope}'
         // Runner has no model (None) — Cursor CLI should use its own default.
         let runner = CursorCliRunner::new(script, None, Duration::from_secs(10));
         runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, Some("haiku"), None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                Some("haiku"),
+                None,
+                Default::default(),
+            )
             .await
             .unwrap();
 
@@ -827,7 +847,13 @@ echo '{envelope}'
                 .with_api_key("cursor-test-key-12345".to_string());
 
         runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await
             .unwrap();
 
@@ -852,7 +878,13 @@ echo '{envelope}'
         let runner =
             CursorCliRunner::new(script, Some("gpt-5.2".to_string()), Duration::from_secs(10));
         let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         let (message, _stderr) = subprocess_failed(result.unwrap_err());
@@ -877,7 +909,13 @@ echo '{envelope}'
         let runner =
             CursorCliRunner::new(script, Some("gpt-5.2".to_string()), Duration::from_secs(10));
         let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         let (message, _stderr) = subprocess_failed(result.unwrap_err());
@@ -903,7 +941,13 @@ echo '{envelope}'
         let runner =
             CursorCliRunner::new(script, Some("gpt-5.2".to_string()), Duration::from_secs(10));
         let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         let (message, _stderr) = subprocess_failed(result.unwrap_err());

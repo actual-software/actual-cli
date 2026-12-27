@@ -28,9 +28,9 @@ use crate::api::types::{
 use crate::api::RepoWriteError;
 use crate::cli::args::{AdrApiOptions, RepoAction, RepoAddArgs, RepoArgs, RepoLinkArgs};
 use crate::cli::commands::adr::{json_text, runtime, session, upload_decisions, Session};
-use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
+use crate::repository::resolve_cwd;
 use identity::{label, write_pointer, Checkout, Remote, Resolution, Via, LOCAL_HOST, POINTER_FILE};
 
 /// What a checkout that isn't in Actual AI reports when it wasn't added

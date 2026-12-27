@@ -1,5 +1,4 @@
 pub mod adr;
-pub mod analysis;
 pub mod api;
 pub mod auth;
 pub mod branding;
@@ -13,9 +12,9 @@ pub mod net;
 pub mod plugin_verify;
 pub(crate) mod reason_text;
 pub mod release_verify;
+pub(crate) mod repository;
 pub mod rules;
 pub mod runner;
-pub mod tailoring;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
 pub mod update_check;
@@ -34,12 +33,11 @@ pub use cli::args::{
     AdvisorArgs, AuthArgs, AuthCommand, CacheAction, CacheArgs, Cli, Command, ConfigAction,
     ConfigArgs, ConfigSetArgs, CreateTokenArgs, ImplCheckArgs, LoginArgs, ModelsArgs,
     PlanCheckArgs, PlanCheckOverrideArgs, RulesAction, RulesArgs, RulesEvalArgs, RulesIndexArgs,
-    RulesLsArgs, RulesSelectArgs, RunnerChoice, StatusArgs, SyncArgs,
+    RulesLsArgs, RulesSelectArgs, RunnerChoice, StatusArgs,
 };
 
 pub fn run(cli: Cli) -> Result<(), ActualError> {
     match &cli.command {
-        Command::AdrBot(args) => cli::commands::sync::exec(args),
         Command::Status(args) => cli::commands::status::exec(args),
         Command::Doctor => cli::commands::doctor::exec(),
         Command::Auth(args) => cli::commands::auth::exec(args),

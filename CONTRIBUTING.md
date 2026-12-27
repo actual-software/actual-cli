@@ -145,12 +145,11 @@ cargo llvm-cov report \
 
 ### End-to-end tests
 
-`scripts/e2e.sh` runs end-to-end tests against the real API, with a `CLAUDE_CODE_OAUTH_TOKEN` and a live API endpoint. The merge queue runs them, so run them locally only to debug a case that reproduces against the real API:
+`scripts/e2e.sh` checks `actual auth` against a signed-in Claude Code installation. The merge queue runs it with `CLAUDE_CODE_OAUTH_TOKEN`:
 
 ```bash
 cargo build --release
 CLAUDE_CODE_OAUTH_TOKEN=<token> \
-ACTUAL_E2E_API_URL=<api-url> \
   scripts/e2e.sh ./target/release/actual
 ```
 

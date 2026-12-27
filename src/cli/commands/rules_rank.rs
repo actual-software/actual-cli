@@ -2,16 +2,10 @@
 //!
 //! # Design
 //!
-//! `sync_wiring` builds a runner and monomorphizes the whole pipeline behind
-//! it, one branch per backend, because tailoring either runs or fails. Stage 2
-//! cannot work that way: an unavailable runner is a normal outcome there, and
-//! the caller has to carry on with the stage-1 answer. So the five runners are
-//! wrapped in one enum and the choice becomes a value rather than a branch.
+//! Stage 2 carries on with the stage-1 answer when no runner is available.
 //!
 //! The enum exists because [`StructuredRunner`] returns an `impl Future` and is
 //! therefore not object-safe — `Box<dyn StructuredRunner>` will not compile.
-//! Dispatching by hand across five variants is the cost of keeping the trait's
-//! futures unboxed on the tailoring path, which is the hot one.
 //!
 //! Nothing here returns an error for a missing runner. [`resolve`] hands back
 //! the human-readable reason instead, and the caller records it as the reason
@@ -224,12 +218,6 @@ enum Origin {
 /// backend that is not there should say so rather than silently succeeding with
 /// another one, which would also mean stage 2 ran on a different model than the
 /// caller asked for.
-///
-/// Treating `runner:` as a pin is what `actual adr-bot` already does — it uses
-/// the configured runner as-is and only auto-detects when neither the flag nor
-/// the config field is set. One config key has to mean one thing in both
-/// commands; a `rules select` that quietly fell back would disagree with an
-/// `adr-bot` that failed, from the same line of YAML on the same machine.
 fn candidates(
     explicit: Option<&RunnerChoice>,
     model: Option<&str>,
@@ -868,9 +856,7 @@ mod tests {
         assert_eq!(got, (vec![RunnerChoice::CursorCli], Origin::Flag));
     }
 
-    /// `runner:` in the config is a pin, not the head of a fallback list —
-    /// the same meaning `actual adr-bot` gives it. A model that would have
-    /// suggested other backends does not widen it.
+    /// A model that suggests other backends must not override a pinned runner.
     #[test]
     fn test_the_configured_runner_is_a_pin_not_a_fallback_list() {
         let mut cfg = config();

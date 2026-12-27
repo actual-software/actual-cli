@@ -37,7 +37,7 @@ in and on who processes it. This notice is explicit about both:
   repository (and a repository under a personal account names its owner).
 
 **One setting turns telemetry off.** `actual config set telemetry.enabled false`
-stops every telemetry event in this notice: the counters, the plan-governance
+stops every telemetry event in this notice: the plan-governance
 events that reach PostHog through Actual's proxy, and the ADR, check and session-end events.
 You don't need a second switch for any of them. The one exception is the records Actual's server keeps of what you do in the Actual web app, which no setting stops (see the `actual adr` events below). The setting covers telemetry, not every
 network request: "How to opt out of telemetry" below says what it leaves running.
@@ -51,42 +51,6 @@ This document describes exactly what data is collected, its privacy class, where
 it goes, who can attribute it to you, how long it is kept, and how to opt out.
 
 ## What data is collected
-
-### Telemetry counters (pseudonymous)
-
-On each successful run of `actual adr-bot`, the CLI sends counter metrics:
-
-| Metric | Description |
-|--------|-------------|
-| `cli.sync.adrs_fetched` | Number of ADRs returned by the API |
-| `cli.sync.adrs_tailored` | Number of ADRs successfully tailored by the LLM |
-| `cli.sync.adrs_rejected` | Number of ADRs filtered out |
-| `cli.sync.adrs_written` | Number of ADRs written to output files |
-| `cli.sync.adrs_recommended` | Number of ADRs matched and recommended for this repo (only emitted when > 0) |
-
-Each metric includes these tags:
-
-| Tag | Description |
-|-----|-------------|
-| `repo_hash` | SHA-256 hash of `(repo_url + commit_hash)` -- the counter **never** carries the raw URL or commit |
-| `repo_url_hash` | SHA-256 hash of the normalized repo URL alone -- stable across commits, used to count unique repos |
-| `source` | Always `"actual-cli"` |
-| `version` | CLI version string (e.g. `"0.1.2"`) |
-
-The `cli.sync.adrs_recommended` metric also includes:
-
-| Tag | Description |
-|-----|-------------|
-| `adr_ids` | Comma-separated list of ADR IDs that were matched for this repo (e.g. `"adr-001,adr-002"`) |
-
-ADR IDs are internal Actual AI identifiers and are not sensitive. Repository identity
-remains one-way hashed -- counters never carry raw URLs.
-
-Counters carry no account identity, but they are **pseudonymous, not
-anonymous**: `repo_url_hash` is a stable key that links a repository's counters
-to each other, anyone who knows the repository can recompute it, and
-plan-governance events carry the same hash beside `user_id_hash` when you are
-logged in.
 
 Telemetry does not include raw usernames, email addresses, IP addresses, file
 contents, file paths, or source code, with one exception: the reason a person
@@ -150,8 +114,8 @@ Each event includes a subset of these properties:
 | `duration_ms` | How long the check or selection took |
 | `exit_code` | The process exit code |
 | `round_index` / `round_total` | `--claude-hook` revision-loop round and configured maximum, on completion events only |
-| `repo_hash` | Same one-way SHA-256 as the sync counters above -- a plain hash of the repo URL + commit, **not** peppered, so recomputable by anyone who knows the repository |
-| `repo_url_hash` | Same one-way SHA-256 as the sync counters above -- a plain hash of the repo URL, **not** peppered, so recomputable by anyone who knows the repository |
+| `repo_hash` | SHA-256 hash of the repo URL + commit, **not** peppered, so recomputable by anyone who knows the repository |
+| `repo_url_hash` | SHA-256 hash of the repo URL, **not** peppered, so recomputable by anyone who knows the repository |
 | `datetime_utc` | RFC3339 UTC timestamp of the event |
 | `user_id_hash` | One-way SHA-256 of `"user:"+<user id>`, only when logged in -- the event **never** carries the raw user id; peppered server-side before PostHog |
 | `org_id_hash` | One-way SHA-256 of `"org:"+<organization id>`, only when logged in -- the event **never** carries the raw org id; peppered server-side before PostHog |
@@ -269,8 +233,8 @@ hashed ids, `distinct_id`, `insert_id` -- never plan text, rule text, file
 paths, or any raw identifier. It is bounded in size (the oldest entries are
 dropped once it is full) and is never written for an opted-out run.
 
-The one setting under "How to opt out of telemetry" stops plan-governance events
-too -- they share the exact same opt-out check as the sync counters, and it runs
+The one setting under "How to opt out of telemetry" stops plan-governance events.
+The CLI checks the setting
 before any repo-identity hashing or `distinct_id` creation, not just before the
 network send: an opted-out run never touches git for telemetry and never writes
 `~/.actualai/actual/telemetry-id`.
@@ -719,22 +683,6 @@ carries:
   They aren't stored with an account or organization, so a deletion request
   can't remove them.
 
-### Project metadata (sent to the Actual API)
-
-When fetching ADRs, the CLI sends a match request containing:
-
-| Field | Description |
-|-------|-------------|
-| `path` | Relative path of each detected project (e.g. `"."`, `"packages/api"`) |
-| `name` | The package name in the project's `package.json`, `Cargo.toml` or `pyproject.toml`, or the last segment of the module path in its `go.mod`, not counting a major-version suffix such as `/v2`. The directory name is the fallback when none of those gives one |
-| `languages` | Detected programming languages (e.g. `["typescript", "python"]`) |
-| `frameworks` | Detected frameworks with categories (e.g. `[{"name": "nextjs", "category": "web-framework"}]`) |
-| `canonical_ir` | What the CLI's built-in analysis rules found in the project: `ir_hash`, a SHA-256 hash of the full result; `taxonomy_version`; and `facets`, each with a category (`facet_slot`), the ids of the rules that matched (`rule_ids`) and a `confidence` score. The request leaves out the matched values and the files they came from |
-| `options` | The ADR filters you've set in the config file, if any: `categories` (from `include_categories`), `exclude_categories`, `include_general` and `max_per_framework`. One per request, where the fields above repeat per project |
-
-This metadata is used to match relevant ADRs to your project. **The request
-carries no source code or repository URLs.**
-
 ### Advisor questions (sent to the Actual API)
 
 `actual advisor` sends your question to Actual's API exactly as you typed it, so
@@ -825,64 +773,11 @@ contact Actual with its report id.
 It isn't telemetry, so `telemetry.enabled false` doesn't change it: nothing is
 sent without `--send`. The command sends no telemetry event of its own.
 
-### LLM tailoring (sent to your configured AI provider)
-
-During the tailoring step of `actual adr-bot`, the CLI sends prompts through a
-runner: the one you set with `--runner` or the `runner` config key, or else one
-it detects on your machine. `anthropic-api` and `openai-api` post them to that
-provider's API. `claude-cli`, `codex-cli` and `cursor-cli` hand them to the
-`claude`, `codex` or `cursor-agent` tool on your machine, which sends them
-according to its own settings. `codex-cli` has one exception: if `codex` exits
-normally with no answer and an error that reads like a model problem, such as
-`model not found` or `does not exist`, and an OpenAI API key is set
-(`OPENAI_API_KEY` or the `openai_api_key` config key), the CLI retries through
-`openai-api`, asking you again first unless you passed `--force`. That runner
-posts the prompts straight to OpenAI's API under that key, whatever `codex` is
-set to use. None of this passes through Actual's servers.
-Refer to your AI provider's privacy policy for how they handle this data:
-
-- [Anthropic Usage Policy](https://www.anthropic.com/policies)
-- [OpenAI Privacy Policy](https://openai.com/policies/privacy-policy)
-- [Cursor Privacy Policy](https://cursor.com/privacy)
-
-Each prompt holds:
-
-- The ADRs being tailored.
-- The detected project: its path, name, languages with their line counts,
-  frameworks, package manager and dependency counts.
-- The text of the repository's existing output files (`CLAUDE.md`, `AGENTS.md`
-  or `.cursor/rules/actual-policies.mdc`, whichever you're generating), with no
-  length limit.
-- A file tree of up to 200 file and directory names.
-- The contents of key files: manifests such as `package.json` and `Cargo.toml`
-  and config files such as `tsconfig.json` and `vite.config.ts` in the
-  repository root, plus up to five entrypoints such as `main.rs` or `index.ts`
-  from anywhere in it. Each file is cut at 200 lines, and together they're
-  capped at 32 KB.
-
-Key files go as they are, so a manifest's `repository` field or a `go.mod`
-module path tells the provider where your repository lives. The tree and the key
-files leave out `.env`, `.npmrc`, `.netrc`, private keys and any file with
-`credential` or `secret` in its name. That check reads file names only, so a
-secret inside a file the CLI does send goes with it.
-
-Those limits describe what the CLI puts in a prompt, and an agent can read past
-them. `claude-cli` gives the model file tools including Read, Glob and Grep for
-up to 10 turns, or the `max_turns` you set in the config. `codex-cli` and
-`cursor-cli` run as agents in your repository, and the prompt lets all three
-read files it left out. Whatever they read goes to their provider.
-`anthropic-api` and `openai-api` have no such tools, so their provider gets the
-prompt alone.
-
-`actual adr-bot --no-tailor` skips this step, and no prompt is sent.
-
 ### Plan and diff checks (sent to your configured AI provider)
 
 `actual plan-check` and `actual impl-check` ask your AI provider whether a plan
 or a diff follows the rules that apply to it, and `actual rules select` can ask
-it to rank rules against a plan. They use the same runners as tailoring, so
-their prompts reach the provider the same way and don't pass through Actual's
-servers. Only tailoring makes the `codex-cli` retry. Claude Code runs both
+it to rank rules against a plan. These prompts go directly to your configured provider. Claude Code runs both
 checks through their `--claude-hook` paths, so with those hooks installed this
 text goes out as you work, without anyone typing a command.
 
@@ -1084,13 +979,12 @@ not the supported-version check before a command, nor the plugin check that
 
 | Destination | Data | Protocol |
 |-------------|------|----------|
-| `api-service.api.prod.actual.ai` | Telemetry counters, project metadata, `actual advisor` questions, `actual report-bug --send` reports, `actual auth create-token` requests (your sign-in's access token, plus the new token's name and scopes), with `ACTUAL_TOKEN` set the token itself on each signed-in request and, at most once a day per token (more often only after a failure, or when you run `actual whoami --check`), a request asking who the token belongs to that holds nothing else, plan-governance events, ADR, check and session-end events from release builds unless you set another OTLP endpoint, and the decision requests the signed-in `actual adr` commands send, including the read of the connected repository's decisions that `actual adr refresh` makes each time the plugin's hooks run it (or, when the hook's time box cuts that read off, makes in the background for up to a minute after) and the path in the repository of each file `actual adr create --all` saves | HTTPS (enforced) |
+| `api-service.api.prod.actual.ai` | `actual advisor` questions, `actual report-bug --send` reports, `actual auth create-token` requests (your sign-in's access token, plus the new token's name and scopes), with `ACTUAL_TOKEN` set the token itself on each signed-in request and, at most once a day per token (more often only after a failure, or when you run `actual whoami --check`), a request asking who the token belongs to that holds nothing else, plan-governance events, ADR, check and session-end events from release builds unless you set another OTLP endpoint, and the decision requests the signed-in `actual adr` commands send, including the read of the connected repository's decisions that `actual adr refresh` makes each time the plugin's hooks run it (or, when the hook's time box cuts that read off, makes in the background for up to a minute after) and the path in the repository of each file `actual adr create --all` saves | HTTPS (enforced) |
 | PostHog (via the `api-service.api.prod.actual.ai` proxy only) | Plan-governance events and `actual report-bug` reports, forwarded server-side | N/A -- the CLI never contacts PostHog directly |
 | `app.actual.ai`, Actual's sign-in server, unless `actual login --api-url`, `actual mint-token --issuer` or `ACTUAL_AUTH_URL` names another address | Sign-in requests, with no repository or project data. `actual login` sends a one-time code and then the access token it gets back, after opening the sign-in page in your browser. `actual logout` sends the token it revokes, and `actual mint-token` sends a signed service-account assertion. Renewing an access token that expires within a minute sends your refresh token, which `actual advisor`, `actual auth create-token` and the telemetry uploader do for you | HTTPS (enforced; plain HTTP only to localhost) |
-| `files.pythonhosted.org`, PyPI's file host | A download of the `semgrep-core` scanner: a fixed file for your OS and CPU, requested by `actual adr-bot` when the CLI has no copy of its own, even if you've installed Semgrep yourself, and kept on your machine afterwards. It carries no account or repository data; like any web request, it shows PyPI your IP address. Turning telemetry off doesn't stop it | HTTPS |
 | `registry.npmjs.org` | A request for the latest and oldest supported CLI versions: at most once a day in the background, each time you run `actual version --check` or `actual self-update`, each time `actual update --auto` runs (when a coding agent's session starts) unless a request within the last hour got no answer, and in a release build before a command when the cached answer is a week old or says this version is unsupported (at most hourly while it fails, also with update checks off); no account or repository data | HTTPS |
 | `github.com` (the actual-releases mirror and the actual-plugin releases, which redirect each download to `release-assets.githubusercontent.com`) | When `actual self-update`, or `actual update --auto`, upgrades a hand-downloaded copy to a newer release: downloads of that release's `SHA256SUMS`, its signature and your platform's archive. When `actual plugin update` or `actual update --auto` checks a plugin update from 3.7.11 on: the same three files of that plugin release. No account or repository data | HTTPS |
-| Your AI provider (Anthropic, OpenAI or Cursor) | ADR content + repo context for tailoring, plan or diff text + rule text for `plan-check`, `impl-check` and `rules select`, and, for `actual models`, a request for the model list that holds only your API key | HTTPS for the API runners, including tailoring's `codex-cli` retry through `openai-api`, and for `actual models`; the tool's own connection for `claude`, `codex` and `cursor-agent` |
+| Your AI provider (Anthropic, OpenAI or Cursor) | plan or diff text + rule text for `plan-check`, `impl-check` and `rules select`, and, for `actual models`, a request for the model list that holds only your API key | HTTPS for the API runners, including tailoring's `codex-cli` retry through `openai-api`, and for `actual models`; the tool's own connection for `claude`, `codex` and `cursor-agent` |
 | The OTLP logs endpoint: `/v1/logs` on `api_url` in release builds, or the one you set | ADR context, use, breach and override events, check events and session-end events, plus your sign-in's access token when the endpoint is at the address `actual advisor` uses and you're signed in | OTLP/HTTP with binary protobuf over HTTPS (enforced; plain HTTP only to localhost) |
 | The local file you configure (none by default) | ADR context, use, breach and override events, check events and session-end events, one OTLP/JSON request per line | Local file, readable only by the owner |
 | The telemetry debug log, only with `ACTUAL_TELEMETRY_DEBUG=1` | Every telemetry event the CLI queues, sends or holds back, as it goes out, plus your account and organization on signed-in runs; never a token. See "Seeing what telemetry sends" below | Local file, readable only by the owner |
@@ -1165,21 +1059,17 @@ telemetry:
 The setting lasts across shells and applies to every run that reads that file,
 including the `--claude-hook` paths Claude Code runs for you.
 
-**This one setting stops every telemetry event**: the counters, the
+**This one setting stops every telemetry event**: the
 plan-governance events that reach PostHog through Actual's proxy, and the ADR, check and session-end events, whether they go to Actual's API or to an endpoint or file you set. You don't need a second switch for any of them. The one exception is the records Actual's server keeps of what you do in the Actual web app, which no setting stops (see the `actual adr` events above).
 
 Events an earlier run left queued in the local spools stay on your machine,
 unsent, while telemetry is off, and the uploader sends them if you turn it back
 on. An upload already running when you change the setting finishes.
 
-A run of `actual adr-bot` that's already going when you change the setting
-still sends its counters.
-
 The setting covers telemetry, not every network request. The update check has
 its own switch (see "Update check" above), and so does the local enforcement
 log, which is never sent (see "Local enforcement log" above). The requests that do the work you
-asked for still go out, such as `actual adr-bot`'s match request and
-`semgrep-core` download, `actual advisor` questions, sign-in, and prompts to your
+asked for still go out, such as `actual advisor` questions, sign-in, and prompts to your
 AI provider.
 
 For CI and one-off runs, set `ACTUAL_NO_TELEMETRY` instead. It has the same
@@ -1211,7 +1101,7 @@ The directory is readable only by you (`0700`, files `0600`). Nothing deletes th
 
 ## Data retention
 
-Telemetry counters are aggregated and carry no account identity. Both
+Both
 `repo_hash` and `repo_url_hash` are one-way SHA-256 hashes -- the original
 repository URL cannot be *recovered* from a hash. They are not peppered, though,
 so anyone who already knows a candidate repository URL can recompute its hash and

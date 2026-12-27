@@ -1,8 +1,8 @@
 //! Per-repo remembered scope for the `actual advisor` command.
 //!
-//! Mirrors [`crate::config::rejections`]: three free functions over a
+//! Three free functions over a
 //! `HashMap<repo_key, StickyScope>` stored on [`Config`]. The repo key is the
-//! same SHA-256-of-origin-URL used elsewhere (see `sync::cache::compute_repo_key`),
+//! same SHA-256-of-origin-URL used elsewhere (see `crate::repository::compute_repo_key`),
 //! so a repo has one stable key across every per-repo config feature.
 
 use std::collections::HashMap;

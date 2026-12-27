@@ -187,10 +187,9 @@ fn direct_output(
     args: &SessionSummaryArgs,
 ) -> Result<Option<String>, ActualError> {
     let located = match args.host {
-        Some(host) => crate::cli::commands::hook::governed_from(
-            host,
-            crate::cli::commands::sync::resolve_cwd(),
-        ),
+        Some(host) => {
+            crate::cli::commands::hook::governed_from(host, crate::repository::resolve_cwd())
+        }
         None => Some(locate(args)),
     };
     // Where the host's hooks are off or nothing is governed there is no line,
@@ -305,7 +304,7 @@ fn locate(args: &SessionSummaryArgs) -> (PathBuf, PathBuf) {
     let root = args
         .repo
         .clone()
-        .unwrap_or_else(crate::cli::commands::sync::resolve_cwd);
+        .unwrap_or_else(crate::repository::resolve_cwd);
     let rules_dir = args
         .rules_dir
         .clone()

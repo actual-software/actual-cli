@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::analysis::types::RepoAnalysis;
 use crate::generation::OutputFormat;
-use crate::tailoring::types::TailoringOutput;
 
 /// Default API endpoint URL.
 pub const DEFAULT_API_URL: &str = "https://api-service.api.prod.actual.ai";
@@ -22,9 +20,6 @@ pub const DEFAULT_MODEL: &str = "claude-sonnet-4-6";
 
 /// Default model for OpenAI-based runners (openai-api).
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-5.2";
-
-/// Maximum age of a cached value before it is considered stale (7 days).
-pub const CACHE_TTL_DAYS: i64 = 7;
 
 /// Maximum serialized size of a cached value in bytes (10 MiB).
 pub const CACHE_MAX_SIZE_BYTES: usize = 10 * 1024 * 1024;
@@ -92,21 +87,7 @@ pub struct Config {
     pub invocation_timeout_secs: Option<u64>,
 
     /// Output file format (default: `claude-md`).
-    ///
-    /// Supported values:
-    /// - `claude-md`    — write `CLAUDE.md` (Claude Code)
-    /// - `agents-md`    — write `AGENTS.md` (Codex CLI)
-    /// - `cursor-rules` — write `.cursor/rules/actual-policies.mdc` (Cursor IDE)
-    ///
-    /// Set via CLI: `actual adr-bot --output-format agents-md`
-    /// Set persistently: `actual config set output_format agents-md`
-    ///
-    /// Only one format is active per run.  Teams that need multiple output
-    /// files (e.g., both `CLAUDE.md` and `AGENTS.md`) should run `actual adr-bot`
-    /// twice with different `--output-format` values, or configure separate CI
-    /// jobs.  A future `output_formats: Vec<String>` field may be added to
-    /// support this natively; if so, `output_format` (singular) will be read
-    /// with a deprecation warning and users will be asked to migrate.
+    /// File format inspected by `actual status`. Older versions also wrote this format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_format: Option<OutputFormat>,
 
@@ -360,28 +341,6 @@ pub(crate) fn validate_otlp_file(value: &str) -> Result<(), String> {
     Err(format!("expected an absolute path, got \"{value}\""))
 }
 
-/// Cached tailoring result, keyed by a hash of all tailoring inputs.
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
-pub struct CachedTailoring {
-    /// SHA-256 hash of the composite tailoring inputs.
-    pub cache_key: String,
-    /// Repo path (for display/debugging).
-    pub repo_path: String,
-    /// The tailoring output (typed).
-    pub tailoring: TailoringOutput,
-    /// When the tailoring was performed.
-    pub tailored_at: chrono::DateTime<chrono::Utc>,
-}
-
-impl CachedTailoring {
-    /// Returns `true` if the cached entry has exceeded the 7-day TTL, or is
-    /// dated in the future, as after the system clock moves back.
-    pub fn is_expired(&self) -> bool {
-        let age = chrono::Utc::now() - self.tailored_at;
-        age < chrono::Duration::zero() || age >= chrono::Duration::days(CACHE_TTL_DAYS)
-    }
-}
-
 /// Cached repository analysis result.
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct CachedAnalysis {
@@ -392,27 +351,8 @@ pub struct CachedAnalysis {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_commit: Option<String>,
 
-    /// SHA-256 hash of the config fields that affect analysis results
-    /// (`include_categories`, `exclude_categories`, `include_general`, `max_per_framework`).
-    /// A missing value is treated as a cache miss so that caches created before this
-    /// field existed are automatically invalidated.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_hash: Option<String>,
-
-    /// The typed repository analysis result.
-    pub analysis: RepoAnalysis,
-
     /// When the analysis was performed.
     pub analyzed_at: chrono::DateTime<chrono::Utc>,
-}
-
-impl CachedAnalysis {
-    /// Returns `true` if the cached entry has exceeded the 7-day TTL, or is
-    /// dated in the future, as after the system clock moves back.
-    pub fn is_expired(&self) -> bool {
-        let age = chrono::Utc::now() - self.analyzed_at;
-        age < chrono::Duration::zero() || age >= chrono::Duration::days(CACHE_TTL_DAYS)
-    }
 }
 
 #[cfg(test)]
@@ -603,52 +543,6 @@ mod tests {
             Some("cursor-fast".to_string()),
             "cursor_model YAML key must deserialize into model field"
         );
-    }
-
-    #[test]
-    fn test_cached_tailoring_and_analysis_expire_when_dated_ahead_or_7_days_old() {
-        use crate::tailoring::types::{TailoringOutput, TailoringSummary};
-        let tailoring = |offset: chrono::Duration| CachedTailoring {
-            cache_key: "key".to_string(),
-            repo_path: "/repo".to_string(),
-            tailoring: TailoringOutput {
-                files: vec![],
-                skipped_adrs: vec![],
-                summary: TailoringSummary::default(),
-            },
-            tailored_at: chrono::Utc::now() + offset,
-        };
-        let analysis = |offset: chrono::Duration| CachedAnalysis {
-            repo_path: "/repo".to_string(),
-            head_commit: Some("abc123".to_string()),
-            config_hash: Some("hash".to_string()),
-            analysis: RepoAnalysis {
-                is_monorepo: false,
-                workspace_type: None,
-                projects: vec![],
-            },
-            analyzed_at: chrono::Utc::now() + offset,
-        };
-        let cases = [
-            (chrono::Duration::zero(), false),
-            (chrono::Duration::seconds(1), true),
-            (chrono::Duration::days(1), true),
-            (chrono::Duration::days(30), true),
-            (-chrono::Duration::days(6), false),
-            (-chrono::Duration::days(7), true),
-        ];
-        for (offset, expired) in cases {
-            assert_eq!(
-                tailoring(offset).is_expired(),
-                expired,
-                "tailoring at {offset}"
-            );
-            assert_eq!(
-                analysis(offset).is_expired(),
-                expired,
-                "analysis at {offset}"
-            );
-        }
     }
 
     /// Round-trip test: config with max_tokens set serializes and deserializes correctly.

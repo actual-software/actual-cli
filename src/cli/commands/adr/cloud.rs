@@ -24,9 +24,9 @@ use crate::api::adr_types::{
 use crate::cli::args::{
     AdrCreateArgs, AdrIdArgs, AdrListArgs, AdrRejectArgs, AdrShowArgs, AdrUpdateArgs,
 };
-use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_lines, sanitize_server_text, ActualError};
+use crate::repository::resolve_cwd;
 use crate::rules::types::RuleLevel;
 
 // ── reading ────────────────────────────────────────────────────────────────

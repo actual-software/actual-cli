@@ -1,16 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// The YAML frontmatter header prepended to new root-level `.cursor/rules/actual-policies.mdc` files.
-///
-/// Cursor reads this to determine the rule type.  `alwaysApply: true` means the
-/// rule is included in every chat session — the closest semantic equivalent to
-/// CLAUDE.md / AGENTS.md (always-present context).
-pub const CURSOR_RULES_FRONTMATTER: &str = "\
----
-description: actual.ai ADR policies for this project
-alwaysApply: true
----";
-
 /// The filename (basename only) for the Cursor rules output file.
 pub const CURSOR_RULES_FILENAME: &str = "actual-policies.mdc";
 
@@ -20,23 +9,16 @@ pub const CURSOR_RULES_DIR: &str = ".cursor/rules";
 /// The full relative path for the Cursor rules output file.
 pub const CURSOR_RULES_PATH: &str = ".cursor/rules/actual-policies.mdc";
 
-/// The output file format for generated policy content.
-///
-/// Controls the filename written to disk (`CLAUDE.md`, `AGENTS.md`, or
-/// `.cursor/rules/actual-policies.mdc`) and how the discovery, validation, and
-/// prompt steps refer to that file.  The managed-section markers
-/// (`<!-- managed:actual-start -->` / `<!-- managed:actual-end -->`) are
-/// identical for all formats — HTML comments are invisible in rendered markdown
-/// and do not interfere with any of the supported tools.
+/// Legacy context file inspected by status.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OutputFormat {
-    /// Generate `CLAUDE.md` (default).
+    /// Inspect `CLAUDE.md` (default).
     #[default]
     ClaudeMd,
-    /// Generate `AGENTS.md` (for Codex CLI and other tools that read AGENTS.md).
+    /// Inspect `AGENTS.md` (for Codex CLI and other tools that read AGENTS.md).
     AgentsMd,
-    /// Generate `.cursor/rules/actual-policies.mdc` (for Cursor IDE).
+    /// Inspect `.cursor/rules/actual-policies.mdc` (for Cursor IDE).
     ///
     /// The file uses YAML frontmatter (`alwaysApply: true`) followed by
     /// markdown content inside the standard managed-section markers.
@@ -44,7 +26,7 @@ pub enum OutputFormat {
 }
 
 impl OutputFormat {
-    /// The filename (basename) this format writes to.
+    /// The filename (basename) for this format.
     ///
     /// For `CursorRules` this returns the full relative path
     /// `.cursor/rules/actual-policies.mdc` so callers that compare against the
@@ -55,36 +37,6 @@ impl OutputFormat {
             OutputFormat::AgentsMd => "AGENTS.md",
             OutputFormat::CursorRules => CURSOR_RULES_PATH,
         }
-    }
-
-    /// The header prepended to new root-level files, or `None` if no header
-    /// should be added.
-    ///
-    /// - `ClaudeMd` / `AgentsMd`: `# Project Guidelines`
-    /// - `CursorRules`: YAML frontmatter block (`---\nalwaysApply: true\n---`)
-    pub fn root_header(&self) -> Option<&str> {
-        match self {
-            OutputFormat::ClaudeMd | OutputFormat::AgentsMd => Some("# Project Guidelines"),
-            OutputFormat::CursorRules => Some(CURSOR_RULES_FRONTMATTER),
-        }
-    }
-}
-
-impl clap::ValueEnum for OutputFormat {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[
-            OutputFormat::ClaudeMd,
-            OutputFormat::AgentsMd,
-            OutputFormat::CursorRules,
-        ]
-    }
-
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        Some(match self {
-            OutputFormat::ClaudeMd => clap::builder::PossibleValue::new("claude-md"),
-            OutputFormat::AgentsMd => clap::builder::PossibleValue::new("agents-md"),
-            OutputFormat::CursorRules => clap::builder::PossibleValue::new("cursor-rules"),
-        })
     }
 }
 
@@ -153,45 +105,6 @@ mod tests {
     #[test]
     fn test_default_is_claude_md() {
         assert_eq!(OutputFormat::default(), OutputFormat::ClaudeMd);
-    }
-
-    #[test]
-    fn test_root_header_claude_md() {
-        assert_eq!(
-            OutputFormat::ClaudeMd.root_header(),
-            Some("# Project Guidelines")
-        );
-    }
-
-    #[test]
-    fn test_root_header_agents_md() {
-        assert_eq!(
-            OutputFormat::AgentsMd.root_header(),
-            Some("# Project Guidelines")
-        );
-    }
-
-    #[test]
-    fn test_root_header_cursor_rules_is_frontmatter() {
-        let header = OutputFormat::CursorRules.root_header();
-        assert!(header.is_some(), "CursorRules must have a root header");
-        let h = header.unwrap();
-        assert!(
-            h.contains("alwaysApply: true"),
-            "header must contain alwaysApply: true"
-        );
-        assert!(
-            h.starts_with("---"),
-            "header must start with YAML front-matter delimiter"
-        );
-    }
-
-    #[test]
-    fn test_cursor_rules_frontmatter_constant() {
-        assert!(CURSOR_RULES_FRONTMATTER.contains("alwaysApply: true"));
-        assert!(CURSOR_RULES_FRONTMATTER.contains("description:"));
-        assert!(CURSOR_RULES_FRONTMATTER.starts_with("---"));
-        assert!(CURSOR_RULES_FRONTMATTER.ends_with("---"));
     }
 
     #[test]

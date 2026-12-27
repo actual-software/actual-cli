@@ -2,16 +2,15 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::mpsc::UnboundedSender;
 
+#[cfg(test)]
+use super::structured::StructuredRunner;
 use crate::error::{sanitize_server_lines, ActualError};
-use crate::tailoring::types::TailoringOutput;
 
 use super::http_retry::{
     backoff_secs, extract_error_body, map_request_error, parse_retry_after, RetryState,
     MAX_RATE_LIMIT_RETRIES,
 };
-use super::subprocess::TailoringRunner;
 
 /// The production Anthropic Messages API endpoint.
 const ANTHROPIC_API_BASE: &str = "https://api.anthropic.com";
@@ -40,8 +39,6 @@ pub struct AnthropicApiRunner {
     /// Maximum number of tokens in the API response.
     /// Defaults to [`DEFAULT_MAX_TOKENS`] (16384).
     max_tokens: u32,
-    /// Optional channel for streaming progress events to the TUI.
-    event_tx: std::sync::Mutex<Option<UnboundedSender<String>>>,
 }
 
 /// Map a reqwest client build error into an [`ActualError`].
@@ -96,7 +93,6 @@ impl AnthropicApiRunner {
             base_url,
             retry_base: Duration::from_secs(1),
             max_tokens,
-            event_tx: std::sync::Mutex::new(None),
         })
     }
 
@@ -105,11 +101,7 @@ impl AnthropicApiRunner {
     /// On HTTP 429 rate-limit responses, retries up to [`MAX_RATE_LIMIT_RETRIES`] times
     /// with exponential backoff (1 s, 2 s, 4 s), respecting the `Retry-After` header
     /// when present.
-    async fn post_messages(
-        &self,
-        body: Value,
-        event_tx: Option<&UnboundedSender<String>>,
-    ) -> Result<Value, ActualError> {
+    async fn post_messages(&self, body: Value) -> Result<Value, ActualError> {
         let url = format!("{}/v1/messages", self.base_url);
 
         let mut retry = RetryState::new(MAX_RATE_LIMIT_RETRIES, self.retry_base);
@@ -176,13 +168,6 @@ impl AnthropicApiRunner {
                     retry.attempt(),
                     MAX_RATE_LIMIT_RETRIES
                 );
-                if let Some(tx) = event_tx {
-                    let _ = tx.send(format!(
-                        "Rate limited — retrying in {wait_secs}s ({}/{})...",
-                        retry.attempt(),
-                        MAX_RATE_LIMIT_RETRIES
-                    ));
-                }
                 tokio::time::sleep(self.retry_base * wait_secs as u32).await;
                 continue;
             }
@@ -206,13 +191,6 @@ impl AnthropicApiRunner {
                     retry.attempt(),
                     MAX_RATE_LIMIT_RETRIES
                 );
-                if let Some(tx) = event_tx {
-                    let _ = tx.send(format!(
-                        "API overloaded — retrying in {wait_secs}s ({}/{})...",
-                        retry.attempt(),
-                        MAX_RATE_LIMIT_RETRIES
-                    ));
-                }
                 tokio::time::sleep(self.retry_base * wait_secs as u32).await;
                 continue;
             }
@@ -270,12 +248,6 @@ struct ContentBlock {
 impl AnthropicApiRunner {
     /// One structured Messages-API call, generic over what the schema
     /// describes.
-    ///
-    /// Extracted from `run_tailoring` unchanged so a second caller with a
-    /// different schema — the stage-2 rule ranker — reuses this request,
-    /// retry and tool-use extraction rather than growing a parallel copy.
-    /// `system_prompt` is the caller's because it is the one part of the call
-    /// that is genuinely about the task rather than about the transport.
     async fn run_structured<T: serde::de::DeserializeOwned + Send>(
         &self,
         system_prompt: &str,
@@ -283,15 +255,8 @@ impl AnthropicApiRunner {
         schema: &str,
         model_override: Option<&str>,
     ) -> Result<T, ActualError> {
-        let event_tx = self.event_tx.lock().unwrap().clone();
         let model = model_override.unwrap_or(&self.model);
         let schema_value: Value = serde_json::from_str(schema)?;
-
-        if let Some(ref tx) = event_tx {
-            let _ = tx.send(format!(
-                "Sending request to Anthropic API (model: {model})..."
-            ));
-        }
 
         let request_body = serde_json::json!({
             "model": model,
@@ -306,7 +271,7 @@ impl AnthropicApiRunner {
             "tools": [
                 {
                     "name": "return_result",
-                    "description": "Return the structured tailoring result",
+                    "description": "Return the structured result",
                     "input_schema": schema_value
                 }
             ],
@@ -316,11 +281,7 @@ impl AnthropicApiRunner {
             }
         });
 
-        let response = self.post_messages(request_body, event_tx.as_ref()).await?;
-
-        if let Some(ref tx) = event_tx {
-            let _ = tx.send("Response received from Anthropic API".to_string());
-        }
+        let response = self.post_messages(request_body).await?;
 
         // Check if the response was truncated due to hitting the max_tokens limit.
         let truncated = response
@@ -334,13 +295,6 @@ impl AnthropicApiRunner {
                  limit={}). Consider increasing max_tokens in your config.",
                 self.max_tokens
             );
-            if let Some(ref tx) = event_tx {
-                let _ = tx.send(format!(
-                    "Warning: response truncated at {} tokens. \
-                     Consider increasing max_tokens in config.",
-                    self.max_tokens
-                ));
-            }
         }
 
         // Find the tool_use block named "return_result" in the content array.
@@ -391,33 +345,10 @@ impl AnthropicApiRunner {
     }
 }
 
-/// The system prompt for the tailoring call.
-const TAILORING_SYSTEM_PROMPT: &str = "You are an expert software architect. Your task is to \
-    analyze Architecture Decision Records (ADRs) and generate tailored CLAUDE.md files for a \
-    repository. You must call the `return_result` tool with your structured output. \
-    Be precise and generate accurate, applicable guidance.";
-
 /// The system prompt for the stage-2 rule-selection call.
 const SELECTION_SYSTEM_PROMPT: &str = "You are a precise reviewer deciding which of a \
     repository's committed rule documents govern a proposed change. You must call the \
     `return_result` tool with your structured output.";
-
-impl TailoringRunner for AnthropicApiRunner {
-    fn set_event_tx(&self, tx: UnboundedSender<String>) {
-        *self.event_tx.lock().unwrap() = Some(tx);
-    }
-
-    async fn run_tailoring(
-        &self,
-        prompt: &str,
-        schema: &str,
-        model_override: Option<&str>,
-        _max_budget_usd: Option<f64>,
-    ) -> Result<TailoringOutput, ActualError> {
-        self.run_structured(TAILORING_SYSTEM_PROMPT, prompt, schema, model_override)
-            .await
-    }
-}
 
 impl crate::runner::structured::StructuredRunner for AnthropicApiRunner {
     async fn run_structured_json(
@@ -460,7 +391,7 @@ mod tests {
     }
 
     /// Build a minimal valid TailoringOutput JSON value.
-    fn tailoring_output_json() -> Value {
+    fn sample_output_json() -> Value {
         serde_json::json!({
             "files": [
                 {
@@ -508,7 +439,7 @@ mod tests {
     #[tokio::test]
     async fn test_valid_response_parsed_correctly() {
         let mut server = Server::new_async().await;
-        let response_body = anthropic_tool_use_response(tailoring_output_json());
+        let response_body = anthropic_tool_use_response(sample_output_json());
 
         let mock = server
             .mock("POST", "/v1/messages")
@@ -521,14 +452,14 @@ mod tests {
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
         let result = runner
-            .run_tailoring("Test prompt", schema, None, None)
+            .run_structured_json("Test prompt", schema, None, None, Default::default())
             .await;
 
         mock.assert_async().await;
         let output = result.expect("expected Ok");
-        assert_eq!(output.files.len(), 1);
-        assert_eq!(output.files[0].path, "CLAUDE.md");
-        assert_eq!(output.summary.total_input, 1);
+        assert_eq!(output["files"].as_array().unwrap().len(), 1);
+        assert_eq!(output["files"][0]["path"], "CLAUDE.md");
+        assert_eq!(output["summary"]["total_input"], 1);
     }
 
     /// The second caller of the same request path: any schema, returned
@@ -608,7 +539,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         match result {
@@ -638,7 +571,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         match result {
@@ -666,7 +601,7 @@ mod tests {
             .create_async()
             .await;
 
-        let response_body = anthropic_tool_use_response(tailoring_output_json());
+        let response_body = anthropic_tool_use_response(sample_output_json());
         let mock_200 = server
             .mock("POST", "/v1/messages")
             .with_status(200)
@@ -677,7 +612,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock_429.assert_async().await;
         mock_200.assert_async().await;
@@ -702,7 +639,7 @@ mod tests {
             .create_async()
             .await;
 
-        let response_body = anthropic_tool_use_response(tailoring_output_json());
+        let response_body = anthropic_tool_use_response(sample_output_json());
         let mock_200 = server
             .mock("POST", "/v1/messages")
             .with_status(200)
@@ -713,7 +650,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock_429.assert_async().await;
         mock_200.assert_async().await;
@@ -738,7 +677,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         assert!(
@@ -779,7 +720,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         match result {
@@ -808,7 +751,7 @@ mod tests {
     #[tokio::test]
     async fn test_model_override_is_used() {
         let mut server = Server::new_async().await;
-        let response_body = anthropic_tool_use_response(tailoring_output_json());
+        let response_body = anthropic_tool_use_response(sample_output_json());
 
         let mock = server
             .mock("POST", "/v1/messages")
@@ -821,7 +764,13 @@ mod tests {
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
         let result = runner
-            .run_tailoring("prompt", schema, Some("claude-opus-4-6"), None)
+            .run_structured_json(
+                "prompt",
+                schema,
+                Some("claude-opus-4-6"),
+                None,
+                Default::default(),
+            )
             .await;
 
         mock.assert_async().await;
@@ -842,7 +791,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         match result {
@@ -873,7 +824,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         assert!(
@@ -898,7 +851,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         assert!(
@@ -919,7 +874,13 @@ mod tests {
                 .create_async()
                 .await;
             let result = make_runner(&server.url())
-                .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+                .run_structured_json(
+                    "prompt",
+                    r#"{"type":"object"}"#,
+                    None,
+                    None,
+                    Default::default(),
+                )
                 .await;
             mock.assert_async().await;
             match result {
@@ -947,7 +908,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         assert!(
@@ -975,7 +938,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         match result {
@@ -1002,7 +967,7 @@ mod tests {
             .create_async()
             .await;
 
-        let response_body = anthropic_tool_use_response(tailoring_output_json());
+        let response_body = anthropic_tool_use_response(sample_output_json());
         let mock_200 = server
             .mock("POST", "/v1/messages")
             .with_status(200)
@@ -1013,7 +978,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock_529.assert_async().await;
         mock_200.assert_async().await;
@@ -1032,7 +999,7 @@ mod tests {
         // No mock needed — the error happens before the HTTP call.
         let runner = make_runner(&server.url());
         let result = runner
-            .run_tailoring("prompt", "NOT VALID JSON", None, None)
+            .run_structured_json("prompt", "NOT VALID JSON", None, None, Default::default())
             .await;
 
         assert!(
@@ -1057,7 +1024,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         match result {
@@ -1069,42 +1038,15 @@ mod tests {
         }
     }
 
-    // Test 12: tool_use input that doesn't match TailoringOutput schema maps to RunnerOutputParse
-    #[tokio::test]
-    async fn test_invalid_tool_use_input_maps_to_parse_error() {
-        let mut server = Server::new_async().await;
-
-        // Return a tool_use block whose `input` cannot be deserialized as TailoringOutput.
-        let bad_input = serde_json::json!({ "unexpected_field": 42 });
-        let response_body = anthropic_tool_use_response(bad_input);
-
-        let mock = server
-            .mock("POST", "/v1/messages")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(response_body.to_string())
-            .create_async()
-            .await;
-
-        let runner = make_runner(&server.url());
-        let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
-
-        mock.assert_async().await;
-        assert!(
-            matches!(result, Err(ActualError::RunnerOutputParse(_))),
-            "expected RunnerOutputParse for bad tool input, got: {:?}",
-            result
-        );
-    }
-
     // Test 13: connection refused maps to RunnerFailed
     #[tokio::test]
     async fn test_connection_refused_maps_to_subprocess_failed() {
         // Point at a port that is not listening so reqwest returns a connection error.
         let runner = make_runner("http://127.0.0.1:1");
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         match result {
             Err(ActualError::RunnerFailed { message, .. }) => assert!(
@@ -1132,7 +1074,13 @@ mod tests {
     async fn test_request_timeout_maps_to_claude_timeout() {
         let url = one_request_server(ServerReply::Nothing).await;
         let result = runner_for(url, Duration::from_millis(1))
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
         assert!(
             matches!(result, Err(ActualError::RunnerTimeout { .. })),
@@ -1146,7 +1094,13 @@ mod tests {
     async fn test_body_timeout_maps_to_claude_timeout() {
         let url = one_request_server(ServerReply::StallAfter(r#"{"id":"msg_test","#)).await;
         let result = runner_for(url, Duration::from_secs(1))
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
         assert!(
             matches!(result, Err(ActualError::RunnerTimeout { seconds: 1 })),
@@ -1179,7 +1133,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         match result {
@@ -1269,7 +1225,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         match result {
@@ -1284,105 +1242,6 @@ mod tests {
                 other
             ),
         }
-    }
-
-    // Test N: set_event_tx stores the sender and events are forwarded during run_tailoring
-    #[tokio::test]
-    async fn test_set_event_tx_stores_sender_and_forwards_events() {
-        let mut server = Server::new_async().await;
-        let response_body = anthropic_tool_use_response(tailoring_output_json());
-
-        let mock = server
-            .mock("POST", "/v1/messages")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(response_body.to_string())
-            .create_async()
-            .await;
-
-        let runner = make_runner(&server.url());
-        assert!(
-            runner.event_tx.lock().unwrap().is_none(),
-            "event_tx should be None before set_event_tx"
-        );
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        runner.set_event_tx(tx);
-        assert!(
-            runner.event_tx.lock().unwrap().is_some(),
-            "event_tx should be Some after set_event_tx"
-        );
-
-        let result = runner
-            .run_tailoring("Test prompt", r#"{"type":"object"}"#, None, None)
-            .await;
-
-        mock.assert_async().await;
-        assert!(result.is_ok(), "expected Ok, got: {:?}", result);
-
-        // Collect all events emitted during run_tailoring.
-        let mut events = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            events.push(msg);
-        }
-
-        assert!(
-            events
-                .iter()
-                .any(|e| e.contains("Sending request") && e.contains("Anthropic API")),
-            "expected a 'Sending request' event, got: {events:?}"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| e.contains("Response received from Anthropic API")),
-            "expected a 'Response received' event, got: {events:?}"
-        );
-    }
-
-    // Test N+1: set_event_tx emits retry event on 429 then success
-    #[tokio::test]
-    async fn test_event_tx_emits_retry_event_on_429() {
-        let mut server = Server::new_async().await;
-
-        let mock_429 = server
-            .mock("POST", "/v1/messages")
-            .with_status(429)
-            .with_body(r#"{"error": {"type": "rate_limit_error"}}"#)
-            .expect(1)
-            .create_async()
-            .await;
-
-        let response_body = anthropic_tool_use_response(tailoring_output_json());
-        let mock_200 = server
-            .mock("POST", "/v1/messages")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(response_body.to_string())
-            .create_async()
-            .await;
-
-        let runner = make_runner(&server.url());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        runner.set_event_tx(tx);
-
-        let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
-            .await;
-
-        mock_429.assert_async().await;
-        mock_200.assert_async().await;
-        assert!(result.is_ok(), "expected Ok after retry, got: {:?}", result);
-
-        let mut events = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            events.push(msg);
-        }
-
-        assert!(
-            events.iter().any(|e| e.contains("Rate limited")),
-            "expected a 'Rate limited' retry event, got: {events:?}"
-        );
     }
 
     // Test: default max_tokens is DEFAULT_MAX_TOKENS (16384)
@@ -1420,7 +1279,7 @@ mod tests {
     #[tokio::test]
     async fn test_max_tokens_appears_in_request_body() {
         let mut server = Server::new_async().await;
-        let response_body = anthropic_tool_use_response(tailoring_output_json());
+        let response_body = anthropic_tool_use_response(sample_output_json());
 
         let mock = server
             .mock("POST", "/v1/messages")
@@ -1436,7 +1295,7 @@ mod tests {
         let runner = make_runner_with_max_tokens(&server.url(), 4096);
         let schema = r#"{"type":"object"}"#;
         let result = runner
-            .run_tailoring("Test prompt", schema, None, None)
+            .run_structured_json("Test prompt", schema, None, None, Default::default())
             .await;
 
         mock.assert_async().await;
@@ -1468,8 +1327,7 @@ mod tests {
     #[tokio::test]
     async fn test_truncated_response_with_valid_tool_use_succeeds_with_warning() {
         let mut server = Server::new_async().await;
-        let response_body =
-            anthropic_response_with_stop_reason(tailoring_output_json(), "max_tokens");
+        let response_body = anthropic_response_with_stop_reason(sample_output_json(), "max_tokens");
 
         let mock = server
             .mock("POST", "/v1/messages")
@@ -1480,11 +1338,11 @@ mod tests {
             .await;
 
         let runner = make_runner(&server.url());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        runner.set_event_tx(tx);
 
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         // Should still succeed because the tool_use block is valid
@@ -1492,16 +1350,6 @@ mod tests {
             result.is_ok(),
             "expected Ok for truncated-but-complete response, got: {:?}",
             result
-        );
-
-        // Verify the truncation warning event was emitted
-        let mut events = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            events.push(msg);
-        }
-        assert!(
-            events.iter().any(|e| e.contains("truncated")),
-            "expected a truncation warning event, got: {events:?}"
         );
     }
 
@@ -1536,7 +1384,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         match result {
@@ -1584,7 +1434,9 @@ mod tests {
 
         let runner = make_runner_with_max_tokens(&server.url(), 4096);
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         match result {
@@ -1625,7 +1477,9 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let schema = r#"{"type":"object"}"#;
-        let result = runner.run_tailoring("prompt", schema, None, None).await;
+        let result = runner
+            .run_structured_json("prompt", schema, None, None, Default::default())
+            .await;
 
         mock.assert_async().await;
         match result {
@@ -1643,55 +1497,6 @@ mod tests {
         }
     }
 
-    // Test: event_tx emits overloaded retry event on 529 then success
-    #[tokio::test]
-    async fn test_event_tx_emits_overloaded_event_on_529() {
-        let mut server = Server::new_async().await;
-
-        let mock_529 = server
-            .mock("POST", "/v1/messages")
-            .with_status(529)
-            .with_body(r#"{"error": {"type": "overloaded_error", "message": "API overloaded"}}"#)
-            .expect(1)
-            .create_async()
-            .await;
-
-        let response_body = anthropic_tool_use_response(tailoring_output_json());
-        let mock_200 = server
-            .mock("POST", "/v1/messages")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(response_body.to_string())
-            .create_async()
-            .await;
-
-        let runner = make_runner(&server.url());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        runner.set_event_tx(tx);
-
-        let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
-            .await;
-
-        mock_529.assert_async().await;
-        mock_200.assert_async().await;
-        assert!(
-            result.is_ok(),
-            "expected Ok after 529 retry, got: {:?}",
-            result
-        );
-
-        let mut events = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            events.push(msg);
-        }
-
-        assert!(
-            events.iter().any(|e| e.contains("overloaded")),
-            "expected an 'overloaded' retry event, got: {events:?}"
-        );
-    }
-
     // Test: HTTP 429 with quota exhaustion body maps to CreditBalanceTooLow (no retries)
     #[tokio::test]
     async fn test_429_quota_exhaustion_maps_to_credit_balance_too_low() {
@@ -1707,7 +1512,13 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         mock.assert_async().await;
@@ -1736,7 +1547,13 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         mock.assert_async().await;
@@ -1762,7 +1579,7 @@ mod tests {
             .create_async()
             .await;
 
-        let response_body = anthropic_tool_use_response(tailoring_output_json());
+        let response_body = anthropic_tool_use_response(sample_output_json());
         let mock_200 = server
             .mock("POST", "/v1/messages")
             .with_status(200)
@@ -1773,7 +1590,13 @@ mod tests {
 
         let runner = make_runner(&server.url());
         let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         mock_429.assert_async().await;

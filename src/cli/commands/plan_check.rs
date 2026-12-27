@@ -172,7 +172,7 @@ use crate::cli::commands::check_engine::send_governance_events;
 pub(super) fn repo_root(explicit: Option<&PathBuf>) -> PathBuf {
     explicit
         .cloned()
-        .unwrap_or_else(crate::cli::commands::sync::resolve_cwd)
+        .unwrap_or_else(crate::repository::resolve_cwd)
 }
 
 pub fn exec(args: &PlanCheckArgs) -> Result<(), ActualError> {
@@ -951,7 +951,7 @@ mod tests {
 
     #[test]
     fn test_repo_root_falls_back_to_the_working_directory() {
-        assert_eq!(repo_root(None), crate::cli::commands::sync::resolve_cwd());
+        assert_eq!(repo_root(None), crate::repository::resolve_cwd());
     }
 
     // ── resolve_direct_plan: the branches that never touch real stdin ──────

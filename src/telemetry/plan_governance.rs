@@ -19,7 +19,8 @@ use crate::rules::check::Verdict;
 use crate::telemetry::debug;
 use crate::telemetry::identity::IdentityEnvelope;
 use crate::telemetry::opt_out;
-use crate::telemetry::reporter::SERVICE_KEY;
+/// Public write-only key for the plan-governance ingest route.
+pub(crate) const SERVICE_KEY: &str = "ak_telemetry_prod_actual_cli";
 
 /// Filename under the config dir (sibling to `plan-check-overrides.log`)
 /// holding this installation's persisted telemetry id.

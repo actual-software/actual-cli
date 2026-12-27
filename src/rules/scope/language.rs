@@ -35,9 +35,6 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::analysis::signals::language_resolver::resolve_language;
-use crate::analysis::static_analyzer::languages::normalize_language;
-
 /// The canonical language names, the list the plugin asks the agent to use.
 pub const NAMES: &[&str] = &[
     "typescript",
@@ -68,11 +65,25 @@ pub const NAMES: &[&str] = &[
 ];
 
 /// The canonical name for a language name or alias, case-insensitively, or
-/// `None` for a name this module doesn't know. The programming languages and
-/// their aliases come from the analyzer's table ([`normalize_language`]).
+/// `None` for a name this module does not know.
 pub fn normalize(name: &str) -> Option<&'static str> {
     let name = name.trim().to_lowercase();
-    normalize_language(&name).or(match name.as_str() {
+    match name.as_str() {
+        "c#" | "c_sharp" | "c-sharp" | "cs" | "csharp" => Some("csharp"),
+        "js" | "jsx" | "javascript" => Some("javascript"),
+        "ts" | "tsx" | "typescript" => Some("typescript"),
+        "py" | "python" => Some("python"),
+        "golang" | "go" => Some("go"),
+        "c++" | "cxx" | "cpp" => Some("cpp"),
+        "rs" | "rust" => Some("rust"),
+        "java" => Some("java"),
+        "kt" | "kotlin" => Some("kotlin"),
+        "swift" => Some("swift"),
+        "rb" | "ruby" => Some("ruby"),
+        "php" => Some("php"),
+        "c" => Some("c"),
+        "scala" => Some("scala"),
+        "elixir" => Some("elixir"),
         "sql" | "postgres" | "postgresql" | "plpgsql" | "mysql" | "sqlite" => Some("sql"),
         "shell" | "sh" | "bash" | "zsh" => Some("shell"),
         "terraform" | "tf" | "tfvars" | "hcl" => Some("terraform"),
@@ -85,7 +96,7 @@ pub fn normalize(name: &str) -> Option<&'static str> {
         "toml" => Some("toml"),
         "ex" | "exs" => Some("elixir"),
         _ => None,
-    })
+    }
 }
 
 /// The language of a file, from its name: `Dockerfile` and `Dockerfile.*` by
@@ -97,10 +108,16 @@ pub fn of_path(path: &str) -> Option<&'static str> {
     if name == "Dockerfile" || name.starts_with("Dockerfile.") {
         return Some("dockerfile");
     }
-    if let Some(found) = resolve_language(path, None) {
-        return normalize_language(found.as_str());
+    let ext = path.extension()?.to_str()?;
+    match ext.to_ascii_lowercase().as_str() {
+        "mjs" | "cjs" => Some("javascript"),
+        "mts" | "cts" => Some("typescript"),
+        "pyi" => Some("python"),
+        "kts" => Some("kotlin"),
+        "h" => Some("c"),
+        "cc" | "hpp" | "hh" | "hxx" => Some("cpp"),
+        _ => normalize(ext),
     }
-    normalize(path.extension()?.to_str()?)
 }
 
 /// The known languages the plan's last `Languages:` line names: none when it
@@ -389,6 +406,10 @@ mod tests {
             ("apps/web/src/Page.tsx", Some("typescript")),
             ("stubs/foo.pyi", Some("python")),
             ("lib/a.mjs", Some("javascript")),
+            ("types/extra.CTS", Some("typescript")),
+            ("build.gradle.kts", Some("kotlin")),
+            ("include/item.h", Some("c")),
+            ("include/item.hpp", Some("cpp")),
             ("supabase/migrations/001_x.sql", Some("sql")),
             ("hooks/plan-gate.sh", Some("shell")),
             ("infra/main.tf", Some("terraform")),

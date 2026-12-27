@@ -2,22 +2,21 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::mpsc::UnboundedSender;
 
+#[cfg(test)]
+use super::structured::StructuredRunner;
 use crate::error::{sanitize_server_lines, sanitize_server_text, ActualError};
-use crate::tailoring::types::TailoringOutput;
 
 use super::http_retry::{
     backoff_secs, extract_error_body, map_request_error, parse_retry_after, RetryState,
     MAX_RATE_LIMIT_RETRIES,
 };
-use super::subprocess::TailoringRunner;
 
 /// Runner that uses the OpenAI Responses API with structured JSON output.
 ///
-/// Implements [`TailoringRunner`] by calling `POST /v1/responses` with a
+/// Calls `POST /v1/responses` with a
 /// JSON schema constraint, so the model always returns well-formed
-/// [`TailoringOutput`] JSON without tool calls or multi-turn agentic loops.
+/// structured JSON without tool calls or multi-turn agentic loops.
 #[derive(Debug)]
 pub struct OpenAiApiRunner {
     api_key: String,
@@ -29,8 +28,6 @@ pub struct OpenAiApiRunner {
     /// Base duration for exponential back-off on 429 responses.
     /// Defaults to 1 second; tests override this to zero for speed.
     retry_base: Duration,
-    /// Optional channel for streaming progress events to the TUI.
-    event_tx: std::sync::Mutex<Option<UnboundedSender<String>>>,
 }
 
 // ── Request / response shapes ────────────────────────────────────────────────
@@ -108,7 +105,6 @@ impl OpenAiApiRunner {
             timeout,
             base_url: "https://api.openai.com".to_string(),
             retry_base: Duration::from_secs(1),
-            event_tx: std::sync::Mutex::new(None),
         })
     }
 
@@ -116,6 +112,7 @@ impl OpenAiApiRunner {
     ///
     /// Rebuilds the inner `reqwest::Client` with `https_only` disabled when the
     /// URL is a loopback address so that mock servers work in tests.
+    #[cfg(test)]
     pub(crate) fn with_base_url(mut self, base_url: String) -> Self {
         let is_localhost = crate::net::is_loopback_http_url(&base_url);
         if is_localhost {
@@ -130,17 +127,9 @@ impl OpenAiApiRunner {
     }
 }
 
-// ── TailoringRunner impl ──────────────────────────────────────────────────────
-
 impl OpenAiApiRunner {
     /// One structured Responses-API call, generic over what the schema
     /// describes.
-    ///
-    /// Extracted from `run_tailoring` unchanged so a second caller with a
-    /// different schema — the stage-2 rule ranker — reuses this request loop,
-    /// rate-limit retry and refusal handling rather than growing a parallel
-    /// copy. `system_prompt` and `schema_name` are the caller's: they are the
-    /// parts of the call that describe the task rather than the transport.
     async fn run_structured<T: serde::de::DeserializeOwned + Send>(
         &self,
         system_prompt: &str,
@@ -148,15 +137,9 @@ impl OpenAiApiRunner {
         prompt: &str,
         schema: &str,
     ) -> Result<T, ActualError> {
-        let event_tx = self.event_tx.lock().unwrap().clone();
-
         let model = self.model.clone();
         let mut schema_value: Value = serde_json::from_str(schema)?;
         inject_additional_properties_false(&mut schema_value);
-
-        if let Some(ref tx) = event_tx {
-            let _ = tx.send(format!("Sending request to OpenAI API (model: {model})..."));
-        }
 
         let body = RequestBody {
             model,
@@ -238,13 +221,6 @@ impl OpenAiApiRunner {
                     retry.attempt(),
                     MAX_RATE_LIMIT_RETRIES
                 );
-                if let Some(ref tx) = event_tx {
-                    let _ = tx.send(format!(
-                        "Rate limited — retrying in {wait_secs}s ({}/{})...",
-                        retry.attempt(),
-                        MAX_RATE_LIMIT_RETRIES
-                    ));
-                }
                 tokio::time::sleep(self.retry_base * wait_secs as u32).await;
                 continue;
             }
@@ -338,44 +314,14 @@ impl OpenAiApiRunner {
 
         let output: T = serde_json::from_str(&text)?;
 
-        if let Some(ref tx) = event_tx {
-            let _ = tx.send("Response received from OpenAI API".to_string());
-        }
-
         Ok(output)
     }
 }
-
-/// The system prompt for the tailoring call.
-const TAILORING_SYSTEM_PROMPT: &str = "You are an expert software architect. \
-    Analyze the provided repository context and the user's request, \
-    then respond with a valid JSON object matching the specified schema.";
 
 /// The system prompt for the stage-2 rule-selection call.
 const SELECTION_SYSTEM_PROMPT: &str = "You are a precise reviewer deciding which of a \
     repository's committed rule documents govern a proposed change. \
     Respond with a valid JSON object matching the specified schema.";
-
-impl TailoringRunner for OpenAiApiRunner {
-    fn set_event_tx(&self, tx: UnboundedSender<String>) {
-        *self.event_tx.lock().unwrap() = Some(tx);
-    }
-
-    /// `_model_override` is ignored: it comes from `ConcurrentTailoringConfig`,
-    /// which resolves from `config.model` (a Claude Code alias like "haiku").
-    /// The OpenAI runner's `self.model` was already correctly resolved in
-    /// `sync_wiring` from `--model` flag > `config.model` > default.
-    async fn run_tailoring(
-        &self,
-        prompt: &str,
-        schema: &str,
-        _model_override: Option<&str>,
-        _max_budget_usd: Option<f64>,
-    ) -> Result<TailoringOutput, ActualError> {
-        self.run_structured(TAILORING_SYSTEM_PROMPT, "tailoring_output", prompt, schema)
-            .await
-    }
-}
 
 impl crate::runner::structured::StructuredRunner for OpenAiApiRunner {
     async fn run_structured_json(
@@ -421,8 +367,8 @@ mod tests {
     use crate::testutil::{one_request_server, ServerReply};
     use mockito::Server;
 
-    /// Minimal valid [`TailoringOutput`] as a JSON string.
-    fn minimal_tailoring_output_json() -> String {
+    /// Minimal valid structured as a JSON string.
+    fn sample_output_json() -> String {
         serde_json::json!({
             "files": [],
             "skipped_adrs": [],
@@ -540,7 +486,7 @@ mod tests {
     async fn test_valid_response_parsed_correctly() {
         let mut server = Server::new_async().await;
 
-        let inner = minimal_tailoring_output_json();
+        let inner = sample_output_json();
         let body = responses_body(&inner);
 
         let mock = server
@@ -554,12 +500,12 @@ mod tests {
         let runner = make_runner(&server);
         let schema = r#"{"type":"object"}"#;
         let result = runner
-            .run_tailoring("test prompt", schema, None, None)
+            .run_structured_json("test prompt", schema, None, None, Default::default())
             .await
             .unwrap();
 
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(result.summary.total_input, 0);
+        assert_eq!(result["files"].as_array().unwrap().len(), 0);
+        assert_eq!(result["summary"]["total_input"], 0);
 
         mock.assert_async().await;
     }
@@ -578,7 +524,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -610,7 +562,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         mock.assert_async().await;
@@ -639,7 +597,7 @@ mod tests {
             .create_async()
             .await;
 
-        let inner = minimal_tailoring_output_json();
+        let inner = sample_output_json();
         let body = responses_body(&inner);
         let mock_200 = server
             .mock("POST", "/v1/responses")
@@ -651,7 +609,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         mock_429.assert_async().await;
@@ -677,7 +641,7 @@ mod tests {
             .create_async()
             .await;
 
-        let inner = minimal_tailoring_output_json();
+        let inner = sample_output_json();
         let body = responses_body(&inner);
         let mock_200 = server
             .mock("POST", "/v1/responses")
@@ -689,7 +653,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         mock_429.assert_async().await;
@@ -732,7 +702,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("bad request", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "bad request",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -772,7 +748,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -838,7 +820,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -869,7 +857,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         mock.assert_async().await;
@@ -898,7 +892,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         mock.assert_async().await;
@@ -923,7 +923,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -957,7 +963,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -990,7 +1002,13 @@ mod tests {
                 .create_async()
                 .await;
             let result = make_runner(&server)
-                .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+                .run_structured_json(
+                    "test prompt",
+                    r#"{"type":"object"}"#,
+                    None,
+                    None,
+                    Default::default(),
+                )
                 .await;
             mock.assert_async().await;
             match result {
@@ -1008,7 +1026,7 @@ mod tests {
     async fn test_model_override_used() {
         let mut server = Server::new_async().await;
 
-        let inner = minimal_tailoring_output_json();
+        let inner = sample_output_json();
         let body = responses_body(&inner);
 
         // We can't easily inspect the request body in mockito without a matcher,
@@ -1023,11 +1041,12 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring(
+            .run_structured_json(
                 "test prompt",
                 r#"{"type":"object"}"#,
                 Some("gpt-5.2-mini"),
                 None,
+                Default::default(),
             )
             .await;
 
@@ -1070,7 +1089,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("bad request", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "bad request",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -1117,7 +1142,13 @@ mod tests {
             .await;
 
         let result = make_runner(&server)
-            .run_tailoring("bad request", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "bad request",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         mock.assert_async().await;
@@ -1156,7 +1187,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -1203,7 +1240,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -1234,7 +1277,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -1272,7 +1321,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -1316,7 +1371,13 @@ mod tests {
             .await;
 
         let result = make_runner(&server)
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         mock.assert_async().await;
@@ -1357,7 +1418,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -1404,7 +1471,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -1432,7 +1505,13 @@ mod tests {
         .with_base_url("http://127.0.0.1:1".to_string()); // port 1 is reserved, always refused
 
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -1453,10 +1532,16 @@ mod tests {
 
     // Test 19: a timeout before the response headers is RunnerTimeout.
     #[tokio::test]
-    async fn test_run_tailoring_request_timeout() {
+    async fn test_run_structured_request_timeout() {
         let url = one_request_server(ServerReply::Nothing).await;
         let result = runner_for(url, Duration::from_millis(1))
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
         assert!(
             matches!(result, Err(ActualError::RunnerTimeout { .. })),
@@ -1467,10 +1552,16 @@ mod tests {
     // Test 19b: a timeout while a 200 response's body is still arriving is
     // RunnerTimeout with the configured seconds, as before the headers (#1123).
     #[tokio::test]
-    async fn test_run_tailoring_body_timeout() {
+    async fn test_run_structured_body_timeout() {
         let url = one_request_server(ServerReply::StallAfter(r#"{"id":"resp_test","#)).await;
         let result = runner_for(url, Duration::from_secs(1))
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
         assert!(
             matches!(result, Err(ActualError::RunnerTimeout { seconds: 1 })),
@@ -1480,10 +1571,16 @@ mod tests {
 
     // Test 19c: a 200 body cut short without a timeout stays RunnerFailed.
     #[tokio::test]
-    async fn test_run_tailoring_body_closed_early() {
+    async fn test_run_structured_body_closed_early() {
         let url = one_request_server(ServerReply::CloseAfter(r#"{"id":"resp_test","#)).await;
         let result = runner_for(url, Duration::from_secs(10))
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
         match result {
             Err(ActualError::RunnerFailed { message, .. }) => assert!(
@@ -1530,7 +1627,13 @@ mod tests {
 
         let runner = make_runner(&server);
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         match result {
@@ -1722,131 +1825,5 @@ mod tests {
         inject_additional_properties_false(&mut schema);
         assert_eq!(schema[0]["additionalProperties"], serde_json::json!(false));
         assert_eq!(schema[1]["additionalProperties"], serde_json::json!(false));
-    }
-
-    // Test 31: real tailoring schema — all object nodes get additionalProperties: false
-    #[test]
-    fn test_inject_additional_properties_real_schema() {
-        use crate::runner::schemas::tailoring_output_schema;
-
-        let schema_str = tailoring_output_schema().expect("schema should decode");
-        let mut schema: Value = serde_json::from_str(&schema_str).expect("valid JSON");
-        inject_additional_properties_false(&mut schema);
-
-        // Recursively verify: every node with type=object + properties has additionalProperties=false
-        fn check(value: &Value) {
-            if let Value::Object(map) = value {
-                let is_object = map.get("type").and_then(Value::as_str) == Some("object");
-                if is_object && map.contains_key("properties") {
-                    assert_eq!(map.get("additionalProperties"), Some(&Value::Bool(false)),);
-                }
-                for v in map.values() {
-                    check(v);
-                }
-            } else if let Value::Array(arr) = value {
-                for v in arr {
-                    check(v);
-                }
-            }
-        }
-        check(&schema);
-    }
-
-    // Test N: set_event_tx stores the sender and events are forwarded during run_tailoring
-    #[tokio::test]
-    async fn test_set_event_tx_stores_sender_and_forwards_events() {
-        let mut server = Server::new_async().await;
-        let body = responses_body(&minimal_tailoring_output_json());
-
-        let mock = server
-            .mock("POST", "/v1/responses")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(body)
-            .create_async()
-            .await;
-
-        let runner = make_runner(&server);
-        assert!(
-            runner.event_tx.lock().unwrap().is_none(),
-            "event_tx should be None before set_event_tx"
-        );
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        runner.set_event_tx(tx);
-        assert!(
-            runner.event_tx.lock().unwrap().is_some(),
-            "event_tx should be Some after set_event_tx"
-        );
-
-        let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
-            .await;
-
-        mock.assert_async().await;
-        assert!(result.is_ok(), "expected Ok, got: {:?}", result);
-
-        let mut events = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            events.push(msg);
-        }
-
-        assert!(
-            events
-                .iter()
-                .any(|e| e.contains("Sending request") && e.contains("OpenAI API")),
-            "expected a 'Sending request' event, got: {events:?}"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| e.contains("Response received from OpenAI API")),
-            "expected a 'Response received' event, got: {events:?}"
-        );
-    }
-
-    // Test N+1: set_event_tx emits retry event on 429 then success
-    #[tokio::test]
-    async fn test_event_tx_emits_retry_event_on_429() {
-        let mut server = Server::new_async().await;
-
-        let mock_429 = server
-            .mock("POST", "/v1/responses")
-            .with_status(429)
-            .with_body(r#"{"error": "rate limited"}"#)
-            .expect(1)
-            .create_async()
-            .await;
-
-        let body = responses_body(&minimal_tailoring_output_json());
-        let mock_200 = server
-            .mock("POST", "/v1/responses")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(body)
-            .create_async()
-            .await;
-
-        let runner = make_runner(&server);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        runner.set_event_tx(tx);
-
-        let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
-            .await;
-
-        mock_429.assert_async().await;
-        mock_200.assert_async().await;
-        assert!(result.is_ok(), "expected Ok after retry, got: {:?}", result);
-
-        let mut events = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            events.push(msg);
-        }
-
-        assert!(
-            events.iter().any(|e| e.contains("Rate limited")),
-            "expected a 'Rate limited' retry event, got: {events:?}"
-        );
     }
 }

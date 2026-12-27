@@ -1,8 +1,5 @@
 /// Options for a Claude Code subprocess invocation.
 ///
-/// Encapsulates the CLI flags passed to `claude --print`. Use the
-/// factory method [`InvocationOptions::for_tailoring`] to create a
-/// pre-configured instance for the tailoring invocation profile.
 #[derive(Debug, Clone)]
 pub struct InvocationOptions {
     /// Model name (e.g., "sonnet", "opus").
@@ -23,9 +20,6 @@ pub struct InvocationOptions {
     /// be confused with `--allow-dangerously-skip-permissions`, which only makes
     /// the bypass available as an opt-in without triggering it).
     ///
-    /// Set to `true` for profiles that do not need Bash or network access
-    /// (e.g., tailoring uses Read/Write/Edit/Glob/Grep). Profiles that include
-    /// Bash or WebFetch must leave this `false` so the user is prompted.
     pub skip_permissions: bool,
     /// Reasoning-effort override for `--effort` (e.g. `"low"`, `"high"`).
     ///
@@ -54,7 +48,6 @@ pub struct InvocationOptions {
 /// This is a short alias recognised by the Claude CLI (`claude --model sonnet`).
 /// It is **not** a valid model identifier for the Anthropic or OpenAI HTTP API runners,
 /// which require full model names (e.g. `"claude-sonnet-4-6"` or `"gpt-5.2"`).
-/// See `sync_wiring.rs` for the API runner defaults.
 const DEFAULT_MODEL: &str = "sonnet";
 
 /// Inline settings layered onto every subprocess via `--settings`, turning
@@ -68,29 +61,6 @@ const DISABLE_HOOKS_AND_THINKING_SETTINGS: &str =
     r#"{"disableAllHooks":true,"alwaysThinkingEnabled":false}"#;
 
 impl InvocationOptions {
-    /// Create options for ADR tailoring.
-    ///
-    /// Tailoring has read and file-write access (no Bash or network), 10 max turns.
-    pub fn for_tailoring(model_override: Option<&str>) -> Self {
-        Self {
-            model: model_override.unwrap_or(DEFAULT_MODEL).to_string(),
-            max_turns: 10,
-            tools: "Read,Glob,Grep,Write,Edit".to_string(),
-            allowed_tools: vec![
-                "Read".to_string(),
-                "Glob(*)".to_string(),
-                "Grep(*)".to_string(),
-                "Write".to_string(),
-                "Edit".to_string(),
-            ],
-            json_schema: None,
-            max_budget_usd: None,
-            skip_permissions: true,
-            effort: None,
-            disable_thinking: false,
-        }
-    }
-
     /// Create options for stage-2 rule selection.
     ///
     /// The ranker is handed its candidates in the prompt and asked for a
@@ -120,7 +90,7 @@ impl InvocationOptions {
         }
     }
 
-    /// Convert to CLI argument list for `ClaudeRunner::run()`.
+    /// Convert to CLI argument list for Claude Code.
     ///
     /// The `--print` flag is NOT included — it is added by
     /// `CliClaudeRunner` automatically.
@@ -202,51 +172,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_for_tailoring_no_bash() {
-        let opts = InvocationOptions::for_tailoring(None);
-        let args = opts.to_args();
-
-        // Max turns is 10
-        assert_arg_value(&args, "--max-turns", "10");
-
-        // No Bash anywhere in the args
-        assert_eq!(args.iter().filter(|a| a.contains("Bash")).count(), 0);
-    }
-
-    #[test]
-    fn test_for_tailoring_default_max_turns_is_ten() {
-        let opts = InvocationOptions::for_tailoring(None);
-        assert_eq!(opts.max_turns, 10);
-    }
-
-    #[test]
-    fn test_to_args_omits_none_fields() {
-        let opts = InvocationOptions::for_tailoring(None);
-        let args = opts.to_args();
-
-        assert!(!args.contains(&"--json-schema".to_string()));
-        assert!(!args.contains(&"--max-budget-usd".to_string()));
-    }
-
-    #[test]
-    fn test_for_tailoring_model_override() {
-        let opts = InvocationOptions::for_tailoring(Some("opus"));
-        let args = opts.to_args();
-
-        assert_arg_value(&args, "--model", "opus");
-    }
-
-    #[test]
-    fn test_for_tailoring_default_model() {
-        let opts = InvocationOptions::for_tailoring(None);
-        let args = opts.to_args();
-
-        assert_arg_value(&args, "--model", "sonnet");
-    }
-
-    #[test]
     fn test_to_args_includes_json_schema_when_set() {
-        let mut opts = InvocationOptions::for_tailoring(None);
+        let mut opts = InvocationOptions::for_selection(None);
         opts.json_schema = Some(r#"{"type":"object"}"#.to_string());
         let args = opts.to_args();
 
@@ -255,7 +182,7 @@ mod tests {
 
     #[test]
     fn test_to_args_includes_max_budget_when_set() {
-        let mut opts = InvocationOptions::for_tailoring(None);
+        let mut opts = InvocationOptions::for_selection(None);
         opts.max_budget_usd = Some(0.5);
         let args = opts.to_args();
 
@@ -264,7 +191,7 @@ mod tests {
 
     #[test]
     fn test_to_args_always_includes_common_flags() {
-        let opts = InvocationOptions::for_tailoring(None);
+        let opts = InvocationOptions::for_selection(None);
         let args = opts.to_args();
 
         assert_arg_value(&args, "--output-format", "stream-json");
@@ -272,46 +199,6 @@ mod tests {
         assert!(args.contains(&"--no-session-persistence".to_string()));
     }
 
-    #[test]
-    fn test_tailoring_includes_skip_permissions() {
-        let opts = InvocationOptions::for_tailoring(None);
-        assert!(opts.skip_permissions);
-        let args = opts.to_args();
-        assert!(args.contains(&"--dangerously-skip-permissions".to_string()));
-    }
-
-    /// Guard: `skip_permissions = true` must never be combined with tools that
-    /// can execute arbitrary code or make network requests.  Write/Edit are
-    /// intentionally permitted for tailoring (file output).  If this test fails
-    /// it means a developer added an exec or network tool to a profile that
-    /// bypasses all permission checks — that would silently allow arbitrary code
-    /// execution or exfiltration.
-    ///
-    /// Every profile that bypasses permissions is checked here, not just the
-    /// first one written. A profile added later is exactly the one nobody
-    /// remembers to audit.
-    #[test]
-    fn test_skip_permissions_only_with_readonly_tools() {
-        let profiles = [
-            ("for_tailoring", InvocationOptions::for_tailoring(None)),
-            ("for_selection", InvocationOptions::for_selection(None)),
-        ];
-        for (name, opts) in &profiles {
-            assert!(opts.skip_permissions, "{name} should bypass permissions");
-            let forbidden = ["Bash", "WebFetch"];
-            for tool in &forbidden {
-                assert!(!opts.tools.contains(tool), "{name} grants {tool}");
-                for allowed in &opts.allowed_tools {
-                    assert!(!allowed.starts_with(tool), "{name} allows {tool}");
-                }
-            }
-        }
-    }
-
-    /// The ranker is handed its candidates in the prompt, so it needs no tools.
-    /// Granting one would let the answer depend on what the model happened to
-    /// open, which is the opposite of a reproducible selection. The second
-    /// turn is only for resending an answer the schema rejected.
     #[test]
     fn test_for_selection_takes_a_retry_turn_and_no_tools() {
         let opts = InvocationOptions::for_selection(None);
@@ -332,10 +219,7 @@ mod tests {
     /// to check.
     #[test]
     fn test_every_profile_disables_hooks() {
-        let profiles = [
-            ("for_tailoring", InvocationOptions::for_tailoring(None)),
-            ("for_selection", InvocationOptions::for_selection(None)),
-        ];
+        let profiles = [("for_selection", InvocationOptions::for_selection(None))];
         for (name, opts) in &profiles {
             let args = opts.to_args();
             let settings = args
@@ -407,7 +291,7 @@ mod tests {
 
     #[test]
     fn test_skip_permissions_false_omits_flag() {
-        let mut opts = InvocationOptions::for_tailoring(None);
+        let mut opts = InvocationOptions::for_selection(None);
         opts.skip_permissions = false;
         let args = opts.to_args();
         assert!(!args.contains(&"--dangerously-skip-permissions".to_string()));
@@ -415,14 +299,14 @@ mod tests {
 
     #[test]
     fn test_to_args_does_not_include_print() {
-        let tailoring_args = InvocationOptions::for_tailoring(None).to_args();
-
-        assert!(!tailoring_args.contains(&"--print".to_string()));
+        assert!(!InvocationOptions::for_selection(None)
+            .to_args()
+            .contains(&"--print".to_string()));
     }
 
     #[test]
     fn test_clone_produces_independent_copy() {
-        let mut opts = InvocationOptions::for_tailoring(None);
+        let mut opts = InvocationOptions::for_selection(None);
         opts.json_schema = Some("schema".to_string());
         opts.max_budget_usd = Some(1.0);
         let cloned = opts.clone();
@@ -438,7 +322,7 @@ mod tests {
 
     #[test]
     fn test_debug_output() {
-        let opts = InvocationOptions::for_tailoring(None);
+        let opts = InvocationOptions::for_selection(None);
         let debug = format!("{opts:?}");
         assert!(debug.contains("InvocationOptions"));
         assert!(debug.contains("sonnet"));
