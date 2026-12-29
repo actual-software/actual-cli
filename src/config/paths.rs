@@ -258,7 +258,7 @@ fn write_config_secure(path: &Path, content: &str) -> Result<(), ActualError> {
 /// The sibling path `write_secure` stages its content at before renaming into
 /// place: `<path>` with `.tmp` appended to the file name (not the extension —
 /// a path already ending in `.json` must not become `.tmp` by replacing it).
-fn tmp_sibling(path: &Path) -> PathBuf {
+pub(super) fn tmp_sibling(path: &Path) -> PathBuf {
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(".tmp");
     path.with_file_name(tmp_name)
