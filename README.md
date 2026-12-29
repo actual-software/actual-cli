@@ -58,9 +58,11 @@ Keep your team's architecture decisions under `docs/adr/`. Signed out, `actual a
 actual adr new "Use Postgres for storage" --policy "MUST: Services store relational data in Postgres."
 ```
 
-Every decision it writes signed out is accepted, so the checks read it at once; review one an agent wrote before you commit it, as you would any change. A draft that an older CLI wrote from an agent's shell is read by no check until `actual adr publish <id>` accepts it. You can also manage your decisions at [app.actual.ai](https://app.actual.ai); signed in, `actual adr refresh`, which the plugin's hooks run, writes their rule files under `.actual/rules/`; commit them as you would any change. Signed out, each decision lands in `docs/adr/`, with the rule file the checks read beside it under `.actual/rules/`. `actual rules ls` lists what the CLI read and warns about anything it couldn't.
+Without `--status`, `actual adr create` and `actual adr new` default to `accepted` in both local and connected repositories, including in scripts and CI. Set `adr.default_status` to `draft` in `.actual/config.yaml` to change that default. In a coding agent's shell, the default is always `draft`. An explicit `--status` takes precedence.
 
-`actual adr check` runs Actual AI's save check on the decision files under `docs/adr/` before you commit them. Signed in, `actual adr new` and `actual adr create` save a decision to your Actual AI account instead: accepted when you run them at a terminal, and a draft when an agent, a script or CI does, unless `--status` says otherwise. `list`, `show`, `update`, `publish` and the other `actual adr` commands manage it there. The [`actual adr` reference](https://docs.actual.ai/cli/adr) covers each one.
+Signed out, only accepted decisions get rule files under `.actual/rules/`. Run `actual adr publish <id>` to accept a draft and `actual adr check` to check your files before committing. `actual rules ls` lists what the checks read.
+
+Signed in with a connected repository, you can manage decisions at [app.actual.ai](https://app.actual.ai) or with the same CLI commands. The plugin runs `actual adr refresh` to write rule files for accepted decisions. Commit them as you would any change. See [Write and draft decisions](https://docs.actual.ai/guides/write-and-draft-decisions).
 
 ## Checking plans and changes
 

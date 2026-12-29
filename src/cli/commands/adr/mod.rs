@@ -220,13 +220,68 @@ fn coding_agent_in(var: impl Fn(&str) -> Option<String>) -> Option<&'static str>
     }
 }
 
-/// The status a signed-in `create` from flags or `--file` uses: the flag,
-/// else accepted at a terminal and draft with no person at one, so an agent
-/// run never publishes a governing decision in Actual AI on its own.
-/// `create --all` instead keeps each file's own status, since a file already
-/// marked accepted records a person's decision. A signed-out create writes
-/// the `--status` given, else an accepted file, or a draft in a coding
-/// agent's shell.
+/// Repository policy is separate from the user's CLI configuration.
+fn default_status(root: &Path) -> Result<SaveStatus, ActualError> {
+    use crate::config::paths::{read_capped, MAX_CONFIG_SIZE};
+
+    #[derive(serde::Deserialize, Default)]
+    struct RepoConfig {
+        #[serde(default)]
+        adr: AdrConfig,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct AdrConfig {
+        default_status: Option<SaveStatus>,
+    }
+    let path = super::impl_check::checkout_root(root).join(".actual/config.yaml");
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(ActualError::ConfigError(format!(
+                "{} must be a regular file.",
+                path.display()
+            )))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SaveStatus::Accepted),
+        Err(e) => {
+            return Err(ActualError::ConfigError(format!(
+                "Cannot read {}: {e}",
+                path.display()
+            )))
+        }
+    };
+    let (bytes, _) = read_capped(&path, MAX_CONFIG_SIZE)
+        .map_err(|e| ActualError::ConfigError(format!("Cannot read {}: {e}", path.display())))?;
+    if bytes.len() > MAX_CONFIG_SIZE {
+        return Err(ActualError::ConfigError(format!(
+            "{} exceeds 1 MiB.",
+            path.display()
+        )));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| ActualError::ConfigError(format!("{} must be UTF-8.", path.display())))?;
+    let config: RepoConfig = crate::yaml::from_repo_str(text).map_err(|_| {
+        ActualError::ConfigError(format!(
+            "Check the YAML in {}. Set adr.default_status to accepted or draft.",
+            path.display()
+        ))
+    })?;
+    Ok(config.adr.default_status.unwrap_or(SaveStatus::Accepted))
+}
+
+fn create_status(
+    root: &Path,
+    flag: Option<SaveStatus>,
+    agent: bool,
+) -> Result<SaveStatus, ActualError> {
+    match flag {
+        Some(status) => Ok(status),
+        None if agent => Ok(SaveStatus::Draft),
+        None => default_status(root),
+    }
+}
+
+/// `normalize --push` still drafts without a person at a terminal.
 fn save_status(flag: Option<SaveStatus>, interactive: bool) -> SaveStatus {
     flag.unwrap_or(if interactive {
         SaveStatus::Accepted

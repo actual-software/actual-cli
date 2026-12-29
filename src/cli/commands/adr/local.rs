@@ -146,7 +146,7 @@ pub(super) fn write_new(
 /// Check the decision the flags describe, then write its file under
 /// `docs/adr/` with a new local id, as the repository sync lays it out, and
 /// bring its rule file in step. It has the `--status` the flags give; without
-/// one it is accepted, unless coding agent `agent` runs it: then it is a
+/// one it follows the repository default, unless an agent runs it: then it is a
 /// draft with no rule file, for a person to publish. Nothing is left behind
 /// when the rule file can't be written. `creation` notes the status and
 /// policy count as they're known.
@@ -158,10 +158,7 @@ fn write_new_noting(
     agent: Option<&str>,
     creation: &mut Creation,
 ) -> Result<Written, ActualError> {
-    let status = args.status.unwrap_or(match agent {
-        Some(_) => SaveStatus::Draft,
-        None => SaveStatus::Accepted,
-    });
+    let status = super::create_status(root, args.status, agent.is_some())?;
     creation.status = status.as_str().to_string();
     let doc = ContextFile {
         deciders: args.deciders.clone().unwrap_or_default(),

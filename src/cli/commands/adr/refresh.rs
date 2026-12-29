@@ -97,6 +97,7 @@ pub(super) enum Mode {
 /// hear about it: rule files changed, a list did, or no decision governs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct Report {
+    pub(super) default_status: Option<crate::api::adr_types::SaveStatus>,
     pub(super) mode: Mode,
     pub(super) written: Vec<String>,
     pub(super) rewritten: Vec<String>,
@@ -565,6 +566,9 @@ pub(super) fn refresh(
         (false, Some(rest)) => Some(format!("{}\n{rest}", lead.join("\n"))),
     };
     Report {
+        default_status: super::default_status(root)
+            .map_err(|e| problems.push(e.to_string()))
+            .ok(),
         from_docs: no_repo.is_some(),
         added,
         added_root,
