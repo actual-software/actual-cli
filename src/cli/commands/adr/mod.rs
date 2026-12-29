@@ -65,6 +65,18 @@ pub(crate) fn decision_files(root: &Path) -> Vec<serde_json::Value> {
     signed_out::file_decisions(root)
 }
 
+/// What `adr list --state draft` would count locally. Never query the cloud at startup.
+pub(crate) fn local_draft_count() -> usize {
+    // Loading a token's identity can make an API request.
+    if crate::auth::actual_token::token().is_some() || signed_in() {
+        return 0;
+    }
+    let root = resolve_cwd();
+    signed_out::listed_files(&root, &files::discover(&root).decisions)
+        .filter(|file| file.is_draft())
+        .count()
+}
+
 /// Whether a sign-in is stored. A credentials file that can't be read
 /// counts, so the command takes Actual AI's pathway and says what's wrong
 /// with it.

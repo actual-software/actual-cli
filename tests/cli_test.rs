@@ -6193,6 +6193,65 @@ fn test_doctor_hides_a_token_insteadof_adds_to_origin() {
     assert!(!text.contains("ghp_CI999") && !text.contains("x-access-token"));
 }
 
+#[test]
+fn session_start_shows_only_local_listed_drafts_to_the_person() {
+    let repo = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let docs = repo.path().join("docs/adr");
+    std::fs::create_dir_all(docs.join("drafts")).unwrap();
+    let write = |name: &str, state: &str| {
+        let body = format!("---\nversion: 2\nmetadata:\n  actual:\n    adr_id: {name}\n    status: {state}\n---\n\n# Private title\n");
+        std::fs::write(docs.join(format!("{name}.md")), body).unwrap();
+    };
+    let shown = |host: &str, source: &str, unattended: &str| {
+        let out = cmd()
+            .args(["hook", "session_start", "--host", host])
+            .current_dir(repo.path())
+            .env("ACTUAL_CONFIG_DIR", config.path())
+            .env("ACTUAL_NO_UPDATE_CHECK", "1")
+            .env("ACTUAL_NO_TELEMETRY", "1")
+            .env("ACTUAL_ADR_REFRESH", "off")
+            .env("ACTUAL_UNATTENDED", unattended)
+            .env("ACTUAL_PRINT_MODE", "off")
+            .write_stdin(
+                serde_json::json!({"source": source, "session_id": "s-drafts"}).to_string(),
+            )
+            .assert()
+            .success();
+        let reply: serde_json::Value =
+            serde_json::from_slice(&out.get_output().stdout).unwrap_or_default();
+        reply["systemMessage"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    write("drafts/wip", "draft");
+    write("one", "proposed");
+    for host in ["claude-code", "codex"] {
+        assert!(shown(host, "startup", "off").contains("1 draft decision"));
+    }
+    let rules = repo.path().join(".actual/rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(rules.join("active.md"), "# Active").unwrap();
+    write("active", "accepted");
+    write("two", "draft");
+    for host in ["claude-code", "codex"] {
+        let message = shown(host, "startup", "off");
+        assert!(message.contains("2 draft decisions"), "{message}");
+        assert!(
+            message.contains("don’t enforce") && message.contains("actual adr list --state draft")
+        );
+        assert!(!message.contains("Private title"));
+        assert!(!shown(host, "resume", "off").contains("draft"));
+        assert!(!shown(host, "startup", "on").contains("draft"));
+    }
+    write("one", "accepted");
+    write("two", "accepted");
+    for host in ["claude-code", "codex"] {
+        assert!(!shown(host, "startup", "off").contains("draft"));
+    }
+}
+
 /// The plugin's session start shows the telemetry notice once, as the
 /// person's `systemMessage` on a `startup`, and records it only after the
 /// reply is written: not on a resume, not in print mode, not with telemetry

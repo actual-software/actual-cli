@@ -225,14 +225,20 @@ struct FileDecisionList {
     next_offset: Option<u64>,
 }
 
+pub(super) fn listed_files<'a>(
+    root: &'a Path,
+    files: &'a [DecisionFile],
+) -> impl Iterator<Item = &'a DecisionFile> {
+    files
+        .iter()
+        .filter(move |file| !in_drafts(Path::new(&relative(root, &file.path))))
+}
+
 /// Every decision file under `docs/adr/` in the checkout at `root`, as
 /// `list --json` shows each one, leaving out `docs/adr/drafts/` as `list`
 /// does. Not paged: `actual mcp`'s `adr_list` returns them all.
 pub(super) fn file_decisions(root: &Path) -> Vec<serde_json::Value> {
-    files::discover(root)
-        .decisions
-        .iter()
-        .filter(|file| !in_drafts(Path::new(&relative(root, &file.path))))
+    listed_files(root, &files::discover(root).decisions)
         .map(|file| {
             serde_json::to_value(FileDecision {
                 decision: view(file),
@@ -262,10 +268,7 @@ fn run_list(args: &AdrListArgs, root: &Path) -> Result<String, ActualError> {
         )));
     }
     let found = files::discover(root);
-    let matching: Vec<FileDecision> = found
-        .decisions
-        .iter()
-        .filter(|file| !in_drafts(Path::new(&relative(root, &file.path))))
+    let matching: Vec<FileDecision> = listed_files(root, &found.decisions)
         .map(|file| FileDecision {
             decision: view(file),
             file: relative(root, &file.path),

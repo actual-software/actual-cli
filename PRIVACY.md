@@ -1147,6 +1147,10 @@ only once its reply has been written. Showing it sends no telemetry event: it
 only tells you about telemetry, and an event about that would say nothing about
 how the CLI's ADR guidance works.
 
+The same hook counts local draft decisions while you're signed out. The count
+stays on your machine. Showing this reminder sends no event because it only
+reports what's waiting for review, not whether a decision guided a change.
+
 ## How to opt out of telemetry
 
 One setting turns telemetry off:
