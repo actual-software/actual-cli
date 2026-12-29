@@ -187,16 +187,16 @@ pub enum ActualError {
     /// No decision in the organization has the id `actual adr` was given.
     #[error("{0}")]
     AdrNotFound(String),
-    /// `actual adr` refused a change the decision's state doesn't allow, by
-    /// the web app's own rules, and sent nothing.
+    /// The decision's state or version prevented the write.
     #[error("{0}")]
     AdrNotAllowed(String),
-    /// An accept or reject named a change that isn't the one waiting for
-    /// review any more: Actual AI answered 409 `version_changed`, or the read
-    /// shows a newer change. `open` is the change waiting now, and `action`
-    /// the verb to run again.
-    #[error("This change was updated after you read it; review {open} and {action} again.")]
-    AdrVersionChanged { open: String, action: &'static str },
+    /// The server answered 409 `version_changed`, or the read shows a newer
+    /// change. An edit to an active rule may have no replacement change ID.
+    #[error("This change was updated after you read it; review {} and {action} again.", .open.as_deref().unwrap_or("it"))]
+    AdrVersionChanged {
+        open: Option<String>,
+        action: &'static str,
+    },
     /// An update named the decision's policies in an order that isn't
     /// theirs any more: Actual AI answered 409 `order_changed` and saved
     /// nothing.
