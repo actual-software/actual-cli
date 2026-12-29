@@ -520,7 +520,7 @@ jobs:
         run: cargo build --locked -p release-sign
 
       - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093  # v3
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77  # v3
         with:
           workload_identity_provider: projects/841840365424/locations/global/workloadIdentityPools/github-actual-cli-release/providers/actual-cli-release
           service_account: actual-cli-release-signer@august-tower-507115-i7.iam.gserviceaccount.com
