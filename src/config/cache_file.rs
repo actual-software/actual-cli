@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::config::paths::{read_capped, remove_secure, write_secure};
+use crate::config::paths::{read_capped, remove_secure, tmp_sibling, write_secure};
 use crate::config::types::{CachedAnalysis, CachedTailoring, CACHE_MAX_SIZE_BYTES};
 
 const ANALYSIS_FILENAME: &str = "analysis-cache.yaml";
@@ -43,12 +43,11 @@ pub fn clear(config_path: &Path) -> std::io::Result<(bool, bool)> {
     ))
 }
 
-/// The cache file `name` beside `config_path`, or `None` when that is the
-/// config file itself (`ACTUAL_CONFIG` pointing at a cache file name), which
-/// a cache write must never replace.
+/// Skip this cache if a write or clear would touch the config file, either
+/// at the cache destination or at its temporary staging path.
 fn path_for(config_path: &Path, name: &str) -> Option<PathBuf> {
     let path = config_path.with_file_name(name);
-    (path != config_path).then_some(path)
+    (path != config_path && tmp_sibling(&path) != config_path).then_some(path)
 }
 
 fn load<T: DeserializeOwned>(config_path: &Path, name: &str) -> Option<T> {
@@ -197,16 +196,38 @@ mod tests {
     }
 
     #[test]
-    fn cache_named_like_the_config_never_replaces_it() {
-        let dir = tempdir().unwrap();
-        let config_path = dir.path().join(TAILORING_FILENAME);
-        let config = crate::config::Config {
-            model: Some("opus".to_string()),
-            ..Default::default()
-        };
-        crate::config::paths::save_to(&config, &config_path).unwrap();
-        save_tailoring(&config_path, &tailoring_of_size(10));
-        let loaded = crate::config::paths::load_from(&config_path).unwrap();
-        assert_eq!(loaded.model.as_deref(), Some("opus"));
+    fn config_collision_skips_only_the_affected_cache() {
+        let config = b"model: opus\n";
+        for name in [ANALYSIS_FILENAME, TAILORING_FILENAME] {
+            for suffix in ["", ".tmp"] {
+                let dir = tempdir().unwrap();
+                let path = dir.path().join(format!("{name}{suffix}"));
+                // A valid cache may predate the switch to a custom config path.
+                let old = dir.path().join("config.yaml");
+                if name == ANALYSIS_FILENAME {
+                    save_analysis(&old, &sample_analysis());
+                } else {
+                    save_tailoring(&old, &tailoring_of_size(10));
+                }
+                std::fs::write(&path, config).unwrap();
+                let original = std::fs::read(dir.path().join(name)).unwrap();
+
+                let analysis = sample_analysis();
+                let tailoring = tailoring_of_size(20);
+                save_analysis(&path, &analysis);
+                save_tailoring(&path, &tailoring);
+                assert_eq!(std::fs::read(&path).unwrap(), config);
+                let use_analysis = name != ANALYSIS_FILENAME;
+                let use_tailoring = name != TAILORING_FILENAME;
+                assert_eq!(load_analysis(&path), use_analysis.then_some(analysis));
+                assert_eq!(load_tailoring(&path), use_tailoring.then_some(tailoring));
+
+                assert_eq!(clear(&path).unwrap(), (use_analysis, use_tailoring));
+                assert_eq!(std::fs::read(&path).unwrap(), config);
+                assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), original);
+                assert_eq!(load_analysis(&path), None);
+                assert_eq!(load_tailoring(&path), None);
+            }
+        }
     }
 }
