@@ -3,10 +3,11 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+#[cfg(test)]
+use super::structured::StructuredRunner;
 use crate::error::ActualError;
-use crate::tailoring::types::TailoringOutput;
 
-use super::subprocess::{resolve_output, TailoringRunner};
+use super::subprocess::resolve_output;
 use super::util::{find_binary, model_name_regex, strip_markdown_json_fences};
 
 /// The default binary name to search for on PATH.
@@ -25,7 +26,7 @@ const CODEX_BINARY_ENV: &str = "CODEX_BINARY";
 /// # Invocation
 ///
 /// ```text
-/// codex exec --sandbox <workspace-write|read-only> \
+/// codex exec --sandbox read-only \
 ///     --model <model> \
 ///     --output-last-message <tempfile> \
 ///     "<prompt_with_embedded_schema>"
@@ -34,7 +35,7 @@ const CODEX_BINARY_ENV: &str = "CODEX_BINARY";
 /// Since Codex CLI does not support `--json-schema`, the JSON schema is
 /// embedded in the prompt itself with instructions to output conforming JSON.
 /// The agent's final message is written to a temp file via
-/// `--output-last-message`, which is then read and parsed as `TailoringOutput`.
+/// `--output-last-message`, which is then read and parsed as structured JSON.
 ///
 /// The `max_budget_usd` parameter is not forwarded because Codex CLI does not
 /// expose a cost-limit flag.
@@ -142,30 +143,6 @@ fn io_err(context: &str, e: std::io::Error) -> ActualError {
     }
 }
 
-/// The `--sandbox` mode for one Codex call.
-///
-/// Tailoring keeps the write access `--full-auto` gave it before Codex 0.147.0
-/// removed that flag. The check and ranking calls answer from their prompt
-/// alone, so they run read-only.
-#[derive(Clone, Copy)]
-enum CodexSandbox {
-    WorkspaceWrite,
-    ReadOnly,
-}
-
-impl CodexSandbox {
-    fn as_arg(self) -> &'static str {
-        match self {
-            Self::WorkspaceWrite => "workspace-write",
-            Self::ReadOnly => "read-only",
-        }
-    }
-
-    fn is_read_only(self) -> bool {
-        matches!(self, Self::ReadOnly)
-    }
-}
-
 /// Build the argument list for the Codex CLI invocation.
 ///
 /// Produces: `exec --sandbox <mode> [--skip-git-repo-check]
@@ -203,7 +180,6 @@ fn build_codex_args(
     model: Option<&str>,
     effort: Option<&str>,
     output_path: &std::path::Path,
-    sandbox: CodexSandbox,
 ) -> Result<Vec<String>, ActualError> {
     if let Some(m) = model {
         if !model_name_regex().is_match(m) {
@@ -224,15 +200,13 @@ fn build_codex_args(
     let mut args = vec![
         "exec".to_string(),
         "--sandbox".to_string(),
-        sandbox.as_arg().to_string(),
+        "read-only".to_string(),
     ];
     // Codex refuses to start outside a git repository unless told otherwise,
     // so a check or rank run from a plain directory failed. That guard is
     // there so an agent's edits can be undone; a read-only call makes none,
-    // so it skips the guard. Tailoring writes files and keeps it.
-    if sandbox.is_read_only() {
-        args.push("--skip-git-repo-check".to_string());
-    }
+    // so it skips the guard.
+    args.push("--skip-git-repo-check".to_string());
     args.extend([
         // The judge's own session must not run the user's hooks: the
         // actual-cli plugin's `Stop` hook would rerun `impl-check`, which
@@ -480,17 +454,11 @@ fn extract_codex_error_detail(output: &str) -> Option<String> {
 
 impl CodexCliRunner {
     /// One structured invocation, generic over what the schema describes.
-    ///
-    /// `_model_override` is not taken: it comes from
-    /// `ConcurrentTailoringConfig`, which resolves from `config.model` (a
-    /// Claude Code alias like "haiku"). The Codex runner's `self.model` was
-    /// already correctly resolved in `sync_wiring` from `--model` flag >
-    /// `config.model` > None (Codex CLI default), so we always use it here.
+    /// Use the model selected when the runner was constructed.
     async fn run_structured<T: serde::de::DeserializeOwned>(
         &self,
         prompt: &str,
         schema: &str,
-        sandbox: CodexSandbox,
         effort: Option<&str>,
     ) -> Result<T, ActualError> {
         let model = self.model.as_deref();
@@ -504,14 +472,14 @@ impl CodexCliRunner {
 
         // Embed the JSON schema in the prompt since Codex CLI does not
         // support --json-schema.  The original prompt already contains the
-        // tailoring instructions; we append a schema conformance directive.
+        // instructions; we append a schema conformance directive.
         let augmented_prompt = format!(
             "{prompt}\n\n\
              IMPORTANT: Your response must be ONLY valid JSON (no markdown fences, no commentary) \
              conforming to this JSON schema:\n{schema}"
         );
 
-        let args = build_codex_args(model, effort, &output_path, sandbox)?;
+        let args = build_codex_args(model, effort, &output_path)?;
         run_codex_subprocess(
             &self.binary_path,
             self.timeout,
@@ -521,19 +489,6 @@ impl CodexCliRunner {
             self.api_key.as_deref(),
         )
         .await
-    }
-}
-
-impl TailoringRunner for CodexCliRunner {
-    async fn run_tailoring(
-        &self,
-        prompt: &str,
-        schema: &str,
-        _model_override: Option<&str>,
-        _max_budget_usd: Option<f64>,
-    ) -> Result<TailoringOutput, ActualError> {
-        self.run_structured(prompt, schema, CodexSandbox::WorkspaceWrite, None)
-            .await
     }
 }
 
@@ -548,8 +503,7 @@ impl crate::runner::structured::StructuredRunner for CodexCliRunner {
     ) -> Result<serde_json::Value, ActualError> {
         // `disable_thinking` has no separate switch here: the lowest effort is
         // as little reasoning as Codex offers.
-        self.run_structured(prompt, schema, CodexSandbox::ReadOnly, tuning.effort)
-            .await
+        self.run_structured(prompt, schema, tuning.effort).await
     }
 }
 
@@ -608,7 +562,7 @@ mod tests {
         seconds
     }
 
-    /// Build a minimal valid `TailoringOutput` JSON string.
+    /// Build a minimal valid structured JSON JSON string.
     fn minimal_tailoring_json() -> String {
         serde_json::json!({
             "files": [],
@@ -623,7 +577,7 @@ mod tests {
         .to_string()
     }
 
-    /// A stage-2 rank payload, which shares nothing with `TailoringOutput`.
+    /// A stage-2 rank payload, which shares nothing with structured JSON.
     const RANK_PAYLOAD: &str =
         r#"{"verdicts":[{"slug":"a-rule","verdict":"governs","reason":"because"}]}"#;
 
@@ -665,12 +619,18 @@ echo '{}' > "$OUTPUT_FILE"
             Duration::from_secs(10),
         );
         let result = runner
-            .run_tailoring("test prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "test prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await
             .unwrap();
 
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(result.summary.total_input, 0);
+        assert_eq!(result["files"].as_array().unwrap().len(), 0);
+        assert_eq!(result["summary"]["total_input"], 0);
     }
 
     /// Runs the fake Codex, which writes `payload` as its answer, through
@@ -866,7 +826,13 @@ exit 3
         // The child exits without reading a prompt larger than the pipe's
         // buffer: its own failure is reported, not the broken pipe.
         let result = runner
-            .run_tailoring(&"x".repeat(200_000), r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                &"x".repeat(200_000),
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         let (message, stderr) = subprocess_failed(result.unwrap_err());
@@ -913,7 +879,13 @@ exit 3
 
             let runner = CodexCliRunner::new(script, None, Duration::from_secs(10));
             let err = runner
-                .run_tailoring(prompt, r#"{"type":"object"}"#, None, None)
+                .run_structured_json(
+                    prompt,
+                    r#"{"type":"object"}"#,
+                    None,
+                    None,
+                    Default::default(),
+                )
                 .await
                 .unwrap_err();
             assert!(!err.is_rate_limited(), "{err}");
@@ -961,7 +933,13 @@ echo '{json}' > "$OUTPUT_FILE"
         let prompt = format!("-{}", "Judge this diff. ".repeat(12_000));
         let runner = CodexCliRunner::new(script, None, Duration::from_secs(10));
         runner
-            .run_tailoring(&prompt, r#"{"title":"tailoring"}"#, None, None)
+            .run_structured_json(
+                &prompt,
+                r#"{"title":"tailoring"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await
             .unwrap();
 
@@ -993,7 +971,13 @@ echo '{json}' > "$OUTPUT_FILE"
         // A prompt larger than the pipe's buffer, which the child never reads,
         // must not hold the call past its timeout.
         let result = runner
-            .run_tailoring(&"x".repeat(200_000), r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                &"x".repeat(200_000),
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         // 100ms timeout → 0 seconds when truncated
@@ -1074,10 +1058,6 @@ echo '{json}' > "$OUTPUT_FILE"
 
     // ---- Additional: runner uses self.model (ignores model_override) ----
     //
-    // The Codex runner ignores model_override from ConcurrentTailoringConfig
-    // (which may contain Claude aliases like "haiku") and always uses the
-    // model set on the runner itself (resolved from --model flag or
-    // config.model in sync_wiring).
 
     #[tokio::test]
     #[cfg(unix)]
@@ -1109,30 +1089,31 @@ echo '{json}' > "$OUTPUT_FILE"
         std::fs::write(&script, script_content).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // Runner is constructed with model "gpt-5" (set by sync_wiring).
+        // Runner is constructed with model "gpt-5".
         // model_override is "haiku" (a Claude alias from config.model).
         // The runner should use "gpt-5", NOT "haiku".
         let runner =
             CodexCliRunner::new(script, Some("gpt-5".to_string()), Duration::from_secs(10));
         runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, Some("haiku"), None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                Some("haiku"),
+                None,
+                Default::default(),
+            )
             .await
             .unwrap();
 
         let captured = std::fs::read_to_string(&args_file).unwrap();
 
-        // Verify exec subcommand and the tailoring sandbox
         assert!(
             captured.starts_with("exec\n"),
             "should start with exec subcommand"
         );
         assert!(
-            captured.contains("--sandbox\nworkspace-write\n"),
-            "--sandbox workspace-write missing"
-        );
-        assert!(
-            !captured.contains("--skip-git-repo-check"),
-            "tailoring writes files, so it keeps Codex's git check"
+            captured.contains("--sandbox\nread-only\n"),
+            "--sandbox read-only missing"
         );
         assert!(
             !captured.contains("--full-auto"),
@@ -1194,7 +1175,13 @@ echo '{json}' > "$OUTPUT_FILE"
         // Runner has no model (None) — Codex CLI should use its own default.
         let runner = CodexCliRunner::new(script, None, Duration::from_secs(10));
         runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, Some("haiku"), None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                Some("haiku"),
+                None,
+                Default::default(),
+            )
             .await
             .unwrap();
 
@@ -1213,30 +1200,25 @@ echo '{json}' > "$OUTPUT_FILE"
     fn test_build_codex_args_with_model() {
         use std::path::Path;
         let output_path = Path::new("/tmp/codex-output.txt");
-        let args = build_codex_args(
-            Some("gpt-5"),
-            None,
-            output_path,
-            CodexSandbox::WorkspaceWrite,
-        )
-        .unwrap();
+        let args = build_codex_args(Some("gpt-5"), None, output_path).unwrap();
         assert_eq!(args[0], "exec");
         assert_eq!(args[1], "--sandbox");
-        assert_eq!(args[2], "workspace-write");
-        assert_eq!(args[3], "-c");
-        assert_eq!(args[4], "features.hooks=false");
-        assert_eq!(args[5], "--model");
-        assert_eq!(args[6], "gpt-5");
-        assert_eq!(args[7], "--output-last-message");
-        assert_eq!(args[8], "/tmp/codex-output.txt");
-        assert_eq!(args[9], "-");
+        assert_eq!(args[2], "read-only");
+        assert_eq!(args[3], "--skip-git-repo-check");
+        assert_eq!(args[4], "-c");
+        assert_eq!(args[5], "features.hooks=false");
+        assert_eq!(args[6], "--model");
+        assert_eq!(args[7], "gpt-5");
+        assert_eq!(args[8], "--output-last-message");
+        assert_eq!(args[9], "/tmp/codex-output.txt");
+        assert_eq!(args[10], "-");
     }
 
     #[test]
     fn test_build_codex_args_without_model_uses_codex_default() {
         use std::path::Path;
         let output_path = Path::new("/tmp/codex-output.txt");
-        let args = build_codex_args(None, None, output_path, CodexSandbox::ReadOnly).unwrap();
+        let args = build_codex_args(None, None, output_path).unwrap();
         assert_eq!(args[0], "exec");
         assert_eq!(args[1], "--sandbox");
         assert_eq!(args[2], "read-only");
@@ -1257,34 +1239,11 @@ echo '{json}' > "$OUTPUT_FILE"
     fn test_build_codex_args_passes_reasoning_effort_before_the_model() {
         use std::path::Path;
         let output_path = Path::new("/tmp/codex-output.txt");
-        let args = build_codex_args(
-            Some("gpt-5"),
-            Some("low"),
-            output_path,
-            CodexSandbox::ReadOnly,
-        )
-        .unwrap();
+        let args = build_codex_args(Some("gpt-5"), Some("low"), output_path).unwrap();
         assert_eq!(args[6], "-c");
         assert_eq!(args[7], "model_reasoning_effort=low");
         assert_eq!(args[8], "--model");
         assert_eq!(args[9], "gpt-5");
-    }
-
-    #[test]
-    fn test_build_codex_args_skips_the_git_check_only_when_read_only() {
-        use std::path::Path;
-        let p = Path::new("/tmp/out.txt");
-        let skips = |sandbox| {
-            build_codex_args(None, None, p, sandbox)
-                .unwrap()
-                .iter()
-                .any(|a| a == "--skip-git-repo-check")
-        };
-        // A check or rank run from a directory that is not a git repository
-        // fails without the flag.
-        assert!(skips(CodexSandbox::ReadOnly));
-        // Tailoring writes files, so it keeps Codex's guard.
-        assert!(!skips(CodexSandbox::WorkspaceWrite));
     }
 
     #[test]
@@ -1298,7 +1257,7 @@ echo '{json}' > "$OUTPUT_FILE"
             "low high",
             "-low",
         ] {
-            let err = build_codex_args(None, Some(bad), p, CodexSandbox::ReadOnly).unwrap_err();
+            let err = build_codex_args(None, Some(bad), p).unwrap_err();
             assert!(
                 matches!(err, ActualError::ConfigError(_)),
                 "effort {bad:?} should be refused, got: {err:?}"
@@ -1312,8 +1271,7 @@ echo '{json}' > "$OUTPUT_FILE"
     fn test_build_codex_args_rejects_flag_model() {
         use std::path::Path;
         let p = Path::new("/tmp/out.txt");
-        let err = build_codex_args(Some("--dangerous-flag"), None, p, CodexSandbox::ReadOnly)
-            .unwrap_err();
+        let err = build_codex_args(Some("--dangerous-flag"), None, p).unwrap_err();
         assert!(
             matches!(err, ActualError::ConfigError(_)),
             "expected ConfigError, got: {err:?}"
@@ -1326,8 +1284,7 @@ echo '{json}' > "$OUTPUT_FILE"
     fn test_build_codex_args_rejects_model_with_spaces() {
         use std::path::Path;
         let p = Path::new("/tmp/out.txt");
-        let err = build_codex_args(Some("model with spaces"), None, p, CodexSandbox::ReadOnly)
-            .unwrap_err();
+        let err = build_codex_args(Some("model with spaces"), None, p).unwrap_err();
         assert!(matches!(err, ActualError::ConfigError(_)));
     }
 
@@ -1336,8 +1293,7 @@ echo '{json}' > "$OUTPUT_FILE"
         use std::path::Path;
         let p = Path::new("/tmp/out.txt");
         for bad_model in &["model|cmd", "model;cmd", "model$var", "model`cmd`"] {
-            let err =
-                build_codex_args(Some(bad_model), None, p, CodexSandbox::ReadOnly).unwrap_err();
+            let err = build_codex_args(Some(bad_model), None, p).unwrap_err();
             assert!(
                 matches!(err, ActualError::ConfigError(_)),
                 "expected ConfigError for model {bad_model:?}, got: {err:?}"
@@ -1360,7 +1316,7 @@ echo '{json}' > "$OUTPUT_FILE"
         ];
         for model in &valid_models {
             assert!(
-                build_codex_args(Some(model), None, p, CodexSandbox::ReadOnly).is_ok(),
+                build_codex_args(Some(model), None, p).is_ok(),
                 "expected Ok for model {model:?}"
             );
         }
@@ -1376,7 +1332,13 @@ echo '{json}' > "$OUTPUT_FILE"
             Duration::from_secs(10),
         );
         let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         let (message, stderr) = subprocess_failed(result.unwrap_err());
@@ -1425,7 +1387,13 @@ echo '{json}' > "$OUTPUT_FILE"
                 .with_api_key("sk-test-key-12345".to_string());
 
         runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await
             .unwrap();
 
@@ -1467,7 +1435,13 @@ echo "" > "$OUTPUT_FILE"
         let runner =
             CodexCliRunner::new(script, Some("gpt-5".to_string()), Duration::from_secs(10));
         let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         let (message, _stderr) = subprocess_failed(result.unwrap_err());
@@ -1504,7 +1478,13 @@ echo "" > "$OUTPUT_FILE"
         let runner =
             CodexCliRunner::new(script, Some("gpt-5".to_string()), Duration::from_secs(10));
         let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         let (message, _stderr) = subprocess_failed(result.unwrap_err());
@@ -1543,7 +1523,13 @@ echo "" > "$OUTPUT_FILE"
         let runner =
             CodexCliRunner::new(script, Some("gpt-5".to_string()), Duration::from_secs(10));
         let result = runner
-            .run_tailoring("prompt", r#"{"type":"object"}"#, None, None)
+            .run_structured_json(
+                "prompt",
+                r#"{"type":"object"}"#,
+                None,
+                None,
+                Default::default(),
+            )
             .await;
 
         let (message, _stderr) = subprocess_failed(result.unwrap_err());

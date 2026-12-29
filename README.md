@@ -96,7 +96,7 @@ actual rules brief --file src/api/users.ts
 - [How it works](https://docs.actual.ai/concepts/how-it-works): how the CLI and the plugin turn your decisions into checks on your agent's plans and changes.
 - [Write and draft decisions](https://docs.actual.ai/guides/write-and-draft-decisions): writing and checking ADRs in your repository, and saving decisions to Actual AI.
 - [Ask the Advisor](https://docs.actual.ai/guides/ask-the-advisor): architecture questions answered from your organization's decisions.
-- [Context files with adr-bot](https://docs.actual.ai/guides/context-files-with-adr-bot): deprecated; write new decisions with `actual adr create`, and convert the ADRs adr-bot wrote with `actual adr normalize --all --legacy`.
+- [Convert older decisions](https://docs.actual.ai/guides/write-and-draft-decisions): preview conversion of ADRs written by the retired `adr-bot` command with `actual adr normalize --all --legacy --dry-run`.
 - [CLI reference](https://docs.actual.ai/cli/overview): every command and its options, and the configuration keys and environment variables the CLI reads.
 - [Troubleshooting](https://docs.actual.ai/resources/troubleshooting): causes and fixes for the problems people meet most often.
 

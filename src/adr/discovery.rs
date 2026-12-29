@@ -15,10 +15,9 @@
 //! * Anything else — a hand-written ADR, one an agent wrote, an index — has
 //!   no `adr_id` header at all and governs nothing until it is normalized.
 //!
-//! `actual adr-bot` also writes ADRs in an older layout, with a
+//! `actual adr-bot` wrote ADRs in an older layout, with a
 //! `.claude/rules/` file beside each. Those are reported as [`State::Legacy`]
-//! and left alone: adr-bot writes them again on its next run, and their ids
-//! are decisions in Actual AI already.
+//! and left alone until the user opts into conversion with `--legacy`.
 //!
 //! Classification reads files only. Comparing a synced doc with Actual AI and
 //! asking git about uncommitted edits happen in the command, on top of this.
@@ -504,8 +503,7 @@ fn legacy(root: &Path, file: &DecisionFile) -> Option<Entry> {
     let mut entry = Entry::new(
         file.path.clone(),
         State::Legacy,
-        "Written by `actual adr-bot`, which writes it again on its next run. Actual AI's \
-         sync replaces it; `actual adr normalize --legacy` converts it in place.",
+        "Written by `actual adr-bot`. Use `actual adr normalize --legacy` to convert it in place.",
     );
     entry.adr_id = id;
     entry.title = h1_title(&file.body).map(title_without_number);

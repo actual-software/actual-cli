@@ -156,7 +156,7 @@ impl IdentityEnvelope {
     /// scope emitter, so no event type can bypass the envelope.
     pub fn resolve(cfg: &crate::config::types::Config, repo_url: &str) -> Self {
         let creds = crate::auth::store::load().ok().flatten();
-        // Match `sync::cache::compute_repo_key`'s sticky key (raw SHA-256 of the
+        // Match `crate::repository::compute_repo_key`'s sticky key (raw SHA-256 of the
         // origin URL) without re-spawning git: we already have the URL in hand.
         let repo_unique_id = if repo_url.is_empty() {
             None

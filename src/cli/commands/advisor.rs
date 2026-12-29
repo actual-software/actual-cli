@@ -298,7 +298,7 @@ enum Outcome {
 /// Compute the per-repo key that indexes the remembered scope, or `None` when
 /// there is no working directory. The key is `sha256(origin_url)`, falling back
 /// to `sha256(path)` when the tree has no `origin` remote — byte-for-byte the
-/// same scheme as `sync::cache::compute_repo_key`, so a repo has one stable key
+/// same scheme as `crate::repository::compute_repo_key`, so a repo has one stable key
 /// across every per-repo config feature.
 async fn sticky_key(repo_dir: Option<&Path>) -> Option<String> {
     let dir = repo_dir?;
@@ -456,7 +456,7 @@ async fn run(
 
     // Key the remembered scope by the working tree's origin remote (falling back
     // to its path). This is the same SHA-256-of-origin-URL that `rejected_adrs`
-    // keys on (see `sync::cache::compute_repo_key`), computed here via the async
+    // keys on (see `crate::repository::compute_repo_key`), computed here via the async
     // remote lookup so it stays inside this runtime.
     let repo_key = sticky_key(repo_dir).await;
 

@@ -37,9 +37,9 @@ use crate::adr::refresh::in_drafts;
 use crate::adr::save_check::check_markdown;
 use crate::api::adr_types::{Decision, ImportRequest, ImportResponse, SaveStatus};
 use crate::cli::args::{AdrApiOptions, AdrCreateArgs};
-use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
+use crate::repository::resolve_cwd;
 
 /// A file saved, with what `create --file` reports for it.
 #[derive(Debug, Serialize)]

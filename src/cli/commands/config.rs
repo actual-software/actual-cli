@@ -65,8 +65,8 @@ fn set_for_repo(cfg: &mut config::Config, key: &str, value: &str) -> Result<(), 
             "invalid value for {key}: expected f64, got \"{value}\""
         ))
     })?;
-    let root = crate::cli::commands::sync::resolve_cwd();
-    let repo_key = crate::cli::commands::sync::compute_repo_key(&root);
+    let root = crate::repository::resolve_cwd();
+    let repo_key = crate::repository::compute_repo_key(&root);
     config::rules_floor::set_floor(cfg, &repo_key, floor)
 }
 

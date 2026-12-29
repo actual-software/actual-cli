@@ -4,9 +4,7 @@ use crate::config::types::Config;
 /// `ACTUAL_NO_TELEMETRY` env var (any non-empty value) or
 /// `telemetry.enabled: false` in config.
 ///
-/// Extracted from `reporter::try_report_metrics` so every telemetry sender
-/// (sync counters, plan-governance events) shares exactly one opt-out check
-/// — see `PRIVACY.md`'s "How to opt out of telemetry."
+/// Every telemetry sender shares this check. See `PRIVACY.md`.
 /// (A build without the `telemetry` feature isn't representable here, since
 /// it removes this module entirely.)
 pub fn is_disabled(config: &Config) -> bool {

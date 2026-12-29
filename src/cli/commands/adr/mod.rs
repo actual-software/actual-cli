@@ -43,9 +43,9 @@ use crate::cli::commands::repo::{
     identity::{label, Resolution},
     Trigger,
 };
-use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
+use crate::repository::resolve_cwd;
 use crate::rules::types::RuleLevel;
 
 /// Run an `adr` command on Actual AI's pathway with a sign-in, else on the

@@ -90,9 +90,6 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-test-
 
-      - name: Install semgrep
-        run: pip install semgrep
-
       - name: Run tests
         run: |
           cargo test --workspace --features integration 2>&1 | tee test-output.txt
@@ -170,7 +167,6 @@ jobs:
       - name: Run E2E
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          ACTUAL_E2E_API_URL: ${{ secrets.ACTUAL_E2E_API_URL }}
         shell: bash
         run: |
           bash scripts/e2e.sh ./bin/actual 2>&1 | tee e2e-output.txt

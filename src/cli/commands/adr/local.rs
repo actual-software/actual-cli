@@ -25,9 +25,9 @@ use crate::adr::save_check::check_document;
 use crate::adr::save_check::check_markdown;
 use crate::api::adr_types::SaveStatus;
 use crate::cli::args::{AdrApiOptions, AdrCheckArgs, AdrCreateArgs};
-use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::ui::theme;
 use crate::error::{sanitize_server_text, ActualError};
+use crate::repository::resolve_cwd;
 
 // ── create, signed out ─────────────────────────────────────────────────────
 

@@ -55,9 +55,9 @@ use crate::cli::args::{AdrApiOptions, AdrRefreshArgs};
 use crate::cli::commands::brief_ledger;
 use crate::cli::commands::repo::identity::{label, Checkout, Pointer, Resolution, POINTER_FILE};
 use crate::cli::commands::repo::{self, AddedJson, Trigger};
-use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::ui::theme;
 use crate::error::ActualError;
+use crate::repository::resolve_cwd;
 
 /// The directory under the config directory the records live in.
 const DIR_NAME: &str = "adr-refresh";

@@ -490,7 +490,7 @@ fn exec_direct(args: &RulesBriefArgs) -> Result<(), ActualError> {
             "rules brief needs --file, or --claude-hook with an envelope on stdin".to_string(),
         ));
     };
-    let root = repo_root(args, crate::cli::commands::sync::resolve_cwd);
+    let root = repo_root(args, crate::repository::resolve_cwd);
     match brief_for(&root, &file, args, None) {
         Ok(brief) => super::write_stdout(format_args!("{brief}\n")),
         Err(reason) => super::write_stdout(format_args!("{}\n", reason.sentence(&file))),
@@ -1366,7 +1366,7 @@ fn root_of_rules_dir(rules_dir: &Path) -> Option<PathBuf> {
 /// The envelope's `cwd`, else the process's own.
 fn envelope_root(cwd: Option<String>) -> PathBuf {
     cwd.map(PathBuf::from)
-        .unwrap_or_else(crate::cli::commands::sync::resolve_cwd)
+        .unwrap_or_else(crate::repository::resolve_cwd)
 }
 
 /// The path as the rule set names it: relative to the repository root, with
@@ -3304,7 +3304,7 @@ mod tests {
 
         let mut cfg = crate::config::paths::load().unwrap_or_default();
         cfg.rules_min_score = Some(1.5);
-        let key = crate::cli::commands::sync::compute_repo_key(root.path());
+        let key = crate::repository::compute_repo_key(root.path());
         crate::config::rules_floor::set_floor(&mut cfg, &key, 0.5).unwrap();
         crate::config::paths::save(&cfg).unwrap();
 

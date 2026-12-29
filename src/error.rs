@@ -15,10 +15,6 @@ pub enum ActualError {
     #[error("Cursor agent CLI (cursor-agent) not found. Install from: https://cursor.com/install")]
     CursorNotFound,
 
-    /// The semgrep binary was not found.
-    #[error("semgrep not found. Install with: pip install semgrep")]
-    SemgrepNotFound,
-
     #[error("Claude Code is not authenticated")]
     ClaudeNotAuthenticated,
 
@@ -61,9 +57,6 @@ pub enum ActualError {
 
     #[error("Failed to parse runner output: {0}")]
     RunnerOutputParse(#[from] serde_json::Error),
-
-    #[error("Analysis returned no projects")]
-    AnalysisEmpty,
 
     #[error("API request failed: {0}")]
     ApiError(String),
@@ -319,7 +312,6 @@ impl ActualError {
             | Self::CodexNotAuthenticated
             | Self::CursorNotFound
             | Self::CursorNotAuthenticated
-            | Self::SemgrepNotFound
             | Self::ApiKeyMissing { .. }
             | Self::CodexCliModelRequiresApiKey { .. }
             | Self::NotLoggedIn
@@ -362,9 +354,6 @@ impl ActualError {
             Self::CodexNotFound => Some(Cow::Borrowed("npm install -g @openai/codex")),
             Self::CursorNotFound => {
                 Some(Cow::Borrowed("curl https://cursor.com/install -fsS | bash"))
-            }
-            Self::SemgrepNotFound => {
-                Some(Cow::Borrowed("pip install semgrep\n  or: brew install semgrep"))
             }
             Self::ClaudeNotAuthenticated => Some(Cow::Borrowed("claude auth login")),
             Self::NotLoggedIn => Some(Cow::Borrowed("actual login")),
@@ -564,7 +553,6 @@ mod tests {
         assert_eq!(ActualError::CodexNotFound.exit_code(), 2);
         assert_eq!(ActualError::CursorNotFound.exit_code(), 2);
         assert_eq!(ActualError::CursorNotAuthenticated.exit_code(), 2);
-        assert_eq!(ActualError::SemgrepNotFound.exit_code(), 2);
         assert_eq!(
             ActualError::RunnerFailed {
                 message: "fail".to_string(),
@@ -596,7 +584,6 @@ mod tests {
             1
         );
         assert_eq!(ActualError::RunnerTimeout { seconds: 30 }.exit_code(), 1);
-        assert_eq!(ActualError::AnalysisEmpty.exit_code(), 1);
         assert_eq!(ActualError::UserCancelled.exit_code(), 4);
         assert_eq!(
             ActualError::NotInteractive("no tty".to_string()).exit_code(),
@@ -693,13 +680,6 @@ mod tests {
             "expected 'cursor.com' in: {msg}"
         );
 
-        let msg = ActualError::SemgrepNotFound.to_string();
-        assert!(msg.contains("not found"), "expected 'not found' in: {msg}");
-        assert!(
-            msg.contains("pip install semgrep"),
-            "expected install hint in: {msg}"
-        );
-
         let msg = ActualError::ClaudeNotAuthenticated.to_string();
         assert!(
             msg.contains("not authenticated"),
@@ -757,12 +737,6 @@ mod tests {
         let msg = ActualError::RunnerTimeout { seconds: 30 }.to_string();
         assert!(msg.contains("30"), "expected '30' in: {msg}");
         assert!(msg.contains("timed out"), "expected 'timed out' in: {msg}");
-
-        let msg = ActualError::AnalysisEmpty.to_string();
-        assert!(
-            msg.contains("no projects"),
-            "expected 'no projects' in: {msg}"
-        );
 
         let msg = ActualError::UserCancelled.to_string();
         assert!(msg.contains("cancelled"), "expected 'cancelled' in: {msg}");
@@ -896,21 +870,6 @@ mod tests {
         assert_eq!(
             ActualError::CursorNotFound.hint(),
             Some(Cow::Borrowed("curl https://cursor.com/install -fsS | bash"))
-        );
-    }
-
-    #[test]
-    fn test_hint_semgrep_not_found() {
-        let hint = ActualError::SemgrepNotFound
-            .hint()
-            .expect("expected Some hint for SemgrepNotFound");
-        assert!(
-            hint.contains("pip install semgrep"),
-            "expected pip install hint in: {hint:?}"
-        );
-        assert!(
-            hint.contains("brew install semgrep"),
-            "expected brew install hint in: {hint:?}"
         );
     }
 

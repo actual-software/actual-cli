@@ -1437,8 +1437,8 @@ pub(super) fn deny_summary(conflicts: &[&CheckedRule]) -> String {
 fn repo_identity_hashes(root: &Path) -> (String, String) {
     use crate::telemetry::identity::{hash_repo_identity, hash_repo_url};
 
-    let repo_url = crate::analysis::cache::get_git_remote_origin_url(root).unwrap_or_default();
-    let commit_hash = crate::analysis::cache::get_git_head(root).unwrap_or_default();
+    let repo_url = crate::repository::get_git_remote_origin_url(root).unwrap_or_default();
+    let commit_hash = crate::repository::get_git_head(root).unwrap_or_default();
     (
         hash_repo_identity(&repo_url, &commit_hash),
         hash_repo_url(&repo_url),
@@ -1532,7 +1532,7 @@ pub(super) fn send_governance_events(
         return;
     };
 
-    let repo_url = crate::analysis::cache::get_git_remote_origin_url(root).unwrap_or_default();
+    let repo_url = crate::repository::get_git_remote_origin_url(root).unwrap_or_default();
     let (repo_hash, repo_url_hash) = repo_identity_hashes(root);
     let identity = identity_envelope(&cfg, &repo_url);
     let mut ctx = EventContext::with_distinct_id(command, plan_governance::distinct_id_for(send))
@@ -1595,7 +1595,7 @@ fn send_override_events(
         return;
     };
 
-    let repo_url = crate::analysis::cache::get_git_remote_origin_url(root).unwrap_or_default();
+    let repo_url = crate::repository::get_git_remote_origin_url(root).unwrap_or_default();
     let (repo_hash, repo_url_hash) = repo_identity_hashes(root);
     // Same hashed identity/timestamp envelope every other governance event carries.
     let identity = identity_envelope(&cfg, &repo_url);
@@ -2069,7 +2069,7 @@ fn exec_override_hook_with(args: &PlanCheckOverrideArgs, raw: &str) -> Option<St
     #[cfg(feature = "telemetry")]
     crate::telemetry::debug::use_session(&session_id);
     let (root, rules_dir) = match args.host {
-        Some(host) => super::hook::governed_from(host, crate::cli::commands::sync::resolve_cwd())?,
+        Some(host) => super::hook::governed_from(host, crate::repository::resolve_cwd())?,
         None => {
             let root = repo_root(args.repo.as_ref());
             let rules_dir = args

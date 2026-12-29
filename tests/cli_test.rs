@@ -34,10 +34,24 @@ fn test_help() {
         .stdout(predicate::str::contains(
             "Align coding agents with your architecture decisions",
         ))
-        .stdout(predicate::str::contains("adr-bot"))
+        .stdout(predicate::str::contains("adr-bot").not())
         .stdout(predicate::str::contains("status"))
         .stdout(predicate::str::contains("auth"))
         .stdout(predicate::str::contains("config"));
+}
+
+#[test]
+fn retired_adr_bot_rejects_scripts_before_writing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("AGENTS.md");
+    std::fs::write(&file, "existing guidance").unwrap();
+    cmd()
+        .current_dir(dir.path())
+        .args(["adr-bot", "--force", "--output-format", "agents-md"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("unrecognized subcommand"));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "existing guidance");
 }
 
 #[test]
@@ -394,19 +408,6 @@ fn test_update_check_command_makes_no_request_when_turned_off() {
 }
 
 #[test]
-fn test_sync_without_claude_binary() {
-    // When Claude binary is not found, sync should exit with code 2.
-    // Explicitly set --runner to avoid the user's config auto-selecting a
-    // different runner (e.g. codex-cli) which would bypass find_claude_binary().
-    cmd()
-        .args(["adr-bot", "--dry-run", "--runner", "claude-cli"])
-        .env("CLAUDE_BINARY", "/nonexistent/path/to/claude")
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("Claude Code is not installed"));
-}
-
-#[test]
 fn test_status_shows_config() {
     let dir = tempfile::tempdir().unwrap();
     let config_file = dir.path().join("config.yaml");
@@ -539,135 +540,6 @@ fn test_no_args_shows_error() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("Usage"));
-}
-
-#[test]
-fn test_sync_with_flags_without_claude() {
-    // Sync with flags but without Claude binary — exits with code 2.
-    // Use an empty temp config so the user's global config (which may set
-    // `runner: claude-cli`) doesn't bypass auto_detect_runner.
-    let config_file = tempfile::NamedTempFile::new().unwrap();
-    cmd()
-        .args([
-            "adr-bot",
-            "--dry-run",
-            "--full",
-            "--force",
-            "--reset-rejections",
-            "--verbose",
-            "--no-tailor",
-            "--model",
-            "sonnet",
-            "--api-url",
-            "https://example.com",
-            "--project",
-            "apps/web",
-            "--max-budget-usd",
-            "1.50",
-        ])
-        .env("CLAUDE_BINARY", "/nonexistent/path/to/claude")
-        .env("ACTUAL_CONFIG", config_file.path())
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("CURSOR_API_KEY")
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("No runner available for model"));
-}
-
-#[test]
-fn test_sync_dry_run_without_claude() {
-    let dir = tempfile::tempdir().unwrap();
-    cmd()
-        .args(["adr-bot", "--dry-run", "--runner", "claude-cli"])
-        .current_dir(dir.path())
-        .env("CLAUDE_BINARY", "/nonexistent/path/to/claude")
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("Claude Code is not installed"));
-
-    // No CLAUDE.md files should be written
-    assert!(!dir.path().join("CLAUDE.md").exists());
-}
-
-#[test]
-fn test_sync_force_without_claude() {
-    let dir = tempfile::tempdir().unwrap();
-    cmd()
-        .args(["adr-bot", "--force", "--runner", "claude-cli"])
-        .current_dir(dir.path())
-        .env("CLAUDE_BINARY", "/nonexistent/path/to/claude")
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("Claude Code is not installed"));
-}
-
-#[test]
-fn test_sync_no_tailor_without_claude() {
-    let dir = tempfile::tempdir().unwrap();
-    cmd()
-        .args([
-            "adr-bot",
-            "--no-tailor",
-            "--force",
-            "--runner",
-            "claude-cli",
-        ])
-        .current_dir(dir.path())
-        .env("CLAUDE_BINARY", "/nonexistent/path/to/claude")
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("Claude Code is not installed"));
-}
-
-#[test]
-fn test_sync_force_dry_run_without_claude() {
-    let dir = tempfile::tempdir().unwrap();
-    cmd()
-        .args(["adr-bot", "--force", "--dry-run", "--runner", "claude-cli"])
-        .current_dir(dir.path())
-        .env("CLAUDE_BINARY", "/nonexistent/path/to/claude")
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("Claude Code is not installed"));
-
-    // No CLAUDE.md files should be written
-    assert!(!dir.path().join("CLAUDE.md").exists());
-}
-
-#[test]
-fn test_sync_help_shows_all_flags() {
-    cmd()
-        .args(["adr-bot", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Deprecated:"))
-        .stdout(predicate::str::contains("actual adr create"))
-        .stdout(predicate::str::contains("--dry-run"))
-        .stdout(predicate::str::contains("--full"))
-        .stdout(predicate::str::contains("--force"))
-        .stdout(predicate::str::contains("--reset-rejections"))
-        .stdout(predicate::str::contains("--project"))
-        .stdout(predicate::str::contains("--model"))
-        .stdout(predicate::str::contains("--api-url"))
-        .stdout(predicate::str::contains("--verbose"))
-        .stdout(predicate::str::contains("--no-tailor"))
-        .stdout(predicate::str::contains("--max-budget-usd"))
-        .stdout(predicate::str::contains(
-            "Show summary of what would change",
-        ))
-        .stdout(predicate::str::contains(
-            "Maximum budget per tailoring invocation",
-        ));
-}
-
-#[test]
-fn test_sync_full_without_dry_run_fails() {
-    cmd()
-        .args(["adr-bot", "--full"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("--dry-run"));
 }
 
 #[test]

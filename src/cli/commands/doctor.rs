@@ -564,7 +564,7 @@ pub fn exec() -> Result<(), ActualError> {
     } else if git(&["rev-parse", "--is-bare-repository"]).as_deref() == Some("true") {
         info("Bare git repository (no working tree)");
     } else {
-        info("Not inside a git repository (analysis caching will be disabled)");
+        info("Not inside a git repository");
     }
 
     section("Status");

@@ -7,7 +7,6 @@ use crate::auth::store::{self, StoredCredentials};
 use crate::branding::banner::print_banner;
 use crate::cli::args::StatusArgs;
 use crate::cli::commands::auth::check_auth_with_timeout;
-use crate::cli::commands::sync::resolve_cwd;
 use crate::cli::commands::whoami::expired_note;
 use crate::cli::commands::write_stdout;
 use crate::cli::ui::header::{render_header_bar, AuthDisplay};
@@ -21,6 +20,7 @@ use crate::config::types::{
 use crate::error::{sanitize_server_text, ActualError};
 use crate::generation::markers;
 use crate::generation::OutputFormat;
+use crate::repository::resolve_cwd;
 use crate::runner::binary::find_claude_binary;
 
 pub fn exec(args: &StatusArgs) -> Result<(), ActualError> {
@@ -190,11 +190,7 @@ fn format_output_files_section(cwd: &Path, format: &OutputFormat, width: usize) 
     let panel_title = format!("{filename} Files");
 
     if files.is_empty() {
-        let panel = Panel::titled(&panel_title).line(&format!(
-            "No {} files found. Run {} to generate.",
-            filename,
-            theme::hint("`actual adr-bot`")
-        ));
+        let panel = Panel::titled(&panel_title).line(&format!("No {filename} files found."));
         return panel.render(width);
     }
 
@@ -323,7 +319,6 @@ fn format_verbose_section(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::types::RepoAnalysis;
     use crate::cli::commands::handle_result;
     use crate::config::types::TelemetryConfig;
     use crate::testutil::{EnvGuard, ENV_MUTEX};
@@ -854,10 +849,6 @@ mod tests {
             p.contains("No CLAUDE.md files found"),
             "should show empty message: {p}"
         );
-        assert!(
-            p.contains("actual adr-bot"),
-            "should show hint to run adr-bot: {p}"
-        );
     }
 
     #[test]
@@ -1114,12 +1105,6 @@ mod tests {
         let cached = CachedAnalysis {
             repo_path: "/home/user/project".to_string(),
             head_commit: Some("abc123def456789".to_string()),
-            config_hash: None,
-            analysis: RepoAnalysis {
-                is_monorepo: false,
-                workspace_type: None,
-                projects: vec![],
-            },
             analyzed_at: chrono::Utc::now(),
         };
         let output = format_verbose_section(&Config::default(), Some(&cached), 80);
@@ -1144,12 +1129,6 @@ mod tests {
         let cached = CachedAnalysis {
             repo_path: "/home/user/project".to_string(),
             head_commit: Some("abc".to_string()),
-            config_hash: None,
-            analysis: RepoAnalysis {
-                is_monorepo: false,
-                workspace_type: None,
-                projects: vec![],
-            },
             analyzed_at: chrono::Utc::now(),
         };
         let output = format_verbose_section(&Config::default(), Some(&cached), 80);
@@ -1162,12 +1141,6 @@ mod tests {
         let cached = CachedAnalysis {
             repo_path: "/home/user/project".to_string(),
             head_commit: None,
-            config_hash: None,
-            analysis: RepoAnalysis {
-                is_monorepo: false,
-                workspace_type: None,
-                projects: vec![],
-            },
             analyzed_at: chrono::Utc::now(),
         };
         let output = format_verbose_section(&Config::default(), Some(&cached), 80);
@@ -1187,12 +1160,6 @@ mod tests {
         let cached = CachedAnalysis {
             repo_path: "/home/user/project".to_string(),
             head_commit: Some("abcdefg".to_string()),
-            config_hash: None,
-            analysis: RepoAnalysis {
-                is_monorepo: false,
-                workspace_type: None,
-                projects: vec![],
-            },
             analyzed_at: chrono::Utc::now(),
         };
         let output = format_verbose_section(&Config::default(), Some(&cached), 80);

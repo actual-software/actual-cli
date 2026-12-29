@@ -74,9 +74,6 @@ mod session_usage;
 pub mod stats;
 #[deny(clippy::print_stdout)]
 pub mod status;
-pub mod sync;
-pub(crate) mod sync_kb_poller;
-pub(crate) mod sync_wiring;
 pub(crate) mod task_rank;
 pub mod telemetry_flush;
 #[deny(clippy::print_stdout)]
@@ -91,7 +88,7 @@ pub mod whoami;
 /// skipped by the walker (except `.cursor/rules` for the CursorRules format,
 /// which is handled separately), so they do not need to appear here.
 ///
-/// Shared between the `status` and `sync` walkers so both use the same set
+/// Used by the `status` walker to omit a fixed set
 /// of ignored directories.
 pub(crate) const SKIP_DIRS: &[&str] = &[
     "node_modules",
@@ -446,25 +443,6 @@ mod tests {
 
         assert!(!text.contains("Subprocess output"), "{text}");
         assert!(!text.contains("stderr:"), "{text}");
-    }
-
-    #[test]
-    fn test_render_error_multiline_hint_stays_inside_the_box() {
-        let lines = panel_lines(&ActualError::SemgrepNotFound, 60);
-
-        for line in &lines {
-            assert_eq!(
-                line.chars().count(),
-                60,
-                "line should be 60 chars: '{line}'"
-            );
-        }
-        assert!(lines
-            .iter()
-            .any(|l| l.starts_with("│ Fix: pip install semgrep ")));
-        assert!(lines
-            .iter()
-            .any(|l| l.starts_with("│   or: brew install semgrep ")));
     }
 
     // ── find_output_files tests ──
