@@ -244,6 +244,30 @@ fn session_start(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<String> {
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     };
 
+    let session_reply = |text: Option<String>, shown: Option<String>| {
+        let drafts = if source == "startup"
+            && !ctx.neutral
+            && !ctx.unattended()
+            && !ctx.print_mode()
+        {
+            match crate::cli::commands::adr::local_draft_count() {
+                0 => None,
+                1 => Some("1 draft decision is waiting for review. Checks don’t enforce it. Run `actual adr list --state draft`.".to_string()),
+                n => Some(format!("{n} draft decisions are waiting for review. Checks don’t enforce them. Run `actual adr list --state draft`.")),
+            }
+        } else {
+            None
+        };
+        let mut reply = Value::Null;
+        if let Some(text) = text {
+            reply["hookSpecificOutput"] =
+                json!({"hookEventName": "SessionStart", "additionalContext": text});
+        }
+        if let Some(shown) = join(vec![shown, drafts]) {
+            reply["systemMessage"] = json!(shown);
+        }
+        (!reply.is_null()).then(|| reply.to_string())
+    };
     let root = ctx.repo_root();
     let dir = ctx.rules_dir(&root);
     let count = rule_files(&dir);
@@ -260,8 +284,7 @@ fn session_start(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<String> {
                     ctx.var("ACTUAL_ADR_REFRESH").as_deref() == Some("off"),
                 )
             });
-        let text = join(vec![notice, news])?;
-        return Some(context_reply("SessionStart", &text));
+        return session_reply(join(vec![notice, news]), None);
     }
     let notice = plugin_notice();
     if matches!(source, "compact" | "clear") {
@@ -319,13 +342,7 @@ fn session_start(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<String> {
         }
         message
     };
-    let text = join(vec![Some(message), refresh.news(true), notice]).unwrap_or_default();
-    let mut reply =
-        json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}});
-    if let Some(shown) = shown {
-        reply["systemMessage"] = json!(shown);
-    }
-    Some(reply.to_string())
+    session_reply(join(vec![Some(message), refresh.news(true), notice]), shown)
 }
 
 /// The session-start sentence that asks the agent to end each plan with its
