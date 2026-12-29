@@ -107,9 +107,11 @@ impl ActualApiClient {
         })
     }
 
-    /// Send one change to a decision. The answer carries nothing `actual adr`
-    /// reads, so only its status counts.
-    pub async fn write_decision(&self, write: &DecisionWrite) -> Result<(), ActualError> {
+    /// Send one change. An edit can replace the version the caller must read back.
+    pub async fn write_decision(
+        &self,
+        write: &DecisionWrite,
+    ) -> Result<Option<String>, ActualError> {
         let request = self
             .client
             .post(self.decision_url(write.route))
@@ -123,7 +125,16 @@ impl ActualApiClient {
         if !status.is_success() {
             return Err(adr_error(status, response).await);
         }
-        Ok(())
+        // A successful save stays successful even when there is no read-back ID.
+        if write.route == "adr-group-update" {
+            if let Ok(body) = response.json::<serde_json::Value>().await {
+                return Ok(body
+                    .pointer("/members/0/version_id")
+                    .and_then(|id| id.as_str())
+                    .map(str::to_owned));
+            }
+        }
+        Ok(None)
     }
 
     /// `<base>/v1/gcp/product/<route>`.

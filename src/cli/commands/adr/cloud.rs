@@ -622,7 +622,7 @@ async fn set_scope(
     };
     let write =
         workflow::edit_write(listed, &edit, &session.org_id).map_err(ActualError::AdrNotAllowed)?;
-    session.client.write_decision(&write).await
+    session.client.write_decision(&write).await.map(|_| ())
 }
 
 /// Refuse to send a decision the repository already has: the file's own
@@ -914,11 +914,17 @@ async fn run_update(
     let write = workflow::edit_write(&listed, &edit, &session.org_id)
         .map_err(ActualError::AdrNotAllowed)?;
     let target = listed.id();
-    session
+    let saved_version = session
         .client
         .write_decision(&write)
         .await
         .map_err(|e| write_conflict(e, target))?;
+    // An active decision keeps its rule ID. An edited draft or proposal has a new ID.
+    let target = if listed.decision.open_version_id.as_deref() == Some(target) {
+        saved_version.as_deref().unwrap_or(target)
+    } else {
+        target
+    };
     let id = sanitize_server_text(target);
     // A policy-list edit can give the policies new ids, so read the
     // decision back for the next edit.
@@ -3004,6 +3010,41 @@ mod tests {
         AdrIdArgs {
             id: id.to_string(),
             api: api(server),
+        }
+    }
+
+    #[test]
+    fn update_reads_back_the_saved_draft_version() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let mut server = mockito::Server::new();
+        let reads = [V1, V2].map(|id| {
+            read_with(
+                &mut server,
+                &[suggested_rule(id).replace("suggested", "draft")],
+                &[],
+            )
+        });
+        let post = server
+            .mock("POST", "/v1/gcp/product/adr-group-update")
+            .match_body(Matcher::PartialJson(json!({"group_id": V1})))
+            .with_body(
+                json!({"success":true,"members":[{"adr_id":RULE,"version_id":V2}]}).to_string(),
+            )
+            .create();
+        let mut args = update_args(&server);
+        args.id = V1.to_string();
+        args.title = Some("New title".to_string());
+        let output = block(run_update(&args, &mut None)).unwrap();
+        assert!(output.contains(&format!("Updated {V2}.")), "{output}");
+        assert!(
+            !output.contains("reading the decision back failed"),
+            "{output}"
+        );
+        post.assert();
+        for read in reads {
+            read.assert();
         }
     }
 
