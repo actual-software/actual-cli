@@ -259,6 +259,10 @@ pub struct HooksConfig {
     /// Briefing the rules on files written (`ACTUAL_RULES_BRIEF_WRITES`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief_writes: Option<bool>,
+    /// Answering the host's permission check for the agent's own
+    /// `actual rules report-use` (`ACTUAL_REPORT_USE_ALLOW`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_use_allow: Option<bool>,
     /// Approve plans for an agent nobody is watching (`ACTUAL_UNATTENDED`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattended: Option<bool>,
@@ -274,6 +278,7 @@ impl HooksConfig {
             "ACTUAL_IMPL_CHECK" => (self.impl_check, false),
             "ACTUAL_RULES_BRIEF_READS" => (self.brief_reads, false),
             "ACTUAL_RULES_BRIEF_WRITES" => (self.brief_writes, false),
+            "ACTUAL_REPORT_USE_ALLOW" => (self.report_use_allow, false),
             "ACTUAL_UNATTENDED" => (self.unattended, true),
             _ => return None,
         };

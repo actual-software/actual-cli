@@ -162,6 +162,14 @@ const SWITCHES: &[Switch] = &[
         "rule briefing on file writes",
     ),
     (
+        "ACTUAL_REPORT_USE_ALLOW",
+        Accepts::OnOff,
+        "on",
+        None,
+        None,
+        "letting the agent run actual rules report-use without asking you",
+    ),
+    (
         "ACTUAL_OVERRIDE_DIALOG",
         Accepts::OnOff,
         "on",

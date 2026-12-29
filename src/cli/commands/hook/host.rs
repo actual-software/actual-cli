@@ -691,13 +691,13 @@ fn session_end(ctx: &Ctx, raw: &str) -> Option<String> {
 /// Let the agent run `actual rules report-use` for its own session and
 /// repository without a permission prompt, when a gate asked it to. Anything
 /// else in the command, or any doubt about it, is left to the host's own
-/// permission flow.
+/// permission flow, and so is all of it with `hooks.report_use_allow` off.
 fn report_use_allow(ctx: &Ctx, envelope: &Value) -> Option<String> {
     if ctx.hooks_off() {
         return None;
     }
     ctx.refresh(Tier::Tool).keep_news();
-    if !report_use_allowed(ctx, envelope) {
+    if ctx.report_use_allow_off() || !report_use_allowed(ctx, envelope) {
         return None;
     }
     Some(match ctx.host {
@@ -988,6 +988,56 @@ mod tests {
         }
         std::fs::remove_file(root.join(".actual/rules/a.md")).unwrap();
         assert!(!claude(&good), "a repository without rules asks");
+    }
+
+    /// Switched off, the hook gives no answer, so the host asks as it would for
+    /// any command. The variable beats the config either way.
+    #[test]
+    fn test_report_use_is_left_to_the_host_when_switched_off() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".actual/rules")).unwrap();
+        std::fs::write(root.join(".actual/rules/a.md"), "# A\n").unwrap();
+        let command = format!(
+            "actual rules report-use --claude-session s1 --turn t1 --repo '{}' --none",
+            root.display()
+        );
+        let reply = |host, event: &str, env: Option<&str>, config: Option<bool>| {
+            let config = crate::config::types::HooksConfig {
+                report_use_allow: config,
+                ..Default::default()
+            };
+            let var = |name: &str| match name {
+                "ACTUAL_ADR_REFRESH" => Some("off".to_string()),
+                "ACTUAL_REPORT_USE_ALLOW" if env.is_some() => env.map(str::to_string),
+                _ => config.as_var(name).map(str::to_string),
+            };
+            report_use_allow(
+                &Ctx::new(host, &var, root.clone()),
+                &json!({"session_id": "s1", "hook_event_name": event, "tool_name": "Bash",
+                    "tool_input": {"command": command}}),
+            )
+        };
+        for (host, event) in [
+            (HookHostName::ClaudeCode, "PreToolUse"),
+            (HookHostName::Codex, "PermissionRequest"),
+        ] {
+            for (env, config, answers) in [
+                (None, None, true),
+                (None, Some(true), true),
+                (None, Some(false), false),
+                (Some("off"), None, false),
+                (Some("off"), Some(true), false),
+                (Some("on"), Some(false), true),
+            ] {
+                let got = reply(host, event, env, config);
+                assert_eq!(
+                    got.is_some(),
+                    answers,
+                    "{event} {env:?} {config:?}: {got:?}"
+                );
+            }
+        }
     }
 
     #[test]

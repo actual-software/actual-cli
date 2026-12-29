@@ -93,6 +93,7 @@ define_config_keys! {
     (HooksImplCheck, "hooks.impl_check"),
     (HooksBriefReads, "hooks.brief_reads"),
     (HooksBriefWrites, "hooks.brief_writes"),
+    (HooksReportUseAllow, "hooks.report_use_allow"),
     (HooksUnattended, "hooks.unattended"),
 }
 
@@ -227,6 +228,12 @@ pub fn get(config: &Config, path: &str) -> Result<String, ActualError> {
             .hooks
             .as_ref()
             .and_then(|h| h.brief_writes)
+            .map(|v| v.to_string())
+            .ok_or_else(|| ActualError::ConfigError(format!("config key not set: {path}"))),
+        ConfigKey::HooksReportUseAllow => config
+            .hooks
+            .as_ref()
+            .and_then(|h| h.report_use_allow)
             .map(|v| v.to_string())
             .ok_or_else(|| ActualError::ConfigError(format!("config key not set: {path}"))),
         ConfigKey::HooksUnattended => config
@@ -449,6 +456,7 @@ pub fn set(config: &mut Config, path: &str, value: &str) -> Result<Option<String
         | ConfigKey::HooksImplCheck
         | ConfigKey::HooksBriefReads
         | ConfigKey::HooksBriefWrites
+        | ConfigKey::HooksReportUseAllow
         | ConfigKey::HooksUnattended => {
             let on = value.parse::<bool>().map_err(|_| {
                 ActualError::ConfigError(format!(
@@ -462,6 +470,7 @@ pub fn set(config: &mut Config, path: &str, value: &str) -> Result<Option<String
                 ConfigKey::HooksImplCheck => &mut hooks.impl_check,
                 ConfigKey::HooksBriefReads => &mut hooks.brief_reads,
                 ConfigKey::HooksBriefWrites => &mut hooks.brief_writes,
+                ConfigKey::HooksReportUseAllow => &mut hooks.report_use_allow,
                 _ => &mut hooks.unattended,
             };
             *slot = Some(on);
@@ -1239,6 +1248,7 @@ mod tests {
             ("hooks.impl_check", "true"),
             ("hooks.brief_reads", "false"),
             ("hooks.brief_writes", "true"),
+            ("hooks.report_use_allow", "false"),
             ("hooks.unattended", "true"),
         ];
 

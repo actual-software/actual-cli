@@ -126,6 +126,12 @@ impl<'a> Ctx<'a> {
         self.hooks_off() || self.is("ACTUAL_RULES_BRIEF", "off") || !self.switch_on(var, setting)
     }
 
+    /// The hook leaves `actual rules report-use` to the host's own permission
+    /// settings.
+    pub fn report_use_allow_off(&self) -> bool {
+        self.hooks_off() || self.is("ACTUAL_REPORT_USE_ALLOW", "off")
+    }
+
     /// The plugin answers for an agent nobody is watching.
     pub fn unattended(&self) -> bool {
         match self.var("ACTUAL_UNATTENDED").as_deref() {
@@ -660,6 +666,7 @@ mod tests {
             &|c| c.plan_check_off()
         ));
         assert!(!check(&[], &|c| c.plan_check_off() || c.hooks_off()));
+        assert!(!check(&[], &|c| c.report_use_allow_off()));
         assert!(check(&[], &|c| c.unattended()));
         assert!(!check(&[("ACTUAL_UNATTENDED", "off")], &|c| c.unattended()));
         assert_eq!(
