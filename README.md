@@ -52,13 +52,15 @@ The checks and `actual rules` run signed out, so you can skip this step. To conn
 
 ## Adding decisions
 
-Keep your team's architecture decisions under `docs/adr/`. Signed out, `actual adr new` (CLI 0.17.0 or later) writes one there, from your own terminal or a coding agent's shell alike:
+Signed out, `actual adr new` (an alias for `actual adr create`) saves a decision under `docs/adr/`. To accept a decision you've reviewed and have checks enforce it immediately, specify its status:
 
 ```bash
-actual adr new "Use Postgres for storage" --policy "MUST: Services store relational data in Postgres."
+actual adr new "Use Postgres for storage" --policy "MUST: Services store relational data in Postgres." --status accepted
 ```
 
-Every decision it writes signed out is accepted, so the checks read it at once; review one an agent wrote before you commit it, as you would any change. A draft that an older CLI wrote from an agent's shell is read by no check until `actual adr publish <id>` accepts it. You can also manage your decisions at [app.actual.ai](https://app.actual.ai); signed in, `actual adr refresh`, which the plugin's hooks run, writes their rule files under `.actual/rules/`; commit them as you would any change. Signed out, each decision lands in `docs/adr/`, with the rule file the checks read beside it under `.actual/rules/`. `actual rules ls` lists what the CLI read and warns about anything it couldn't.
+Without `--status`, the CLI accepts a signed-out decision in your own terminal. In a shell started by Claude Code, Codex or Cursor, CLI 0.27.0 saves a draft instead. CLI 0.26.0 accepts it in either shell and refuses `--status draft` when signed out.
+
+An accepted local decision gets a rule file under `.actual/rules/`. A draft has no rule file, so checks ignore it until you review it and run `actual adr publish <id>`. Run `actual rules ls` to see what the checks read. For decisions you manage at [app.actual.ai](https://app.actual.ai), the plugin runs `actual adr refresh` while signed in to write the rule files. Commit those files with your changes.
 
 `actual adr check` runs Actual AI's save check on the decision files under `docs/adr/` before you commit them. Signed in, `actual adr new` and `actual adr create` save a decision to your Actual AI account instead: accepted when you run them at a terminal, and a draft when an agent, a script or CI does, unless `--status` says otherwise. `list`, `show`, `update`, `publish` and the other `actual adr` commands manage it there. The [`actual adr` reference](https://docs.actual.ai/cli/adr) covers each one.
 
