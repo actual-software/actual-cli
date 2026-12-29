@@ -8,7 +8,7 @@
 //! is briefed again. This record belongs to the whole session, so a reset
 //! leaves it in place: `rules brief --claude-session-start` clears the memory
 //! and, for the main agent, only the budget fields (`briefed_chars`,
-//! `budget_spent`), and a decision briefed again after a compaction is already
+//! `check_chars`, `budget_spent`), and a decision briefed again after a compaction is already
 //! here and adds nothing.
 //!
 //! **Identity is `(session_id, rules_dir)`, with no `agent_id`.** The main
@@ -52,7 +52,9 @@
 //! session-start context, ADR refresh news or an override's confirmation, so
 //! the count is a lower bound. A Codex turn start or picker answer counts
 //! under `impl_check` whichever gate it carries. It is never reset by a
-//! compaction.
+//! compaction. `check_chars` is the gates' share since the main agent's
+//! context last emptied, reset with `briefed_chars`, for `rules brief
+//! --max-context-chars`; it is a lower bound the same way.
 //!
 //! **Pruning.** As with the memory, records untouched for
 //! [`LEDGER_MAX_AGE`] are removed whenever one is written.
@@ -129,6 +131,10 @@ pub struct BriefLedger {
     pub briefed_chars: usize,
     /// Whether the session was told briefing hit its cap, so it is told once.
     pub budget_spent: bool,
+    /// Characters of gate replies the agents read since the main agent's
+    /// context last emptied, for `rules brief --max-context-chars`. Reset with
+    /// `briefed_chars`.
+    pub check_chars: usize,
     /// Characters Actual put in the agents' context this session, by source.
     /// Never reset: a compaction empties the context, not what was spent.
     pub context_chars: ContextChars,
@@ -286,8 +292,8 @@ pub fn record_brief<'k>(
 const CHECK_COUNT_WAIT: Duration = Duration::from_millis(25);
 
 /// Count `chars` of a `kind` gate's reply that the agent reads, toward the
-/// session's footprint, best effort: a record busy for longer than
-/// [`CHECK_COUNT_WAIT`] loses the count.
+/// session's footprint and toward the room left since the last reset, best
+/// effort: a record busy for longer than [`CHECK_COUNT_WAIT`] loses the count.
 pub fn record_check_message(dir: &Path, key: &LedgerKey<'_>, kind: ArtifactKind, chars: usize) {
     if chars == 0 {
         return;
@@ -298,6 +304,7 @@ pub fn record_check_message(dir: &Path, key: &LedgerKey<'_>, kind: ArtifactKind,
             ArtifactKind::Diff => &mut ledger.context_chars.impl_check,
         };
         *source = source.saturating_add(chars);
+        ledger.check_chars = ledger.check_chars.saturating_add(chars);
     });
 }
 
@@ -1342,12 +1349,14 @@ pub(super) mod tests {
         let ledger = load(dir.path(), &key("s1"));
         assert_eq!(briefed(dir.path(), &key("s1")), ["Adopt RS256"]);
         assert_eq!(ledger.briefed_chars, 120);
+        assert_eq!(ledger.check_chars, 0);
         assert_eq!(ledger.context_chars, ContextChars::default());
     }
 
     /// Each source keeps its own count: a brief under `brief`, a plan gate's
-    /// reply under `plan_check`, a diff gate's under `impl_check`. Only a brief
-    /// counts toward `briefed_chars`.
+    /// reply under `plan_check`, a diff gate's under `impl_check`. Only the
+    /// gates' replies count toward `check_chars`, and only a brief toward
+    /// `briefed_chars`.
     #[test]
     fn test_context_is_counted_by_source() {
         let dir = tempdir().unwrap();
@@ -1367,6 +1376,7 @@ pub(super) mod tests {
         );
         assert_eq!(ledger.context_chars.total(), 137);
         assert_eq!(ledger.briefed_chars, 100);
+        assert_eq!(ledger.check_chars, 37);
     }
 
     /// A reply that spent the budget counts the note it carried toward the

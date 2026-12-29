@@ -1587,9 +1587,11 @@ mod tests {
 
     /// A deny's reason is what the agent reads, so it counts toward the
     /// session's record of what Actual added to context, under the plan gate.
+    /// The reply goes out even when the context budget is long spent: a gate's
+    /// reply only uses up room, and is never held back.
     #[cfg(unix)]
     #[test]
-    fn test_exec_hook_with_counts_a_deny_toward_context() {
+    fn test_exec_hook_with_counts_a_deny_toward_context_and_always_sends_it() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempdir().unwrap();
         let _guards = isolated_config(&home);
@@ -1610,6 +1612,12 @@ mod tests {
             session_id: "sess-plan-context",
             rules_dir: &resolved,
         };
+        // Spent long ago: briefing has stopped, and the gate's reply must not.
+        brief_ledger::update(&ledger_dir, &key, |ledger| {
+            ledger.budget_spent = true;
+            ledger.check_chars = 1_000_000;
+        });
+
         let mut args = base_args();
         args.rules_dir = Some(rules_dir.clone());
         args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
@@ -1631,6 +1639,7 @@ mod tests {
         assert_eq!(recorded.context_chars.plan_check, reason.chars().count());
         assert_eq!(recorded.context_chars.impl_check, 0);
         assert_eq!(recorded.context_chars.brief, 0);
+        assert_eq!(recorded.check_chars, 1_000_000 + reason.chars().count());
     }
 
     /// The plan gate ranks before it judges, as `plan-check` run by hand does,
