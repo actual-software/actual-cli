@@ -1,0 +1,15 @@
+diff --git a/src/main/java/app/owner/OwnerApiController.java b/src/main/java/app/owner/OwnerApiController.java
+new file mode 100644
+index 0000000..11e5a4a
+--- /dev/null
++++ b/src/main/java/app/owner/OwnerApiController.java
+@@ -0,0 +1,9 @@
++@RestController
++class OwnerApiController {
++
++	@PostMapping("/api/owners")
++	Owner create(@Valid @RequestBody OwnerForm form) {
++		return this.owners.create(form);
++	}
++
++}

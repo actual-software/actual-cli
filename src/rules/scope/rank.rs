@@ -24,10 +24,13 @@
 //! calibrated on "does this rule govern this change" than on "is this rule
 //! the third or fourth most relevant".
 //!
-//! **It may not empty the result.** A rank that rejects every candidate is
-//! treated as a failed rank, not as an answer, and the caller falls back to
-//! stage 1. Returning nothing is never more useful than returning the
-//! deterministic prefilter.
+//! **It may not empty the result.** Where the paths of some documents cover a
+//! changed file, those never compete in the rank and are judged either way, so
+//! a rank that scores every candidate unrelated is an answer. Without them it
+//! is a failed rank, as is one that keeps nothing and left a candidate without
+//! a score or read a diff cut to size, and the caller falls back to stage 1.
+//! Returning nothing is never more useful than returning the deterministic
+//! prefilter.
 //!
 //! # Why a score and nothing else
 //!
@@ -328,9 +331,10 @@ pub fn build_prompt(plan: &str, paths: &[String], candidates: &[Candidate]) -> S
 pub enum RankError {
     /// The runner returned something that is not the agreed shape.
     Malformed(String),
-    /// The ranker scored every candidate `unrelated`, or scored none of them.
-    /// Treated as a failure so the caller falls back to the prefilter, which is
-    /// always more useful than an empty answer.
+    /// The ranker kept no candidate, and either left one without a score, read
+    /// a cut diff, or had no covering document to leave the judge. The caller
+    /// falls back to the prefilter, which is always more useful than an empty
+    /// answer.
     NothingKept,
 }
 
@@ -351,7 +355,8 @@ impl std::fmt::Display for RankError {
 /// a key that numbers no candidate is ignored, and a score that is missing,
 /// out of range or not a whole number leaves that candidate unjudged. Scores
 /// are looked up by candidate, so the result is always a subset of the input
-/// and in its order.
+/// and in its order. An answer that keeps none is valid only when it scored
+/// every candidate.
 pub fn parse_verdicts(
     value: &serde_json::Value,
     candidates: &[Candidate],
@@ -373,10 +378,15 @@ pub fn parse_verdicts(
         });
     }
 
-    if !out.iter().any(|v| v.verdict != Verdict::Unrelated) {
+    if out.len() < candidates.len() && !keeps_any(&out) {
         return Err(RankError::NothingKept);
     }
     Ok(out)
+}
+
+/// Whether any verdict keeps its candidate.
+pub fn keeps_any(verdicts: &[RankedVerdict]) -> bool {
+    verdicts.iter().any(|v| v.verdict != Verdict::Unrelated)
 }
 
 /// A score in `0..=MAX_SCORE`, from an integer or a string holding one.
@@ -669,19 +679,20 @@ mod tests {
         }
     }
 
-    /// An empty answer is never better than the deterministic prefilter, so a
-    /// rank that keeps nothing is a failure rather than a result.
+    /// A rank that keeps nothing is an answer when it scored every candidate,
+    /// and a failure when it may have missed one.
     #[test]
-    fn test_parse_rejects_a_rank_that_keeps_nothing() {
+    fn test_parse_takes_a_rank_that_keeps_nothing_only_when_it_is_complete() {
         let value = scores_value(&[("1", (RELATED_AT - 1).into()), ("2", 0.into())]);
-        assert_eq!(
-            parse_verdicts(&value, &candidates()).unwrap_err(),
-            RankError::NothingKept
-        );
-        assert_eq!(
-            parse_verdicts(&scores_value(&[]), &candidates()).unwrap_err(),
-            RankError::NothingKept
-        );
+        let verdicts = parse_verdicts(&value, &candidates()).unwrap();
+        assert_eq!(verdicts.len(), 2);
+        assert!(!keeps_any(&verdicts));
+        for partial in [scores_value(&[]), scores_value(&[("1", 0.into())])] {
+            assert_eq!(
+                parse_verdicts(&partial, &candidates()).unwrap_err(),
+                RankError::NothingKept
+            );
+        }
         assert!(RankError::NothingKept.to_string().contains("kept none"));
     }
 

@@ -1,0 +1,13 @@
+diff --git a/src/main/java/app/vet/VetQueries.java b/src/main/java/app/vet/VetQueries.java
+new file mode 100644
+index 0000000..a7ec7ef
+--- /dev/null
++++ b/src/main/java/app/vet/VetQueries.java
+@@ -0,0 +1,7 @@
++class VetQueries {
++
++	List<Vet> byLastName(String lastName) {
++		return this.jdbc.query("SELECT * FROM vets WHERE last_name = ?", VET_ROW, lastName);
++	}
++
++}

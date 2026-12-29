@@ -1,0 +1,16 @@
+diff --git a/src/main/java/app/auth/LoginService.java b/src/main/java/app/auth/LoginService.java
+new file mode 100644
+index 0000000..5e40c2e
+--- /dev/null
++++ b/src/main/java/app/auth/LoginService.java
+@@ -0,0 +1,10 @@
++class LoginService {
++
++	private static final Logger log = LoggerFactory.getLogger(LoginService.class);
++
++	boolean login(String username, String password) {
++		log.info("Login attempt for {}", username);
++		return this.users.check(username, password);
++	}
++
++}

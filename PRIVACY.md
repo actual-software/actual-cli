@@ -19,7 +19,8 @@ in and on who processes it. This notice is explicit about both:
   hooks' included, are identity-linked too.
 - **Logged-out events are pseudonymous, not anonymous.** A logged-out run sends
   no account credential, but it still carries the installation's persistent
-  `distinct_id` — the same id its logged-in runs use, which is not reset on
+  `distinct_id` (saved once you've been shown the telemetry notice; before that
+  each run sends a new one) — the same id its logged-in runs use, which is not reset on
   logout — and may carry repository-derived hashes such as `repo_id_hash`. Once
   an installation has ever sent a logged-in event, Actual can link that
   `distinct_id`, and so the installation's logged-out events, back to the
@@ -40,6 +41,11 @@ stops every telemetry event in this notice: the counters, the plan-governance
 events that reach PostHog through Actual's proxy, and the ADR, check and session-end events.
 You don't need a second switch for any of them. The one exception is the records Actual's server keeps of what you do in the Actual web app, which no setting stops (see the `actual adr` events below). The setting covers telemetry, not every
 network request: "How to opt out of telemetry" below says what it leaves running.
+
+**You're told once.** The CLI shows a short notice saying what it sends and how
+to turn it off: in Claude Code or Codex at the start of a session, through the
+plugin, or on your first `actual` command in a terminal. "When you're told about
+telemetry" below says where it appears and what it records.
 
 This document describes exactly what data is collected, its privacy class, where
 it goes, who can attribute it to you, how long it is kept, and how to opt out.
@@ -91,8 +97,8 @@ attribute activity to your Actual account, organization, and connected
 repository; the events never carry the raw identifiers, but these hashes are
 **identity-linked, not anonymous** — see "First-party identity data" below. When
 you are not logged in, no account credential is included, but the event still
-carries the installation's persistent `distinct_id` and may carry
-repository-derived hashes, so it is **pseudonymous rather than anonymous** — see
+carries the installation's persistent `distinct_id` (once the telemetry notice
+has been shown) and may carry repository-derived hashes, so it is **pseudonymous rather than anonymous** — see
 "Logged-out runs" below.
 
 We do not sell or share telemetry with third parties for their own purposes.
@@ -200,7 +206,8 @@ plan-governance telemetry as attributable to your Actual account:
 
 Logged-out runs carry no account credential and no `user_id_hash`/`org_id_hash`,
 but they are **pseudonymous, not anonymous**, for two reasons. First, they still
-send the installation's persistent `distinct_id` — the same id used on logged-in
+send the installation's persistent `distinct_id` (once the telemetry notice has
+been shown) — the same id used on logged-in
 runs, since logout removes stored credentials but does not reset it — so once an
 installation has ever sent a logged-in event, Actual can link that `distinct_id`,
 and therefore the installation's logged-out events, back to the account. Second,
@@ -219,10 +226,12 @@ place typed reason text goes, and only for the `other` code from a signed-in
 run (see `actual.override.reason_text` below).
 
 Each event also carries a `distinct_id`: a random, opaque identifier
-generated once on first use and stored locally
-(`~/.actualai/actual/telemetry-id`), never derived from a username, email,
+stored locally (`~/.actualai/actual/telemetry-id`) once you've been shown the
+telemetry notice, never derived from a username, email,
 hostname, or any other identifying material. It exists so events from the
-same installation can be grouped over time. **It persists across login and
+same installation can be grouped over time. Until the notice has been shown,
+nothing is saved and each run sends a new random `distinct_id`, so those events
+can't be grouped by installation. **It persists across login and
 logout** — it is written once and reused forever, and logging out removes your
 stored credentials but does not reset it — so an installation sends the same
 `distinct_id` whether or not you are logged in. It is generated independently of
@@ -531,7 +540,7 @@ has only the classes its fields carry below:
 | `actual.override.blocking_types` | Which gates, `planning` and `implementation`, were blocking any of the overridden rules when the human overrode them (the gate's latest check in the session denied it), and an empty list when none was: overridden before any denial, or after a later check stopped denying it | anonymous |
 | `actual.override.source` | How the override was issued: `terminal` when a human ran `actual check-override`, `session_prompt` when they typed the override command in the session, `session_dialog` when they chose it in the plugin's dialog | anonymous |
 | `actual.override.reason` | Why the human overrode, as a code: `misread`, `not-here`, `adr-wrong`, `adr-outdated` or `accepted`, `other` when the typed reason names no code, and empty when none was given. Words typed after one of the five named codes stay on your machine; the text of an `other` reason is sent as `actual.override.reason_text` | anonymous |
-| `actual.override.reason_text` | The reason the human typed, sent only when its code is `other` (the text names no code) and only in a request that carries your sign-in's token. It's left out for every other code, when no reason was given, and from every request without the token. Before it's sent, anything that looks like a secret and any email address becomes `[redacted]`, a home directory becomes `~` (see below), and the result is cut to 280 characters | first-party identity-linked: customer free text, shown only to your organization's admins |
+| `actual.override.reason_text` | The reason the human typed, sent only when its code is `other` (the text names no code) and only in a request that carries your sign-in's token. It's left out for every other code, when no reason was given, and from every request without the token. Before it's sent, anything that looks like a secret and any email address becomes `[redacted]`, a home directory becomes `~` (see below), and the result is cut to 280 characters | first-party identity-linked: customer free text, shown to your organization's owners and admins, and Actual staff when supporting your organization |
 | `actual.session.end_reason` | The coarse reason Claude Code ended the session: `clear`, `resume`, `logout`, `prompt_input_exit` or `other` | anonymous |
 | `actual.session.last_check_blocked` | Whether the last completed hook check blocked; `false` when none completed | anonymous |
 | `actual.usage.source` | Where a signed-in end's token totals came from: `session_totals` for Claude Code's last `cost-state` line, `messages` for the sum of assistant messages, `responses` for the sum of a Codex rollout's per-response usage. Sent only in a request that carries your sign-in's token, and only when the transcript gave totals | first-party identity-linked |
@@ -643,7 +652,7 @@ characters. Stripping matches patterns, so it can miss a secret in an unusual
 shape; don't type one. A run that isn't signed in to Actual, a request whose
 token Actual refuses, and any other endpoint send the code without the text, so
 the text reaches Actual only with your organization attached. Actual shows it
-only to your organization's admins. Text typed with `misread`, `not-here`, `adr-wrong`, `adr-outdated` or
+to your organization's owners and admins, and Actual staff when supporting your organization. Text typed with `misread`, `not-here`, `adr-wrong`, `adr-outdated` or
 `accepted` is never sent, and the plan-governance analytics event carries no
 reason text or hash for any code.
 
@@ -663,7 +672,7 @@ stops these events before anything is built: an opted-out run reads no ids or
 sign-in and writes no spool. Building and sending them reads no installation id
 either. Only the plan-governance events a run also builds need it, so a
 `plan-check`, `impl-check` or `check-override` run reads it, and creates
-`telemetry-id` when it's missing, while a `rules brief --claude-hook` run and
+`telemetry-id` when it's missing and the telemetry notice has been shown, while a `rules brief --claude-hook` run and
 an `actual adr` run never do. What Actual does with the events its API receives, signed in or out, is
 covered next. Whoever operates any other endpoint you set decides how long it
 keeps them.
@@ -1088,6 +1097,55 @@ not the supported-version check before a command, nor the plugin check that
 
 All non-localhost API communication enforces HTTPS. The CLI will reject
 non-HTTPS API URLs.
+
+## When you're told about telemetry
+
+The CLI shows this notice once:
+
+> Actual CLI includes free reports about how your ADRs are used and how effective they are on Actual.ai. In order to provide this service, Actual CLI collects and sends telemetry.
+>
+> To disable reporting about ADR effectiveness, you can run `actual config set telemetry.enabled false` (or set `ACTUAL_NO_TELEMETRY=1`)
+>
+> Details: https://docs.actual.ai/resources/privacy-and-telemetry
+
+It appears where someone can read it:
+
+- In Claude Code and Codex, the Actual plugin shows it when a session starts.
+  Plugin 4.0 and later show it; 3.8.0 and earlier don't, so you see it on your
+  first `actual` command in a terminal instead.
+- In a terminal, the first `actual` command you run prints it on stderr, before
+  its own output. `actual login` and `actual config set telemetry…` don't, so
+  you can turn telemetry off before you're told.
+- A `claude -p` session, and a terminal command whose output is piped or that
+  runs under CI, shows nothing and records nothing. Its telemetry is sent as
+  before, and a later session or command that someone watches still shows the
+  notice. The plugin can't tell a `codex exec` run from an interactive Codex
+  session, so a first `codex exec` run may show the notice and record it as
+  shown. Set `ACTUAL_NO_TELEMETRY=1` for runs nobody watches to send nothing.
+
+With telemetry off, the notice isn't shown. When the config directory can't be
+written, it isn't shown either, so it doesn't repeat on every command.
+
+`actual login` ends by saying what signing in changes: your usage is linked to
+your organization, whose members see summaries and whose owners and admins also
+see override reasons you type, and that usage this install sent before may now
+be linked to your account: signed-out events that carry its saved install id
+can be, while events sent before you were shown the telemetry notice carry no
+saved id. When you sign in another way, with `ACTUAL_TOKEN` or to
+another organization, the CLI tells you this once, the same way as the notice.
+
+What's shown is recorded in `~/.actualai/actual/telemetry-notice`: the notice's
+version and a one-way hash of the organization, member and subject the sign-in
+text was shown for, nothing from your sign-in's token. A later version of the
+notice, for a change people should hear about, shows once more. Reading your
+sign-in for this uses only local files, and for `ACTUAL_TOKEN` only its cached
+identity, so it never waits on Actual's API.
+
+The plugin shows the notice through `actual hook session_start`, which reads
+only these local files and makes no network request for it, and records it
+only once its reply has been written. Showing it sends no telemetry event: it
+only tells you about telemetry, and an event about that would say nothing about
+how the CLI's ADR guidance works.
 
 ## How to opt out of telemetry
 

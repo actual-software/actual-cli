@@ -10,7 +10,8 @@
 //! **Requests run concurrently.** Each `tools/call` gets its own thread, so a
 //! listing never waits behind a check that takes minutes. A `notifications/cancelled` stops the cancelled call's command,
 //! and with it the model call it made, and drops its answer, as the protocol
-//! asks.
+//! asks. A signal that ends the server, or the end of its input, which
+//! means the client has gone, stops every running command the same way.
 //!
 //! **Stdout is the protocol.** Before serving, the server keeps the real
 //! stdout for itself and points file descriptor 1 at stderr, so a stray
@@ -47,6 +48,8 @@ use serde_json::{json, Value};
 use crate::error::ActualError;
 
 pub fn exec() -> Result<(), ActualError> {
+    #[cfg(unix)]
+    stop_on_signals();
     let skills = crate::config::paths::config_dir()
         .map(|dir| super::auto_update::current_copy(&dir).join("skills"))
         .ok();
@@ -58,6 +61,41 @@ pub fn exec() -> Result<(), ActualError> {
         PROGRESS_EVERY,
     );
     Ok(())
+}
+
+/// Exit on SIGTERM, SIGINT or SIGHUP only once the running commands are
+/// stopped. Each runs in a process group of its own, so a Ctrl-C, or a client
+/// ending the server, doesn't reach it: left alone, a check would go on asking
+/// its model for an answer nobody reads.
+#[cfg(unix)]
+fn stop_on_signals() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (ready, listening) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+        else {
+            return;
+        };
+        let caught = runtime.block_on(async {
+            let mut term = signal(SignalKind::terminate()).ok()?;
+            let mut int = signal(SignalKind::interrupt()).ok()?;
+            let mut hangup = signal(SignalKind::hangup()).ok()?;
+            let _ = ready.send(());
+            Some(tokio::select! {
+                _ = term.recv() => SignalKind::terminate(),
+                _ = int.recv() => SignalKind::interrupt(),
+                _ = hangup.recv() => SignalKind::hangup(),
+            })
+        });
+        if let Some(caught) = caught {
+            read_only::stop_all();
+            std::process::exit(128 + caught.as_raw_value());
+        }
+    });
+    // Wait until it listens, or has given up, before any command can start.
+    let _ = listening.recv();
 }
 
 /// The process's stdout, kept for the protocol, with descriptor 1 pointed at
@@ -266,8 +304,9 @@ pub(super) fn call_cancelled() -> bool {
     })
 }
 
-/// Serve newline-delimited JSON-RPC from `input` until it ends, then wait for
-/// the calls still running. The plugin's skills under `skills` are its
+/// Serve newline-delimited JSON-RPC from `input` until it ends, then stop the
+/// commands still running, since the client that would read their answers has
+/// gone, and wait for their calls. The plugin's skills under `skills` are its
 /// prompts.
 pub(crate) fn serve<F>(
     skills: Option<PathBuf>,
@@ -294,13 +333,15 @@ pub(crate) fn serve<F>(
         );
     };
 
-    for line in input.lines() {
+    // Bytes, not `lines()`: a line that isn't UTF-8 is one message that can't
+    // be parsed, not the end of the input.
+    for line in input.split(b'\n') {
         let Ok(line) = line else { break };
-        if line.trim().is_empty() {
+        if line.trim_ascii().is_empty() {
             continue;
         }
         running.retain(|worker: &std::thread::JoinHandle<()>| !worker.is_finished());
-        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
             error(&out, &Value::Null, -32700, "Parse error");
             continue;
         };
@@ -432,6 +473,7 @@ pub(crate) fn serve<F>(
             _ => error(&out, &id, -32601, "Method not found"),
         }
     }
+    read_only::stop_all();
     for worker in running {
         let _ = worker.join();
     }

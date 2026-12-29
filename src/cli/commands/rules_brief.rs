@@ -442,6 +442,7 @@ impl PendingBriefState {
                     ledger.added_keys.iter().map(String::as_str),
                     ledger.added_chars,
                     ledger.mark_budget_spent,
+                    EXHAUSTED_NOTICE.chars().count(),
                 );
             }
             #[cfg(feature = "telemetry")]
@@ -4321,6 +4322,53 @@ mod tests {
                 "cat services/auth/oauth/token.ts",
             );
             assert!(codex_hook_reply(&no_session, &a).is_some());
+        });
+    }
+
+    // ── what Actual added to context ─────────────────────────────────────
+
+    fn record_check(root: &Path, session: &str, chars: usize) {
+        brief_ledger::record_check_message(
+            &brief_ledger::ledger_dir().unwrap(),
+            &LedgerKey {
+                session_id: session,
+                rules_dir: &resolve(&crate::rules::rules_dir(root)),
+            },
+            crate::rules::check::ArtifactKind::Diff,
+            chars,
+        );
+    }
+
+    /// A compaction of the main agent's context starts the brief budget over,
+    /// and leaves the session's record of what Actual added to context as it
+    /// was.
+    #[test]
+    fn test_a_compaction_resets_the_budget_but_never_the_context_record() {
+        with_scratch_config(|| {
+            let root = codex_repo();
+            let mut a = codex_args(root.path());
+            a.max_session_chars = Some(1_000_000);
+            let read = codex_envelope(
+                root.path(),
+                "s1",
+                "PostToolUse",
+                "Bash",
+                "cat services/auth/oauth/token.ts",
+            );
+            let size = context_of(&codex_hook_reply(&read, &a).unwrap())
+                .2
+                .chars()
+                .count();
+            record_check(root.path(), "s1", 40);
+            let before = session_ledger(root.path(), "s1").context_chars;
+            assert_eq!(before.brief, size);
+            assert_eq!(before.impl_check, 40);
+
+            session_start(&session_start_envelope(root.path(), "s1", "compact"), &a);
+            session_start(&session_start_envelope(root.path(), "s1", "clear"), &a);
+            let recorded = session_ledger(root.path(), "s1");
+            assert_eq!(recorded.briefed_chars, 0);
+            assert_eq!(recorded.context_chars, before);
         });
     }
 

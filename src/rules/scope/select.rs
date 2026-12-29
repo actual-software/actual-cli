@@ -16,16 +16,18 @@
 //!
 //! Every path out of here produces a usable answer with a reason attached to
 //! each selection. No runner configured, the runner down, the runner returning
-//! nonsense, the runner keeping nothing: each degrades to the stage-1 answer
-//! with the reason recorded in [`Stage2`], and none of them is an error. Only
-//! a caller who cannot read the rule set at all gets an `Err`.
+//! nonsense, the runner keeping nothing where no document covers a changed
+//! file: each degrades to the stage-1 answer with the reason recorded in
+//! [`Stage2`], and none of them is an error. Only a caller who cannot read the
+//! rule set at all gets an `Err`.
 //!
 //! Reproducibility is a property of the parts that are ours. The candidate set,
 //! the order it is presented in, the prompt bytes, and the ordering rule
 //! applied to whatever comes back are all deterministic functions of the plan
 //! and the rule set. The model is allowed to score the candidates; it is not
-//! allowed to invent them or empty them, and the order they come back in is
-//! ours: verdict tier, then score, then stage-1 order.
+//! allowed to invent them, and it may reject them all only where covering
+//! documents are judged anyway. The order they come back in is ours: verdict
+//! tier, then score, then stage-1 order.
 
 use serde::Serialize;
 
@@ -246,6 +248,9 @@ pub struct Prefiltered {
     /// Per candidate, aligned with `candidates`: the document's verify globs
     /// and prose scope sentence, which stage 2 shows the ranker.
     evidence: Vec<(Vec<String>, Option<String>)>,
+    /// Whether `plan` leaves out files of a large diff, so the rank can't see
+    /// them.
+    cut: bool,
     /// What stage 1 dropped before `candidates`, and why.
     tally: FilterTally,
 }
@@ -303,6 +308,7 @@ pub fn prefilter(
         (query.text.clone(), query.all_paths())
     };
     Prefiltered {
+        cut: plan.len() < query.text.len(),
         plan,
         paths,
         indexed_documents: index.len(),
@@ -468,14 +474,28 @@ impl Prefiltered {
         )
         .await
         {
-            Ok(verdicts) => self.apply(&verdicts),
-            Err(e) => {
-                tracing::warn!("stage-2 rank failed, falling back to the prefilter: {e}");
-                self.finish(Stage2::Failed {
-                    reason: e.to_string(),
-                })
+            Ok(verdicts) if self.may_reject_all() || rank::keeps_any(&verdicts) => {
+                self.apply(&verdicts)
             }
+            Ok(_) => self.fall_back(&crate::error::ActualError::RuleRankInvalid(
+                rank::RankError::NothingKept.to_string(),
+            )),
+            Err(e) => self.fall_back(&e),
         }
+    }
+
+    /// Whether a rank that keeps no candidate is an answer: covering documents
+    /// are judged anyway, and the rank read the whole diff.
+    fn may_reject_all(&self) -> bool {
+        !self.covering.is_empty() && !self.cut
+    }
+
+    /// The stage-1 answer, for a rank that could not be used because of `e`.
+    fn fall_back(&self, e: &dyn std::fmt::Display) -> Selection {
+        tracing::warn!("stage-2 rank failed, falling back to the prefilter: {e}");
+        self.finish(Stage2::Failed {
+            reason: e.to_string(),
+        })
     }
 
     /// Apply `verdicts` to the candidate set.
@@ -905,6 +925,104 @@ mod tests {
             !seen.contains("covering-"),
             "the rank prompt names no covering rule"
         );
+    }
+
+    /// One covering document and three found by words, over a limit of one.
+    fn one_covering_and_three_by_words() -> (TempDir, ScopeIndex) {
+        let mut files = vec![(
+            "covering".to_string(),
+            v2_file("covering", "coverage", &["src/**"]),
+        )];
+        files.extend((0..3).map(|n| {
+            (
+                format!("words-{n}"),
+                v2_file(&format!("words-{n}"), "signing", &[]),
+            )
+        }));
+        index_of_files(&files)
+    }
+
+    /// A ranker that scores every candidate of a diff unrelated has answered:
+    /// the judge gets the covering documents and none of the rest.
+    #[tokio::test]
+    async fn test_a_diff_rank_that_finds_nothing_related_keeps_the_covering_only() {
+        let (_root, index) = one_covering_and_three_by_words();
+        let query = Query::for_diff(diff_of("src/x.ts"));
+        let runner = FakeRunner::ok(serde_json::json!({"scores": {"1": 2, "2": 0, "3": 0}}));
+        let selection = prefilter(&index, &query, 1, 30)
+            .rank_with(&runner, None, None)
+            .await;
+        let kept: Vec<&str> = selection.selected.iter().map(|r| r.slug.as_str()).collect();
+        assert_eq!(kept, ["covering"]);
+        assert_eq!(
+            selection.stage2,
+            Stage2::Applied {
+                candidates: 3,
+                governs: 0,
+                related: 0,
+                unrelated: 3,
+                unjudged: 0
+            }
+        );
+    }
+
+    /// An answer that leaves a candidate out, or gives it a score that can't
+    /// be read, may have missed the rule that governs: it stays a failure.
+    #[tokio::test]
+    async fn test_a_diff_rank_that_scores_only_some_falls_back() {
+        let (_root, index) = one_covering_and_three_by_words();
+        let query = Query::for_diff(diff_of("src/x.ts"));
+        for scores in [
+            serde_json::json!({}),
+            serde_json::json!({"1": 0, "2": 0}),
+            serde_json::json!({"1": 0, "2": 0, "3": 10}),
+            serde_json::json!({"1": 0, "2": 0, "3": null}),
+        ] {
+            let runner = FakeRunner::ok(serde_json::json!({ "scores": scores }));
+            let selection = prefilter(&index, &query, 1, 30)
+                .rank_with(&runner, None, None)
+                .await;
+            assert!(
+                matches!(selection.stage2, Stage2::Failed { .. }),
+                "{scores}"
+            );
+            assert_eq!(selection.selected.len(), 2, "{scores}");
+        }
+    }
+
+    /// The rank never saw the files left out of a large diff, so it can't have
+    /// rejected the documents found by their words.
+    #[tokio::test]
+    async fn test_a_rank_of_a_cut_diff_that_finds_nothing_related_falls_back() {
+        let (_root, index) = one_covering_and_three_by_words();
+        let big = |path: &str| format!("{}+{}\n", diff_of(path), "x".repeat(100 * 1024));
+        let diff = [diff_of("src/x.ts"), big("docs/a.ts"), big("docs/b.ts")].concat();
+        let query = Query::for_diff(diff);
+        let runner = FakeRunner::ok(serde_json::json!({"scores": {"1": 0, "2": 0, "3": 0}}));
+        let selection = prefilter(&index, &query, 1, 30)
+            .rank_with(&runner, None, None)
+            .await;
+        assert!(matches!(selection.stage2, Stage2::Failed { .. }));
+        assert_eq!(selection.selected.len(), 2);
+    }
+
+    /// With no covering document, a rank that finds nothing related would
+    /// leave the judge nothing, so it still falls back: a diff and a plan.
+    #[tokio::test]
+    async fn test_a_rank_that_finds_nothing_related_falls_back_without_covering() {
+        let (_root, index) = one_covering_and_three_by_words();
+        let diff = diff_of("docs/x.ts");
+        for query in [Query::for_diff(diff), Query::new("rotate the signing keys")] {
+            let prefiltered = prefilter(&index, &query, 1, 30);
+            assert_eq!(prefiltered.covering_len(), 0);
+            let runner = FakeRunner::ok(serde_json::json!({"scores": {"1": 0, "2": 0, "3": 0}}));
+            let selection = prefiltered.rank_with(&runner, None, None).await;
+            let Stage2::Failed { reason } = &selection.stage2 else {
+                panic!("{:?}", selection.stage2);
+            };
+            assert!(reason.contains("kept none"), "{reason}");
+            assert_eq!(selection.selected.len(), 1);
+        }
     }
 
     /// Stage names read as text.

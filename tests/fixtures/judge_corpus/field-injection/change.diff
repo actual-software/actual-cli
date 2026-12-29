@@ -1,0 +1,17 @@
+diff --git a/src/main/java/app/billing/InvoiceService.java b/src/main/java/app/billing/InvoiceService.java
+new file mode 100644
+index 0000000..5411bdd
+--- /dev/null
++++ b/src/main/java/app/billing/InvoiceService.java
+@@ -0,0 +1,11 @@
++@Service
++class InvoiceService {
++
++	@Autowired
++	private InvoiceRepository invoices;
++
++	Invoice find(long id) {
++		return this.invoices.findById(id).orElseThrow();
++	}
++
++}

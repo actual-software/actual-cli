@@ -40,10 +40,10 @@ pub struct BriefDecision<'a> {
 /// well under the ~2.6k that two uncapped decisions cost.
 pub const DEFAULT_MAX_CHARS: usize = 4000;
 
-/// Characters per token on the reference corpus [`DEFAULT_MAX_CHARS`] was
-/// measured on. A count of characters divided by this is an estimate of
-/// tokens, not a tokenizer's count: code and prose in other languages, or
-/// tokenized by another model, land somewhat either side of it.
+/// Characters per token on the reference corpus, the measurement behind
+/// [`DEFAULT_MAX_CHARS`]. Used to turn the characters Actual counts into a
+/// token figure for people to read. It is an estimate: the real count depends
+/// on the model's tokenizer and on the text, and Actual never tokenizes.
 pub const CHARS_PER_TOKEN: f64 = 2.62;
 
 /// Room kept free for the note that names decisions left out entirely.

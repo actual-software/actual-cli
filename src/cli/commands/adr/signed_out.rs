@@ -6,9 +6,10 @@
 //!
 //! `restore`, `accept` and `reject` act on what only Actual AI keeps (its
 //! archive and its suggestions), so they need a sign-in. So does
-//! `unpublish`: every file these commands write under `docs/adr/` is
-//! accepted, a draft lives in Actual AI, and `update` leaves a file that
-//! isn't accepted as it is until `publish` accepts it.
+//! `unpublish`, which makes a decision a draft in Actual AI. `create
+//! --status draft`, or `create` in a coding agent's shell, writes a draft
+//! with no rule file, and `update` leaves a file that isn't accepted as it
+//! is until `publish` accepts it.
 
 use std::path::Path;
 
@@ -103,9 +104,8 @@ fn needs_sign_in(action: LifecycleAction) -> Result<(), ActualError> {
              deletion is committed."
         }
         LifecycleAction::Unpublish => {
-            "`unpublish` makes a decision a draft, and a draft lives in Actual AI, which \
-             needs `actual login`. Signed out, every decision file under docs/adr/ stays \
-             accepted; `actual adr delete <id>` removes one that shouldn't govern."
+            "`unpublish` makes a decision a draft in Actual AI, which needs `actual login`. \
+             Signed out, `actual adr delete <id>` removes a decision that shouldn't govern."
         }
         LifecycleAction::Accept => {
             "`accept` acts on a suggestion, and only Actual AI keeps suggestions. Sign in \

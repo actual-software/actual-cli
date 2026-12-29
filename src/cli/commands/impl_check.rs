@@ -25,7 +25,9 @@
 //! Those two are not pipes; treating them as empty stdin would skip the
 //! working-tree diff and report "nothing to check" on a dirty tree. An empty
 //! *pipe* is still "nothing to check," same as an empty `--diff-file` — see
-//! [`resolve_direct_diff`].
+//! [`resolve_direct_diff`]. A pipe is read until it closes, so stderr says
+//! when one stays silent, and when an empty one left a dirty tree unchecked
+//! — see [`read_stdin_diff`].
 //!
 //! **A turn's commits are part of the hook's diff.** Against `HEAD`, work the
 //! agent committed during the turn is already in `HEAD`, so a turn that
@@ -141,16 +143,28 @@ pub fn exec(args: &ImplCheckArgs) -> Result<(), ActualError> {
 // ── direct mode ──────────────────────────────────────────────────────────
 
 fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
+    // An earlier run's report must not stand for this one: a run that stops
+    // on an error leaves no report. Only a regular file that isn't the diff
+    // being checked is removed, so `/dev/stdout` or the input stay.
+    if let Some(path) = &args.report {
+        let is_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+        let is_diff = args.diff_file.as_ref().is_some_and(|diff| {
+            std::fs::canonicalize(diff).ok() == std::fs::canonicalize(path).ok()
+        });
+        if is_file && !is_diff {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     let root = repo_root(args.repo.as_ref());
     let mut diff = match resolve_direct_diff(args, &root) {
         Ok(diff) => diff,
         Err(e @ ActualError::ConfigError(_)) if !args.selection_only => {
-            return diff_unreadable(args.json, &e)
+            return diff_unreadable(args, &e)
         }
         Err(e) => return Err(e),
     };
     if diff.text.trim().is_empty() {
-        let write_res = print_nothing_to_check(args.json, &diff);
+        let write_res = print_nothing_to_check(args, &diff);
         // A change made only of left-out files is one nobody judged; an empty
         // one has nothing to judge, which fails only under `--strict`.
         // `--selection-only` never judges, so it keeps exit 0.
@@ -198,23 +212,27 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
     )?;
 
     let width = term_size::terminal_width();
-    let write_res = if args.json {
-        let report = ImplJson {
-            check: check_json(&outcome, ArtifactKind::Diff).locate(
-                &rules_dir,
-                &root,
-                Some(&diff_text),
-            ),
-            skipped_files: diff.left_out(),
-            left_out: diff.left_out_with_reasons(),
-            // Coverage says how much of the change the rules were judged
-            // against, so a run that judged nothing gives none.
-            coverage: matches!(outcome, Outcome::Verdicts { .. })
-                .then(|| diff.coverage(&diff_text)),
-        };
+    let report = (args.json || args.report.is_some()).then(|| ImplJson {
+        check: check_json(&outcome, ArtifactKind::Diff).locate(&rules_dir, &root, Some(&diff_text)),
+        skipped_files: diff.left_out(),
+        left_out: diff.left_out_with_reasons(),
+        // Coverage says how much of the change the rules were judged
+        // against, so a run that judged nothing gives none.
+        coverage: matches!(outcome, Outcome::Verdicts { .. }).then(|| diff.coverage(&diff_text)),
+    });
+    if let Some(report) = &report {
+        // The report reads a `Value`; `--json` prints the struct itself, so
+        // its keys keep their declared order.
+        write_report(
+            args,
+            &serde_json::to_value(report)
+                .expect("impl check report is serializable — this is a programmer error"),
+        );
+    }
+    let write_res = if let (true, Some(report)) = (args.json, &report) {
         super::write_stdout(format_args!(
             "{}\n",
-            serde_json::to_string_pretty(&report)
+            serde_json::to_string_pretty(report)
                 .expect("impl check report is serializable — this is a programmer error")
         ))
     } else {
@@ -300,9 +318,11 @@ fn exec_direct(args: &ImplCheckArgs) -> Result<(), ActualError> {
 /// A diff that couldn't be read is a check that couldn't run: `--json` says
 /// so as `not_checked`, a panel run shows the error, and both exit
 /// [`check_engine::NOT_CHECKED_EXIT`] rather than a conflict's 1.
-fn diff_unreadable(json: bool, error: &ActualError) -> Result<(), ActualError> {
-    let written = if json {
-        super::write_stdout(format_args!("{}\n", diff_unreadable_report(error)))
+fn diff_unreadable(args: &ImplCheckArgs, error: &ActualError) -> Result<(), ActualError> {
+    let report = diff_unreadable_report(error);
+    write_report(args, &report);
+    let written = if args.json {
+        super::write_stdout(format_args!("{report}\n"))
     } else {
         eprintln!(
             "{}",
@@ -359,9 +379,11 @@ fn not_checked_report(diff: &Diff) -> serde_json::Value {
 /// the module doc), just a clean, exit-0 report distinct from
 /// `Outcome::NothingApplies` (which means "rules exist, but none apply to
 /// this material" — a different fact than "there is no material at all").
-fn print_nothing_to_check(json: bool, diff: &Diff) -> Result<(), ActualError> {
-    if json {
-        return super::write_stdout(format_args!("{}\n", not_checked_report(diff)));
+fn print_nothing_to_check(args: &ImplCheckArgs, diff: &Diff) -> Result<(), ActualError> {
+    let report = not_checked_report(diff);
+    write_report(args, &report);
+    if args.json {
+        return super::write_stdout(format_args!("{report}\n"));
     }
     let width = term_size::terminal_width();
     let panel = crate::cli::ui::panel::Panel::titled("Implementation check").separator();
@@ -370,6 +392,20 @@ fn print_nothing_to_check(json: bool, diff: &Diff) -> Result<(), ActualError> {
         None => panel.line("Nothing to check: the diff is empty."),
     };
     super::write_stdout(format_args!("{}\n", panel.render(width)))
+}
+
+/// Write `--report`'s Markdown for `report`, the value `--json` prints, when
+/// the run asked for one. A report that can't be written is said on stderr
+/// and leaves the exit code the check's own: the check ran, and a job that
+/// publishes the file finds it missing.
+fn write_report(args: &ImplCheckArgs, report: &serde_json::Value) {
+    let Some(path) = &args.report else { return };
+    if let Err(error) = std::fs::write(path, super::check_report::markdown(report)) {
+        eprintln!(
+            "warning: couldn't write the report to {}: {error}",
+            path.display()
+        );
+    }
 }
 
 /// Direct mode's `--json`: the check, and beside it what the diff left out
@@ -404,7 +440,8 @@ struct ImplJson<'a> {
 /// `/dev/null`. A real pipe or redirected file is not a character device;
 /// those still count as the diff, including an empty one. A TTY is skipped
 /// so an interactive run does not block waiting for a keyboard that will
-/// never supply a diff.
+/// never supply a diff. A pipe left open and silent still blocks; see
+/// [`read_stdin_diff`] for what stderr says then.
 ///
 /// An empty result is "nothing to check," not an error — see the module doc
 /// for why, unlike `plan_check::resolve_direct_plan`'s treatment of an empty
@@ -414,13 +451,71 @@ fn resolve_direct_diff(args: &ImplCheckArgs, root: &Path) -> Result<Diff, Actual
         let file = std::fs::File::open(path).map_err(ActualError::IoError)?;
         read_diff(file, &path.display().to_string())?
     } else if let Some(base) = &args.base {
-        working_tree_diff_from(root, base)?
+        working_tree_diff_from(root, &branch_start(root, base)?)?
     } else if stdin_is_explicit_diff_source() {
-        read_diff(std::io::stdin(), "stdin")?
+        read_stdin_diff(root)?
     } else {
         working_tree_diff(root)?
     };
     Ok(diff.fit_parts(args.parts_allowed()))
+}
+
+/// How long stdin may stay silent before [`read_stdin_diff`] says it is
+/// waiting.
+const STDIN_WAIT_NOTE_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Read the diff from stdin, which is read until it closes. A pipe a script or
+/// agent leaves open and never writes to would otherwise look frozen, so
+/// after [`STDIN_WAIT_NOTE_AFTER`] with nothing yet, stderr says what it waits
+/// for. An empty pipe stays "nothing to check", but when the working tree
+/// has changes, stderr says they weren't checked.
+fn read_stdin_diff(root: &Path) -> Result<Diff, ActualError> {
+    use std::io::{BufRead, Write};
+    let (first_input, waiting) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            waiting.recv_timeout(STDIN_WAIT_NOTE_AFTER)
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Waiting for a diff on stdin. To check your uncommitted changes instead, run the same command with `< /dev/null` added."
+            );
+        }
+    });
+    let mut stdin = std::io::stdin().lock();
+    // Returns once the first bytes or the end arrive; `read_diff` reads them
+    // from the lock's buffer.
+    let first = stdin.fill_buf().map(|_| ()).map_err(ActualError::IoError);
+    drop(first_input);
+    first?;
+    let diff = read_diff(stdin, "stdin")?;
+    if diff.text.trim().is_empty() && working_tree_is_clean(root) == Some(false) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Nothing came in on stdin, so your uncommitted changes weren't checked. To check them, run the same command with `< /dev/null` added."
+        );
+    }
+    Ok(diff)
+}
+
+/// Whether `git status` lists no change and no untracked file, leaving out
+/// the rules folder as [`working_tree_diff`] does, so a clean tree has an
+/// empty diff too. `None` when `git status` fails.
+fn working_tree_is_clean(root: &Path) -> Option<bool> {
+    let not_rules = format!(":(exclude,literal){}", crate::rules::RULES_DIR_NAME);
+    git_command(root, None)
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--",
+            not_rules.as_str(),
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| output.stdout.is_empty())
 }
 
 /// True when stdin is a pipe or redirected file the caller supplied as the
@@ -1075,6 +1170,53 @@ fn head_is_unborn(root: &Path) -> Result<bool, ActualError> {
     )
 }
 
+/// The commit `--base <base>` diffs against: where `HEAD`'s history parted
+/// from `base`, as `git diff base...` finds it. A base branch that has moved on
+/// since would otherwise read as this branch undoing its newer commits. A
+/// commit `HEAD` already holds, such as `HEAD~3`, is its own start.
+///
+/// `base` has to name a commit, so a mistyped one is an error here rather than
+/// whatever git makes of it.
+fn branch_start(root: &Path, base: &str) -> Result<String, ActualError> {
+    let id = |args: &[&str]| -> Result<Option<String>, ActualError> {
+        let output = git_command(root, None)
+            .args(args)
+            .output()
+            .map_err(ActualError::IoError)?;
+        let id = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        Ok((output.status.success() && is_object_id(&id)).then_some(id))
+    };
+    let commit = format!("{base}^{{commit}}");
+    let Some(tip) = id(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        &commit,
+    ])?
+    else {
+        return Err(ActualError::ConfigError(format!(
+            "--base `{base}` is not a branch, tag or commit in {}",
+            root.display()
+        )));
+    };
+    // With no commit on this branch yet, there is no shared history to find.
+    if head_is_unborn(root)? {
+        return Ok(tip);
+    }
+    id(&["merge-base", &tip, "HEAD"])?.ok_or_else(|| {
+        ActualError::ConfigError(format!(
+            "--base `{base}` shares no commit with HEAD in {}. In a shallow clone, fetch more \
+             history first, such as with `git fetch --unshallow`",
+            root.display()
+        ))
+    })
+}
+
 /// The empty tree's id in the repository's object format (SHA-1 or SHA-256).
 fn empty_tree_id(root: &Path) -> Result<String, ActualError> {
     let output = git_command(root, None)
@@ -1223,8 +1365,13 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
         .is_some_and(|id| !id.is_empty());
     if host == HookHost::Codex && envelope.is_picker_answer() {
         if !from_subagent {
-            if let Some(reply) = codex_answer(args, &envelope) {
-                return emit(reply);
+            if let Some((reply, rules_dir)) = codex_answer(args, &envelope) {
+                return check_engine::emit_to_agent(
+                    reply,
+                    envelope.session_id.as_deref(),
+                    &rules_dir,
+                    ArtifactKind::Diff,
+                );
             }
         }
         return Ok(());
@@ -1236,12 +1383,29 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
         record_turn_start(args, &envelope);
         start_prompt_rank(args, host, &envelope);
         if host == HookHost::Codex {
-            if let Some(reply) = codex_turn_start_reply(args, &envelope) {
-                return emit(reply);
+            if let Some((reply, rules_dir)) = codex_turn_start_reply(args, &envelope) {
+                return check_engine::emit_to_agent(
+                    reply,
+                    envelope.session_id.as_deref(),
+                    &rules_dir,
+                    ArtifactKind::Diff,
+                );
             }
         }
         return Ok(());
     }
+    let root = repo_root(args.repo.as_ref());
+    let rules_dir = args
+        .rules_dir
+        .clone()
+        .unwrap_or_else(|| crate::rules::rules_dir(&root));
+    // The session a main agent's `Stop` records the turn's end in.
+    let turn_end_session = envelope
+        .session_id
+        .as_deref()
+        .filter(|id| !id.is_empty() && !from_subagent)
+        .filter(|_| envelope.hook_event_name.as_deref() == Some("Stop"));
+
     // A Codex Plan-mode turn makes no edits, and its `Stop` belongs to the
     // plan gate. An unknown mode still runs the check: skipping it would let
     // a rollout format change switch the implementation gate off.
@@ -1250,14 +1414,21 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
         HookHost::Claude => codex_rollout::TurnFacts::default(),
     };
     if facts.plan_mode == Some(true) {
+        // A Plan-mode turn edits nothing: a record from the turn just before
+        // still describes the agent's work, now as of this turn. An older
+        // one stays stale, since a turn in between may have had no `Stop`.
+        if let Some(id) = turn_end_session {
+            governance_session::update(id, &rules_dir, |session| {
+                let turn = session.turn;
+                if let Some(end) = session.turn_end.as_mut() {
+                    if end.turn + 1 == turn {
+                        end.turn = turn;
+                    }
+                }
+            });
+        }
         return Ok(());
     }
-
-    let root = repo_root(args.repo.as_ref());
-    let rules_dir = args
-        .rules_dir
-        .clone()
-        .unwrap_or_else(|| crate::rules::rules_dir(&root));
 
     // The revision loop keys on `(session_id, rules_dir)` for the file, then
     // on `ArtifactKind::Diff` for deny counts / rounds / clearances — a
@@ -1283,7 +1454,11 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
         TurnBase::Start(_) | TurnBase::Head => None,
     };
     let base = resolved.into_base();
-    let diff = match working_tree_diff_from(&root, base.as_deref().unwrap_or("HEAD")) {
+    let diff = working_tree_diff_from(&root, base.as_deref().unwrap_or("HEAD"));
+    if let Some(id) = turn_end_session {
+        record_turn_end(id, &rules_dir, &root, base.clone(), diff.as_ref().ok());
+    }
+    let diff = match diff {
         Ok(diff) => diff.fit_parts(args.parts_allowed()),
         Err(e) => {
             record_not_checked(session_id, &rules_dir, ArtifactKind::Diff);
@@ -1341,7 +1516,7 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
         &session,
         &text_digest,
     ) {
-        return emit(reply);
+        return check_engine::emit_to_agent(reply, session_id, &rules_dir, ArtifactKind::Diff);
     }
 
     #[cfg(feature = "telemetry")]
@@ -1385,12 +1560,12 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
     }
 
     // Each file's content when the turn started, to tell a line this turn
-    // wrote from one an earlier turn left; only a turn-based diff has it.
-    let turn_files = session
+    // wrote from one an earlier turn left or the user changed between
+    // turns; only a turn-based diff has it.
+    let turn_start = session
         .turn_start
-        .as_ref()
-        .filter(|start| base.as_deref() == Some(start.head.as_str()))
-        .map(|start| start.file_digests.clone());
+        .clone()
+        .filter(|start| base.as_deref() == Some(start.head.as_str()));
     finish_hook_checked(
         &HookRun {
             host,
@@ -1408,7 +1583,7 @@ fn exec_hook_checked(args: &ImplCheckArgs, host: HookHost, raw: &str) -> Result<
             ask: ask.as_ref(),
             note: note.as_deref(),
             diff: Some(&diff_text),
-            turn_files: turn_files.as_ref(),
+            turn_start: turn_start.as_ref(),
             commits_unchecked,
             codex_ask: args.codex_ask,
             picker: args.codex_picker && facts.picker == Some(true),
@@ -1435,20 +1610,23 @@ fn codex_facts(envelope: &HookEnvelope) -> codex_rollout::TurnFacts {
 /// The user's answer to a picker a gate asked the agent to show, from a
 /// Codex `PostToolUse` on `request_user_input` (see
 /// `check_engine::codex_answer_reply`).
-fn codex_answer(args: &ImplCheckArgs, envelope: &HookEnvelope) -> Option<String> {
+/// The rules directory comes back beside the reply, so the caller can count
+/// the reply under it once it is printed.
+fn codex_answer(args: &ImplCheckArgs, envelope: &HookEnvelope) -> Option<(String, PathBuf)> {
     let session_id = envelope.session_id.as_deref().filter(|id| !id.is_empty())?;
     let root = repo_root(args.repo.as_ref());
     let rules_dir = args
         .rules_dir
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
-    check_engine::codex_answer_reply(
+    let reply = check_engine::codex_answer_reply(
         session_id,
         envelope.tool_input.as_ref(),
         envelope.tool_response.as_ref(),
         &root,
         &rules_dir,
-    )
+    )?;
+    Some((reply, rules_dir))
 }
 
 /// What a Codex `UserPromptSubmit` answers once the turn start is recorded:
@@ -1456,14 +1634,24 @@ fn codex_answer(args: &ImplCheckArgs, envelope: &HookEnvelope) -> Option<String>
 /// turn on (see `check_engine::codex_prompt_reply`). Claude Code's turn start
 /// answers nothing: its plugin's mod handles overrides and asks the user
 /// itself.
-fn codex_turn_start_reply(args: &ImplCheckArgs, envelope: &HookEnvelope) -> Option<String> {
+/// The rules directory comes back beside the reply, as from [`codex_answer`].
+fn codex_turn_start_reply(
+    args: &ImplCheckArgs,
+    envelope: &HookEnvelope,
+) -> Option<(String, PathBuf)> {
     let session_id = envelope.session_id.as_deref().filter(|id| !id.is_empty())?;
     let root = repo_root(args.repo.as_ref());
     let rules_dir = args
         .rules_dir
         .clone()
         .unwrap_or_else(|| crate::rules::rules_dir(&root));
-    check_engine::codex_prompt_reply(session_id, envelope.prompt.as_deref(), &root, &rules_dir)
+    let reply = check_engine::codex_prompt_reply(
+        session_id,
+        envelope.prompt.as_deref(),
+        &root,
+        &rules_dir,
+    )?;
+    Some((reply, rules_dir))
 }
 
 /// A `UserPromptSubmit` envelope: record `HEAD` as the commit this turn
@@ -1488,12 +1676,16 @@ fn record_turn_start(args: &ImplCheckArgs, envelope: &HookEnvelope) {
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
+    let checkout = checkout_root(&root);
+    let last = governance_session::load(session_id, &rules_dir);
     let turn_start = head.map(|head| {
-        let (diff_digest, file_digests) = turn_start_digests(&root, &head);
+        let (diff_digest, file_digests, lines) = turn_start_digests(&root, &head);
+        let outside = outside_edits(&checkout, &last, &head, &file_digests, &lines);
         TurnStart {
-            root: checkout_root(&root),
+            root: checkout.clone(),
             diff_digest,
             file_digests,
+            outside,
             started: Some(started),
             head,
         }
@@ -1506,6 +1698,143 @@ fn record_turn_start(args: &ImplCheckArgs, envelope: &HookEnvelope) {
         session.turn_plan = None;
     });
     super::adr_report::discard_diff(session_id);
+}
+
+/// Record the diff a main agent's `Stop` judges, taken against `base`, for
+/// the next turn start to tell which added lines appeared outside the
+/// agent's work in between (see [`outside_edits`]). A diff that couldn't be
+/// read clears the record. Every `Stop` of the turn overwrites it, whatever
+/// its check finds, so the last one wins.
+fn record_turn_end(
+    session_id: &str,
+    rules_dir: &Path,
+    root: &Path,
+    base: Option<String>,
+    diff: Option<&Diff>,
+) {
+    let checkout = checkout_root(root);
+    let head = head_or_empty(root);
+    let end = base.or_else(|| head.clone()).zip(diff).map(|(base, diff)| {
+        let mut file_digests = file_digests(&diff.text);
+        let (lines, too_many) = line_keys(&diff.text);
+        for path in too_many
+            .iter()
+            .chain(&diff.too_large_files)
+            .chain(&diff.not_utf8)
+        {
+            file_digests.insert(path.clone(), String::new());
+        }
+        governance_session::TurnEnd {
+            root: checkout,
+            base,
+            head: head.unwrap_or_default(),
+            turn: 0,
+            file_digests,
+            lines,
+        }
+    });
+    governance_session::update(session_id, rules_dir, |session| {
+        session.turn_end = end.map(|end| governance_session::TurnEnd {
+            turn: session.turn,
+            ..end
+        });
+    });
+}
+
+/// `HEAD`, or the empty tree in a repository with no commit yet.
+fn head_or_empty(root: &Path) -> Option<String> {
+    head_commit(root).or_else(|| empty_repository_base(root))
+}
+
+/// Each changed file's added lines in `diff`, by [`governance_session::line_key`],
+/// and the files left out for adding more than
+/// [`governance_session::MAX_LINE_KEYS`].
+fn line_keys(diff: &str) -> (FileLines, Vec<String>) {
+    let mut keys = FileLines::new();
+    let mut too_many = Vec::new();
+    for (file, changed) in super::adr_report::changed_lines(diff) {
+        if changed.lines.len() > governance_session::MAX_LINE_KEYS {
+            too_many.push(file);
+        } else {
+            let lines = changed.lines.values();
+            keys.insert(
+                file,
+                lines
+                    .map(|(_, text)| governance_session::line_key(text))
+                    .collect(),
+            );
+        }
+    }
+    (keys, too_many)
+}
+
+/// The added lines, by file and key, that appeared outside the agent's
+/// work, for a turn starting with `now` (each changed file's digest against
+/// `head`) and `lines` (its added lines), from the session as the last turn
+/// left it (`last`):
+///
+/// - [`OutsideEdit::SinceLastTurn`]: an added line the last turn's last
+///   `Stop` didn't see in any file. Only a record from that turn, in this
+///   checkout, with `HEAD` where it left it, says so; a turn whose `Stop`
+///   never ran tells nothing, and nor does a file that diff left out.
+/// - [`OutsideEdit::Earlier`]: a line the last turn started with outside,
+///   still there, in a file that turn didn't change.
+fn outside_edits(
+    checkout: &Path,
+    last: &GovernanceSession,
+    head: &str,
+    now: &FileDigests,
+    lines: &FileLines,
+) -> BTreeMap<String, BTreeMap<String, governance_session::OutsideEdit>> {
+    use governance_session::OutsideEdit;
+    let end = last
+        .turn_end
+        .as_ref()
+        .filter(|end| end.root == checkout && end.turn == last.turn);
+    let start = last
+        .turn_start
+        .as_ref()
+        .filter(|start| start.root == checkout);
+    // The last `Stop` saw a line in any file: one the user only moved or
+    // renamed is still the agent's.
+    let seen: std::collections::BTreeSet<&String> = end
+        .iter()
+        .flat_map(|end| end.lines.values().flatten())
+        .collect();
+    let mut outside = BTreeMap::new();
+    for (file, keys) in lines.iter().filter(|(file, _)| now.contains_key(*file)) {
+        let mut marked = BTreeMap::new();
+        if let Some(start) = start {
+            // Whether the last turn left the file as it started: its `Stop`
+            // judged the same part, or, with no `Stop`, it is the same now
+            // against the same commit.
+            let kept = match end {
+                Some(end) if end.base == start.head => {
+                    end.file_digests.get(file) == start.file_digests.get(file)
+                }
+                Some(_) => false,
+                None => head == start.head && now.get(file) == start.file_digests.get(file),
+            };
+            if kept {
+                for key in start.outside.get(file).into_iter().flat_map(BTreeMap::keys) {
+                    if keys.contains(key) {
+                        marked.insert(key.clone(), OutsideEdit::Earlier);
+                    }
+                }
+            }
+        }
+        if end.is_some_and(|end| {
+            end.head == head && end.file_digests.get(file).map(String::as_str) != Some("")
+        }) {
+            for key in keys.iter().filter(|key| !seen.contains(key)) {
+                marked.insert(key.clone(), OutsideEdit::SinceLastTurn);
+            }
+        }
+        if !marked.is_empty() {
+            outside.insert(file.clone(), marked);
+        }
+    }
+    outside
 }
 
 /// The empty tree's id when no branch, tag or worktree in the repository has
@@ -1551,31 +1880,34 @@ fn start_prompt_rank(args: &ImplCheckArgs, host: HookHost, envelope: &HookEnvelo
     );
 }
 
+/// Each changed file's digest of its part of a diff, by path.
+type FileDigests = BTreeMap<String, String>;
+
+/// Each changed file's added lines, by path (see [`line_keys`]).
+type FileLines = BTreeMap<String, std::collections::BTreeSet<String>>;
+
 /// The digest of the working-tree diff against `head`, which is `HEAD` (see
-/// [`Diff::digest`]), and of each changed file's part of it (see [`file_digests`]). A tree `git
+/// [`Diff::digest`]), of each changed file's part of it (see [`file_digests`]),
+/// and each changed file's added lines (see [`line_keys`]). A tree `git
 /// status` reports clean has an empty diff, so the digest skips the
 /// throwaway-index diff, which rehashes every tracked file.
-fn turn_start_digests(root: &Path, head: &str) -> (Option<String>, BTreeMap<String, String>) {
-    let clean = git_command(root, None)
-        .args([
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-        ])
-        .output()
-        .is_ok_and(|output| output.status.success() && output.stdout.is_empty());
-    if clean {
+fn turn_start_digests(root: &Path, head: &str) -> (Option<String>, FileDigests, FileLines) {
+    if working_tree_is_clean(root) == Some(true) {
         let diff = String::new();
         return (
             Some(governance_session::content_digest(&diff)),
             file_digests(&diff),
+            BTreeMap::new(),
         );
     }
     working_tree_diff_from(root, head)
         .ok()
         .map_or_else(Default::default, |diff| {
-            (Some(diff.digest()), file_digests(&diff.text))
+            (
+                Some(diff.digest()),
+                file_digests(&diff.text),
+                line_keys(&diff.text).0,
+            )
         })
 }
 
@@ -2019,6 +2351,7 @@ mod tests {
             runner: None,
             model: None,
             json: false,
+            report: None,
             strict: false,
             rebuild: false,
             max_rounds: DEFAULT_MAX_ROUNDS,
@@ -2646,7 +2979,7 @@ mod tests {
         let repo = git_repo_with_baseline();
         std::fs::write(repo.path().join("latin1.txt"), b"caf\xe9\n").unwrap();
         std::fs::write(repo.path().join("service.rs"), "fn handler() { 1 }\n").unwrap();
-        let (digest, files) = turn_start_digests(repo.path(), "HEAD");
+        let (digest, files, _) = turn_start_digests(repo.path(), "HEAD");
         assert!(digest.is_some());
         assert_eq!(files.keys().collect::<Vec<_>>(), vec!["service.rs"]);
     }
@@ -3027,10 +3360,10 @@ mod tests {
     fn test_turn_start_digest_changes_when_a_submodule_moves() {
         let repo = git_repo_with_baseline();
         let inner = repository_with_a_commit(repo.path(), "vendor/lib");
-        let (before, _) = turn_start_digests(repo.path(), "HEAD");
+        let (before, _, _) = turn_start_digests(repo.path(), "HEAD");
         std::fs::write(inner.join("lib.rs"), "fn nested() { 2 }\n").unwrap();
         run_git(&inner, &["commit", "-q", "-am", "move"]);
-        let (after, _) = turn_start_digests(repo.path(), "HEAD");
+        let (after, _, _) = turn_start_digests(repo.path(), "HEAD");
         assert!(before.is_some() && after.is_some());
         assert_ne!(before, after);
     }
@@ -3279,6 +3612,66 @@ mod tests {
         let diff = working_tree_diff_from(repo.path(), &base).unwrap().text;
         assert!(diff.contains("+++ b/service.rs"), "{diff}");
         assert!(!diff.contains(".actual/rules"), "{diff}");
+    }
+
+    /// The base branch's newer commits aren't this branch's doing, so
+    /// `--base` leaves them out, and a commit in this branch's own history is
+    /// still diffed against as it is.
+    #[test]
+    fn test_base_leaves_out_what_the_base_branch_gained_since() {
+        let repo = git_repo_with_baseline();
+        let path = repo.path();
+        run_git(path, &["branch", "-M", "trunk"]);
+        run_git(path, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(path.join("mine.rs"), "fn mine() {}\n").unwrap();
+        run_git(path, &["add", "."]);
+        run_git(path, &["commit", "-q", "-m", "mine"]);
+        run_git(path, &["checkout", "-q", "trunk"]);
+        std::fs::write(path.join("theirs.rs"), "fn theirs() {}\n").unwrap();
+        run_git(path, &["add", "."]);
+        run_git(path, &["commit", "-q", "-m", "theirs"]);
+        run_git(path, &["checkout", "-q", "feature"]);
+        std::fs::write(path.join("unsaved.rs"), "fn unsaved() {}\n").unwrap();
+
+        for (base, mine) in [("trunk", true), ("HEAD~1", true), ("HEAD", false)] {
+            let args = ImplCheckArgs {
+                base: Some(base.to_string()),
+                ..base_args()
+            };
+            let diff = resolve_direct_diff(&args, path).unwrap().text;
+            assert_eq!(diff.contains("+fn mine() {}"), mine, "{base}: {diff}");
+            assert!(diff.contains("+fn unsaved() {}"), "{base}: {diff}");
+            assert!(!diff.contains("theirs"), "{base}: {diff}");
+        }
+    }
+
+    /// A base that names no commit, or shares no history with this branch, is
+    /// an error and never an empty diff.
+    #[test]
+    fn test_base_must_name_a_commit_this_branch_shares_history_with() {
+        let repo = git_repo_with_baseline();
+        let path = repo.path();
+        let blob = git_stdout(path, &["rev-parse", "HEAD:service.rs"]);
+        let error = |base: &str| {
+            let args = ImplCheckArgs {
+                base: Some(base.to_string()),
+                ..base_args()
+            };
+            resolve_direct_diff(&args, path)
+                .map(|diff| diff.text)
+                .unwrap_err()
+                .to_string()
+        };
+        for base in ["--cached", "", "no-such-branch", blob.trim()] {
+            let error = error(base);
+            assert!(error.contains("is not a branch, tag or commit"), "{error}");
+        }
+
+        let branch = git_stdout(path, &["symbolic-ref", "--short", "HEAD"]);
+        run_git(path, &["checkout", "-q", "--orphan", "island"]);
+        run_git(path, &["commit", "-q", "-m", "island"]);
+        let error = error(branch.trim());
+        assert!(error.contains("shares no commit with HEAD"), "{error}");
     }
 
     #[test]
@@ -5353,6 +5746,7 @@ mod tests {
         };
         let recorded = |head: String| {
             Some(TurnStart {
+                outside: Default::default(),
                 root: checkout_root(repo.path()),
                 head,
                 diff_digest: Some(governance_session::content_digest("")),
@@ -5420,6 +5814,7 @@ mod tests {
         let rules = crate::rules::rules_dir(unborn.path());
         let mut stale = GovernanceSession::default();
         stale.turn_start = Some(TurnStart {
+            outside: Default::default(),
             root: checkout_root(unborn.path()),
             head: "a".repeat(40),
             diff_digest: None,
@@ -5476,6 +5871,7 @@ mod tests {
             run_git(repo.path(), &["init", "-q", "-b", "main"]);
             let mut session = GovernanceSession::default();
             session.turn_start = Some(TurnStart {
+                outside: Default::default(),
                 root: checkout_root(repo.path()),
                 head: empty_tree_id(repo.path()).unwrap(),
                 diff_digest: None,
@@ -5538,6 +5934,7 @@ mod tests {
         let turn = |repo: &StdPath| {
             let mut session = GovernanceSession::default();
             session.turn_start = Some(TurnStart {
+                outside: Default::default(),
                 root: checkout_root(repo),
                 head: head_of(repo),
                 diff_digest: None,
@@ -5611,6 +6008,7 @@ mod tests {
         assert_eq!(turn_base(&session, &root), None, "nothing recorded");
 
         session.turn_start = Some(TurnStart {
+            outside: Default::default(),
             root: canonical.clone(),
             head: start.clone(),
             diff_digest: None,
@@ -5650,6 +6048,7 @@ mod tests {
         );
 
         session.turn_start = Some(TurnStart {
+            outside: Default::default(),
             root: canonical.clone(),
             head: head_of(repo.path()),
             diff_digest: None,
@@ -5664,6 +6063,7 @@ mod tests {
         );
 
         session.turn_start = Some(TurnStart {
+            outside: Default::default(),
             root: canonical,
             head: "--output=/tmp/injected".to_string(),
             diff_digest: None,
@@ -5691,6 +6091,7 @@ mod tests {
             let start = head_of(repo.path());
             let mut session = GovernanceSession::default();
             session.turn_start = Some(TurnStart {
+                outside: Default::default(),
                 root: checkout_root(repo.path()),
                 head: start.clone(),
                 diff_digest: None,
@@ -5826,6 +6227,7 @@ mod tests {
         let session_at = |repo: &StdPath, started| {
             let mut session = GovernanceSession::default();
             session.turn_start = Some(TurnStart {
+                outside: Default::default(),
                 root: checkout_root(repo),
                 head: head_of(repo),
                 diff_digest: None,
@@ -5934,6 +6336,7 @@ mod tests {
             let start = head_of(repo.path());
             let mut session = GovernanceSession::default();
             session.turn_start = Some(TurnStart {
+                outside: Default::default(),
                 root: checkout_root(repo.path()),
                 head: start.clone(),
                 diff_digest: None,
@@ -6530,6 +6933,324 @@ mod tests {
         assert_eq!(session.diff.rounds, 0);
     }
 
+    // ── a file changed outside the agent between turns (#1224) ─────────
+
+    /// A repo with the token-signing rules, run one turn at a time in `host`.
+    #[cfg(all(unix, feature = "telemetry"))]
+    struct Turns {
+        repo: TempDir,
+        bin: TempDir,
+        host: HookHost,
+    }
+
+    #[cfg(all(unix, feature = "telemetry"))]
+    impl Turns {
+        fn new(host: HookHost) -> Self {
+            let repo = git_repo_with_baseline();
+            let rules = repo.path().join(".actual/rules");
+            std::fs::create_dir_all(&rules).unwrap();
+            std::fs::write(rules.join("cross-cutting-token-signing-1c57.md"), OAUTH_DOC).unwrap();
+            Self {
+                repo,
+                bin: tempdir().unwrap(),
+                host,
+            }
+        }
+
+        /// One turn: the prompt, the agent writing `files`, then the `Stop`
+        /// of a turn in Codex's `mode`, with the judge finding R-A-002
+        /// `verdict` on `log(key);`. What the `Stop` printed, and how its
+        /// round was recorded.
+        fn turn(
+            &self,
+            files: &[(&str, &str)],
+            verdict: &str,
+            mode: &str,
+        ) -> (String, Option<governance_session::CheckOutcome>) {
+            let root = self.repo.path();
+            let response = check_output(serde_json::json!([
+                {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-001", "verdict": "conforming", "span": "", "reason": "uses RS256"},
+                {"doc_slug": "cross-cutting-token-signing-1c57", "rule_id": "R-A-002", "verdict": verdict, "span": "log(key);", "reason": "logs the key"},
+            ]));
+            let _binary = EnvGuard::set(
+                "CLAUDE_BINARY",
+                fake_claude(self.bin.path(), &response).to_str().unwrap(),
+            );
+            let mut args = base_args();
+            args.repo = Some(root.to_path_buf());
+            args.runner = Some(crate::cli::args::RunnerChoice::ClaudeCli);
+            args.max_rounds = 10;
+            let prompt = serde_json::json!({"session_id": "sess-codex-impl", "hook_event_name": "UserPromptSubmit", "prompt": "go"});
+            exec_hook_with(&args, self.host, &prompt.to_string());
+            for (file, text) in files {
+                std::fs::write(root.join(file), text).unwrap();
+            }
+            super::super::check_engine::tests::take_emitted();
+            exec_hook_with(&args, self.host, &codex_stop(root, mode));
+            let out = super::super::check_engine::tests::take_emitted().join("\n");
+            let outcome = governance_session::load("sess-codex-impl", &root.join(".actual/rules"))
+                .last_check
+                .map(|check| check.outcome);
+            (out, outcome)
+        }
+
+        /// A turn the user interrupts: the prompt, the agent writing
+        /// `files`, and no `Stop`.
+        fn interrupted(&self, files: &[(&str, &str)]) {
+            let root = self.repo.path();
+            let mut args = base_args();
+            args.repo = Some(root.to_path_buf());
+            let prompt = serde_json::json!({"session_id": "sess-codex-impl", "hook_event_name": "UserPromptSubmit", "prompt": "go"});
+            exec_hook_with(&args, self.host, &prompt.to_string());
+            for (file, text) in files {
+                std::fs::write(root.join(file), text).unwrap();
+            }
+        }
+    }
+
+    /// The agent's own line still reads as an earlier turn's after the user
+    /// renames its file, after the user un-commits it, and (Codex) after an
+    /// interrupted turn followed by a Plan-mode turn.
+    #[cfg(all(unix, feature = "telemetry"))]
+    #[test]
+    fn test_agent_lines_moved_or_uncommitted_are_not_outside_the_agent() {
+        use governance_session::CheckOutcome::StillBlocked;
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let logged = "fn sign() { sign_with_rs256(); log(key); }\n";
+        let earlier = |out: &str, outcome| {
+            assert!(out.contains("from an earlier turn, still breaks"), "{out}");
+            assert!(!out.contains("changed outside the agent"), "{out}");
+            assert_eq!(outcome, Some(StillBlocked));
+        };
+
+        // Renamed by hand between turns.
+        let turns = Turns::new(HookHost::Claude);
+        let root = turns.repo.path();
+        turns.turn(&[("keys.rs", logged)], "conflicting", "default");
+        std::fs::rename(root.join("keys.rs"), root.join("signing.rs")).unwrap();
+        let (out, outcome) = turns.turn(&[("README.md", "# app\n")], "conflicting", "default");
+        earlier(&out, outcome);
+
+        // Committed, then un-committed by hand between turns.
+        let turns = Turns::new(HookHost::Claude);
+        let root = turns.repo.path();
+        turns.turn(&[("oauth.rs", logged)], "conflicting", "default");
+        run_git(root, &["add", "oauth.rs"]);
+        run_git(root, &["commit", "-q", "-m", "oauth"]);
+        turns.turn(&[("c.rs", "fn c() {}\n")], "conflicting", "default");
+        run_git(root, &["reset", "-q", "--soft", "HEAD~1"]);
+        let (out, outcome) = turns.turn(&[("README.md", "# app\n")], "conflicting", "default");
+        earlier(&out, outcome);
+
+        // Codex: the agent writes the line in a turn the user interrupts,
+        // then a Plan-mode turn runs.
+        let turns = Turns::new(HookHost::Codex);
+        turns.turn(&[("c.rs", "fn c() {}\n")], "conforming", "default");
+        turns.interrupted(&[("oauth.rs", logged)]);
+        turns.turn(&[], "conflicting", "plan");
+        let (out, outcome) = turns.turn(&[("README.md", "# app\n")], "conflicting", "default");
+        earlier(&out, outcome);
+    }
+
+    /// A line the user wrote by hand between turns breaks a rule. The check
+    /// says the file changed outside the agent, not that an earlier turn left
+    /// it, and counts a plain block. A turn in between that checks nothing
+    /// (Codex: a Plan-mode turn) doesn't lose the edit. With `later_turns`:
+    /// the mark holds while nobody touches the file, also across a commit of
+    /// other files; once a turn changes it, it is that turn's, and then an
+    /// earlier turn's.
+    #[cfg(all(unix, feature = "telemetry"))]
+    fn hand_edit_between_turns_is_not_an_earlier_turns(
+        host: HookHost,
+        quiet_turn_mode: &str,
+        later_turns: bool,
+    ) {
+        use governance_session::CheckOutcome::{Blocked, Passed, StillBlocked};
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let turns = Turns::new(host);
+        let signed = "fn sign() { sign_with_rs256(); }\n";
+        let logged = "fn sign() { sign_with_rs256(); log(key); }\n";
+
+        assert_eq!(
+            turns
+                .turn(&[("oauth.rs", signed)], "conforming", "default")
+                .1,
+            Some(Passed)
+        );
+        turns.turn(&[], "conforming", quiet_turn_mode);
+        std::fs::write(turns.repo.path().join("oauth.rs"), logged).unwrap();
+
+        let (out, outcome) = turns.turn(&[("README.md", "# app\n")], "conflicting", "default");
+        assert!(
+            out.contains("oauth.rs, changed outside the agent since the last turn, breaks an architecture decision"),
+            "{out}"
+        );
+        assert!(!out.contains("earlier turn"), "{out}");
+        assert_eq!(outcome, Some(Blocked));
+        if !later_turns {
+            return;
+        }
+
+        // The agent commits its other work; nobody's touched oauth.rs.
+        run_git(turns.repo.path(), &["add", "README.md"]);
+        run_git(turns.repo.path(), &["commit", "-q", "-m", "readme"]);
+        for file in ["c.rs", "d.rs"] {
+            let (out, outcome) = turns.turn(&[(file, "fn c() {}\n")], "conflicting", "default");
+            assert!(
+                out.contains(
+                    "oauth.rs, changed outside the agent, still breaks an architecture decision"
+                ),
+                "{file}: {out}"
+            );
+            assert_eq!(outcome, Some(Blocked));
+        }
+
+        // This turn changes the file: it's this turn's change.
+        let (out, outcome) = turns.turn(
+            &[(
+                "oauth.rs",
+                "fn sign() { sign_with_rs256(); log(key); x(); }\n",
+            )],
+            "conflicting",
+            "default",
+        );
+        assert!(
+            out.contains("The changes in this working tree break"),
+            "{out}"
+        );
+        assert!(!out.contains("changed outside the agent"), "{out}");
+        assert_eq!(outcome, Some(Blocked));
+        let (out, outcome) = turns.turn(&[("e.rs", "fn e() {}\n")], "conflicting", "default");
+        assert!(
+            out.contains("oauth.rs, from an earlier turn, still breaks"),
+            "{out}"
+        );
+        assert_eq!(outcome, Some(StillBlocked));
+    }
+
+    #[cfg(all(unix, feature = "telemetry"))]
+    #[test]
+    fn test_claude_hand_edit_between_turns_is_not_an_earlier_turns() {
+        hand_edit_between_turns_is_not_an_earlier_turns(HookHost::Claude, "default", true);
+    }
+
+    #[cfg(all(unix, feature = "telemetry"))]
+    #[test]
+    fn test_codex_hand_edit_between_turns_is_not_an_earlier_turns() {
+        hand_edit_between_turns_is_not_an_earlier_turns(HookHost::Codex, "plan", false);
+    }
+
+    /// The agent's own conflict, left by an earlier turn, still reads as
+    /// that turn's, also after the user commits other work between turns.
+    #[cfg(all(unix, feature = "telemetry"))]
+    #[test]
+    fn test_an_earlier_turns_conflict_is_not_outside_the_agent() {
+        use governance_session::CheckOutcome::{Blocked, StillBlocked};
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let turns = Turns::new(HookHost::Claude);
+        let logged = "fn sign() { sign_with_rs256(); log(key); }\n";
+
+        let (_, outcome) = turns.turn(
+            &[("oauth.rs", logged), ("service.rs", "fn handler() { 1 }\n")],
+            "conflicting",
+            "default",
+        );
+        assert_eq!(outcome, Some(Blocked));
+        run_git(
+            turns.repo.path(),
+            &["commit", "-q", "-m", "handler", "service.rs"],
+        );
+
+        let (out, outcome) = turns.turn(&[("README.md", "# app\n")], "conflicting", "default");
+        assert!(
+            out.contains("oauth.rs, from an earlier turn, still breaks an architecture decision"),
+            "{out}"
+        );
+        assert_eq!(outcome, Some(StillBlocked));
+
+        // The user adds a line of their own to that file: the agent's line
+        // is still the agent's.
+        let tidied = format!("// tidy\n{logged}");
+        std::fs::write(turns.repo.path().join("oauth.rs"), tidied).unwrap();
+        let (out, outcome) = turns.turn(&[("c.rs", "fn c() {}\n")], "conflicting", "default");
+        assert!(
+            out.contains("oauth.rs, from an earlier turn, still breaks an architecture decision"),
+            "{out}"
+        );
+        assert!(!out.contains("changed outside the agent"), "{out}");
+        assert_eq!(outcome, Some(StillBlocked));
+    }
+
+    /// A file the end-of-turn diff left out (here, not UTF-8) or kept no line
+    /// keys for (too many added lines) has unknown content then, so a change
+    /// to it later is never taken for the user's.
+    #[test]
+    fn test_a_file_left_out_at_the_turn_end_is_never_outside() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let repo = git_repo_with_baseline();
+        let rules = crate::rules::rules_dir(repo.path());
+        let event = |name: &str| {
+            serde_json::json!({"session_id": "sess-left-out", "hook_event_name": name}).to_string()
+        };
+        let mut args = base_args();
+        args.repo = Some(repo.path().to_path_buf());
+        exec_hook_with(
+            &turn_start_args(repo.path()),
+            HookHost::Claude,
+            &event("UserPromptSubmit"),
+        );
+        std::fs::write(repo.path().join("blob.rs"), b"fn b() {}\n\xff\xfe\n").unwrap();
+        let generated: String = (0..=governance_session::MAX_LINE_KEYS)
+            .map(|i| format!("const C{i}: u32 = {i};\n"))
+            .collect();
+        std::fs::write(repo.path().join("gen.rs"), &generated).unwrap();
+        exec_hook_with(&args, HookHost::Claude, &event("Stop"));
+        let end = governance_session::load("sess-left-out", &rules).turn_end;
+        assert_eq!(
+            end.map(|end| (end.file_digests, end.lines)),
+            Some((
+                BTreeMap::from([
+                    ("blob.rs".to_string(), String::new()),
+                    ("gen.rs".to_string(), String::new())
+                ]),
+                BTreeMap::new()
+            ))
+        );
+
+        std::fs::write(repo.path().join("blob.rs"), "fn b() { changed() }\n").unwrap();
+        std::fs::write(
+            repo.path().join("service.rs"),
+            "fn handler() { by_hand() }\n",
+        )
+        .unwrap();
+        exec_hook_with(
+            &turn_start_args(repo.path()),
+            HookHost::Claude,
+            &event("UserPromptSubmit"),
+        );
+        let start = governance_session::load("sess-left-out", &rules)
+            .turn_start
+            .unwrap();
+        assert_eq!(
+            start.outside,
+            BTreeMap::from([(
+                "service.rs".to_string(),
+                BTreeMap::from([(
+                    governance_session::line_key("fn handler() { by_hand() }"),
+                    governance_session::OutsideEdit::SinceLastTurn
+                )])
+            )])
+        );
+    }
+
     // ── the ADR question (agent-reported ADR use) ──────────────────────
 
     /// A repo whose one rule file has a v2 header and is briefed in
@@ -6934,6 +7655,61 @@ mod tests {
         let mut args = base_args();
         args.repo = Some(repo.path().to_path_buf());
         exec_hook_with(&args, HookHost::Codex, &codex_stop(repo.path(), "default"));
+    }
+
+    /// A Codex turn start that hands the agent the conflicts the last turn
+    /// stopped on puts them in its context, so they count toward the session's
+    /// record, under the diff gate that printed them.
+    #[test]
+    fn test_codex_a_turn_start_reply_counts_toward_context_as_impl_check() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempdir().unwrap();
+        let _guards = isolated_config(&home);
+        let _codex: Vec<EnvGuard> = ["CODEX_THREAD_ID", "CODEX_SESSION_ID"]
+            .into_iter()
+            .map(EnvGuard::remove)
+            .collect();
+        let repo = git_repo_with_baseline();
+        let rules = crate::rules::rules_dir(repo.path());
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(
+            rules.join("doc.md"),
+            "# Sign With Asymmetric Keys: Token Signing\n\nThese rules are ALWAYS ACTIVE for OAuth token signing in `services/auth/oauth/`.\n\n### Rules\n\n- **R-A-001** MUST: sign with RS256.\n",
+        )
+        .unwrap();
+        let mut args = turn_start_args(repo.path());
+        args.claude_hook = false;
+        args.codex_hook = true;
+        governance_session::update("sess-ctx", &rules, |s| {
+            s.diff
+                .record_denial(&governance_session::key("doc", "R-A-001"));
+            s.diff.pending = Some(governance_session::Pending::new(
+                "CONFLICT R-A-001".to_string(),
+            ));
+        });
+        let prompt = serde_json::json!({
+            "session_id": "sess-ctx",
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "keep going",
+        })
+        .to_string();
+
+        check_engine::tests::EMITTED.with(|cell| cell.borrow_mut().clear());
+        exec_hook_with(&args, HookHost::Codex, &prompt);
+        let emitted = check_engine::tests::EMITTED.with(|cell| cell.take());
+
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        let chars = check_engine::agent_chars(&emitted[0]);
+        assert!(chars > 0, "{}", emitted[0]);
+        let recorded = crate::cli::commands::brief_ledger::load(
+            &crate::cli::commands::brief_ledger::ledger_dir().unwrap(),
+            &crate::cli::commands::brief_ledger::LedgerKey {
+                session_id: "sess-ctx",
+                rules_dir: &crate::cli::commands::rules_brief::resolve(&rules),
+            },
+        );
+        assert_eq!(recorded.context_chars.impl_check, chars);
+        assert_eq!(recorded.context_chars.plan_check, 0);
     }
 
     /// A Codex subagent's prompt arrives under the root session's id with its

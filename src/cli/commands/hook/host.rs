@@ -46,6 +46,9 @@ pub(super) fn reply(
         return brief(ctx, raw, &envelope, read);
     }
     let reply = match kind {
+        #[cfg(feature = "telemetry")]
+        HookKind::SessionStart => return session_start_with_notice(ctx, raw, &envelope),
+        #[cfg(not(feature = "telemetry"))]
         HookKind::SessionStart => session_start(ctx, raw, &envelope),
         HookKind::TurnStart => turn_start(ctx, raw),
         HookKind::BeforeTool => match tool {
@@ -95,7 +98,7 @@ fn hook_flag(ctx: &Ctx) -> String {
 /// The repository root and its rules folder, or `None` when it has no rules:
 /// then every hook but the brief is silent, so the plugin never touches a
 /// repository that doesn't use Actual.
-fn governed(ctx: &Ctx) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+pub(super) fn governed(ctx: &Ctx) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let root = ctx.repo_root();
     let dir = ctx.rules_dir(&root);
     (rule_files(&dir) > 0).then_some((root, dir))
@@ -179,6 +182,33 @@ fn context_reply(event: &str, context: &str) -> String {
 }
 
 // ── Session start ────────────────────────────────────────────────────────
+
+/// The session start's reply with the CLI's telemetry notice shown to the
+/// person as its `systemMessage`, after anything it already shows, on a
+/// session someone watches: on `startup`, for the plugin (not the neutral
+/// form), and outside print mode. The notice is recorded once the reply is
+/// written, so one that never arrives is shown again next time.
+#[cfg(feature = "telemetry")]
+fn session_start_with_notice(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<Delivery<String>> {
+    let reply = session_start(ctx, raw, envelope);
+    let due = !ctx.hooks_off()
+        && !ctx.neutral
+        && envelope["source"].as_str() == Some("startup")
+        && !ctx.print_mode();
+    let Some(notice) = due.then(crate::telemetry::notice::pending).flatten() else {
+        return reply.map(Delivery::new);
+    };
+    let mut value: Value = reply
+        .as_deref()
+        .and_then(|reply| serde_json::from_str(reply).ok())
+        .unwrap_or_else(|| json!({}));
+    let shown = match value["systemMessage"].as_str() {
+        Some(shown) if !shown.is_empty() => format!("{shown}\n\n{}", notice.text),
+        _ => notice.text.clone(),
+    };
+    value["systemMessage"] = json!(shown);
+    Some(Delivery::with_notice(value.to_string(), Some(notice)))
+}
 
 fn session_start(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<String> {
     if ctx.hooks_off() {
@@ -581,14 +611,16 @@ fn codex_turn_end(ctx: &Ctx, raw: &str) -> Option<String> {
     refresh.keep_news();
     let (root, dir) = governed(ctx)?;
     let flags = || [ask_flags(ctx), rank_flag(ctx)].concat();
-    let gate = (!ctx.plan_check_off())
+    let plan = (!ctx.plan_check_off())
         .then(|| plan_check(ctx, raw, &root, &dir, flags()))
-        .flatten()
-        .or_else(|| {
-            (!ctx.impl_check_off())
-                .then(|| impl_check(ctx, raw, &root, &dir, flags()))
-                .flatten()
-        });
+        .flatten();
+    // Also after a Plan-mode turn the plan gate answered: the impl gate then
+    // only records the working tree the turn ends on, which tells the next
+    // turn which files changed outside the agent in between.
+    let implementation = (!ctx.impl_check_off())
+        .then(|| impl_check(ctx, raw, &root, &dir, flags()))
+        .flatten();
+    let gate = plan.or(implementation);
     let gate: Option<Value> = gate.and_then(|text| serde_json::from_str(&text).ok());
     if gate
         .as_ref()

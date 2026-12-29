@@ -58,7 +58,8 @@ pub(super) fn exec_create(args: &AdrCreateArgs) -> Result<(), ActualError> {
 }
 
 /// `create` signed in when the checkout has no connected repository: the
-/// signed-out create, refusing what only a connected repository can take.
+/// signed-out create, `--status draft` included, refusing what only a
+/// connected repository can take.
 pub(super) fn exec_create_unconnected(args: &AdrCreateArgs) -> Result<(), ActualError> {
     refuse_unconnected_flags(args)?;
     create_and_report(args)
@@ -74,7 +75,14 @@ fn create_and_report(args: &AdrCreateArgs) -> Result<(), ActualError> {
 
 fn create_and_print(args: &AdrCreateArgs, creation: &mut Creation) -> Result<(), ActualError> {
     let root = args.root.clone().unwrap_or_else(resolve_cwd);
-    let written = write_new_noting(args, &root, &today(), record_dir().as_deref(), creation)?;
+    let written = write_new_noting(
+        args,
+        &root,
+        &today(),
+        record_dir().as_deref(),
+        super::coding_agent(),
+        creation,
+    )?;
     if args.api.json {
         println!("{}", json_text(&written));
     } else {
@@ -84,8 +92,7 @@ fn create_and_print(args: &AdrCreateArgs, creation: &mut Creation) -> Result<(),
 }
 
 /// Refuse the flags only a signed-in `create` can use, each with what to
-/// do instead. A draft lives in Actual AI, so every file a signed-out
-/// `create` writes is accepted.
+/// do instead.
 fn refuse_signed_in_flags(args: &AdrCreateArgs) -> Result<(), ActualError> {
     let refusal = if args.file.is_some() {
         "`--file` sends a decision file to Actual AI, which needs `actual login`. Signed out, \
@@ -96,10 +103,6 @@ fn refuse_signed_in_flags(args: &AdrCreateArgs) -> Result<(), ActualError> {
          which needs `actual login`. Signed out, the files need no sending: `actual adr check` \
          checks them, and `actual adr refresh` (which the plugin's hooks run) writes the rule \
          file of each normalized one."
-    } else if args.status == Some(SaveStatus::Draft) {
-        "`--status draft` saves a draft, and a draft lives in Actual AI, which needs \
-         `actual login`. Signed out, every decision `create` writes under docs/adr/ is \
-         accepted, so leave `--status` out."
     } else if args.repo.is_some() {
         "`--repo` picks a connected repository in Actual AI, which needs `actual login`. \
          Signed out, `create` writes into docs/adr/ under `--root`."
@@ -123,10 +126,6 @@ fn refuse_unconnected_flags(args: &AdrCreateArgs) -> Result<(), ActualError> {
          Actual AI, and it has none, so they stay in docs/adr/, where they need no sending: \
          `actual adr check` checks them, and `actual adr refresh` writes the rule file of \
          each accepted one. Run `actual repo add` to add this checkout's repository, or pass `--repo` to send them to another."
-    } else if args.status == Some(SaveStatus::Draft) {
-        "`--status draft` saves a draft in this checkout's repository in Actual AI, and it \
-         has none. In docs/adr/ `create` writes an accepted decision, so leave `--status` \
-         out, or run `actual repo add` first, or pass `--repo` to save a draft in another repository."
     } else {
         return Ok(());
     };
@@ -141,22 +140,28 @@ pub(super) fn write_new(
     today: &str,
     record: Option<&Path>,
 ) -> Result<Written, ActualError> {
-    write_new_noting(args, root, today, record, &mut Creation::local())
+    write_new_noting(args, root, today, record, None, &mut Creation::local())
 }
 
 /// Check the decision the flags describe, then write its file under
 /// `docs/adr/` with a new local id, as the repository sync lays it out, and
-/// bring its rule file in step. The decision is accepted, as every file
-/// `create` writes there is. Nothing is left behind when the rule file can't
-/// be written. `creation` notes the status and policy count as they're known.
+/// bring its rule file in step. It has the `--status` the flags give; without
+/// one it is accepted, unless coding agent `agent` runs it: then it is a
+/// draft with no rule file, for a person to publish. Nothing is left behind
+/// when the rule file can't be written. `creation` notes the status and
+/// policy count as they're known.
 fn write_new_noting(
     args: &AdrCreateArgs,
     root: &Path,
     today: &str,
     record: Option<&Path>,
+    agent: Option<&str>,
     creation: &mut Creation,
 ) -> Result<Written, ActualError> {
-    let status = SaveStatus::Accepted;
+    let status = args.status.unwrap_or(match agent {
+        Some(_) => SaveStatus::Draft,
+        None => SaveStatus::Accepted,
+    });
     creation.status = status.as_str().to_string();
     let doc = ContextFile {
         deciders: args.deciders.clone().unwrap_or_default(),
@@ -276,7 +281,13 @@ fn render_written(written: &Written) -> String {
     if let Some(rule_file) = &written.rule_file {
         out.push_str(&format!("  {}\n", rule_file.display()));
     }
-    if written.applies_nowhere {
+    if written.status == SaveStatus::Draft {
+        out.push_str(&format!(
+            "It is a draft, so no check enforces it until `actual adr publish {}` accepts \
+             it.\n",
+            written.adr_id
+        ));
+    } else if written.applies_nowhere {
         out.push_str(
             "It is accepted, but no file matches its scope yet, so plan-check and impl-check \
              don't apply it.\n",
@@ -772,6 +783,7 @@ mod tests {
     /// Fields drop in order, restoring the env before the lock is released.
     struct ScratchConfig {
         _env: [EnvGuard; 3],
+        _agent: Vec<EnvGuard>,
         _home: tempfile::TempDir,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
@@ -785,6 +797,7 @@ mod tests {
                 EnvGuard::set("ACTUAL_CONFIG_DIR", home.path().to_str().unwrap()),
                 EnvGuard::remove("ACTUAL_TOKEN"),
             ],
+            _agent: crate::testutil::without_coding_agent(),
             _home: home,
             _lock: lock,
         }
@@ -1255,6 +1268,7 @@ mod tests {
 
     #[test]
     fn unconnected_create_refuses_each_flag_only_a_connected_repository_takes() {
+        let _config = scratch_config();
         let tmp = tempdir().unwrap();
         let root = Some(tmp.path().to_path_buf());
         let file = AdrCreateArgs {
@@ -1267,16 +1281,7 @@ mod tests {
             root: root.clone(),
             ..AdrCreateArgs::default()
         };
-        let draft = AdrCreateArgs {
-            status: Some(SaveStatus::Draft),
-            root: root.clone(),
-            ..new_args("T", &["MUST: x"], &[])
-        };
-        for (args, flag) in [
-            (file, "`--file`"),
-            (all, "`--all`"),
-            (draft, "`--status draft`"),
-        ] {
+        for (args, flag) in [(file, "`--file`"), (all, "`--all`")] {
             let err = exec_create_unconnected(&args).unwrap_err();
             assert!(
                 matches!(&err, ActualError::AdrPathway(m)
@@ -1287,12 +1292,16 @@ mod tests {
         }
         // Nothing was written.
         assert!(!tmp.path().join(DECISION_DIR).exists());
-        // `--status accepted` is what a file under docs/adr/ is anyway.
-        let accepted = AdrCreateArgs {
-            status: Some(SaveStatus::Accepted),
+        // `--status draft` is taken, as signed out: a draft under docs/adr/
+        // with no rule file.
+        let draft = AdrCreateArgs {
+            status: Some(SaveStatus::Draft),
+            root,
             ..new_args("T", &["MUST: x"], &[])
         };
-        refuse_unconnected_flags(&accepted).unwrap();
+        exec_create_unconnected(&draft).unwrap();
+        assert_eq!(files_in(&tmp.path().join(DECISION_DIR)), 1);
+        assert_eq!(files_in(&tmp.path().join(".actual/rules")), 0);
     }
 
     #[test]
@@ -1311,17 +1320,7 @@ mod tests {
             root: Some(tmp.path().to_path_buf()),
             ..AdrCreateArgs::default()
         };
-        let draft = AdrCreateArgs {
-            status: Some(SaveStatus::Draft),
-            root: Some(tmp.path().to_path_buf()),
-            ..new_args("T", &["MUST: x"], &[])
-        };
-        for (args, flag) in [
-            (file, "`--file`"),
-            (all, "`--all`"),
-            (draft, "`--status draft`"),
-            (repo, "`--repo`"),
-        ] {
+        for (args, flag) in [(file, "`--file`"), (all, "`--all`"), (repo, "`--repo`")] {
             let err = exec_create(&args).unwrap_err();
             assert!(
                 matches!(&err, ActualError::AdrPathway(m) if m.starts_with(flag) && m.contains("actual login")),
@@ -1331,6 +1330,81 @@ mod tests {
         }
         // Refused before anything is written.
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    /// The status a signed-out `create` writes: the `--status` given, by a
+    /// person or an agent alike; without one, accepted, or a draft when a
+    /// coding agent runs it. A draft gets no rule file.
+    #[test]
+    fn signed_out_create_writes_the_status_asked_and_drafts_for_an_agent() {
+        for (status, agent, expected) in [
+            (None, None, SaveStatus::Accepted),
+            (None, Some("claude-code"), SaveStatus::Draft),
+            (Some(SaveStatus::Draft), None, SaveStatus::Draft),
+            (Some(SaveStatus::Draft), Some("codex"), SaveStatus::Draft),
+            (Some(SaveStatus::Accepted), None, SaveStatus::Accepted),
+            (
+                Some(SaveStatus::Accepted),
+                Some("cursor"),
+                SaveStatus::Accepted,
+            ),
+        ] {
+            let tmp = tempdir().unwrap();
+            let args = AdrCreateArgs {
+                status,
+                ..new_args(
+                    "Use Redis for sessions",
+                    &["MUST: Store sessions in Redis."],
+                    &[],
+                )
+            };
+            let mut creation = Creation::local();
+            let written =
+                write_new_noting(&args, tmp.path(), TODAY, None, agent, &mut creation).unwrap();
+            let case = format!("{status:?} under {agent:?}");
+            assert_eq!(written.status, expected, "{case}");
+            assert_eq!(creation.status, expected.as_str(), "{case}");
+            let governs = expected == SaveStatus::Accepted;
+            assert_eq!(written.rule_file.is_some(), governs, "{case}");
+            assert_eq!(
+                files_in(&tmp.path().join(".actual/rules")),
+                usize::from(governs),
+                "{case}"
+            );
+            let rendered = render_written(&written);
+            assert_eq!(
+                rendered.contains("It is a draft"),
+                !governs,
+                "{case}: {rendered}"
+            );
+        }
+    }
+
+    /// `create` reads the agent from the environment: under Claude Code's
+    /// variable it saves a draft, and an explicit `--status accepted` runs as
+    /// asked, since whether an agent may run it is its permission prompt's to
+    /// decide.
+    #[test]
+    fn create_in_a_coding_agents_shell_drafts_unless_told_otherwise() {
+        let _config = scratch_config();
+        let _agent = EnvGuard::set("CLAUDECODE", "1");
+        assert_eq!(super::super::coding_agent(), Some("claude-code"));
+        let drafted = tempdir().unwrap();
+        let mut args = new_args(
+            "Use Redis for sessions",
+            &["MUST: Store sessions in Redis."],
+            &[],
+        );
+        args.root = Some(drafted.path().to_path_buf());
+        exec_create(&args).unwrap();
+        assert_eq!(files_in(&drafted.path().join(DECISION_DIR)), 1);
+        assert_eq!(files_in(&drafted.path().join(".actual/rules")), 0);
+
+        let accepted = tempdir().unwrap();
+        args.root = Some(accepted.path().to_path_buf());
+        args.status = Some(SaveStatus::Accepted);
+        exec_create(&args).unwrap();
+        assert_eq!(files_in(&accepted.path().join(".actual/rules")), 1);
     }
 
     /// A repository with a good pair, a decision file that fails the check,
