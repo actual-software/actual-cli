@@ -166,7 +166,7 @@ rand = "0.8"
 # A throwaway minisign key and release archives for the self-update tests,
 # made at runtime for the same reason.
 ring = "0.17"
-blake2 = "0.10"
+blake2 = "0.11"
 # The official types' own OTLP/JSON encoding, to check the file sink's JSON
 # lines against the protobuf the endpoint receives.
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = [
