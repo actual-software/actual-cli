@@ -180,8 +180,7 @@ fn adr_error_from_body(status: StatusCode, body: AdrErrorBody) -> ActualError {
                     .or(body.open_version_id_camel)
                     .as_deref()
                     .map(sanitize_server_text)
-                    .filter(|id| !id.is_empty())
-                    .unwrap_or_else(|| "it".to_string()),
+                    .filter(|id| !id.is_empty()),
                 action: "try",
             }
         }

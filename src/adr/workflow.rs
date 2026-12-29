@@ -5,9 +5,8 @@
 //! routes check little of this themselves, so a change is refused here before
 //! anything is sent.
 //!
-//! A person's decision takes the single-row routes, which answer a wrong state
-//! with a 409 of their own. An AI-grouped decision, whose id names no row,
-//! takes the group routes, where the group's accept also publishes a draft.
+//! Only unversioned AI groups use group accept to publish a draft. A
+//! versioned write names the rule or the exact change being reviewed.
 
 use std::collections::HashSet;
 
@@ -94,7 +93,7 @@ pub fn view(listed: &Listed) -> Decision {
         decision.policy_rules.iter().map(leveled).collect()
     };
     Decision {
-        id: decision.id.clone(),
+        id: listed.id().to_string(),
         kind: decision
             .kind
             .clone()
@@ -167,9 +166,10 @@ pub fn page(decisions: Vec<Decision>, limit: u32, offset: u64) -> DecisionList {
 /// version with that id (an accepted rule keeps the IDs it had while it was
 /// suggested), or whose rule ID it is.
 pub fn find<'a>(rows: &'a [Listed], id: &str) -> Option<&'a Listed> {
-    rows.iter().find(|row| row.decision.id == id).or_else(|| {
+    rows.iter().find(|row| row.id() == id).or_else(|| {
         rows.iter().find(|row| {
-            row.decision.rule_id.as_deref() == Some(id)
+            row.decision.id == id
+                || row.decision.rule_id.as_deref() == Some(id)
                 || row
                     .decision
                     .member_adr_ids
@@ -183,15 +183,46 @@ pub fn find<'a>(rows: &'a [Listed], id: &str) -> Option<&'a Listed> {
 /// accept and reject take a change's ID and refuse a change that isn't the
 /// one waiting for review.
 pub fn keeps_versions(rows: &[Listed]) -> bool {
-    rows.iter().any(|row| {
-        let decision = &row.decision;
+    rows.iter().any(Listed::versioned)
+}
+
+impl Listed {
+    pub fn id(&self) -> &str {
+        self.write_id().unwrap_or(&self.decision.id)
+    }
+
+    fn versioned(&self) -> bool {
+        let decision = &self.decision;
         decision.rule_id.is_some()
             || decision.open_version_id.is_some()
+            || decision.current_version_no.is_some()
             || decision
                 .policy_rules
                 .iter()
                 .any(|rule| rule.policy_id.is_some())
-    })
+    }
+
+    // An active rule may also have an open proposal. Only the proposal's
+    // own list entry is editable by that proposal ID.
+    fn write_id(&self) -> Option<&str> {
+        match self.state {
+            DecisionState::Active => self.decision.rule_id.as_deref(),
+            DecisionState::Archived => None,
+            _ => self.decision.open_version_id.as_deref(),
+        }
+    }
+
+    /// Member IDs and earlier versions are aliases for reading, not consent
+    /// to edit or publish whatever replaced them.
+    pub fn check_write_id(&self, id: &str) -> Result<(), ActualError> {
+        if self.versioned() && self.id() != id {
+            let target = sanitize_server_text(self.id());
+            return Err(ActualError::AdrNotAllowed(format!(
+                "Use the current decision ID. Review it with `actual adr show {target}` first."
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Why an accept or reject (`verb`) of `id`, found as `listed`, isn't sent:
@@ -213,7 +244,10 @@ pub fn review_refusal(listed: &Listed, id: &str, verb: &'static str) -> Option<A
              review it with `actual adr show {open}`, then run `actual adr {verb} {open}`."
         ))
     } else {
-        ActualError::AdrVersionChanged { open, action: verb }
+        ActualError::AdrVersionChanged {
+            open: Some(open),
+            action: verb,
+        }
     })
 }
 
@@ -251,6 +285,7 @@ pub fn lifecycle_write(
     let decision = &listed.decision;
     let state = listed.state;
     let group = is_group(decision);
+    let legacy = group && !listed.versioned();
     let is = state.as_str();
     let row = |route| DecisionWrite {
         route,
@@ -278,7 +313,11 @@ pub fn lifecycle_write(
         LifecycleAction::Publish if state != Draft => Err(format!(
             "Only a draft can be published; this decision is {is}."
         )),
-        LifecycleAction::Publish if group => Ok(group_action("accept")),
+        LifecycleAction::Publish if legacy => Ok(group_action("accept")),
+        LifecycleAction::Publish if listed.versioned() => listed
+            .write_id()
+            .map(|id| publish_write(id, org_id))
+            .ok_or_else(|| "This draft has no open version. Run `actual adr list`.".to_string()),
         LifecycleAction::Publish => Ok(publish_write(row_id(decision), org_id)),
         LifecycleAction::Unpublish if state != Active => Err(format!(
             "Only an active decision can move back to draft; this decision is {is}."
@@ -320,9 +359,14 @@ pub fn lifecycle_write(
                 "Only a suggestion can be {done}; this decision is {is}."
             ))
         }
-        LifecycleAction::Accept if group => Ok(group_action("accept")),
+        LifecycleAction::Accept if legacy => Ok(group_action("accept")),
+        LifecycleAction::Reject if legacy => Ok(group_action("reject")),
+        LifecycleAction::Accept | LifecycleAction::Reject
+            if listed.versioned() && decision.open_version_id.is_none() =>
+        {
+            Err("This suggestion has no open version. Run `actual adr list`.".to_string())
+        }
         LifecycleAction::Accept => Ok(suggestion("adr-accept")),
-        LifecycleAction::Reject if group => Ok(group_action("reject")),
         LifecycleAction::Reject => Ok(suggestion("adr-reject")),
     }
 }
@@ -500,9 +544,7 @@ fn fields_after(decision: &WebDecision, edit: &DecisionEdit) -> DecisionFields {
 }
 
 /// The write `actual adr update` sends for `edit`, or why the decision can't
-/// take it. A person's decision is saved whole through `adr-group-update`, as
-/// the web app saves one; an AI-grouped decision keeps, removes and adds
-/// policies through `adr-group-policies-save`.
+/// take it. Only an unversioned AI group uses `adr-group-policies-save`.
 pub fn edit_write(
     listed: &Listed,
     edit: &DecisionEdit,
@@ -523,7 +565,7 @@ pub fn edit_write(
     }
     let next = next_policies(rules, edit)?;
     let fields = fields_after(decision, edit);
-    let (route, body) = if is_group(decision) {
+    let (route, body) = if is_group(decision) && !listed.versioned() {
         let kept: HashSet<String> = next
             .iter()
             .filter_map(|entry| entry.rule.map(policy_id))
@@ -587,16 +629,33 @@ pub fn edit_write(
             .iter()
             .map(|rule| rule.policy_id.clone())
             .collect::<Option<Vec<String>>>();
+        let group_id = if listed.versioned() {
+            let incomplete = || {
+                format!("This decision is missing its version or policy IDs. Run `actual adr show {}` before editing.", sanitize_server_text(&decision.id))
+            };
+            if policy_order.is_none()
+                || (listed.state == DecisionState::Active && decision.current_version_no.is_none())
+            {
+                return Err(incomplete());
+            }
+            listed.write_id().ok_or_else(incomplete)?
+        } else {
+            decision
+                .candidate_group_id
+                .as_deref()
+                .unwrap_or(&decision.id)
+        };
         let request = GroupUpdateRequest {
             organization_id: org_id.to_string(),
-            group_id: decision
-                .candidate_group_id
-                .clone()
-                .unwrap_or_else(|| decision.id.clone()),
+            group_id: group_id.to_string(),
             content: GroupContent {
                 fields,
                 policy_rules,
-                current_version_no: decision.current_version_no,
+                current_version_no: if listed.state == DecisionState::Active {
+                    decision.current_version_no
+                } else {
+                    None
+                },
             },
             policy_order,
         };
@@ -683,6 +742,58 @@ mod tests {
 
     fn listed_as(decision: WebDecision, state: DecisionState) -> Listed {
         Listed { decision, state }
+    }
+
+    #[test]
+    fn versioned_groups_use_the_rule_or_its_exact_change_not_a_candidate_or_member() {
+        use DecisionState::*;
+        use LifecycleAction::*;
+        let mut decision = group("accepted");
+        decision.rule_id = Some(ROW.into());
+        decision.open_version_id = Some("open".into());
+        decision.current_version_no = Some(7);
+        decision.policy_rules[0].policy_id = Some("B".into());
+        decision.policy_rules[1].policy_id = Some("A".into());
+        for (state, id) in [
+            (Active, ROW),
+            (Draft, "open"),
+            (Suggested, "open"),
+            (Updated, "open"),
+        ] {
+            let listed = listed_as(decision.clone(), state);
+            assert_eq!(view(&listed).id, id);
+            assert!(listed.check_write_id(id).is_ok());
+            assert!(listed.check_write_id(MEMBER_A).is_err());
+            let sent = edit_write(&listed, &DecisionEdit::default(), ORG).unwrap();
+            assert_eq!(sent.route, "adr-group-update");
+            assert_eq!(sent.body["group_id"], id);
+            assert_eq!(sent.body["policy_order"], json!(["B", "A"]));
+            assert_eq!(sent.body["content"]["policyRules"][1]["policyId"], "A");
+            assert_eq!(
+                sent.body["content"]["currentVersionNo"].as_i64(),
+                (state == Active).then_some(7)
+            );
+        }
+        for (state, action, route, key) in [
+            (Draft, Publish, "adr-publish", "adr_id"),
+            (Suggested, Accept, "adr-accept", "suggestion_id"),
+            (Updated, Reject, "adr-reject", "suggestion_id"),
+        ] {
+            let sent = write(decision.clone(), state, action);
+            assert_eq!(sent.route, route);
+            assert_eq!(sent.body[key], "open");
+        }
+        decision.current_version_no = None;
+        decision.open_version_id = None;
+        for state in [Active, Draft] {
+            assert!(edit_write(
+                &listed_as(decision.clone(), state),
+                &DecisionEdit::default(),
+                ORG
+            )
+            .is_err());
+        }
+        assert!(refusal(decision, Draft, Publish).contains("no open version"));
     }
 
     #[test]
@@ -1035,6 +1146,7 @@ mod tests {
     #[test]
     fn an_edit_of_a_rule_with_stored_ids_names_its_base_and_the_order_it_read() {
         let mut stored = single("accepted");
+        stored.rule_id = Some(ROW.to_string());
         stored.current_version_no = Some(4);
         stored.policy_rules[0].policy_id = Some("R-LM-001".to_string());
         stored.policy_rules[1].policy_id = Some("R-0B6F2A1E-007".to_string());
@@ -1070,18 +1182,23 @@ mod tests {
             json!(["R-LM-001", "R-0B6F2A1E-007"])
         );
 
-        // A rule only some of whose policies carry a stored ID sends no order.
+        // Never silently drop the order when a stored policy ID is missing.
         let mut partial = single("accepted");
+        partial.rule_id = Some(ROW.to_string());
+        partial.current_version_no = Some(4);
         partial.policy_rules[1].policy_id = Some("R-0B6F2A1E-007".to_string());
-        let sent = edit_of(partial, &DecisionEdit::default());
-        assert!(sent.body.get("policy_order").is_none(), "{}", sent.body);
-        assert!(sent.body["content"].get("currentVersionNo").is_none());
+        let listed = listed_as(partial, DecisionState::Active);
+        assert!(edit_write(&listed, &edit, ORG)
+            .unwrap_err()
+            .contains("policy IDs"));
     }
 
     #[test]
     fn a_waiver_is_read_kept_without_a_level_on_save_and_its_level_never_changes() {
         // As the decisions read sends a waiver: a level nobody picks.
         let mut decision = single("accepted");
+        decision.rule_id = Some(ROW.to_string());
+        decision.current_version_no = Some(2);
         decision.policy_rules[1] = serde_json::from_value(json!({
             "id": "R-0B6F2A1E-002", "adrId": ROW, "policyId": "R-0B6F2A1E-002",
             "level": "WAIVED", "statement": "Services may share the audit schema."
