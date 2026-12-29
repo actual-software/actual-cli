@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::cli::args::HookHostName;
+use crate::cli::commands::impl_check::git_command;
 
 /// How often a tool hook refreshes the rule files, unless
 /// `ACTUAL_ADR_REFRESH_EVERY` says otherwise. A turn hook always refreshes.
@@ -30,12 +31,20 @@ pub(super) enum Tier {
     Tool,
 }
 
+/// What ended the search above a rule-less session folder.
+pub(super) enum Boundary {
+    Inherited,
+    OptOut(PathBuf),
+}
+
 /// One hook's view of its environment. Every read of a variable goes through
 /// `var`, so tests can pass their own.
 pub(super) struct Ctx<'a> {
     pub host: HookHostName,
     var: &'a dyn Fn(&str) -> Option<String>,
     cwd: PathBuf,
+    // Refresh and the hook it precedes must agree, even if refresh writes rules.
+    owner: std::cell::OnceCell<(PathBuf, Option<Boundary>)>,
     /// Answering the neutral form, for a client without the plugin: nothing
     /// that updates or speaks for a plugin runs.
     pub neutral: bool,
@@ -71,6 +80,7 @@ impl<'a> Ctx<'a> {
             host,
             var,
             cwd,
+            owner: std::cell::OnceCell::new(),
             neutral: false,
         }
     }
@@ -135,41 +145,72 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// The repository the session works in: for Claude Code, the deeper of
-    /// its project folder and the checkout holding the working folder, when
-    /// one holds the other, else the checkout; for Codex, the working folder.
     pub fn repo_root(&self) -> PathBuf {
+        self.rules_owner().0.clone()
+    }
+
+    /// The governing folder and what stopped the search, if it ran.
+    pub fn rules_owner(&self) -> &(PathBuf, Option<Boundary>) {
+        self.owner.get_or_init(|| self.resolve_owner())
+    }
+
+    fn resolve_owner(&self) -> (PathBuf, Option<Boundary>) {
         let here = self.cwd.canonicalize().unwrap_or_else(|_| self.cwd.clone());
         let project = match self.host {
+            _ if self.neutral => Some(here.clone()),
             HookHostName::Codex => Some(here.clone()),
             HookHostName::ClaudeCode => self
                 .var("CLAUDE_PROJECT_DIR")
                 .and_then(|dir| Path::new(&dir).canonicalize().ok()),
         };
-        let git = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&here)
+        let git = git_command(&here, None)
             .args(["rev-parse", "--show-toplevel"])
-            .stderr(std::process::Stdio::null())
             .output()
             .ok()
             .filter(|out| out.status.success())
             .and_then(|out| {
-                Path::new(String::from_utf8_lossy(&out.stdout).trim())
+                Path::new(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']))
                     .canonicalize()
                     .ok()
             });
-        match (project, git) {
-            (None, None) => here,
-            (None, Some(git)) => git,
-            (Some(project), None) => project,
-            (Some(project), Some(git))
-                if !git.starts_with(&project) && project.starts_with(&git) =>
-            {
-                project
-            }
-            (Some(_), Some(git)) => git,
+        let Some(top) = git else {
+            return (project.unwrap_or(here), None);
+        };
+        let Some(start) = project.filter(|p| p.starts_with(&top) && p != &top) else {
+            return (top, None);
+        };
+        if self.var("ACTUAL_RULES_DIR").is_some() {
+            return (if self.neutral { top } else { start }, None);
         }
+        if top.parent().is_none() || rule_files(&self.rules_dir(&start)) > 0 {
+            return (start, None);
+        }
+        let home = self
+            .var("HOME")
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .and_then(|p| p.canonicalize().ok());
+        for folder in start.ancestors() {
+            if home.as_deref() == Some(folder)
+                || (folder != top && folder.join(".git").symlink_metadata().is_ok())
+            {
+                break;
+            }
+            let rules = self.rules_dir(folder);
+            if rules.canonicalize().is_ok_and(|path| path == rules) {
+                match committed_rules(folder, &rules) {
+                    Some(Boundary::Inherited) if folder != start => {
+                        return (folder.to_owned(), Some(Boundary::Inherited))
+                    }
+                    Some(marker @ Boundary::OptOut(_)) => return (start, Some(marker)),
+                    _ => {}
+                }
+            }
+            if folder == top {
+                break;
+            }
+        }
+        (start, None)
     }
 
     /// The committed rule files: `ACTUAL_RULES_DIR`, else `.actual/rules/`.
@@ -393,6 +434,46 @@ impl Refresh {
     }
 }
 
+/// Match exact names on disk and in HEAD, not the index. One tree read per
+/// candidate directory, regardless of how many rules it holds.
+fn committed_rules(folder: &Path, rules: &Path) -> Option<Boundary> {
+    let tree = git_command(folder, None)
+        .args(["ls-tree", "-z", "--full-tree", "HEAD:./.actual/rules"])
+        .output()
+        .ok()?;
+    if !tree.status.success() {
+        return None;
+    }
+    let names: std::collections::HashSet<_> = tree
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|line| line.starts_with(b"100644 ") || line.starts_with(b"100755 "))
+        .filter_map(|line| line.splitn(2, |b| *b == b'\t').nth(1))
+        .collect();
+    let mut marker = None;
+    for entry in std::fs::read_dir(rules).ok()?.flatten() {
+        let name = entry.file_name();
+        if !names.contains(name.as_encoded_bytes())
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            continue;
+        }
+        if is_rule(&name) {
+            return Some(Boundary::Inherited);
+        }
+        if name == ".ungoverned" {
+            marker = Some(Boundary::OptOut(entry.path()));
+        }
+    }
+    marker
+}
+
+fn is_rule(name: &std::ffi::OsStr) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
 /// The rule files in `dir` as the checks count them: regular `.md` files,
 /// any case, hidden ones included, not symlinks and not a bare `.md`.
 pub(super) fn rule_files(dir: &Path) -> usize {
@@ -401,10 +482,7 @@ pub(super) fn rule_files(dir: &Path) -> usize {
         .flatten()
         .flatten()
         .filter(|entry| {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            name.ends_with(".md")
-                && name != ".md"
-                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            is_rule(&entry.file_name()) && entry.file_type().is_ok_and(|kind| kind.is_file())
         })
         .count()
 }

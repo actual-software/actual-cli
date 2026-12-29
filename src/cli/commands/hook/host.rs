@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::context::{rule_files, run_self, Ctx, Tier};
+use super::context::{rule_files, run_self, Boundary, Ctx, Tier};
 use super::Delivery;
 use crate::cli::args::{Cli, Command, HookHostName, HookKind, RulesAction};
 use crate::cli::commands::hook_host::HookHost;
@@ -244,9 +244,27 @@ fn session_start(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<String> {
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     };
 
-    let root = ctx.repo_root();
-    let dir = ctx.rules_dir(&root);
+    let (root, boundary) = ctx.rules_owner();
+    let dir = ctx.rules_dir(root);
     let count = rule_files(&dir);
+    // A refresh can write the start folder's first rules, superseding a marker.
+    let owner_note = match boundary {
+        Some(Boundary::Inherited) if count > 0 => Some(format!(
+            "This folder has no rules of its own, so this session is governed by the rules in {}.", root.display()
+        )),
+        Some(Boundary::OptOut(marker)) if count == 0 => Some(format!(
+            "No rules govern this session: {} is committed, which switches governance off for that folder and the folders below it that have no rules.", marker.display()
+        )),
+        _ => None,
+    };
+    let session_reply = |context, shown| {
+        let text = join(vec![owner_note.clone(), context])?;
+        let mut reply = json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}});
+        if let Some(message) = join(vec![shown, owner_note]) {
+            reply["systemMessage"] = json!(message);
+        }
+        Some(reply.to_string())
+    };
     if count == 0 {
         let news = join(vec![refresh.news(true), plugin_notice()]);
         let notice = refresh
@@ -260,8 +278,7 @@ fn session_start(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<String> {
                     ctx.var("ACTUAL_ADR_REFRESH").as_deref() == Some("off"),
                 )
             });
-        let text = join(vec![notice, news])?;
-        return Some(context_reply("SessionStart", &text));
+        return session_reply(join(vec![notice, news]), None);
     }
     let notice = plugin_notice();
     if matches!(source, "compact" | "clear") {
@@ -319,13 +336,7 @@ fn session_start(ctx: &Ctx, raw: &str, envelope: &Value) -> Option<String> {
         }
         message
     };
-    let text = join(vec![Some(message), refresh.news(true), notice]).unwrap_or_default();
-    let mut reply =
-        json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}});
-    if let Some(shown) = shown {
-        reply["systemMessage"] = json!(shown);
-    }
-    Some(reply.to_string())
+    session_reply(join(vec![Some(message), refresh.news(true), notice]), shown)
 }
 
 /// The session-start sentence that asks the agent to end each plan with its
