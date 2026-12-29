@@ -40,7 +40,7 @@ serde-saphyr = { version = "2", default-features = false, features = ["serialize
 serde_yaml = "0.9"
 toml = "1.1"
 # Turns the Actual plugin off in Codex's config.toml, keeping every other line.
-toml_edit = "0.22"
+toml_edit = "0.25"
 regex = "1"
 zip = "9.0.5"
 # OTLP log events go out as binary protobuf built with the official messages:
