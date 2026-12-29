@@ -1761,6 +1761,7 @@ diff --git \"a/sp ace\\303\\251.rs\" \"b/sp ace\\303\\251.rs\"\n--- \"a/sp ace\\
         let head = "a".repeat(40);
         governance_session::update("s1", &rules, |s| {
             s.turn_start = Some(governance_session::TurnStart {
+                outside: Default::default(),
                 root: root.to_path_buf(),
                 head: head.clone(),
                 diff_digest: Some("d".to_string()),

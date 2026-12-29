@@ -1270,7 +1270,8 @@ pub struct AdrNormalizeArgs {
 
     /// How --push saves an accepted doc, as `create --status` does:
     /// `accepted` governs at once, `draft` waits for a publish. Defaults to
-    /// accepted at a terminal and draft when no person is at one. A doc
+    /// accepted at a terminal and draft when no person is at one or a coding
+    /// agent (Claude Code, Codex or Cursor) runs it. A doc
     /// normalized as a draft is saved as one either way.
     #[arg(long, value_enum, requires = "push")]
     pub status: Option<crate::api::adr_types::SaveStatus>,
@@ -1355,9 +1356,12 @@ pub struct AdrCreateArgs {
     pub scope: Vec<String>,
 
     /// `accepted` governs at once; `draft` is read by no check until it's
-    /// published. Signed out only `accepted` is taken, since a draft lives
-    /// in Actual AI. Signed in it defaults to accepted at a terminal and
-    /// draft when no person is at one.
+    /// published, and signed out, or signed in where the checkout's repository
+    /// isn't in Actual AI, it is written under docs/adr/ with no rule file.
+    /// Without it, `create` saves an accepted decision at a terminal,
+    /// and a draft when no person is at one or in a coding agent's shell
+    /// (Claude Code, Codex or Cursor). Under docs/adr/, a script's `create`
+    /// still saves an accepted one.
     #[arg(long, value_enum)]
     pub status: Option<crate::api::adr_types::SaveStatus>,
 
@@ -1803,8 +1807,9 @@ pub struct SessionSummaryArgs {
 
     /// Print the counts, the decisions added, the areas with no ADR and the
     /// line as JSON, in direct mode. When the rules can't be read, X and Y
-    /// are 0 and `rules_error` says why. `context` gives the characters Actual
-    /// added to the agents' context, by source, and an estimate in tokens.
+    /// are 0 and `rules_error` says why. `context` gives the characters
+    /// Actual's briefs and check replies added to the agents' context, by
+    /// source, and an estimate in tokens.
     #[arg(long, conflicts_with_all = ["claude_hook", "codex_hook"])]
     pub json: bool,
 }
@@ -2219,7 +2224,10 @@ pub const DEFAULT_MAX_ROUNDS: u32 = 3;
 /// `after_help` below repeating the load-bearing part of it.
 #[derive(Parser, Debug)]
 #[command(
-    after_help = "Exit codes: 0 when checked with no conflict (conforming or \
+    after_help = "The diff comes from --diff-file, --base, or a pipe on stdin, read until it \
+closes; otherwise it's your uncommitted changes. When stdin is a pipe, add `< /dev/null` to \
+check your uncommitted changes.\n\n\
+Exit codes: 0 when checked with no conflict (conforming or \
 requires_decision), and when no rule applies or the diff is empty. 1 when a rule \
 conflicts. 6 when the check couldn't run: no runner was available, the judge call failed, \
 every changed path was left out, or the diff wasn't a readable git diff. With --strict, also 6 when \

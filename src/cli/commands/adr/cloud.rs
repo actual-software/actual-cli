@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use super::telemetry::{self, Creation, Reviewed};
 use super::{
-    content_from_flags, interactive, json_text, missing_level, pick_repo, rule_spelling, runtime,
-    save_status, session, Repo, RepoPick, Session,
+    a_person_decides, content_from_flags, json_text, missing_level, pick_repo, rule_spelling,
+    runtime, save_status, session, Repo, RepoPick, Session,
 };
 use crate::adr::context_file::{self, js_trim, ContextFile};
 use crate::adr::files::{self, DecisionFile, RenameOutcome};
@@ -287,8 +287,14 @@ pub(super) fn exec_create(args: &AdrCreateArgs) -> Result<(), ActualError> {
     let run = telemetry::Run::start();
     let mut creation = Creation::cloud(args.file.is_some());
     let dir = args.root.clone().unwrap_or_else(resolve_cwd);
-    let result = runtime()
-        .and_then(|rt| rt.block_on(run_create_noting(args, &dir, interactive(), &mut creation)));
+    let result = runtime().and_then(|rt| {
+        rt.block_on(run_create_noting(
+            args,
+            &dir,
+            a_person_decides(),
+            &mut creation,
+        ))
+    });
     telemetry::report_create(&run, &creation, &result);
     print!("{}", result?);
     Ok(())
@@ -609,13 +615,14 @@ async fn set_scope(
             sanitize_server_text(adr_id)
         ))
     })?;
+    listed.check_write_id(adr_id)?;
     let edit = DecisionEdit {
         scope: Some(paths.to_vec()),
         ..DecisionEdit::default()
     };
     let write =
         workflow::edit_write(listed, &edit, &session.org_id).map_err(ActualError::AdrNotAllowed)?;
-    session.client.write_decision(&write).await
+    session.client.write_decision(&write).await.map(|_| ())
 }
 
 /// Refuse to send a decision the repository already has: the file's own
@@ -876,6 +883,24 @@ pub(super) fn update_edit(args: &AdrUpdateArgs) -> Result<DecisionEdit, ActualEr
     })
 }
 
+/// Never replay a write against a newer decision. Point to the replacement
+/// change when the server knows it, otherwise the decision we read.
+fn write_conflict(error: ActualError, id: &str) -> ActualError {
+    let id = sanitize_server_text(id);
+    match error {
+        ActualError::AdrVersionChanged { open, .. } => {
+            let target = open.unwrap_or(id);
+            ActualError::AdrNotAllowed(format!(
+                "This decision changed. Run `actual adr show {target}` before trying again."
+            ))
+        }
+        ActualError::AdrOrderChanged => ActualError::AdrNotAllowed(format!(
+            "The policy order changed. Run `actual adr show {id}` before editing again."
+        )),
+        other => other,
+    }
+}
+
 /// Run `update`, setting `found` once the decision is found.
 async fn run_update(
     args: &AdrUpdateArgs,
@@ -885,13 +910,25 @@ async fn run_update(
     let session = session(&args.api).await?;
     let listed = find(&session, &args.id).await?;
     *found = Some(Reviewed::listed(&listed));
+    listed.check_write_id(&args.id)?;
     let write = workflow::edit_write(&listed, &edit, &session.org_id)
         .map_err(ActualError::AdrNotAllowed)?;
-    session.client.write_decision(&write).await?;
-    let id = sanitize_server_text(&listed.decision.id);
+    let target = listed.id();
+    let saved_version = session
+        .client
+        .write_decision(&write)
+        .await
+        .map_err(|e| write_conflict(e, target))?;
+    // An active decision keeps its rule ID. An edited draft or proposal has a new ID.
+    let target = if listed.decision.open_version_id.as_deref() == Some(target) {
+        saved_version.as_deref().unwrap_or(target)
+    } else {
+        target
+    };
+    let id = sanitize_server_text(target);
     // A policy-list edit can give the policies new ids, so read the
     // decision back for the next edit.
-    let (decision, read_back_problem) = match find(&session, &listed.decision.id).await {
+    let (decision, read_back_problem) = match find(&session, target).await {
         Ok(read_back) => (Some(workflow::view(&read_back)), None),
         Err(e) => (
             None,
@@ -904,7 +941,7 @@ async fn run_update(
     let outcome = UpdateOutcome {
         update: DecisionAction {
             success: true,
-            adr_id: listed.decision.id.clone(),
+            adr_id: target.to_string(),
             reason_saved: None,
         },
         decision,
@@ -947,13 +984,17 @@ async fn change(
 ) -> Result<DecisionAction, ActualError> {
     let write = workflow::lifecycle_write(listed, action, &session.org_id)
         .map_err(ActualError::AdrNotAllowed)?;
-    session.client.write_decision(&write).await?;
-    if action == LifecycleAction::Publish && workflow::is_group(&listed.decision) {
+    session
+        .client
+        .write_decision(&write)
+        .await
+        .map_err(|e| write_conflict(e, listed.id()))?;
+    if action == LifecycleAction::Publish && write.route == "adr-group-action" {
         confirm_published(session, &listed.decision.id).await?;
     }
     Ok(DecisionAction {
         success: true,
-        adr_id: listed.decision.id.clone(),
+        adr_id: listed.id().to_string(),
         reason_saved: None,
     })
 }
@@ -1046,6 +1087,9 @@ async fn run_lifecycle(
     } else {
         let listed = find(&session, &args.id).await?;
         *found = Some(Reviewed::listed(&listed));
+        if action == LifecycleAction::Publish && listed.state == DecisionState::Draft {
+            listed.check_write_id(&args.id)?;
+        }
         grouped = workflow::is_group(&listed.decision);
         change(&session, &listed, action).await?
     };
@@ -2859,7 +2903,7 @@ mod tests {
                     "actual.adr.decision_id": id,
                     "actual.adr.command.outcome": outcome,
                     "actual.adr.command.exit_code": code,
-                    "actual.adr.command.stdin_is_terminal": interactive(),
+                    "actual.adr.command.stdin_is_terminal": super::super::interactive(),
                 })
             );
             let sent = record.to_string().to_lowercase();
@@ -2966,6 +3010,102 @@ mod tests {
         AdrIdArgs {
             id: id.to_string(),
             api: api(server),
+        }
+    }
+
+    #[test]
+    fn update_reads_back_the_saved_draft_version() {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let mut server = mockito::Server::new();
+        let reads = [V1, V2].map(|id| {
+            read_with(
+                &mut server,
+                &[suggested_rule(id).replace("suggested", "draft")],
+                &[],
+            )
+        });
+        let post = server
+            .mock("POST", "/v1/gcp/product/adr-group-update")
+            .match_body(Matcher::PartialJson(json!({"group_id": V1})))
+            .with_body(
+                json!({"success":true,"members":[{"adr_id":RULE,"version_id":V2}]}).to_string(),
+            )
+            .create();
+        let mut args = update_args(&server);
+        args.id = V1.to_string();
+        args.title = Some("New title".to_string());
+        let output = block(run_update(&args, &mut None)).unwrap();
+        assert!(output.contains(&format!("Updated {V2}.")), "{output}");
+        assert!(
+            !output.contains("reading the decision back failed"),
+            "{output}"
+        );
+        post.assert();
+        for read in reads {
+            read.assert();
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn stale_draft_ids_and_write_conflicts_report_one_refusal_without_retargeting() {
+        use super::super::telemetry::tests::{own, sending_to_a_file};
+        use crate::cli::commands::brief_telemetry::tests::take_captured;
+        use clap::Parser;
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempdir().unwrap();
+        let _guards = sign_in(tmp.path());
+        let _telemetry = sending_to_a_file(tmp.path());
+        for (verb, id, conflict, show) in [
+            ("publish", RULE, None, V1),
+            ("update", ADR, None, V1),
+            ("publish", V1, Some("version_changed"), V2),
+            ("update", V1, Some("version_changed"), V2),
+            ("update", V1, Some("order_changed"), V1),
+        ] {
+            let mut server = mockito::Server::new();
+            let mut draft: serde_json::Value = serde_json::from_str(&suggested_rule(V1)).unwrap();
+            draft["status"] = json!("draft");
+            draft["memberAdrIds"] = json!([V1, ADR, RULE]);
+            let read = read_with(&mut server, &[draft.to_string()], &[]);
+            let url = server.url();
+            let mut args = vec!["adr", verb, id, "--api-url", &url];
+            let (route, body) = if verb == "update" {
+                args.extend(["--title", "Changed"]);
+                (
+                    "adr-group-update",
+                    json!({"group_id": V1, "policy_order": ["R-44444444-001"]}),
+                )
+            } else {
+                ("adr-publish", json!({"adr_id": V1}))
+            };
+            let post = server
+                .mock("POST", format!("/v1/gcp/product/{route}").as_str())
+                .match_body(Matcher::PartialJson(body))
+                .with_status(409)
+                .with_body(json!({"error": conflict, "open_version_id": V2}).to_string())
+                .expect(usize::from(conflict.is_some()))
+                .create();
+            let err = super::super::exec(&crate::cli::args::AdrArgs::parse_from(args)).unwrap_err();
+            assert_eq!(err.exit_code(), 3);
+            assert!(
+                err.to_string().contains(&format!("actual adr show {show}")),
+                "{err}"
+            );
+            read.assert();
+            post.assert();
+            let records = take_captured();
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0]["eventName"],
+                crate::telemetry::otlp::ADR_REVIEWED
+            );
+            let attrs = own(&records[0]);
+            assert_eq!(attrs["actual.adr.command.outcome"], "refused");
+            assert_eq!(attrs["actual.adr.review.action"], verb);
+            assert_eq!(attrs["actual.adr.decision_id"], V1);
         }
     }
 

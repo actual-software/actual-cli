@@ -8,6 +8,7 @@
 pub mod debug;
 pub mod identity;
 pub mod metrics;
+pub mod notice;
 pub mod opt_out;
 #[cfg(feature = "telemetry")]
 pub mod otlp;

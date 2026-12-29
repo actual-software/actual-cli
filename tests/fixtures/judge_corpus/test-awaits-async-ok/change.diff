@@ -1,0 +1,15 @@
+diff --git a/src/test/java/app/mail/MailSenderTests.java b/src/test/java/app/mail/MailSenderTests.java
+new file mode 100644
+index 0000000..7d8121f
+--- /dev/null
++++ b/src/test/java/app/mail/MailSenderTests.java
+@@ -0,0 +1,9 @@
++class MailSenderTests {
++
++	@Test
++	void sendsWelcomeMail() {
++		this.sender.sendWelcome("ann@example.com");
++		await().atMost(Duration.ofSeconds(5)).until(() -> this.outbox.messages().size() == 1);
++	}
++
++}

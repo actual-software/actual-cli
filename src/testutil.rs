@@ -77,6 +77,22 @@ impl Drop for EnvGuard {
     }
 }
 
+/// Remove every variable a coding agent sets (as `hook_host::agent_host`
+/// reads them), so code under test sees an ordinary terminal or script
+/// whatever shell started cargo. Requires `ENV_MUTEX` to be held by the
+/// caller for as long as the guards live.
+pub fn without_coding_agent() -> Vec<EnvGuard> {
+    use crate::cli::commands::hook_host::{
+        CLAUDE_CODE_MARKERS, CODEX_SHELL_MARKERS, HOOK_HOST_ENV,
+    };
+    CLAUDE_CODE_MARKERS
+        .iter()
+        .chain(&CODEX_SHELL_MARKERS)
+        .chain(&["CURSOR_AGENT", HOOK_HOST_ENV])
+        .map(|name| EnvGuard::remove(name))
+        .collect()
+}
+
 /// A config file holding `telemetry.enabled: false` beside an invalid value.
 /// The whole file fails to load, the opt-out with it, so a telemetry sender
 /// must treat it as opted out.
@@ -87,6 +103,17 @@ pub const UNLOADABLE_TELEMETRY_OPT_OUT: &str = "telemetry:\n  enabled: false\nba
 /// unrelated key with a valid value, which loads with telemetry on.
 #[cfg(feature = "telemetry")]
 pub const LOADABLE_TELEMETRY_ON: &str = "batch_size: 10\n";
+
+/// Records the telemetry notice as shown in config dir `dir`, so a sender
+/// saves the install's `telemetry-id` as it does once someone has seen it.
+pub fn notice_recorded(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("telemetry-notice"),
+        format!(r#"{{"version":{}}}"#, crate::telemetry::notice::VERSION),
+    )
+    .unwrap();
+}
 
 /// Two v2 rule documents with one file stem (`same-stem.md`) in different
 /// directories, each a distinct decision with its own `adr_id`,

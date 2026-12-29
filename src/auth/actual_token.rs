@@ -169,6 +169,22 @@ pub fn identity(token: &str) -> Result<Identity, ActualError> {
     }
 }
 
+/// The sign-in `token` gives from the cache alone, never asking Actual's API:
+/// `None` when the cache holds no usable identity for it, or holds a recent 401.
+#[cfg(feature = "telemetry")]
+pub fn cached_credentials(token: &str) -> Option<StoredCredentials> {
+    let now = Utc::now();
+    let entry = read_entry(token);
+    if entry
+        .rejected_at
+        .is_some_and(|at| now - at < Duration::hours(REJECTED_FOR_HOURS))
+    {
+        return None;
+    }
+    let identity = usable(&entry.identity?.identity, now).ok()?;
+    Some(to_credentials(token, identity))
+}
+
 /// Who `token` belongs to, asking Actual's API now whatever the cache holds.
 pub fn check(token: &str) -> Result<Identity, ActualError> {
     let base = api_base(token)?;

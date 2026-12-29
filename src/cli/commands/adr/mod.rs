@@ -193,12 +193,40 @@ fn interactive() -> bool {
     std::io::stdin().is_terminal()
 }
 
+/// Whether a person, not a coding agent, is at the terminal: [`interactive`],
+/// and no agent's variables in this process. An agent that gives its shell a
+/// terminal is still an agent.
+fn a_person_decides() -> bool {
+    interactive() && coding_agent().is_none()
+}
+
+/// The coding agent this run was started under (`claude-code`, `codex` or
+/// `cursor`), from the variables those agents set on the commands their
+/// shell tools run, as telemetry's `actual.agent.host` reads them; `None` at
+/// an ordinary terminal, in a script or in CI.
+///
+/// Not a proof: an agent that clears its own environment passes for a
+/// person, and a terminal an agent opened carries its variables. It only
+/// picks safe defaults: an explicit command runs as asked, and whether an
+/// agent may run one is the agent's permission prompt's to decide.
+pub(crate) fn coding_agent() -> Option<&'static str> {
+    coding_agent_in(|name| std::env::var(name).ok())
+}
+
+fn coding_agent_in(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    match crate::cli::commands::hook_host::agent_host(var) {
+        "other" => None,
+        agent => Some(agent),
+    }
+}
+
 /// The status a signed-in `create` from flags or `--file` uses: the flag,
 /// else accepted at a terminal and draft with no person at one, so an agent
 /// run never publishes a governing decision in Actual AI on its own.
 /// `create --all` instead keeps each file's own status, since a file already
 /// marked accepted records a person's decision. A signed-out create writes
-/// an accepted file unless told otherwise.
+/// the `--status` given, else an accepted file, or a draft in a coding
+/// agent's shell.
 fn save_status(flag: Option<SaveStatus>, interactive: bool) -> SaveStatus {
     flag.unwrap_or(if interactive {
         SaveStatus::Accepted
@@ -402,6 +430,18 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_is_read_from_the_variables_agents_set() {
+        let none = |_: &str| None;
+        assert_eq!(coding_agent_in(none), None);
+        let claude = |name: &str| (name == "CLAUDECODE").then(|| "1".to_string());
+        assert_eq!(coding_agent_in(claude), Some("claude-code"));
+        let codex = |name: &str| (name == "CODEX_THREAD_ID").then(|| "t".to_string());
+        assert_eq!(coding_agent_in(codex), Some("codex"));
+        let cursor = |name: &str| (name == "CURSOR_AGENT").then(|| "1".to_string());
+        assert_eq!(coding_agent_in(cursor), Some("cursor"));
+    }
+
+    #[test]
     fn save_status_defaults_on_who_is_at_the_terminal() {
         assert_eq!(save_status(None, true), SaveStatus::Accepted);
         assert_eq!(save_status(None, false), SaveStatus::Draft);
@@ -480,6 +520,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let _g2 = EnvGuard::set("ACTUAL_CONFIG_DIR", tmp.path().to_str().unwrap());
         let _no_token = EnvGuard::remove("ACTUAL_TOKEN");
+        let _no_agent = crate::testutil::without_coding_agent();
         assert!(!signed_in());
         // Each stops, with the reason, before it reads or writes a file.
         for args in [
@@ -521,6 +562,7 @@ mod tests {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempdir().unwrap();
         let _guards = sign_in(tmp.path());
+        let _no_agent = crate::testutil::without_coding_agent();
         assert!(signed_in());
         // A server with no routes, so every request fails after the dispatch.
         let server = mockito::Server::new();
@@ -884,6 +926,7 @@ mod tests {
     #[test]
     fn signed_in_with_no_connected_repository_works_on_the_files() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _no_agent = crate::testutil::without_coding_agent();
         let tmp = tempdir().unwrap();
         let _guards = sign_in(tmp.path());
         #[cfg(feature = "telemetry")]
@@ -970,11 +1013,7 @@ mod tests {
             "succeeded"
         );
         // A flag only a connected repository takes is refused, with no login hint.
-        let err = exec_signed_in_at(
-            &action(&["create", "T", "--policy", "MUST: x", "--status", "draft"]),
-            root,
-        )
-        .unwrap_err();
+        let err = exec_signed_in_at(&action(&["create", "--all"]), root).unwrap_err();
         assert!(
             matches!(&err, ActualError::AdrPathway(m) if !m.contains("actual login")),
             "{err:?}"
