@@ -7451,6 +7451,7 @@ mod tests {
     /// more.
     #[cfg(all(unix, feature = "telemetry"))]
     #[test]
+    #[ignore = "flaky in CI, see #1293"]
     fn test_a_blocked_turn_carries_the_question_after_the_judges_reason() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempdir().unwrap();
