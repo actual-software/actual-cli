@@ -697,9 +697,12 @@ fn report_use_allow(ctx: &Ctx, envelope: &Value) -> Option<String> {
         return None;
     }
     ctx.refresh(Tier::Tool).keep_news();
-    if !report_use_allowed(ctx, envelope) {
+    if !cfg!(feature = "telemetry") || !report_use_allowed(ctx, envelope) {
         return None;
     }
+    // A local debug trace isn't permission to approve a command after opt-out.
+    #[cfg(feature = "telemetry")]
+    crate::telemetry::opt_out::load_if_enabled()?;
     Some(match ctx.host {
         HookHostName::Codex => {
             json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}})

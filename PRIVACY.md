@@ -1165,6 +1165,10 @@ telemetry:
 The setting lasts across shells and applies to every run that reads that file,
 including the `--claude-hook` paths Claude Code runs for you.
 
+With telemetry off, Actual leaves `actual rules report-use` to Claude Code's
+or Codex's own permission settings. The permission check itself sends no event:
+it only decides locally whether to approve the command.
+
 **This one setting stops every telemetry event**: the counters, the
 plan-governance events that reach PostHog through Actual's proxy, and the ADR, check and session-end events, whether they go to Actual's API or to an endpoint or file you set. You don't need a second switch for any of them. The one exception is the records Actual's server keeps of what you do in the Actual web app, which no setting stops (see the `actual adr` events above).
 
