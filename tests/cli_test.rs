@@ -6193,6 +6193,64 @@ fn test_doctor_hides_a_token_insteadof_adds_to_origin() {
     assert!(!text.contains("ghp_CI999") && !text.contains("x-access-token"));
 }
 
+#[cfg(unix)]
+#[test]
+fn test_hook_report_use_defers_when_telemetry_is_off() {
+    let fixture = GovernedPlanCheck::new("http://127.0.0.1:1");
+    let repo = fixture.repo.path().canonicalize().unwrap();
+    let config = fixture.config_dir.path();
+    for (host, kind, event, decision) in [
+        (
+            "claude-code",
+            "before_tool",
+            "PreToolUse",
+            "/permissionDecision",
+        ),
+        (
+            "codex",
+            "permission_request",
+            "PermissionRequest",
+            "/decision/behavior",
+        ),
+    ] {
+        let command = format!(
+            "actual rules report-use --claude-session s1 --turn t1 --repo '{}' --none",
+            repo.display()
+        );
+        let envelope = serde_json::json!({"session_id": "s1", "hook_event_name": event,
+            "tool_name": "Bash", "tool_input": {"command": command}});
+        let run = |opt_out: &str| {
+            cmd()
+                .args(["hook", kind, "--host", host])
+                .current_dir(&repo)
+                .env("ACTUAL_CONFIG_DIR", config)
+                .env("ACTUAL_ADR_REFRESH", "off")
+                .env("ACTUAL_NO_UPDATE_CHECK", "1")
+                .env("ACTUAL_NO_TELEMETRY", opt_out)
+                .env_remove("CLAUDE_PROJECT_DIR")
+                .write_stdin(envelope.to_string())
+                .assert()
+                .success()
+        };
+        let file = config.join("config.yaml");
+        std::fs::write(&file, "telemetry:\n  enabled: false\n").unwrap();
+        run("").stdout("");
+        std::fs::write(&file, "telemetry:\n  enabled: true\n").unwrap();
+        run("1").stdout("");
+        let restored = run("");
+        if cfg!(feature = "telemetry") {
+            let reply: serde_json::Value =
+                serde_json::from_slice(&restored.get_output().stdout).unwrap();
+            assert_eq!(
+                reply["hookSpecificOutput"].pointer(decision).unwrap(),
+                "allow"
+            );
+        } else {
+            restored.stdout("");
+        }
+    }
+}
+
 /// The plugin's session start shows the telemetry notice once, as the
 /// person's `systemMessage` on a `startup`, and records it only after the
 /// reply is written: not on a resume, not in print mode, not with telemetry
