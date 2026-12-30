@@ -294,7 +294,7 @@ pub(super) fn from_verdicts(
     let changed = diff.map(adr_report::changed_lines).unwrap_or_default();
     let url = checkout_urls(root);
     // Whether this turn left `file` as it started, and, if so, whether the
-    // added line at `line` appeared outside the agent's work (the user's)
+    // added line at `line` appeared outside the agent's work
     // or an earlier turn left it.
     let unchanged = |file: &str| match (turn_start, &now_files) {
         (Some(then), Some(now)) => then
@@ -1561,8 +1561,8 @@ mod tests {
             &[at("R-1", "a.rs", 1, Some(SinceLastTurn)), at("R-2", "b.rs", 1, Some(Earlier))],
             "a.rs, b.rs, changed outside the agent, break an architecture decision: \"A\". This turn didn't change them.",
         );
-        // One an earlier turn left, one the user's: neither label, but the
-        // turn still didn't change them, and the user's place is marked.
+        // A mix of earlier and outside edits gets no shared label.
+        // Only the outside edit gets a marker.
         let mut earlier = at("R-2", "b.rs", 3, None);
         earlier.location.as_mut().unwrap().earlier_turn = true;
         let text = starts(

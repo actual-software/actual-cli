@@ -5019,6 +5019,54 @@ fn test_impl_check_codex_hook_checks_only_default_turns() {
         .stdout(predicate::str::is_empty());
 }
 
+/// Two sessions share one checkout. An edit between turns can come from
+/// the other agent, so the check can't name the user as its author.
+#[cfg(unix)]
+#[test]
+fn test_impl_check_shared_checkout_leaves_outside_edits_unattributed() {
+    for (first, other) in [("claude", "codex"), ("codex", "claude")] {
+        let fixture = GovernedImplCheck::new("http://127.0.0.1:1");
+        let turn = |host: &str, file: &str, text: &str| {
+            let run = |input: String| {
+                let output = fixture
+                    .cmd()
+                    .arg(format!("--{host}-hook"))
+                    .env("ACTUAL_NO_TELEMETRY", "1")
+                    .write_stdin(input)
+                    .assert()
+                    .success();
+                String::from_utf8(output.get_output().stdout.clone()).unwrap()
+            };
+            let prompt = serde_json::json!({
+                "session_id": host, "hook_event_name": "UserPromptSubmit", "prompt": "go",
+            });
+            run(prompt.to_string());
+            std::fs::write(fixture.repo.path().join(file), text).unwrap();
+            run(if host == "codex" {
+                codex_stop(fixture.config_dir.path(), host, "default", None)
+            } else {
+                serde_json::json!({"session_id": host, "hook_event_name": "Stop"}).to_string()
+            })
+        };
+
+        turn(first, "README.md", "# App\n");
+        judge_finds_r_a_001_violated(&fixture.fake_claude);
+        let own = turn(other, "oauth.rs", "fn sign() { sign_with_HS256(); }\n");
+        assert!(own.contains("oauth.rs:1:"), "{own}");
+
+        let outside = turn(first, "README.md", "# My app\n");
+        assert!(
+            outside.contains("oauth.rs:1 (changed outside the agent)"),
+            "{outside}"
+        );
+        assert!(
+            outside.contains("unless the user asks you to fix them"),
+            "{outside}"
+        );
+        assert!(!outside.contains("are the user's"), "{outside}");
+    }
+}
+
 /// `--codex-ask`, end to end: a conflict ends the turn for the user, the
 /// next prompt hands the agent the conflicts, and a typed override settles
 /// the rule so the next check lets the turn end.
