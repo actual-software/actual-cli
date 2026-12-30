@@ -664,8 +664,7 @@ pub struct TurnStart {
     pub file_digests: BTreeMap<String, String>,
     /// The added lines, by file and [`line_key`], that appeared outside the
     /// agent's work: since the last turn's end-of-turn check, or before that
-    /// in a file no turn has changed since. A conflict on one, in a file
-    /// this turn doesn't change, is the user's, not an earlier turn's.
+    /// in a file no turn has changed since. This records timing only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outside: BTreeMap<String, BTreeMap<String, OutsideEdit>>,
     /// When the turn started, in seconds since the Unix epoch. A commit made

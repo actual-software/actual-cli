@@ -38,7 +38,7 @@ const AS_ASKED: &str = ", such as to build it exactly as asked";
 /// agent's own.
 const OWN_LINES: &str = "If a quoted line is not one you changed in this task, don't edit or \
      revert it: tell the user which lines may be someone else's work and ask what to do.";
-/// Fix it also covers the lines the check marks as the user's own, which
+/// Fix it also covers the lines marked as changed outside the agent, which
 /// `OWN_LINES` alone would have the agent leave alone.
 const OUTSIDE_FIX: &str = "Their answer covers lines marked \"changed outside the agent\" too: \
      change those as well.";
@@ -394,7 +394,7 @@ mod tests {
         let plain = typed(Gate::Impl, "Blocked.", "ship it");
         assert!(plain.starts_with("Blocked.\nThe user answered"), "{plain}");
         assert!(plain.contains("they typed \"ship it\"") && plain.contains("someone else's work"));
-        // Fix it on a diff covers the lines the check marks as the user's.
+        // Fix it on a diff covers the marked outside edits.
         let fix = revised(Gate::Impl, DENY);
         assert!(
             fix.contains(OWN_LINES) && fix.contains(OUTSIDE_FIX),

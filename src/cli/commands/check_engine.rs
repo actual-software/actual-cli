@@ -1031,13 +1031,12 @@ macro_rules! shared_checkout {
     };
 }
 
-/// What the agent is told about lines a blocked diff marks as changed
-/// outside the agent (see [`conflict_copy::OUTSIDE_MARK`]): the user's own,
-/// left alone unless the user asks for a fix.
-const OUTSIDE_LINES: &str = "Lines marked \"changed outside the agent\" are the user's: leave \
-     them unless the user asks you to fix them, such as by choosing Fix it.";
+/// The turn snapshots tell us when a line appeared, not who wrote it.
+/// Another agent may be working in the same checkout.
+const OUTSIDE_LINES: &str = "Leave lines marked \"changed outside the agent\" alone unless \
+     the user asks you to fix them, such as by choosing Fix it.";
 
-/// What a relayed "Fix it" adds: the user's answer covers their own lines too.
+/// A relayed "Fix it" also covers lines changed outside this session.
 macro_rules! outside_fix {
     () => {
         "Their answer covers lines marked \"changed outside the agent\" too: change those as \
@@ -2641,9 +2640,7 @@ pub(super) fn hook_deny_reason_for(
     if let Some(checked) = checked {
         lines.push(checked.to_string());
     }
-    // The shared-checkout sentence says to leave lines the agent didn't
-    // write; the user's own are named as theirs, and the user may still ask
-    // for them to be fixed.
+    // Explain the marker only when a conflict actually carries it.
     let revised = if conflicts
         .iter()
         .any(|c| c.location.as_ref().is_some_and(|l| l.outside.is_some()))
@@ -7436,10 +7433,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A conflict in a file changed outside the agent that this turn didn't
-    /// touch is the user's: a plain block, its place marked, and the agent
-    /// told those lines are the user's. Once the turn changes the file, it is
-    /// the turn's own.
+    /// A conflict on an outside edit blocks and tells the agent to leave
+    /// the marked line alone. Changing the file this turn clears the marker.
     #[test]
     fn test_finish_hook_names_a_conflict_changed_outside_the_agent() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -7774,8 +7769,7 @@ pub(crate) mod tests {
                 "k.rs, from an earlier turn, still breaks",
                 "k.rs:4",
             ),
-            // The kept place names the file as the user's, not an earlier
-            // turn's, once the turn start marks it outside.
+            // The kept place reflects the outside edit seen at turn start.
             (
                 "s-outside",
                 Outside,
